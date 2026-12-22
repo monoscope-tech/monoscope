@@ -40,8 +40,16 @@ export async function createBucket(endpoint, bucket, now = new Date()) {
   const scope = `${day}/${region}/s3/aws4_request`, hmac = (key, text) => createHmac('sha256', key).update(text).digest();
   const key = ['s3', 'aws4_request'].reduce(hmac, hmac(hmac(`AWS4${password}`, day), region));
   const signature = createHmac('sha256', key).update(`AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${createHash('sha256').update(canonical).digest('hex')}`).digest('hex');
-  const response = await fetch(`${origin}/${bucket}`, { method: 'PUT', headers: { 'x-amz-date': stamp, 'x-amz-content-sha256': empty, authorization: `AWS4-HMAC-SHA256 Credential=${username}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${signature}` } });
+  const response = await fetch(`${origin}/${bucket}`, { method: 'PUT', redirect: 'error', signal: AbortSignal.timeout(10000), headers: { 'x-amz-date': stamp, 'x-amz-content-sha256': empty, authorization: `AWS4-HMAC-SHA256 Credential=${username}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${signature}` } });
   if (!response.ok && response.status !== 409) throw new Error(`creating bucket ${bucket}: HTTP ${response.status} ${await response.text()}`);
+}
+
+async function localBucket(name) {
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(name) || name.includes('..') || /^\d+(\.\d+){3}$/.test(name)) throw new Error('invalid bucket name');
+  const endpoint = new URL(await start('minio'));
+  if (!endpoint.port || endpoint.href !== new URL(services.minio.url(endpoint.port)).href) throw new Error('invalid MinIO endpoint');
+  await createBucket(endpoint, name);
+  return endpoint;
 }
 
 // Each tool is a standalone build mise installs from GitHub releases or conda-forge, never compiled. An add-on
@@ -56,8 +64,7 @@ export const services = {
   // Our own release, published by TimeFusion's deploy: mise's 24-hour wait for new releases guards third-party tools.
   timefusion: { tool: 'github:monoscope-tech/timefusion', version: 'latest', mise: { MISE_MINIMUM_RELEASE_AGE: '0' },
     env: async ({ prefix, data, port }) => {
-      const s3 = new URL(await start('minio'));
-      await createBucket(s3, 'timefusion');
+      const s3 = await localBucket('timefusion');
       return { PGWIRE_PORT: port, PGWIRE_USER: 'postgres', PGWIRE_PASSWORD: 'postgres', TIMEFUSION_ALLOW_INSECURE_AUTH: 'true', TIMEFUSION_DATA_DIR: data, LD_LIBRARY_PATH: join(prefix, 'lib'),
         AWS_ENDPOINT_URL: s3.origin, AWS_S3_ENDPOINT: s3.origin, AWS_ACCESS_KEY_ID: s3.username, AWS_SECRET_ACCESS_KEY: s3.password, AWS_REGION: 'us-east-1', AWS_ALLOW_HTTP: 'true', AWS_SDK_LOAD_CONFIG: 'false', AWS_S3_BUCKET: 'timefusion',
         TIMEFUSION_BUFFER_FLUSH_IMMEDIATELY: 'true', TIMEFUSION_FOYER_DISABLED: 'true', TIMEFUSION_BUFFER_MAX_MEMORY_MB: '512', OTEL_TRACES_EXPORTER: 'none' };
@@ -224,9 +231,9 @@ export async function start(request, { root = defaults.root, mise = defaults.mis
 }
 
 if (realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [command, spec, flag, template, ...extra] = process.argv.slice(2), run = { __proto__: null, start, bin: binaries, snapshot, warm }[command];
+  const [command, spec, flag, template, ...extra] = process.argv.slice(2), run = { __proto__: null, start, bin: binaries, snapshot, warm, bucket: async name => (await localBucket(name)).origin }[command];
   if (!run || !spec || extra.length || (flag && (flag !== '--template' || !template || !['start', 'snapshot'].includes(command))) || (command === 'snapshot' && !template)) {
-    console.error(`usage: proof-service start|bin|warm|snapshot <${Object.keys(services).join('|')}>[@version][+addon] [--template key], e.g. postgres@16+timescaledb; bin prints the binaries' directory without starting it`);
+    console.error(`usage: proof-service start|bin|warm|snapshot <${Object.keys(services).join('|')}>[@version][+addon] [--template key], e.g. postgres@16+timescaledb; bin prints the binaries' directory without starting it\n       proof-service bucket <name> creates a bucket on local MinIO and prints its endpoint`);
     process.exit(2);
   }
   if (process.getuid?.() === 0) { console.error('proof-service: run as the agent account, not root'); process.exit(2); }

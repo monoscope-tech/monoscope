@@ -939,12 +939,15 @@ spec = do
         html <- renderT <$> call tr (PageCodeContext.repositorySourceGetH testPid repository.id Nothing (Just "/app/main.py"))
         for_ ["value=\"team/checkout\"", "value=\"trunk\"", "value=\"/app/main.py\"", "name=\"credentialId\" value=\"" <> account.id.toText <> "\""] \value -> html `shouldSatisfy` T.isInfixOf value
         html `shouldNotSatisfy` T.isInfixOf "Unlink team/catalog"
+        reviews <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
+        ("name=\"recheckProofs\"" `T.isInfixOf` reviews) `shouldBe` True
         -- A forged owner/repo in the form cannot retarget the repository the route names.
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing (Just True))
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
+        map (.repo) (filter ((== Just True) . (.recheckProofs)) settings) `shouldBe` ["checkout"]
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.AllPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.
         repository.private `shouldBe` Just True
@@ -953,7 +956,7 @@ spec = do
         dbExec tr "UPDATE projects.repositories SET private = true WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", True), ("checkout", False)]
         -- A public repository's comments are readable by anyone: links only, even when aggregates were saved.
-        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True mempty Nothing Nothing)
+        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True mempty Nothing Nothing Nothing)
         dbExec tr "UPDATE projects.repositories SET private = false WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", False), ("checkout", False)]
         for_ (filter ((== "checkout") . (.repo)) mappings) \mapping -> void $ testServant tr $ PageCodeContext.repositorySourceDeleteH testPid repository.id mapping.id

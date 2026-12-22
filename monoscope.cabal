@@ -356,6 +356,15 @@ extra-source-files:
     static/migrations/0348_review_drafts_by_default.sql
     static/migrations/0349_pr_review_merges.sql
     static/migrations/0350_onboarding_activation_milestones.sql
+    static/migrations/0351_deployment_proofs.sql
+    static/migrations/0352_first_fix_deployment.sql
+    static/migrations/0353_generated_pr_outcomes.sql
+    static/migrations/0354_preserve_review_after_setup.sql
+    static/migrations/0355_restore_published_review_links.sql
+    static/migrations/0356_issue_fix_matches.sql
+    static/migrations/0357_agent_coverage.sql
+    static/migrations/0358_first_quiet_window.sql
+    static/migrations/0359_generated_pr_access.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

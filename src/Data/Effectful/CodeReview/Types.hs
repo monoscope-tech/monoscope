@@ -1,8 +1,8 @@
-module Data.Effectful.CodeReview.Types (reviewSeconds, SideHistory (..), sideSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, emptyTestSelection, ProofAdvice (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
+module Data.Effectful.CodeReview.Types (reviewSeconds, SideHistory (..), sideSeconds, fixSeconds, AgentAwaitingReview (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), FixContext (..), Evidence (..), EvidenceKind (..), Observation (..), QueryKind (..), QueryObservation (..), KnowledgeSnapshot (..), ThinkingLevel (..), ReviewMode (..), DraftSubmission (..), Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionResult (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), FixReviewResult (..), Explanation (..), validExplanation, PricingStatus (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), ProofMedia (..), SetupStage (..), SetupReach (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, testRunError, stripSgr, ProofScope (..), ProofAdvice (..), ProofHooks (..), hoistHooks, WorkspaceFingerprint, mkWorkspaceFingerprint, Revision, mkRevision, revisionText, Candidate (..), Step (..), Failure (..)) where
 
 import Data.Aeson qualified as AE
-import Data.Char (isHexDigit)
-import Data.Effectful.AgentWorkspace (AllocationReceipt, CheckRuntime, Speedup, TestArtifact (..), VmShape, allocationAttempt, allocationId)
+import Data.Char (isDigit, isHexDigit)
+import Data.Effectful.AgentWorkspace (AllocationReceipt, CheckRuntime, Medians, TestArtifact (..), VmShape, Workload, allocationAttempt, allocationId, localStoreError)
 import Data.Effectful.CodeReview.Policy (missingBrowserHelper)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -190,10 +190,61 @@ data ProofFault = Ours | AgentError | PullRequest
   deriving (AE.FromJSON, AE.ToJSON, HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" ProofFault
 
 
-emptyTestSelection :: Text -> Bool
-emptyTestSelection = any emptyRun . lines
+-- | Terminal text without its colour codes.
+--
+-- >>> stripSgr "\ESC[36m$ curl -si /ping\ESC[0m"
+-- "$ curl -si /ping"
+stripSgr :: Text -> Text
+stripSgr output = T.concat $ take 1 parts <> map uncolour (drop 1 parts)
   where
-    emptyRun line = "all spec items have been filtered" `T.isInfixOf` line || any (`T.isPrefixOf` T.stripStart line) ["0 examples, 0 failures", "No tests found, exiting with code", "no tests ran in "]
+    parts = T.splitOn "\ESC[" output
+    uncolour part = fromMaybe ("\ESC[" <> part) $ T.stripPrefix "m" $ T.dropWhile (\c -> isDigit c || c == ';') part
+
+
+data TestCount = EmptyRun | Nextest Int | Hspec Int
+  deriving stock (Eq)
+
+
+-- | Reject missing fixtures or inconsistent suite sizes. A failed side may stop before later suites.
+--
+-- >>> let paired l r = isJust $ testRunError [(Failed, l), (Passed, r)]
+-- >>> let tests = "Starting 2 tests across 1 binary"
+-- >>> [paired tests "", paired tests (tests <> "\n1 example, 0 failures"), paired "1 example, 1 failure" "\ESC[32m1 example, 0 failures, 1 pending\ESC[0m", paired "curl failed" "ok"] :: [Bool]
+-- [True,False,True,False]
+-- >>> isJust $ testRunError [(Passed, tests), (Failed, "Starting 1 test across 1 binary")]
+-- True
+testRunError :: [(CheckStatus, Text)] -> Maybe Text
+testRunError checks
+  | Just reason <- asum [localStoreError (encodeUtf8 output) | (Failed, output) <- checks] = Just reason
+  | [(Failed, base), (Failed, headOutput)] <- logs
+  , missing@(_ : _) <- missingTools base
+  , missing == missingTools headOutput =
+      Just "Both revisions failed to launch the same executable. Build or install it during setup, then rerun the check."
+  | any (elem EmptyRun . snd) runs = Just "No tests ran. Check the filter and rebuild the test target."
+  | [(left, before), (right, after)] <- runs
+  , before /= after
+  , not (stoppedEarly left before after || stoppedEarly right after before) =
+      Just "The revisions selected different tests. Run the same focused cases on both sides. For a changed test, supply its testPath and rebuild it during setup."
+  | otherwise = Nothing
+  where
+    missingTools = filter \line ->
+      not ("$ " `T.isPrefixOf` line)
+        && any (`T.isSuffixOf` line) [": command not found", ": startProcess: posix_spawnp: does not exist (No such file or directory)"]
+    stoppedEarly status xs ys = status == Failed && not (null xs) && xs `isPrefixOf` ys
+    logs = map (second $ map T.strip . lines . stripSgr) checks
+    runs = map (second $ mapMaybe count) logs
+    count line
+      | "all spec items have been filtered" `T.isInfixOf` line || any (`T.isPrefixOf` line) ["No tests found, exiting with code", "no tests ran in ", "error: no tests to run"] = Just EmptyRun
+      | otherwise = case words line of
+          "Starting" : n : tests : "across" : _ : bins : _ | tests `elem` ["test", "tests"], bins `elem` ["binary", "binaries"] -> selected Nextest <$> number n
+          n : examples : _ : failures : rest
+            | examples `elem` ["example,", "examples,"]
+            , "failure" `T.isPrefixOf` failures -> do
+                pending <- case rest of k : "pending" : _ -> number k; _ -> Just 0
+                selected Hspec . subtract pending <$> number n
+          _ -> Nothing
+    selected suite n = if n > 0 then suite n else EmptyRun
+    number n = guard (T.length n <= 9 && T.all isDigit n) >> readMaybe (toString n)
 
 
 -- | A proof's owner from each side's check status, whether its environment failed (its setup, or the
@@ -220,33 +271,48 @@ emptyTestSelection = any emptyRun . lines
 -- >>> proofFault [timeout "base", timeout "head\nFAIL Price"]
 -- PullRequest
 --
+-- >>> let waiting page = (Failed, False, "FAIL page.waitForFunction: Timeout 5000ms exceeded.\n" <> page)
+-- >>> proofFault [waiting "base", waiting "head"]
+-- AgentError
+--
+-- >>> let absent cmd = (Failed, False, "bash: line 1: " <> cmd <> ": command not found\r\n")
+-- >>> proofFault [absent "bun", absent "npm"]
+-- PullRequest
+--
 -- >>> let unbound page = (Failed, False, "FAIL Certificates: waitIdle is not defined\r\n" <> page)
 -- >>> map proofFault [[unbound "base", unbound "head"], [unbound "base", (Passed, False, "")]]
 -- [AgentError,PullRequest]
 --
 -- >>> let paired output = proofFault [(Failed, False, output), (Passed, False, "1 example, 0 failures")]
 -- >>> map paired ["tests: all spec items have been filtered; failing due to --fail-on=empty", "0 examples, 0 failures", "10 examples, 1 failure", "No tests found, exiting with code 1", "no tests ran in 0.02s"]
--- [AgentError,AgentError,PullRequest,AgentError,AgentError]
+-- [AgentError,AgentError,AgentError,AgentError,AgentError]
+-- >>> paired "1 example, 1 failure"
+-- PullRequest
 proofFault :: [(CheckStatus, Bool, Text)] -> ProofFault
 proofFault sides
   | any ((`elem` [TimedOut, OutputLimit, OutOfMemory, Cancelled, CleanupFailed]) . fst3) sides = Ours
   | any ((`elem` [Blocked, Invalidated]) . fst3) sides = AgentError
   | all environmentFailed sides = Ours
-  | any (\(_, _, output) -> emptyTestSelection output) sides = AgentError
+  | isJust (testRunError [(status, output) | (status, _, output) <- sides]) = AgentError
   | [(Failed, _, baseOutput), (Failed, _, headOutput)] <- sides, not (T.null baseOutput), baseOutput == headOutput || sameBrowserFailure baseOutput headOutput = AgentError
   | otherwise = PullRequest
   where
     environmentFailed (status, failed, output) = failed || status == Failed && "FATAL:  could not access file \"timescaledb\": No such file or directory" `T.isInfixOf` output
     -- Browser snapshots after the same script error contain revision-specific page text.
     sameBrowserFailure a b =
-      let outcomes = filter (\line -> any (`T.isPrefixOf` line) ["FAIL ", "PASS ", "CLAIM_"]) . lines
+      let outcomes = filter (\line -> any (`T.isPrefixOf` line) ["FAIL ", "PASS ", "CLAIM_"]) . lines . stripSgr
           steps = outcomes a
-       in steps == outcomes b && any (\line -> isJust (missingBrowserHelper line) || "FAIL " `T.isPrefixOf` line && "locator." `T.isInfixOf` line && ": Timeout " `T.isInfixOf` line) steps
+          failed line
+            | isJust (missingBrowserHelper line) = True
+            | not ("FAIL " `T.isPrefixOf` line) = False
+            | "strict mode violation:" `T.isInfixOf` line = "locator." `T.isInfixOf` line
+            | otherwise = ": Timeout " `T.isInfixOf` line && any (`T.isInfixOf` line) ["locator.", "page.waitFor"]
+       in steps == outcomes b && any failed steps
     fst3 (status, _, _) = status
 
 
 -- | What one record_proof ran, so the next review of the pull request can replay it.
-data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Maybe Text, testBlob :: Maybe Text, setup :: Maybe Text}
+data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Maybe Text, testBlob :: Maybe Text, benchmark :: Maybe Workload, timing :: Maybe Medians, setup :: Maybe Text}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProofScript
 
@@ -254,14 +320,17 @@ data ProofScript = ProofScript {claim :: Text, command :: Text, testPath :: Mayb
 data ProofAdvice = CombineClaims (NonEmpty Text) [Text] | DiagnoseProof Text [Text] (Maybe Text)
 
 
+data ProofScope = ReviewPair (Maybe Text) | SetupHead
+
+
 -- | How a review stores each recorded proof (returning its key) and reports progress.
 -- | setupFailed: a proof's setup failed on the head before anything could be recorded (setup, its log tail).
 -- | @environment@: the repository's test credentials, exported to every proof's setup in its VMs only; none for a fork's pull request.
-data ProofHooks m = ProofHooks {files :: [Git.PullRequestFile], advise :: ProofAdvice -> m [Text], browserSetup :: Maybe Text, loadRegression :: Text -> m (Maybe ProofScript), firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
+data ProofHooks m = ProofHooks {files :: [Git.PullRequestFile], advise :: ProofAdvice -> m [Text], scope :: ProofScope, loadRegression :: Text -> m (Maybe ProofScript), firstDraft :: AE.Value -> m (Maybe Text), save :: ProofScript -> ProofFault -> NonEmpty ProofMedia -> m (Either Text Text), progress :: ProofProgress -> m (), setupFailed :: Text -> Text -> m (), environment :: [(Text, Text)]}
 
 
 hoistHooks :: (forall a. m a -> n a) -> ProofHooks m -> ProofHooks n
-hoistHooks to hooks = ProofHooks{files = hooks.files, advise = to . hooks.advise, browserSetup = hooks.browserSetup, loadRegression = to . hooks.loadRegression, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
+hoistHooks to hooks = ProofHooks{files = hooks.files, advise = to . hooks.advise, scope = hooks.scope, loadRegression = to . hooks.loadRegression, firstDraft = to . hooks.firstDraft, save = \script fault -> to . hooks.save script fault, progress = to . hooks.progress, setupFailed = \setup -> to . hooks.setupFailed setup, environment = hooks.environment}
 
 
 data CheckStatus = Passed | Failed | Blocked | Invalidated | TimedOut | OutputLimit | OutOfMemory | Cancelled | CleanupFailed
@@ -447,7 +516,7 @@ data Explanation = Explanation
   , resourceCostStatus :: PricingStatus
   , tools :: Map Text Text
   , files :: Map Text Text
-  , benchmark :: Maybe Speedup
+  , benchmark :: Maybe Medians
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON)

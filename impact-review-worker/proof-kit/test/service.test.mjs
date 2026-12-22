@@ -96,15 +96,47 @@ test('overlay extracts only the bytes pinned for its asset', async () => {
   }
 });
 
+function localService(prefix) {
+  const root = mkdtempSync(join(tmpdir(), 'proof-service-')), mise = join(root, 'mise');
+  writeFileSync(mise, `#!/bin/sh\necho "${prefix}"\n`, { mode: 0o755 });
+  const service = (...args) => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, ...args], {
+    env: { ...process.env, PROOF_SERVICES: root, PROOF_MISE: mise, PROOF_PG_TEMPLATES: join(root, 'templates') }, encoding: 'utf8', stdio: 'pipe',
+  }).trim();
+  return { root, service };
+}
+
+test('bucket starts local MinIO once and creates the requested bucket without returning credentials', async t => {
+  let bin;
+  try { bin = execFileSync('which', ['minio'], { encoding: 'utf8' }).trim(); } catch { return t.skip('requires local MinIO'); }
+  if (process.getuid?.() === 0) return t.skip('requires unprivileged user');
+  const { root, service } = localService(join(bin, '../..'));
+  const state = join(root, 'minio/state.json');
+  try {
+    const url = service('bucket', 'fixture-logs');
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.ok(existsSync(join(root, 'minio/data/fixture-logs')));
+    assert.equal(service('bucket', 'fixture-logs'), url);
+    assert.equal(service('bucket', 'second.bucket'), url);
+    assert.ok(existsSync(join(root, 'minio/data/second.bucket')));
+    for (const bad of ['../test', 'bad..name', '127.0.0.1', '--help', 'ABC']) assert.throws(() => service('bucket', bad), /invalid bucket/);
+    assert.throws(() => service('bucket', 'logs', '--template', 'v1'), /usage/);
+    writeFileSync(state, JSON.stringify({ ...JSON.parse(readFileSync(state)), url: 'http://example.invalid:8000' }));
+    assert.throws(() => service('bucket', 'logs'), /invalid MinIO endpoint/);
+  } finally {
+    if (existsSync(state)) {
+      const { pid, port } = JSON.parse(readFileSync(state));
+      process.kill(pid);
+      assert.ok(await waitFor(port, { ready: async p => !await accepts(p), timeoutMs: 5000 }));
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('postgres templates retain seeds across boots and isolate writes and migration keys', async t => {
   let bin;
   try { bin = execFileSync('pg_config', ['--bindir'], { encoding: 'utf8' }).trim(); } catch { return t.skip('requires local PostgreSQL'); }
   if (!existsSync(join(bin, 'initdb')) || process.getuid?.() === 0) return t.skip('requires unprivileged initdb');
-  const root = mkdtempSync(join(tmpdir(), 'proof-pg-')), mise = join(root, 'mise');
-  writeFileSync(mise, `#!/bin/sh\necho "${join(bin, '..')}"\n`, { mode: 0o755 });
-  const service = (...args) => execFileSync(process.execPath, [new URL('../service.mjs', import.meta.url).pathname, ...args], {
-    env: { ...process.env, PROOF_SERVICES: root, PROOF_MISE: mise, PROOF_PG_TEMPLATES: join(root, 'templates') }, encoding: 'utf8', stdio: 'pipe',
-  }).trim();
+  const { root, service } = localService(join(bin, '..'));
   const sql = (url, query) => execFileSync(join(bin, 'psql'), [url, '-XAtc', query], { encoding: 'utf8' }).trim();
   const stop = () => execFileSync(join(bin, 'pg_ctl'), ['-D', join(root, 'postgres/data'), 'stop', '-m', 'fast'], { stdio: 'pipe' });
   try {

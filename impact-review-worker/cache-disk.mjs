@@ -38,12 +38,12 @@ export async function cloneCheckpoint(source, path) {
   return true;
 }
 
-export async function cloneDisk(base, path, source, sticky) {
+export async function cloneDisk(base, path, { source, sticky, large } = {}) {
   const prior = await generation(base);
   const origin = source ? await generation(source) : prior;
   if (source && !origin) throw new Error('Missing checkpoint cache');
   // Expanding the private clone keeps compiled dependencies while making room for the next link.
-  const grow = origin?.size === BigInt(capacity) && origin.blocks * 512n >= BigInt(3 * capacity / 4);
+  const grow = origin?.size === BigInt(capacity) && (large || origin.blocks * 512n >= BigInt(3 * capacity / 4));
   if (origin) {
     await reflink(source ?? base, path);
     await chmod(path, 0o600);
@@ -52,8 +52,9 @@ export async function cloneDisk(base, path, source, sticky) {
     if (sticky && !source) await utimes(base, new Date(), new Date());
   } else {
     const file = await open(path, 'wx', 0o600);
-    try { await file.truncate(capacity); } finally { await file.close(); }
-    await exec('mkfs.ext4', ['-q', '-F', '-m', '0', '-L', 'proof-cache', path]);
+    try { await file.truncate(large ? limit : capacity); } finally { await file.close(); }
+    // The exclusive create and truncate guarantee zeroes without allocating the journal.
+    await exec('mkfs.ext4', ['-q', '-F', '-m', '0', '-E', 'assume_storage_prezeroed=1', '-L', 'proof-cache', path]);
   }
   return { base, path, inode: prior?.ino, hit: !!origin, grow };
 }

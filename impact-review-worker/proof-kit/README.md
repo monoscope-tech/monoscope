@@ -28,8 +28,10 @@ export default async ({ page, as, shot, chapter, check }) => {
   `baseURL` from `/tmp/proof/app-url`, 5 s action timeout, a dot that follows the pointer, and always
   a video.
 - `as(role)` reads `/tmp/proof/sessions/<role>`: one `Cookie: a=1; b=2` or `Authorization: Bearer …`
-  line, a bare `name=value` cookie, or the storageState JSON `page.context().storageState({ path })` saves
-  after signing in through the app. Header lines apply to the app's origin only; it then opens the app URL.
+  line, a bare `name=value` cookie, or Playwright state saved after signing in with
+  `page.context().storageState({ path, indexedDB: true })`. It restores cookies and the app origin's
+  localStorage and IndexedDB. Switching roles resets the previous role's storage, including sessionStorage.
+  Header lines apply to the app's origin only.
   An unreadable file exits 12, so a broken login never renders the app signed out as the PR's fault.
 - `shot(name, locator)` writes `<name>.png` (`locator.screenshot()`); a frame under 240 CSS px wide
   is not written and counts as a failed check.
@@ -89,6 +91,7 @@ fi
 DATABASE_URL=$(proof-service start postgres)      # postgres://postgres@127.0.0.1:PORT/postgres
 proof-service start postgres@17
 proof-service start postgres+timescaledb             # TimescaleDB and its toolkit, preloaded
+AWS_ENDPOINT_URL=$(proof-service bucket fixtures)    # http://127.0.0.1:PORT without credentials
 proof-service start timefusion                       # postgres://postgres:postgres@127.0.0.1:PORT/postgres
 ```
 
@@ -96,7 +99,9 @@ proof-service start timefusion                       # postgres://postgres:postg
 When SQL migrations create TimescaleDB, the proof runner puts that build on `PATH` before
 setup so tests can start PostgreSQL themselves. Setup can still override `PATH`. The add-on unpacks a prebuilt overlay of the same install from the `proof-extensions`
 release (built by `extensions/build.sh`). `timefusion` installs the binary each TimeFusion deploy
-publishes, and starts its own MinIO with a `timefusion` bucket.
+publishes, and starts its own MinIO with a `timefusion` bucket. Use `proof-service bucket NAME` in
+each test script to create or reuse a local bucket. Configure the client with the printed
+endpoint, the guest's MinIO credentials below, region `us-east-1` and path-style addressing.
 
 Installs through mise, starts on a free port with durability off, waits until the port accepts and
 prints the URL; a second call prints the running service's URL. Run it as the agent account. Data

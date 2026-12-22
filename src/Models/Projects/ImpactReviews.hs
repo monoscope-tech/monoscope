@@ -50,6 +50,8 @@ module Models.Projects.ImpactReviews (
   queueSetupRun,
   markSetupTried,
   setupOnly,
+  setupTarget,
+  workspaceBase,
   proofRequested,
   supersedeRun,
   startAttempt,
@@ -90,9 +92,10 @@ module Models.Projects.ImpactReviews (
   setupDefect,
   SetupReuse (..),
   proofRecipe,
+  setupVerified,
   claimOutcomesBefore,
   setupsToRecheck,
-  latestSetupSource,
+  setupSources,
   SetupTrigger (..),
   recordSetupFailure,
   PriorReview (..),
@@ -110,6 +113,11 @@ module Models.Projects.ImpactReviews (
   setChangedPaths,
   repositoryProofs,
   regressionScript,
+  DeploymentCheck (..),
+  dueDeploymentCheck,
+  checkAuthorized,
+  recordDeploymentCheck,
+  Deployment (..),
   proofSpeed,
   setProgressComment,
 ) where
@@ -118,7 +126,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
 import Data.Char (isAsciiUpper, isDigit)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (Slots (..), VmShape (..))
+import Data.Effectful.AgentWorkspace qualified as Workspace (Medians, Slots (..), VmShape (..))
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Types qualified as Agent (ProofMedia (..), reviewSeconds)
 import Data.Effectful.Hasql qualified as Hasql
@@ -204,14 +212,14 @@ data ProofCheck = CheckOff | CheckReport | CheckRequired
 
 
 -- | @trustedBots@: lowercase GitHub App logins (@name[bot]@) whose pull request comments steer reviews as members' do.
-data ReviewSettings = ReviewSettings {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, trustedBots :: V.Vector Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool}
+data ReviewSettings = ReviewSettings {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, trustedBots :: V.Vector Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool, recheckProofs :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
 -- | The settings form: the settings plus the repository's test credentials, which are write-only. An empty
 -- credentials field keeps the saved ones.
-data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, credentials :: Maybe Text, removeCredentials :: Maybe Bool, trustedBots :: Maybe Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool}
+data ReviewSettingsForm = ReviewSettingsForm {owner :: Text, repo :: Text, trigger :: ReviewTrigger, includeEvidence :: Bool, credentials :: Maybe Text, removeCredentials :: Maybe Bool, trustedBots :: Maybe Text, proofCheck :: Maybe ProofCheck, maintainFixes :: Maybe Bool, recheckProofs :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
@@ -263,7 +271,7 @@ data Command = Update | Review | Prove | Setup | Dismiss | Restore | Help
 
 -- | A request for a review: a member's @\@monoscope@ comment, or Monoscope's own for the fix pull requests
 -- it opens. Its focus is untrusted guidance for the agent.
-data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text, source :: Maybe Git.CommentTarget}
+data Ask = Ask {login :: Text, command :: Command, focus :: Maybe Text, source :: Maybe Git.CommentTarget, setupRevision :: Maybe Agent.Revision}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (HI.DecodeValue, HI.EncodeValue) via Aeson Ask
@@ -388,7 +396,7 @@ decodeComment body = do
       focus
         | command == Update || command == Prove && (isJust comment.path || any (`T.isInfixOf` bodyText) ["```", "~~~"]) = Just $ T.take 8000 $ location <> bodyText
         | otherwise = note
-  pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target}}
+  pure CommentRequest{owner, repo, installationId = event.installation.id, number, target, ask = Ask{login = comment.user.login, command, focus, source = Just target, setupRevision = Nothing}}
 
 
 -- | Associations allowed to supply unsolicited review context.
@@ -564,21 +572,41 @@ liveFixes =
     WHERE j.finished_at IS NULL AND r.status = #{Issues.RunRunning} AND r.policy_limit = #{Issues.Autonomous}|]
 
 
+-- A setup recheck borrows a review's authorization, never its checkout after a merge.
+setupTarget :: ReviewRun -> Maybe Agent.Revision
+setupTarget run = case run.request of
+  Just Ask{login = "monoscope", command = Setup, source = Nothing, setupRevision} -> setupRevision
+  _ -> Nothing
+
+
+workspaceBase :: ReviewRun -> Maybe Text
+workspaceBase run = (Agent.revisionText <$> setupTarget run) <|> run.base
+
+
+setupHead :: ReviewRun -> Text
+setupHead run = maybe run.revision Agent.revisionText (setupTarget run)
+
+
+workspaceBaseSql :: HI.Sql
+workspaceBaseSql = [HI.sql|coalesce(r.request->>'setupRevision', r.base)|]
+
+
 -- | Jobs preparing the same workspace can serve reviews and fixes. Keep repository
 -- spelling exact, as it is part of the cache key. Only fixes pin a guest image.
 pendingBuilds :: HI.Sql
 pendingBuilds =
   -- Check a fresh build quickly, then double the polling interval up to half a minute.
   [HI.sql|SELECT *, greatest(2, least(30, extract(epoch FROM app_now() - created_at)::int)) AS delay FROM (
-    SELECT t.project_id::text AS project, t.owner, t.repo, r.base, NULL::text AS image, j.created_at
+    SELECT t.project_id::text AS project, t.owner, t.repo, ^{workspaceBaseSql} AS base, NULL::text AS image, j.created_at,
+      CASE WHEN j.status <> 'locked' THEN r.id END AS queued_review
     FROM background_jobs_long j JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
     JOIN projects.pr_review_threads t ON t.id = r.thread_id
     WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
     UNION ALL
-    SELECT payload->'contents'->>0, payload->'contents'->>1, payload->'contents'->>2, payload->'contents'->>3, NULL, created_at
+    SELECT payload->'contents'->>0, payload->'contents'->>1, payload->'contents'->>2, payload->'contents'->>3, NULL, created_at, NULL
     FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace' AND status IN ('queued', 'retry', 'locked')
     UNION ALL
-    SELECT f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base', f.setup->>'imageBuildId', j.created_at
+    SELECT f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base', f.setup->>'imageBuildId', j.created_at, NULL
     FROM background_jobs_long j JOIN (^{liveFixes}) f ON f.id::text = j.payload->'contents'->>1
     WHERE j.payload->>'tag' = 'PrepareFixWorkspace' AND j.status IN ('queued', 'retry', 'locked')) builds|]
 
@@ -590,7 +618,7 @@ reviewBuilds =
     SELECT DISTINCT ON (q.project_id, q.owner, q.repo, coalesce(q.base, q.id::text))
       now(), 'queued', jsonb_build_object('tag', 'PrepareReviewWorkspace', 'contents', q.id) FROM queued q
     WHERE NOT EXISTS (SELECT 1 FROM (^{pendingBuilds}) b
-      WHERE (b.project, b.owner, b.repo, b.base) = (q.project_id::text, q.owner, q.repo, q.base))
+      WHERE b.queued_review = q.id OR (b.project, b.owner, b.repo, b.base) = (q.project_id::text, q.owner, q.repo, q.base))
   )|]
 
 
@@ -621,7 +649,7 @@ getRun rid = listToMaybe <$> selectRuns [HI.sql|r.id = #{rid}|]
 -- A queued build can outlive its original review and still serve a review or a fix.
 workspaceUsers :: HI.Sql
 workspaceUsers =
-  [HI.sql|SELECT r.id, t.project_id, t.owner, t.repo, r.base
+  [HI.sql|SELECT r.id, t.project_id, t.owner, t.repo, ^{workspaceBaseSql} AS base
     FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
     WHERE r.state = #{Queued} AND r.revision = t.latest_revision
     UNION ALL SELECT NULL, project_id, setup->>'owner', setup->>'repo', setup->>'base' FROM (^{liveFixes}) f|]
@@ -632,7 +660,7 @@ workspaceNeeded run =
   Hasql.interpScalar
     [HI.sql|SELECT EXISTS (SELECT 1 FROM (^{workspaceUsers}) w
       WHERE w.project_id = #{run.projectId} AND w.owner = #{run.owner} AND w.repo = #{run.repo}
-        AND (w.id = #{run.id} OR w.base = #{run.base}))|]
+        AND (w.id = #{run.id} OR w.base = #{workspaceBase run}))|]
 
 
 baseWorkspaceNeeded :: DB es => ProjectId -> Text -> Text -> Text -> Eff es Bool
@@ -720,7 +748,8 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
   ), building AS (
     -- Proofs run in the base's prepared workspace, so a review waits while that build is pending.
     SELECT min(b.delay) AS delay FROM (^{pendingBuilds}) b
-    WHERE #{slots.prepares} AND (b.project, b.owner, b.repo, b.base) = (#{run.projectId.toText}, #{run.owner}, #{run.repo}, #{run.base})
+    JOIN projects.pr_review_runs r ON r.id = #{run.id}
+    WHERE #{slots.prepares} AND (b.project, b.owner, b.repo, b.base) = (#{run.projectId.toText}, #{run.owner}, #{run.repo}, ^{workspaceBaseSql})
   ), leased AS (
     UPDATE projects.pr_review_threads t SET lease_owner = #{run.id}, lease_token = gen_random_uuid(), lease_node = #{slots.node}, lease_until = now() + make_interval(secs => #{fromIntegral @Int @Int32 (Agent.reviewSeconds + 300)})
     WHERE t.id = #{run.threadId} AND t.latest_revision = #{run.revision}
@@ -762,8 +791,12 @@ finishRun lease@(Lease run owner) published =
   void
     $ withCurrentRun lease
     $ Hasql.executeTx
-      [HI.sql|WITH finished AS (UPDATE projects.pr_review_runs SET state = #{Completed}, finished_at = now(), review_url = #{snd <$> published}
-    WHERE id = #{run.id} AND state = #{Reviewing} RETURNING id, thread_id, revision, result),
+      [HI.sql|WITH finished AS (UPDATE projects.pr_review_runs SET state = #{Completed},
+      finished_at = CASE WHEN #{setupOnly run} AND result IS NOT NULL THEN finished_at ELSE now() END,
+      setup_finished_at = CASE WHEN #{setupOnly run} THEN now() ELSE setup_finished_at END,
+      review_url = CASE WHEN #{setupOnly run} THEN review_url ELSE #{snd <$> published} END,
+      review_request = CASE WHEN #{setupOnly run} THEN review_request ELSE #{run.request} END
+    WHERE id = #{run.id} AND state = #{Reviewing} RETURNING id, thread_id, revision, CASE WHEN NOT #{setupOnly run} THEN result END AS result),
     remembered AS (
       INSERT INTO projects.pr_review_knowledge
         (run_id, project_id, owner, repo, service, revision, summary, evidence_keys, window_start, window_end, evidence)
@@ -805,6 +838,14 @@ releaseRun lease@(Lease run _) = void $ withLease lease do
       WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id, thread_id, base
     )|]
     <> requeueJobs
+  -- A joined ask is queued above and takes precedence over the retained request.
+  when (setupOnly run)
+    $ Hasql.executeTx
+      [HI.sql|UPDATE projects.pr_review_runs SET request = review_request
+      WHERE id = #{run.id} AND state = #{Completed} AND result IS NOT NULL AND request->>'command' = 'setup'
+        AND NOT EXISTS (SELECT 1 FROM apis.ai_routine_runs r
+          WHERE r.project_id = #{run.projectId} AND r.source = #{Issues.TriggeredRun $ Issues.PullRequestReview run.id}
+            AND r.status = #{Issues.RunRunning})|]
 
 
 repositorySettings :: DB es => ProjectId -> Eff es [ReviewSettings]
@@ -814,7 +855,7 @@ repositorySettings pid =
     -- so its comments carry production aggregates. A public one gets links only, whatever was
     -- saved while it was private: its comments are readable by anyone.
     [HI.sql|SELECT DISTINCT lower(m.owner), lower(m.repo), CASE WHEN s.enabled IS FALSE THEN #{WhenAsked} ELSE coalesce(s.trigger, #{defaultReviewTrigger}) END,
-      coalesce(s.include_evidence, bool_or(r.private) OVER w, false) AND bool_or(r.private) OVER w IS NOT FALSE, coalesce(s.trusted_bots, '{}'), s.proof_check, s.maintain_fixes
+      coalesce(s.include_evidence, bool_or(r.private) OVER w, false) AND bool_or(r.private) OVER w IS NOT FALSE, coalesce(s.trusted_bots, '{}'), s.proof_check, s.maintain_fixes, s.recheck_proofs
     FROM projects.code_mappings m JOIN projects.git_credentials c ON c.id = m.credential_id AND c.project_id = m.project_id
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
     LEFT JOIN projects.repositories r ON r.project_id = m.project_id AND r.host = c.host AND r.api_base IS NOT DISTINCT FROM c.api_base AND lower(r.owner) = lower(m.owner) AND lower(r.repo) = lower(m.repo)
@@ -831,10 +872,10 @@ runSettings run = find (\s -> s.owner == run.owner && s.repo == run.repo) <$> re
 updateSettings :: DB es => ProjectId -> ReviewSettings -> Eff es ()
 updateSettings pid settings =
   Hasql.interpExecute_
-    [HI.sql|INSERT INTO projects.pr_review_settings (project_id, owner, repo, trigger, enabled, include_evidence, trusted_bots, proof_check, maintain_fixes)
-    SELECT #{pid}, #{settings.owner}, #{settings.repo}, #{settings.trigger}, #{settings.trigger /= WhenAsked}, #{settings.includeEvidence}, #{settings.trustedBots}, coalesce(#{settings.proofCheck}, #{CheckOff}), coalesce(#{settings.maintainFixes}, false)
+    [HI.sql|INSERT INTO projects.pr_review_settings (project_id, owner, repo, trigger, enabled, include_evidence, trusted_bots, proof_check, maintain_fixes, recheck_proofs)
+    SELECT #{pid}, #{settings.owner}, #{settings.repo}, #{settings.trigger}, #{settings.trigger /= WhenAsked}, #{settings.includeEvidence}, #{settings.trustedBots}, coalesce(#{settings.proofCheck}, #{CheckOff}), coalesce(#{settings.maintainFixes}, false), coalesce(#{settings.recheckProofs}, false)
     WHERE EXISTS (SELECT 1 FROM projects.code_mappings WHERE project_id = #{pid} AND lower(owner) = #{settings.owner} AND lower(repo) = #{settings.repo})
-    ON CONFLICT (project_id, owner, repo) DO UPDATE SET trigger = EXCLUDED.trigger, enabled = EXCLUDED.enabled, include_evidence = EXCLUDED.include_evidence, trusted_bots = EXCLUDED.trusted_bots, proof_check = coalesce(#{settings.proofCheck}, pr_review_settings.proof_check), maintain_fixes = coalesce(#{settings.maintainFixes}, pr_review_settings.maintain_fixes)|]
+    ON CONFLICT (project_id, owner, repo) DO UPDATE SET trigger = EXCLUDED.trigger, enabled = EXCLUDED.enabled, include_evidence = EXCLUDED.include_evidence, trusted_bots = EXCLUDED.trusted_bots, proof_check = coalesce(#{settings.proofCheck}, pr_review_settings.proof_check), maintain_fixes = coalesce(#{settings.maintainFixes}, pr_review_settings.maintain_fixes), recheck_proofs = coalesce(#{settings.recheckProofs}, pr_review_settings.recheck_proofs)|]
 
 
 latestRuns :: DB es => ProjectId -> Eff es [ReviewRun]
@@ -845,7 +886,7 @@ retryRun :: DB es => ProjectId -> ReviewId -> Eff es ()
 retryRun pid rid =
   Hasql.interpExecute_
     $ [HI.sql|WITH resumed AS (UPDATE projects.pr_review_runs r SET state = #{Queued}, result = NULL, error = NULL, rating = NULL, rated_at = NULL,
-      request = CASE WHEN r.request->>'command' <> 'setup' THEN r.request END
+      request = CASE WHEN r.request->>'command' = 'setup' THEN r.review_request ELSE r.request END
       FROM projects.pr_review_threads t WHERE r.id = #{rid} AND r.thread_id = t.id AND t.project_id = #{pid}
         AND r.revision = t.latest_revision AND (t.lease_until IS NULL OR t.lease_until < now())
       RETURNING r.id, r.thread_id, r.base)|]
@@ -860,47 +901,57 @@ setupRepositories =
     WHERE m.service IS NOT NULL AND c.host = 'github' AND c.api_base IS NULL AND c.installation_id IS NOT NULL|]
 
 
-latestSetupSource :: DB es => ProjectId -> Text -> Text -> Eff es (Maybe ReviewRun)
-latestSetupSource pid owner repo =
-  listToMaybe
-    <$> selectRuns
-      [HI.sql|
+setupSources :: DB es => ProjectId -> Text -> Text -> Eff es [ReviewRun]
+setupSources pid owner repo =
+  selectRuns
+    [HI.sql|
   t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
   AND r.revision = t.latest_revision AND r.state = #{Completed}
   AND (t.lease_until IS NULL OR t.lease_until < now())
   AND (t.project_id, t.owner, t.repo) IN (^{setupRepositories})|]
 
 
-data SetupTrigger = AfterReview | AfterMerge | WorkerUpgrade Text
+data SetupTrigger = AfterReview | AfterMerge Agent.Revision | WorkerUpgrade Text Agent.Revision
 
 
--- Only routine repairs have a daily cooldown. Mark a worker attempt in the same statement as its jobs.
+-- A saved browser setup that could not be revalidated gets another attempt the next day.
+workerRecheck :: Maybe Text -> HI.Sql
+workerRecheck worker =
+  [HI.sql|(stage >= 3 OR good_setup IS NOT NULL) AND good_worker IS DISTINCT FROM #{worker}
+    AND (rechecked_worker IS DISTINCT FROM #{worker} OR good_setup IS NOT NULL AND setup_tried_at < now() - interval '24 hours')|]
+
+
+-- Mark a worker attempt in the same statement as its jobs.
 queueSetupRun :: DB es => SetupTrigger -> ReviewRun -> Eff es ()
 queueSetupRun trigger run = do
-  let (revalidate, worker) = case trigger of
-        AfterReview -> (False, Nothing)
-        AfterMerge -> (True, Nothing)
-        WorkerUpgrade version -> (True, Just version)
+  let (worker, target) = case trigger of
+        AfterReview -> (Nothing, Nothing)
+        AfterMerge commit -> (Nothing, Just commit)
+        WorkerUpgrade version commit -> (Just version, Just commit)
+      revalidate = isJust target
   Hasql.interpExecute_
     $ [HI.sql|WITH needed AS (
       SELECT 1 WHERE (#{run.projectId}, #{run.owner}, #{run.repo}) IN (^{setupRepositories})
+        AND (#{target}::text IS NULL OR #{worker}::text IS NOT NULL OR EXISTS (SELECT 1 FROM (^{branchHeads run.owner run.repo}) h
+          WHERE h.project_id = #{run.projectId} AND h.merge_commit = #{target}))
         AND (#{revalidate} OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
             AND (failure IS NOT NULL OR stage < 4 AND (setup_tried_at IS NULL OR setup_tried_at < updated_at)))
         OR (EXISTS (SELECT 1 FROM projects.pr_review_proofs WHERE run_id = #{run.id})
           AND NOT EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo})))
         AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
-          WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.request->>'command' = 'setup'
-            AND (r.state IN (#{Queued}, #{Reviewing}) OR NOT #{revalidate} AND r.finished_at > now() - interval '24 hours'))
+          WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo}
+            AND (r.request->>'command' = 'setup' AND r.state IN (#{Queued}, #{Reviewing})
+              OR NOT #{revalidate} AND r.setup_finished_at > now() - interval '24 hours'))
         AND (#{worker}::text IS NULL OR EXISTS (SELECT 1 FROM projects.pr_review_proof_recipes
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
-            AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker} FOR UPDATE))
+            AND ^{workerRecheck worker} FOR UPDATE))
     ), resumed AS (
-      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing}, error = NULL
+      UPDATE projects.pr_review_runs SET state = #{Queued}, request = #{Ask "monoscope" Setup Nothing Nothing target}, error = NULL
       -- A request that changed since @run@ was read is a joined ask, which releaseRun answers instead.
-      WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id, thread_id, base
+      WHERE id = #{run.id} AND state = #{Completed} AND jsonb_strip_nulls(request) IS NOT DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) AND EXISTS (SELECT 1 FROM needed) RETURNING id, thread_id, coalesce(#{target}::text, base) AS base
     ), marked AS (
-      UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker}
+      UPDATE projects.pr_review_proof_recipes SET rechecked_worker = #{worker}, setup_tried_at = now()
       WHERE #{worker}::text IS NOT NULL AND project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo}
         AND EXISTS (SELECT 1 FROM resumed)
     )|]
@@ -941,8 +992,8 @@ supersedeRun run = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs S
 
 startAttempt :: DB es => Lease -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
 startAttempt lease@(Lease run _) provider modelSpec = do
-  cleared <- withCurrentRun lease $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = '[]' WHERE id = #{run.id}|]
-  if isJust cleared then Usage.startAttempt run.projectId (Usage.Review run.id) provider modelSpec else pure Nothing
+  authorized <- withCurrentRun lease $ unless (setupOnly run) $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = '[]' WHERE id = #{run.id}|]
+  if isJust authorized then Usage.startAttempt run.projectId (Usage.Review run.id) provider modelSpec else pure Nothing
 
 
 recordUsage :: DB es => ReviewRun -> Agent.ModelUsage -> Eff es Bool
@@ -1041,7 +1092,13 @@ usageTotals :: DB es => ProjectId -> Eff es [UsageTotals "pr_review"]
 usageTotals = Usage.usageTotals Usage.Reviews
 
 
-data RecordedCheck = RecordedCheck {runId :: ReviewId, receipt :: Aeson Agent.CheckReceipt}
+data Deployment = Deployment {claim :: Text, traces :: Int64, fault :: Agent.ProofFault}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON)
+  deriving (HI.DecodeValue) via Aeson Deployment
+
+
+data RecordedCheck = RecordedCheck {runId :: ReviewId, receipt :: Aeson Agent.CheckReceipt, deployment :: Maybe Deployment}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -1050,11 +1107,13 @@ latestChecks :: DB es => ProjectId -> Eff es [RecordedCheck]
 latestChecks pid =
   Hasql.interp
     [HI.sql|
-  SELECT run_id, receipt FROM projects.pr_review_checks
-  WHERE project_id = #{pid} AND run_id IN (
+  SELECT c.run_id, c.receipt,
+      CASE WHEN p.recheck_id IS NOT NULL THEN jsonb_build_object('claim',p.script->>'claim','traces',p.recheck_traces,'fault',p.recheck_fault) END
+  FROM projects.pr_review_checks c LEFT JOIN projects.pr_review_proofs p ON p.recheck_id = c.id AND p.run_id = c.run_id
+  WHERE c.project_id = #{pid} AND c.run_id IN (
     SELECT r.id FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
     WHERE t.project_id = #{pid} ORDER BY r.created_at DESC LIMIT 20)
-  ORDER BY created_at, id
+  ORDER BY c.created_at, c.id
 |]
 
 
@@ -1095,7 +1154,7 @@ priorRepositoryKnowledge pid ref service =
 
 -- | Metadata of one recorded side; the media stays in the database until a viewer asks. Each
 -- screenshot carries its label and pixel width, read from its PNG header.
-data ProofSide = ProofSide {key :: Text, side :: Agent.RevisionSide, revision :: Text, exitCode :: Maybe Int32, fault :: Maybe Agent.ProofFault, browser :: Bool, chapters :: Aeson [(Double, Text)], shots :: Aeson [(Text, Maybe Int)]}
+data ProofSide = ProofSide {key :: Text, side :: Agent.RevisionSide, revision :: Text, exitCode :: Maybe Int32, fault :: Maybe Agent.ProofFault, timing :: Maybe (Aeson Workspace.Medians), browser :: Bool, chapters :: Aeson [(Double, Text)], shots :: Aeson [(Text, Maybe Int)]}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -1195,7 +1254,7 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
             <$> Hasql.oneTx
               [HI.sql|WITH saved AS (
           INSERT INTO projects.pr_review_proof_recipes (project_id, owner, repo, setup, revision, run_id, stage, setup_seconds, good_setup, good_worker, good_at)
-          SELECT #{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, #{stage}, #{fromIntegral @Int @Int32 <$> seconds},
+          SELECT #{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{setupHead run}, #{run.id}, #{stage}, #{fromIntegral @Int @Int32 <$> seconds},
             CASE WHEN #{verified} THEN #{setup} END, CASE WHEN #{verified} THEN #{worker} END, CASE WHEN #{verified} THEN now() END
           WHERE #{setup}::text IS NOT NULL AND #{headStage > Agent.SetupFailed}
           ON CONFLICT (project_id, owner, repo) DO UPDATE SET setup = EXCLUDED.setup, revision = EXCLUDED.revision, run_id = EXCLUDED.run_id, stage = EXCLUDED.stage, setup_seconds = EXCLUDED.setup_seconds, failure = NULL, updated_at = now(),
@@ -1215,6 +1274,7 @@ saveProofs lease@(Lease run _) attempt learns worker script fault sides =
         ), healed AS (
           -- The saved setup working again clears the error kept for its repair.
           UPDATE projects.pr_review_proof_recipes SET failure = NULL,
+            revision = CASE WHEN #{verified && setupOnly run} THEN #{setupHead run} ELSE revision END,
             good_setup = CASE WHEN #{verified} THEN setup ELSE good_setup END, good_worker = CASE WHEN #{verified} THEN #{worker} ELSE good_worker END, good_at = CASE WHEN #{verified} THEN now() ELSE good_at END
           WHERE project_id = #{run.projectId} AND owner = #{run.owner} AND repo = #{run.repo} AND setup = #{setup}
             AND #{headStage > Agent.SetupFailed} AND NOT EXISTS (SELECT 1 FROM saved)
@@ -1278,21 +1338,23 @@ carriedKey :: Text -> Text -> Text
 carriedKey revision key = if "@" `T.isInfixOf` key then key else key <> "@" <> T.take 8 revision
 
 
--- A retry clears the published result. A later review that omitted a claim
--- does not resolve it, so use the latest verdict per title on this exact run.
+-- A focused retry can omit earlier claims. Only a new verdict for the same title replaces one.
+latestClaims :: ProjectId -> HI.Sql -> HI.Sql
+latestClaims pid source =
+  [HI.sql|SELECT DISTINCT ON (claim->>'title') claim->>'title' AS title, claim->>'status' AS status, claim, a.started_at, a.finished_at
+    FROM apis.ai_routine_runs a
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(a.findings->'claims') = 'array' THEN a.findings->'claims' END) claim
+    WHERE a.project_id = #{pid} AND a.source = ^{source}
+      AND a.status IN (#{Issues.RunSucceeded}, #{Issues.RunNoFindings}) AND claim->>'status' <> 'skipped'
+    ORDER BY claim->>'title', a.started_at DESC, a.id DESC|]
+
+
 unverifiedClaims :: DB es => ReviewRun -> Eff es [(Text, Text)]
 unverifiedClaims run =
-  Hasql.interp
-    [HI.sql|WITH latest AS (
-        SELECT DISTINCT ON (claim->>'title') claim->>'title' AS title, claim->>'status' AS status, claim->>'summary' AS gap, r.started_at
-        FROM apis.ai_routine_runs r
-        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.findings->'claims') = 'array' THEN r.findings->'claims' ELSE '[]' END) claim
-        WHERE r.project_id = #{run.projectId} AND r.source = #{Issues.TriggeredRun $ Issues.PullRequestReview run.id}
-          AND r.status IN (#{Issues.RunSucceeded}, #{Issues.RunNoFindings}) AND claim->>'status' <> 'skipped'
-        ORDER BY claim->>'title', r.started_at DESC, r.id DESC
-      )
-      SELECT title, left(coalesce(gap, ''), 400) FROM latest WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120
-      ORDER BY started_at DESC, title LIMIT 12|]
+  let source = [HI.sql|#{Issues.TriggeredRun $ Issues.PullRequestReview run.id}|]
+   in Hasql.interp
+        [HI.sql|SELECT title, left(coalesce(claim->>'summary', ''), 400) FROM (^{latestClaims run.projectId source}) latest
+          WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120 ORDER BY started_at DESC, title LIMIT 12|]
 
 
 priorReview :: DB es => ReviewRun -> Eff es (Maybe PriorReview)
@@ -1301,11 +1363,11 @@ priorReview run =
     [HI.sql|SELECT p.revision, p.base,
       coalesce((SELECT jsonb_agg(jsonb_set(c, '{proofKeys}', coalesce((SELECT jsonb_agg(CASE WHEN k LIKE '%@%' THEN k ELSE k || '@' || left(p.revision, 8) END) FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c->'proofKeys') = 'array' THEN c->'proofKeys' ELSE '[]' END) k), '[]')))
         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.result->'claims') = 'array' THEN p.result->'claims' ELSE '[]' END) c), '[]'),
-      coalesce((SELECT jsonb_agg(DISTINCT s.script) FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.side = 'head' AND s.exit_code = 0 AND s.script IS NOT NULL), '[]'),
+      coalesce((SELECT jsonb_agg(DISTINCT s.script) FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.revision = p.revision AND s.side = 'head' AND s.exit_code = 0 AND s.script IS NOT NULL), '[]'),
       CASE WHEN p.dismissed_by IS NULL AND jsonb_typeof(p.result->'proofs') = 'array' THEN p.result->'proofs' ELSE '[]' END
     FROM projects.pr_review_runs p JOIN projects.pr_review_runs r ON r.id = #{run.id}
     WHERE p.thread_id = r.thread_id AND p.revision <> r.revision AND p.created_at < r.created_at
-      AND (jsonb_typeof(p.result->'claims') = 'array' OR EXISTS (SELECT 1 FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.script IS NOT NULL))
+      AND (jsonb_typeof(p.result->'claims') = 'array' OR EXISTS (SELECT 1 FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.revision = p.revision AND s.script IS NOT NULL))
     ORDER BY p.created_at DESC LIMIT 1|]
 
 
@@ -1314,7 +1376,7 @@ setupsToRecheck :: DB es => Text -> Eff es [(ProjectId, Text, Text)]
 setupsToRecheck worker =
   Hasql.interp
     [HI.sql|SELECT project_id, owner, repo FROM projects.pr_review_proof_recipes
-      WHERE (stage >= 3 OR good_setup IS NOT NULL) AND good_worker IS DISTINCT FROM #{worker} AND rechecked_worker IS DISTINCT FROM #{worker}
+      WHERE ^{workerRecheck (Just worker)}
         AND (project_id, owner, repo) IN (^{setupRepositories})|]
 
 
@@ -1327,8 +1389,21 @@ claimOutcomesBefore run =
         (SELECT count(*) FROM jsonb_array_elements(r.result->'claims') c WHERE c->>'status' = 'blocked')
         FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
         WHERE t.project_id = #{run.projectId} AND t.owner = #{run.owner} AND t.repo = #{run.repo} AND r.id <> #{run.id} AND r.state = #{Completed}
-          AND r.request->>'command' IS DISTINCT FROM 'setup' AND r.result->'claims' @> '[{}]'
+          AND r.result->'claims' @> '[{}]'
         ORDER BY r.finished_at DESC NULLS LAST LIMIT 2|]
+
+
+-- Require a successful recording from this run. A previously working browser setup also needs
+-- a browser receipt from this worker, even when the revision did not change.
+setupVerified :: DB es => ReviewRun -> UTCTime -> Text -> Eff es Bool
+setupVerified run started worker =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (
+      SELECT 1 FROM projects.pr_review_proofs p JOIN projects.pr_review_proof_recipes r ON r.setup = p.script->>'setup'
+      WHERE p.run_id = #{run.id} AND p.side = 'head' AND p.revision = #{setupHead run} AND p.created_at >= #{started} AND p.exit_code = 0
+        AND r.project_id = #{run.projectId} AND r.owner = #{run.owner} AND r.repo = #{run.repo} AND r.failure IS NULL
+        AND (r.good_setup IS NULL AND r.stage IN (1, 3)
+          OR r.stage = 4 AND r.good_worker = #{worker} AND r.good_at >= p.created_at AND r.revision = p.revision))|]
 
 
 proofRecipe :: DB es => ReviewRun -> Eff es (Maybe ProofRecipe)
@@ -1345,7 +1420,7 @@ recordSetupFailure lease@(Lease run _) setup failure =
     $ withCurrentRun lease
     $ Hasql.executeTx
       [HI.sql|INSERT INTO projects.pr_review_proof_recipes AS r (project_id, owner, repo, setup, revision, run_id, stage, failure)
-    VALUES (#{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{run.revision}, #{run.id}, 0, #{T.takeEnd 4000 failure})
+    VALUES (#{run.projectId}, #{run.owner}, #{run.repo}, #{setup}, #{setupHead run}, #{run.id}, 0, #{T.takeEnd 4000 failure})
     ON CONFLICT (project_id, owner, repo) DO UPDATE SET
       failure = CASE WHEN r.good_setup IS NOT NULL AND r.good_setup <> EXCLUDED.setup AND r.setup = EXCLUDED.setup THEN NULL ELSE EXCLUDED.failure END,
       stage = CASE WHEN r.good_setup IS NOT NULL AND r.good_setup <> EXCLUDED.setup AND r.setup = EXCLUDED.setup THEN 3 ELSE r.stage END,
@@ -1357,7 +1432,7 @@ recordSetupFailure lease@(Lease run _) setup failure =
 proofSides :: DB es => ReviewRun -> UUIDId "agent_attempt" -> Eff es [ProofSide]
 proofSides run attempt =
   Hasql.interp
-    [HI.sql|SELECT key, side, revision, exit_code, fault, browser, chapters,
+    [HI.sql|SELECT key, side, revision, exit_code, fault, script->'timing', browser, chapters,
       coalesce((SELECT jsonb_agg(jsonb_build_array(s.label, CASE WHEN length(s.png) >= 24 THEN (get_byte(s.png, 16) << 24) + (get_byte(s.png, 17) << 16) + (get_byte(s.png, 18) << 8) + get_byte(s.png, 19) END) ORDER BY s.n) FROM projects.pr_review_proof_shots s WHERE s.run_id = p.run_id AND s.key = p.key AND s.side = p.side), '[]')
     FROM projects.pr_review_proofs p WHERE run_id = #{run.id} AND attempt_id = #{attempt} ORDER BY key, side|]
 
@@ -1410,33 +1485,112 @@ setChangedPaths run paths = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_revi
 
 -- Only same-repository reviews have changed paths. Autofix has no path filter
 -- but must never learn commands from a fork.
-passingScripts :: ProjectId -> Text -> Text -> Maybe (UUIDId "pr_review_thread") -> HI.Sql
-passingScripts pid owner repo excludeThread =
-  [HI.sql|FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
-    WHERE t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
-      AND (#{excludeThread}::uuid IS NULL OR r.thread_id <> #{excludeThread})
-      AND cardinality(r.changed_paths) > 0 AND r.dismissed_by IS NULL AND r.rating IS DISTINCT FROM #{Down}
-      AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL|]
+passingScripts :: ProjectId -> Text -> Text -> Maybe (UUIDId "pr_review_thread") -> Maybe Text -> HI.Sql
+passingScripts pid owner repo excludeThread wanted =
+  let source = [HI.sql|jsonb_build_object('tag', 'TriggeredRun', 'contents', jsonb_build_object('tag', 'PullRequestReview', 'contents', r.id))|]
+      token = [HI.sql|r.id::text || '/' || p.key|]
+   in [HI.sql|WITH eligible AS (
+        SELECT r.id, r.changed_paths, r.result->'claims' AS claims, p.key, p.created_at, p.script - 'setup' AS script,
+          ^{publishedMatch} AS cited, CASE WHEN ^{pairedProof} THEN ^{token} END AS token
+        FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
+        WHERE t.project_id = #{pid} AND t.owner = #{owner} AND t.repo = #{repo}
+          AND (#{excludeThread}::uuid IS NULL OR r.thread_id <> #{excludeThread})
+          AND (#{wanted}::text IS NULL OR ^{token} = #{wanted}) AND ^{passingScript}
+      ), history AS MATERIALIZED (
+        SELECT r.id, latest.* FROM (SELECT DISTINCT id FROM eligible WHERE token IS NOT NULL AND cited IS NOT TRUE) r
+        CROSS JOIN LATERAL (^{latestClaims pid source}) latest WHERE status = 'matches'
+      )
+      SELECT script, created_at, changed_paths,
+        CASE WHEN cited OR EXISTS (SELECT 1 FROM history WHERE id = p.id AND claim->'proofKeys' @> jsonb_build_array(p.key)
+          AND p.created_at BETWEEN started_at AND finished_at
+          AND NOT coalesce(p.claims @> jsonb_build_array(jsonb_build_object('title', title)), false)) THEN token END AS regression
+      FROM eligible p|]
+
+
+passingScript :: HI.Sql
+passingScript =
+  [HI.sql|cardinality(r.changed_paths) > 0 AND r.dismissed_by IS NULL AND r.rating IS DISTINCT FROM #{Down}
+      AND r.revision = p.revision AND p.side = 'head' AND p.exit_code = 0 AND p.fault = 'pull_request' AND p.script IS NOT NULL|]
 
 
 -- A passing command is a hint. Replaying a regression also requires a paired
 -- recording cited by a matching claim and a pinned blob for injected tests.
-regressionKey :: HI.Sql
-regressionKey =
-  [HI.sql|CASE WHEN r.state IN (#{Completed}, #{Superseded}) AND r.revision = p.revision
+pairedProof :: HI.Sql
+pairedProof =
+  [HI.sql|r.state IN (#{Completed}, #{Superseded})
     AND (p.script->>'testPath' IS NULL OR p.script->>'testBlob' IS NOT NULL)
     AND EXISTS (SELECT 1 FROM projects.pr_review_proofs b WHERE b.run_id = p.run_id AND b.key = p.key
-      AND b.side = 'base' AND b.exit_code IS NOT NULL AND b.fault = 'pull_request' AND b.script = p.script)
-    AND r.result->'claims' @> jsonb_build_array(jsonb_build_object('status', 'matches', 'proofKeys', jsonb_build_array(p.key)))
-    THEN r.id::text || '/' || p.key END|]
+      AND b.side = 'base' AND b.attempt_id = p.attempt_id AND b.revision = r.base
+      AND b.exit_code IS NOT NULL AND b.fault = 'pull_request' AND b.script = p.script)|]
+
+
+publishedMatch :: HI.Sql
+publishedMatch = [HI.sql|r.result->'claims' @> jsonb_build_array(jsonb_build_object('status', 'matches', 'proofKeys', jsonb_build_array(p.key)))|]
+
+
+data DeploymentCheck = DeploymentCheck
+  { runId :: ReviewId
+  , key :: Text
+  , owner :: Text
+  , repo :: Text
+  , branch :: Text
+  , commit :: Text
+  , revision :: Text
+  , mergedAt :: UTCTime
+  , checkedAt :: UTCTime
+  , script :: Aeson Agent.ProofScript
+  }
+  deriving stock (Generic)
+  deriving anyclass (HI.DecodeRow)
+
+
+eligibleDeployment :: ProjectId -> HI.Sql
+eligibleDeployment pid =
+  [HI.sql|FROM projects.pr_review_proofs p JOIN projects.pr_review_runs r ON r.id = p.run_id JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    JOIN projects.pr_review_settings s ON (s.project_id,s.owner,s.repo) = (t.project_id,t.owner,t.repo)
+    WHERE t.project_id = #{pid} AND s.recheck_proofs AND t.latest_revision = r.revision AND t.merge_branch IS NOT NULL
+      AND p.recheck_id IS NULL AND p.script->'benchmark' IS NULL AND ^{passingScript} AND ^{pairedProof} AND ^{publishedMatch}|]
+
+
+-- Poll at most one proof per sweep. An abandoned reservation expires, and other proofs go first.
+dueDeploymentCheck :: DB es => ProjectId -> UTCTime -> Eff es (Maybe DeploymentCheck)
+dueDeploymentCheck pid now =
+  Hasql.interpOne
+    [HI.sql|WITH due AS (
+      SELECT p.run_id, p.key, t.owner, t.repo, t.merge_branch, t.merge_commit, r.revision, t.merged_at ^{eligibleDeployment pid}
+        AND t.merged_at BETWEEN #{now}::timestamptz - interval '7 days' AND #{now}
+        AND (p.recheck_at IS NULL OR p.recheck_at <= #{now}::timestamptz - interval '1 hour')
+      ORDER BY p.recheck_at NULLS FIRST, t.merged_at DESC, p.key LIMIT 1 FOR UPDATE OF p SKIP LOCKED)
+    UPDATE projects.pr_review_proofs p SET recheck_at = #{now} FROM due d
+    WHERE p.run_id = d.run_id AND p.key = d.key AND p.side = 'head'
+    RETURNING p.run_id, p.key, d.owner, d.repo, d.merge_branch, d.merge_commit, d.revision, d.merged_at, p.recheck_at, p.script|]
+
+
+checkAuthorized :: DB es => ProjectId -> DeploymentCheck -> Eff es Bool
+checkAuthorized pid check =
+  Hasql.interpScalar
+    [HI.sql|SELECT EXISTS (SELECT 1 ^{eligibleDeployment pid} AND p.run_id = #{check.runId} AND p.key = #{check.key}
+      AND p.recheck_at = #{check.checkedAt} AND r.revision = #{check.revision} AND t.merge_commit = #{check.commit} AND t.merge_branch = #{check.branch})|]
+
+
+recordDeploymentCheck :: DB es => ProjectId -> DeploymentCheck -> Int64 -> Agent.CheckReceipt -> Agent.ProofFault -> Eff es Bool
+recordDeploymentCheck pid check traces receipt fault = do
+  stored <- Usage.recordCheck pid (Usage.Review check.runId) receipt
+  if not stored
+    then pure False
+    else
+      fromMaybe False
+        <$> Hasql.interpOne
+          [HI.sql|UPDATE projects.pr_review_proofs p SET recheck_id = #{receipt.id}, recheck_traces = #{traces}, recheck_fault = #{fault}
+        WHERE p.run_id = #{check.runId} AND p.key = #{check.key} AND p.side = 'head' AND p.recheck_id IS NULL
+          AND p.recheck_at = #{check.checkedAt} RETURNING TRUE|]
 
 
 regressionScript :: DB es => ReviewRun -> Text -> Eff es (Maybe Agent.ProofScript)
 regressionScript run token = do
   row <-
     Hasql.interpOne @(HI.OneColumn (Aeson Agent.ProofScript))
-      [HI.sql|SELECT p.script - 'setup' ^{passingScripts run.projectId run.owner run.repo (Just run.threadId)}
-      AND ^{regressionKey} = #{token}|]
+      [HI.sql|SELECT script FROM (^{passingScripts run.projectId run.owner run.repo (Just run.threadId) (Just token)}) s WHERE regression IS NOT NULL|]
   pure $ (\(HI.OneColumn (Aeson script)) -> script) <$> row
 
 
@@ -1446,9 +1600,9 @@ repositoryProofs pid owner repo excludeThread paths =
   map HI.getOneColumn
     <$> Hasql.interp
       [HI.sql|WITH dirs AS (SELECT DISTINCT regexp_replace(f, '/[^/]*$', '') d FROM unnest(#{V.fromList paths}::text[]) f),
-        candidates AS (SELECT p.script - 'setup' - 'testBlob' AS script, ^{regressionKey} AS regression, p.created_at,
-            (SELECT count(DISTINCT regexp_replace(f, '/[^/]*$', '')) FROM unnest(r.changed_paths) f WHERE regexp_replace(f, '/[^/]*$', '') IN (SELECT d FROM dirs)) AS overlap
-          ^{passingScripts pid owner repo excludeThread}
+        candidates AS (SELECT script - 'testBlob' - 'timing' AS script, regression, created_at,
+            (SELECT count(DISTINCT regexp_replace(f, '/[^/]*$', '')) FROM unnest(changed_paths) f WHERE regexp_replace(f, '/[^/]*$', '') IN (SELECT d FROM dirs)) AS overlap
+          FROM (^{passingScripts pid owner repo excludeThread Nothing}) s
         ), passed AS (SELECT DISTINCT ON (script->>'command') * FROM candidates
           ORDER BY script->>'command', regression IS NULL, overlap DESC, created_at DESC)
       SELECT script || jsonb_strip_nulls(jsonb_build_object('regression', regression))
@@ -1462,10 +1616,10 @@ proofSpeed run =
   fromMaybe (Nothing, 0)
     <$> Hasql.interpOne
       [HI.sql|SELECT extract(epoch FROM min(p.created_at) - r.created_at)::float8,
-        count(DISTINCT p.script->>'command') FILTER (WHERE p.side = 'head' AND EXISTS (
+        count(DISTINCT p.script->>'command') FILTER (WHERE p.side = 'head' AND p.revision = r.revision AND EXISTS (
           SELECT 1 FROM projects.pr_review_proofs o JOIN projects.pr_review_runs orun ON orun.id = o.run_id
           WHERE orun.thread_id IN (SELECT t2.id FROM projects.pr_review_threads t1 JOIN projects.pr_review_threads t2 ON (t2.project_id, t2.owner, t2.repo) = (t1.project_id, t1.owner, t1.repo) WHERE t1.id = r.thread_id AND t2.id <> r.thread_id)
-            AND cardinality(orun.changed_paths) > 0 AND o.side = 'head' AND o.exit_code = 0 AND o.fault = 'pull_request' AND o.script->>'command' = p.script->>'command'))
+            AND cardinality(orun.changed_paths) > 0 AND o.revision = orun.revision AND o.side = 'head' AND o.exit_code = 0 AND o.fault = 'pull_request' AND o.script->>'command' = p.script->>'command'))
       FROM projects.pr_review_runs r JOIN projects.pr_review_proofs p ON p.run_id = r.id WHERE r.id = #{run.id} GROUP BY r.created_at|]
 
 
@@ -1476,7 +1630,7 @@ lastPublished run =
     . traverse (getRun . HI.getOneColumn)
     =<< Hasql.interpOne
       [HI.sql|SELECT p.id FROM projects.pr_review_runs p WHERE p.thread_id = #{run.threadId} AND p.id <> #{run.id}
-        AND p.state = #{Completed} AND p.result IS NOT NULL AND p.request->>'command' IS DISTINCT FROM 'setup'
+        AND p.state = #{Completed} AND p.result IS NOT NULL
         ORDER BY p.finished_at DESC NULLS LAST LIMIT 1|]
 
 
@@ -1487,7 +1641,7 @@ progressComment run =
     <$> Hasql.interpOne
       [HI.sql|SELECT r.progress_comment_id FROM projects.pr_review_runs r WHERE r.id = #{run.id}
     AND NOT EXISTS (SELECT 1 FROM projects.pr_review_runs n WHERE n.thread_id = r.thread_id AND n.created_at > r.created_at
-      AND n.request->>'command' IS DISTINCT FROM 'setup' AND (n.progress_comment_id = r.progress_comment_id OR n.state = #{Completed}))|]
+      AND (n.request->>'command' IS DISTINCT FROM 'setup' OR n.review_url IS NOT NULL) AND (n.progress_comment_id = r.progress_comment_id OR n.state = #{Completed}))|]
 
 
 setProgressComment :: DB es => Lease -> Int64 -> Eff es ()

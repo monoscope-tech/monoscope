@@ -24,7 +24,7 @@ import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 import System.Process.Typed (proc, readProcess_)
-import UnliftIO.Async (withAsync)
+import UnliftIO.Async (poll, wait, withAsync)
 import UnliftIO.Concurrent (myThreadId)
 import UnliftIO.Exception (bracket, mask, onException, throwIO, throwTo, tryAny)
 import UnliftIO.Timeout qualified as Timeout
@@ -254,15 +254,14 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
       let verifierAt artifacts = RegressionOptions artifacts checkout host.image host.bridge (15 * 60) host.shape
       -- The head is built once per session while the agent reads the code; until it is ready, or if it fails,
       -- head checks resume from the base build as before.
-      headReady <- newIORef Nothing
-      let buildHead = for_ ((,) <$> host.workspace <*> leased) \(configured, held) ->
-            tryAny (Timeout.timeout (AgentWorkspace.buildSeconds * 1000000) $ AgentWorkspace.prepareHead (verifierAt temporary) configured.script imageBuildId held revision temporary)
-              >>= traverse_ (writeIORef headReady . Just)
-              . join
-              . rightToMaybe
       let baseline = AgentWorkspace.leasedBaseline leased
-      withAsync buildHead \_ -> AgentWorkspace.withStandby (verifierAt temporary) ((.request) <$> lease) imageBuildId baseline (readIORef headReady) revision \standby ->
-        Right <$> action (Session suspend cache leased skills imageBuildId baseline operate copyIn verifierAt (readIORef headReady) standby output (void . workspace . toList) upload)
+          buildHead = case (host.workspace, leased, lease) of
+            (Just configured, Just held, Just source) ->
+              join . rightToMaybe <$> tryAny (Timeout.timeout (AgentWorkspace.buildSeconds * 1000000) $ AgentWorkspace.prepareHead (verifierAt temporary) configured.script imageBuildId held revision source.cacheDir)
+            _ -> pure Nothing
+      withAsync buildHead \building -> AgentWorkspace.withStandby (verifierAt temporary) ((.request) <$> lease) imageBuildId baseline (wait building) revision \standby -> do
+        let current = poll building <&> \case Just (Right snapshot) -> snapshot; _ -> Nothing
+        Right <$> action (Session suspend cache leased skills imageBuildId baseline operate copyIn verifierAt current standby output (void . workspace . toList) upload)
   receipt <- measured
   case outcome of
     Left failed -> void (tryAny $ traverse_ allocate receipt) >> throwIO failed

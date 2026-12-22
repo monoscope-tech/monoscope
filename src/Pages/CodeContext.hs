@@ -130,28 +130,49 @@ publicationStatus_ published = p_ [class_ "flex flex-wrap items-baseline gap-x-2
         case deployment of
           IssueFixes.AwaitingDeployment -> "Awaiting production evidence"
           IssueFixes.DeploymentUnavailable -> "Deployment status unavailable"
+          IssueFixes.AwaitingSignal gap -> toHtml $ "Deployment unconfirmed. " <> signal gap
           IssueFixes.Deployed revision at recovery -> do
+            for_ pr.firstDeployedAt \firstAt -> when (firstAt < at) $ span_ do
+              "First seen in production "
+              localTimeFmt_ "MMM d, HH:mm" firstAt
             span_ do
               "Production "
               toHtml $ T.take 10 (IssueFixes.revisionText revision) <> " · "
               localTimeFmt_ "MMM d, HH:mm" at
             span_ $ toHtml @Text $ case recovery of
               IssueFixes.SampleUnavailable -> "Production telemetry unavailable"
-              IssueFixes.Unversioned n hits -> show n <> " traces on affected routes and " <> show hits <> " matching events without a revision"
-              IssueFixes.NoSample -> "No comparable requests observed"
-              IssueFixes.Watching 1 -> "Monitoring one trace on affected routes"
-              IssueFixes.Watching n -> "Monitoring " <> show n <> " traces on affected routes"
-              IssueFixes.Quiet n -> "No recurrence across " <> show n <> " traces on affected routes"
+              IssueFixes.Unversioned n hits -> show n <> " traces for affected operations and " <> show hits <> " matching events without a revision"
+              IssueFixes.NoSample -> "No comparable traffic observed"
+              IssueFixes.Insufficient gap -> signal gap
+              IssueFixes.UnconfirmedResponses total n -> show n <> " of " <> show total <> " outbound traces included a request without a confirmed success"
+              IssueFixes.Watching 1 -> "Monitoring one trace for affected operations"
+              IssueFixes.Watching n -> "Monitoring " <> show n <> " traces for affected operations"
+              IssueFixes.Quiet n -> "No recurrence across " <> show n <> " traces for affected operations"
               IssueFixes.Recurred 1 -> "One matching event after deployment"
               IssueFixes.Recurred n -> show n <> " matching events after deployment"
               IssueFixes.Measured before after ->
                 let number n = toText $ showFFloat (Just 2) n ""
-                    sample w = number w.p95Ms <> " ms, " <> number w.callsPerTrace <> " spans per trace across " <> show w.traces <> " traces"
+                    sample w =
+                      number w.p95Ms
+                        <> " ms, "
+                        <> number w.callsPerTrace
+                        <> " spans per trace across "
+                        <> show w.traces
+                        <> " traces"
+                        <> foldMap (\n -> " (" <> show n <> " matched the original signal)") w.affectedTraces
                     change = number $ 100 * (after.p95Ms / before.p95Ms - 1)
                  in "Production p95 total span time per trace changed by " <> change <> "% · Base " <> sample before <> " · Deployed " <> sample after
+    for_ pr.firstQuiet \(IssueFixes.QuietWindow observedAt revision traces) -> case pr.outcome of
+      Just (IssueFixes.MergedPR _ (IssueFixes.Deployed current _ IssueFixes.Quiet{})) | current == revision -> pass
+      _ -> span_ do
+        toHtml $ "Earlier check found no recurrence across " <> show traces <> " traces on " <> T.take 10 (IssueFixes.revisionText revision) <> " · "
+        localTimeFmt_ "MMM d, HH:mm" observedAt
     for_ pr.checkedAt \at -> span_ [class_ "text-xs tabular-nums"] do
       if pr.checkFailed then "Refresh failed " else "Checked "
       localTimeFmt_ "MMM d, HH:mm" at
+  where
+    signal IssueFixes.NoProductionActivity = "No events labelled as production for this service in the latest sample. Check deployment.environment.name."
+    signal IssueFixes.NoGitRevision = "Production traffic lacks a usable revision. Send the full Git SHA in service.version or vcs.ref.head.revision."
 
 
 issueFixEvidence_ :: Projects.ProjectId -> IssueFixes.FixId -> Maybe IssueFixes.Published -> Agent.FixResult -> Agent.Explanation -> Html ()
@@ -755,13 +776,15 @@ repositoriesPageH pid selection = do
           for_ (find ((== Just run.id) . (.runId)) usage) \total -> do
             p_ [class_ "mt-2 text-sm text-textWeak"] $ toHtml $ usageText total.usage
             p_ [class_ "text-sm text-textWeak"] $ toHtml $ resourceText total.resources
-          let executions = [receipt | execution <- checks, execution.runId == run.id, let Aeson receipt = execution.receipt]
+          let executions = [(receipt, replay) | ImpactReviews.RecordedCheck rid (Aeson receipt) replay <- checks, rid == run.id]
           unless (null executions) $ div_ [class_ "mt-3 space-y-2 text-sm"] do
             p_ [class_ "font-medium text-textStrong"] "Local regression checks"
             p_ [class_ "text-xs text-textWeak"] "Recorded execution results do not establish that a check covers the reported bug. Compute cost is unpriced."
-            for_ (NE.groupAllWith (.checkId) executions) \comparison@(representative :| _) -> div_ [class_ "space-y-1"] do
-              p_ [class_ "text-xs text-textWeak"] $ toHtml @Text $ "Check " <> T.take 8 representative.checkId.toText
-              ul_ [class_ "space-y-1 text-textWeak"] $ for_ comparison \receipt -> do
+            for_ (NE.groupAllWith ((.checkId) . fst) executions) \comparison@((representative, deployment) :| _) -> div_ [class_ "space-y-1"] do
+              p_ [class_ "text-xs text-textWeak"] $ toHtml @Text case deployment of
+                Nothing -> "Check " <> T.take 8 representative.checkId.toText
+                Just replay -> "Deployed revision observed in " <> countNoun (fromIntegral replay.traces) "production trace" <> " · " <> replay.claim
+              ul_ [class_ "space-y-1 text-textWeak"] $ for_ comparison \(receipt, release) -> do
                 let status = case receipt.status of
                       Agent.Passed -> "passed"
                       Agent.Failed -> "assertion failed"
@@ -773,7 +796,10 @@ repositoriesPageH pid selection = do
                       Agent.Cancelled -> "cancelled"
                       Agent.CleanupFailed -> "cleanup failed"
                 li_ [class_ "flex flex-wrap items-baseline gap-2"] do
-                  toHtml @Text $ (case receipt.side of Agent.Base -> "Base"; Agent.Head -> "Head") <> ": " <> status
+                  toHtml @Text case release of
+                    Just replay | replay.fault /= Agent.PullRequest -> "Sandbox replay inconclusive"
+                    Just _ -> "Sandbox replay " <> status
+                    Nothing -> (case receipt.side of Agent.Base -> "Base"; Agent.Head -> "Head") <> ": " <> status
                   code_ [class_ "text-xs"] $ toHtml $ T.take 8 receipt.revision
                   span_ [class_ "tabular-nums"] $ toHtml @Text $ show receipt.durationMs <> " ms · " <> show receipt.cpus <> " vCPUs · " <> show receipt.memoryMiB <> " MiB"
           whenJust run.error $ p_ [class_ "text-sm text-textError break-words"] . toHtml
@@ -891,6 +917,8 @@ reviewSettingsFields_ pid owner repo settings environment = do
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
   formSelectFieldWith_ FieldSm def{hint = Just "Allow the GitHub App to write checks. To block merging, require Monoscope Proof in your GitHub branch rules."} "GitHub proof check" "proofCheck" False
     $ options_ (Just $ toUrlPiece check) [(toUrlPiece ImpactReviews.CheckOff, "Off"), (toUrlPiece ImpactReviews.CheckReport, "Fail on contradicted claims"), (toUrlPiece ImpactReviews.CheckRequired, "Require every claim to be proven")]
+  formSelectFieldWith_ FieldSm def{hint = Just "Use production traces to find the deployed revision. Rerun saved checks in isolated VMs without credentials. Up to one check per project each hour."} "Recheck proofs after deployment" "recheckProofs" False
+    $ options_ (Just $ bool "false" "true" $ (settings >>= (.recheckProofs)) == Just True) [("false", "Off"), ("true", "Replay passing checks")]
   formSelectFieldWith_ FieldSm def{hint = Just "With autonomous autofix enabled, reverify a draft against a newer base or repair failed CI. Only unchanged Monoscope branches qualify."} "Update generated drafts" "maintainFixes" False
     $ options_ (Just $ bool "false" "true" $ (settings >>= (.maintainFixes)) == Just True) [("false", "Only on request"), ("true", "Allow one automatic revision")]
   formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
@@ -1316,7 +1344,7 @@ repositoryReviewsPostH pid rid form = do
 -- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
 saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
 saveReviewSettings pid owner repo form = do
-  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, maintainFixes = form.maintainFixes, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
+  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, maintainFixes = form.maintainFixes, recheckProofs = form.recheckProofs, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
   key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
   let replacement
         | form.removeCredentials == Just True = Just Nothing

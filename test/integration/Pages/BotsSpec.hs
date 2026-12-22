@@ -1066,6 +1066,33 @@ spec = around withTestResources do
           evidence `shouldSatisfy` not . any (T.isInfixOf "ghp_workflow_fixture")
         _ -> fail "Expected all six evidence rounds to complete"
 
+    it "autoImprove_findsOnlyEnabledMappedPathsAndReadsTheSamePinnedCommit" \tr -> do
+      linkCheckoutRepo tr "ghp_index_fixture"
+      dbExec tr "UPDATE projects.code_mappings SET source_root = 'backend' WHERE project_id=? AND service='checkout'" (Only testPid)
+      let rev = T.replicate 40 "a"
+          cfg = (AI.defaultAgenticConfig testPid){AI.sourceConfig = Just tr.trATCtx.config}
+          listing service = toolCall "get_linked_repositories" [("service", AE.String service), ("paths_containing", "pay")]
+          transport = withHTTPResponses \_ url ->
+            pure $ T.stripPrefix "https://api.github.com/repos/acme/checkout-service" (toText url) >>= \case
+              "/commits/main" -> Just $ AE.encode $ AE.object ["sha" .= rev]
+              suffix
+                | suffix == "/git/trees/" <> rev <> "?recursive=1" ->
+                    Just $ AE.encode $ AE.object ["truncated" .= False, "tree" .= [AE.object ["path" .= p, "type" .= ("blob" :: Text), "sha" .= rev] | p <- ["payment.py", "backend/Pay.py", "backend/.pay/key", "backend/../pay.py", "backend/other.py"] :: [Text]]]
+              suffix | suffix == "/contents/backend/Pay.py?ref=" <> rev -> Just $ ghContent "batch_size = 50\n"
+              _ -> Nothing
+          callTool = runTestBgRecordingHTTP frozenTime tr . transport . AI.executeToolCall cfg
+      (requests, response) <- callTool $ listing "checkout"
+      let value = AE.decode @AE.Value $ encodeUtf8 response.formatted
+          revision = value >>= (^? key "revision" . _String)
+          paths = value ^.. _Just . key "paths" . values . _String
+      (revision, paths, length requests) `shouldBe` (Just rev, ["/srv/app/Pay.py"], 2)
+      (_, readBack) <- callTool $ toolCall "get_code_context" [("service", "checkout"), ("path", AE.toJSON $ listToMaybe paths), ("revision", AE.toJSON revision)]
+      readBack.formatted `shouldSatisfy` T.isInfixOf "batch_size = 50"
+      length . fst <$> callTool (listing "unrelated") `shouldReturn` 0
+      dbExec tr "UPDATE projects.repositories SET source_enabled=false WHERE project_id=? AND repo='checkout-service'" (Only testPid)
+      (blocked, denied) <- callTool $ listing "checkout"
+      (length blocked, T.isInfixOf "Pay.py" denied.formatted) `shouldBe` (0, False)
+
     it "reads source from the linked repository at the supplied commit and rejects mutable refs" \tr -> do
       setupSlackAgent tr testPid "T_SOURCE"
       let revision = T.replicate 40 "a"
@@ -1821,27 +1848,42 @@ spec = around withTestResources do
             resend status = [("http.request.resend_count", "3"), ("http.response.status_code", status)]
         emit PT.Span'SPAN_KIND_SERVER "1" "GET /orders/secret-value" [user, ("http.route", "/orders/:id"), ("http.request.method", "GET")]
         emit PT.Span'SPAN_KIND_CLIENT "2" "upstream" (resend "503")
-        emit PT.Span'SPAN_KIND_CLIENT "3" "redirect" (resend "302")
+        emit PT.Span'SPAN_KIND_CLIENT "b" "malformed" (resend "600")
+        emit PT.Span'SPAN_KIND_CLIENT "3" "redirect" (resend "302" <> [("user.id", "customer-secret-alt") | i == 3])
+        let inference = [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "private-model")]
+        emit PT.Span'SPAN_KIND_CLIENT "7" "private-chat" (("gen_ai.usage.cost", "0.125") : inference)
+        emit PT.Span'SPAN_KIND_CLIENT "8" "private-chat" inference
+        emit PT.Span'SPAN_KIND_INTERNAL "a" "ai.generateText" [("gen_ai.operation.name", "invoke_agent"), ("gen_ai.usage.cost", "1000")]
         ingestSpanReq tr
           . withSpanDuration 1_500_000_000
           $ mkSpanRequest (show i) "6" (Just "aa") "query" [] Nothing [mkAttr "db.query.text" "SELECT stock FROM inventory"] (mkResource apiKey [mkAttr "deployment.environment.name" "production"]) (addUTCTime (-60) now)
         for_ ([1 .. 5] :: [Int]) \j -> do
-          emit PT.Span'SPAN_KIND_INTERNAL ("4" <> show j) "encode" []
+          emit PT.Span'SPAN_KIND_INTERNAL ("4" <> show j) "encode" [("gen_ai.operation.name", "embeddings")]
           emit PT.Span'SPAN_KIND_CLIENT ("5" <> show j) "lookup" [("db.query.text", "SELECT price FROM orders WHERE token = 'secret-value' AND id = " <> show j)]
         for_ (("unlabelled", [], 60) :| [("previous", [mkAttr "deployment.environment.name" "production"], 604860)]) \(service, environment, age) ->
           ingestSpanReq tr
             . withSpanDuration 600_000_000
             $ mkSpanRequest (show i) "9" (Just "aa") "GET /orders" [] Nothing [mkAttr "http.route" "/orders/:id", mkAttr "http.request.method" "GET"] (mkResource apiKey $ mkAttr "service.name" service : environment) (addUTCTime (-age) now)
-      seen <- newIORef ""
-      let execute config = do
-            liftIO $ writeIORef seen $ fromMaybe "" config.customContext
-            pure $ Right $ AI.AgenticChatResult "{\"explanation\":\"No new issues\",\"has_findings\":false}" []
-      runTestBg now tr $ Jobs.runAIRoutineWith 20_000_000 execute (\_ _ -> pass) tr.trATCtx slot.id slot.scheduledAt
-      evidence <- readIORef seen
+      seen <- newIORef ("", [])
+      let model = agent \history params -> do
+            writeIORef seen (unlines $ map Chat.content $ toList history, toolNames params)
+            pure $ said "{\"explanation\":\"No new issues\",\"has_findings\":false}"
+      runTestBg now tr $ model $ Jobs.processBackgroundJobWithTools (Just Routes.mcpProjectTools) tr.trATCtx $ Jobs.AIRoutineRun slot.id slot.scheduledAt
+      (prompt, offered) <- readIORef seen
+      ("highlight_on_home" `elem` offered, "highlight_on_home" `T.isInfixOf` prompt) `shouldBe` (False, False)
+      for_ ("get_code_context" :| ["get_linked_repositories", "list_issues", "run_query"]) \operation -> offered `shouldContain` [operation]
+      prompt `shouldContainAll` ["get_linked_repositories", "get_code_context", "list_issues", "exampleTrace"]
+      let evidence = fold $ viaNonEmpty head $ drop 1 $ lines $ snd $ T.breakOn "Auto Improve evidence" prompt
       T.count "excessive_retries" evidence `shouldBe` 1
+      evidence `shouldContainAll` ["inference_cost", "\"costUsd\":0.375", "\"pricedCalls\":3", "\"spans\":6"]
+      -- The third trace has conflicting users. The other two attribute calls within the same service.
+      T.count "\"userTraces\":2" evidence `shouldBe` 6
+      T.count "\"users\":2" evidence `shouldBe` 6
+      T.count "\"overlapTraces\":3" evidence `shouldBe` 3
+      evidence `shouldContainAll` ["\"elapsedP95Ms\":600", "\"p95Ms\":3000"]
       evidence `shouldContainAll` ["unlabelled", "previous", "\"production\":false", "\"production\":true"]
       evidence `shouldContainAll` ["slow_endpoint", "GET /orders/{id}", "slow_query", "n_plus_one", "excessive_retries", "repeated_work", "\"traces\":3", "\"users\":2", "\"p95Ms\":600", "\"totalMs\":1800"]
-      evidence `shouldSatisfy` \s -> not $ any (`T.isInfixOf` s) ["customer-secret", "secret-value", "redirect", "SELECT price"]
+      evidence `shouldSatisfy` \s -> not $ any (`T.isInfixOf` s) ["customer-secret", "secret-value", "redirect", "SELECT price", "private-chat", "private-model"]
       map (.status) <$> runTestBg now tr (Issues.listRoutineRuns pid 10) `shouldReturn` [Issues.RunNoFindings]
 
       operation <- dbOne @_ @Text tr "SELECT md5('GET /orders/{id}')" ()
@@ -2058,6 +2100,8 @@ spec = around withTestResources do
       offered base{AI.invocationMode = interactive} >>= has [] ["write_project_memory", "send_to_slack"]
       offered base{AI.invocationMode = observed} >>= has [] ["send_to_slack"]
       offered base{AI.access = member tr, AI.invocationMode = autonomous} >>= has ["send_to_slack"] []
+      (scheduledPrompt, scheduledNames) <- setup (durable tr (conversation 3) autonomous){AI.conversationType = Just Issues.CTWeb}
+      (elem "highlight_on_home" scheduledNames, T.isInfixOf "highlight_on_home" scheduledPrompt) `shouldBe` (True, True)
       offered base{AI.sourceConfig = Just tr.trATCtx.config} >>= has ["get_code_context", "list_runbooks", "read_runbook", "get_linked_repositories", "get_deployments"] []
       -- Without a durable run a write is neither offered nor dispatched; with one, it still needs a checkpoint.
       retain <- interactiveInvocation tr testPid (conversation 4) "Retain this finding" Issues.Observe

@@ -42,6 +42,8 @@ const { httpHooks } = createHttpHooks({
     return (await documents(rewritten)) ?? rewritten;
   },
 });
+// A private head can move between leases of this same parent.
+const headParent = '../baseline.qcow2';
 // Only the host selects ancestors. Never walk a chain supplied by an archive.
 function backing(path, image, parent) {
   if (realpathSync(path) !== path) throw new Error('Non-canonical disk');
@@ -54,7 +56,7 @@ function backing(path, image, parent) {
   if (data.guestAssetBuildId !== image.buildId) throw new Error('Wrong guest build');
   const info = JSON.parse(execFileSync('qemu-img', ['info', '-f', 'qcow2', '--output=json', path]));
   const file = info['backing-filename'], format = info['backing-filename-format'];
-  if (parent && format === 'qcow2' && file === parent) {
+  if (parent && format === 'qcow2' && (file === parent || (file === headParent && join(dirname(path), file) === parent))) {
     if (backing(parent, image).relocated) throw new Error('Moved head parent');
     return { data, thin: true };
   }
@@ -70,10 +72,10 @@ let vm, delta, temporary, resolved, cache, clean, preparing, standby;
 delete process.env.PROOF_STANDBY_DIR;
 delete process.env.PROOF_STANDBY_MB;
 delete process.env.PROOF_CACHE_DISK;
-async function attach(base, source) {
+async function attach({ memoryMiB }, base, source) {
   if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
   try {
-    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), source, preparing);
+    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), { source, sticky: !!preparing, large: memoryMiB === 12288 });
     process.env.PROOF_CACHE_DISK = cache.path.replaceAll(',', ',,');
   } catch (error) {
     console.error('cache disk unavailable', error.code);
@@ -118,9 +120,8 @@ try {
           result = { assetDir: image.assetDir, buildId: image.buildId }; break;
         }
         case 'AttachCache':
-          if (vm || standby) throw new Error('Already running');
-          preparing = true;
-          await attach(...contents);
+          if (vm || standby || preparing) throw new Error('Already running');
+          preparing = contents;
           break;
         case 'PublishCache':
           result = !!clean && await publishDisk(cache).catch(() => false);
@@ -139,6 +140,7 @@ try {
             process.env.PROOF_STANDBY_DIR = dirname(scratch());
             process.env.PROOF_STANDBY_MB = String(config.memoryMiB);
           }
+          if (preparing) await attach(config, ...preparing);
           const options = { sessionLabel: 'monoscope-native-workspace', cpus: config.cpus, memory: `${config.memoryMiB}M`,
             sandbox: { imagePath: config.imagePath, netEnabled: true,
               ...(process.arch === 'x64' && { append: 'console=ttyS0 initramfs_async=1 quiet' }) }, httpHooks, rootfs: { mode: 'cow', size: '64G' },
@@ -150,7 +152,7 @@ try {
             const { data, thin, relocated } = backing(snapshot, { dir, buildId }, tag === 'ResumeHead' && contents[2]);
             const validated = performance.now();
             const diskBase = join(dirname(snapshot), 'cache.ext4');
-            if (existsSync(diskBase)) await attach(diskBase);
+            if (existsSync(diskBase)) await attach(config, diskBase);
             overlayStart = performance.now();
             if (tag !== 'BuildHead') {
               result = 0;
@@ -172,7 +174,8 @@ try {
               vm = await VmCheckpoint.load(scratch()).resume(options);
             } else if (thin || tag === 'BuildHead') {
               const disk = thin ? scratch() : contents[2];
-              execFileSync('qemu-img', ['create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', snapshot, disk]);
+              const base = !thin && join(dirname(disk), headParent) === snapshot ? headParent : snapshot;
+              execFileSync('qemu-img', ['create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', base, disk]);
               if (!thin) delta = { disk, data };
               vm = await fromDisk(disk);
             } else if (preparing && tag === 'Resume' && process.platform === 'linux' && data.createdWithVmm === 'qemu' &&
@@ -243,7 +246,7 @@ try {
             result = { ...delta.data, createdAt: new Date().toISOString(), name: 'head', diskFile: basename(contents) };
             VmCheckpoint.writeTrailer(contents, result);
           }
-          if (cache && !await publishDisk({ path: cache.path, retain: preparing, base: join(dirname(contents), 'cache.ext4') })) {
+          if (cache && !await publishDisk({ path: cache.path, retain: !!preparing, base: join(dirname(contents), 'cache.ext4') })) {
             throw new Error('Checkpoint cache already exists');
           }
           break;

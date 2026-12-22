@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, retryClaim, ProofAdvice (..), ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, recheckProof, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofScope (..), retryClaim, ProofAdvice (..), ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -63,7 +63,7 @@ data Message = Checkout () | Tool Policy.Invocation | Query TelemetryQuery | Kno
 
 
 -- | @record_proof@ arguments; the tool schema calls the shell text @command@.
-data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, testPath :: Maybe Text, setup :: Maybe Text, highlight :: Maybe Text, covers :: Maybe [Text]}
+data ProofArgs = ProofArgs {claim :: Text, shellCommand :: Text, benchmark :: Maybe Workspace.Workload, testPath :: Maybe Text, setup :: Maybe Text, highlight :: Maybe Text, covers :: Maybe [Text]}
   deriving stock (Generic)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "shellCommand" "command"]] ProofArgs
 
@@ -75,7 +75,7 @@ proofArgs hooks raw = case raw of
     pure do
       script <- maybeToRight "This regression is no longer available for this review." saved
       args <- parse $ AE.Object $ KM.insert "command" (AE.String script.command) fields
-      pure (args{testPath = script.testPath} :: ProofArgs, Just script)
+      pure (args{testPath = script.testPath, benchmark = script.benchmark} :: ProofArgs, Just script)
   _ -> pure do
     args <- parse raw
     when (isNothing args.testPath) $ for_ (Checkout.selectedTest args.shellCommand hooks.files) \path ->
@@ -107,6 +107,15 @@ sourcesFixture =
     Atto.option () $ "run" *> spaces *> Atto.satisfy quoted *> Atto.skipSpace
     ("." <|> "source") *> spaces
     Atto.skipWhile quoted *> Atto.string "/tmp/proof/"
+
+
+proofArtifact :: Maybe Text -> Text -> Maybe Text -> AE.Value
+proofArtifact setup command patch =
+  AE.object ["script" AE..= Media.proofScript setup command, "testPatch" AE..= patch, "failureMessage" AE..= Media.proofFailure]
+
+
+failedEnvironment :: Maybe SetupReach -> Text -> Bool
+failedEnvironment reach output = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
 
 
 -- | Proof attempts a review may make. Failed attempts count too: each one costs two VM runs.
@@ -283,6 +292,7 @@ data CodeReview :: Effect where
   -- restored from object storage, or built (warm from the repository's latest build when one exists).
   -- Runs outside any review's budget.
   PrepareRepository :: Workspace.VmShape -> Maybe (UUIDId "guest_image") -> Checkout.Fetch -> CodeReview m (Either Text (Maybe (Workspace.Outcome, Maybe Workspace.CacheReport)))
+  RecheckProof :: Workspace.VmShape -> UUIDId "guest_image" -> Checkout.Fetch -> UUIDId "pr_review" -> UUIDId "agent_attempt" -> ProofScript -> CodeReview m (Either Text (CheckReceipt, ProofFault))
   -- | The configured guest image's build, which a fix run pins before its first check.
   ResolveImage :: CodeReview m (Either Text (UUIDId "guest_image"))
   AdmitRegression :: SessionIdentity m (UUIDId "agent_attempt") -> AdmissionRequest -> (KnowledgeRequest -> m (Either Text AE.Value)) -> (ModelCall -> m ()) -> (ModelUsage -> m ()) -> (AllocationReceipt -> m ()) -> CodeReview m (Either Text AdmissionDecision)
@@ -411,6 +421,36 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                 prepared <- ExceptT $ join . join . first show <$> tryAny (Checkout.withCheckout store (Checkout.Repository request) \fetched _ access -> runExceptT $ run $ Workspace.Prepare shape access fetched.directory Workspace.buildSeconds)
                 maybe (throwE "Workspace preparation returned no checkpoint") (pure . report) prepared
     _ -> pure $ Left "Workspace preparation is not configured on this host"
+  RecheckProof shape image request rid attempt script -> liftIO case (artifactStore, hostConfig) of
+    (Just store, Right (Just host))
+      | Just configured <- host.workspace
+      , request.base == request.head -> do
+          let options = Workspace.Options store.cacheDir host.image host.bridge configured.script configured.dependencyArchive configured.remote
+          runExceptT do
+            pinned <- except $ Workspace.mkRequest request.projectId request.repository request.base (Just image)
+            ExceptT $ fmap (join . first (const "The deployment check could not run")) $ tryAny $ Workspace.leaseWorkspace options pinned \case
+              Nothing -> pure $ Left "Waiting for a prepared deployment"
+              Just leased ->
+                join <$> Checkout.withCheckout store (Checkout.Repository request) \checkout _ _ ->
+                  withSystemTempDirectory "monoscope-recheck" \directory -> runExceptT do
+                    case (script.testPath, script.testBlob) of
+                      (Nothing, Nothing) -> pass
+                      (Just path, Just blob) -> void $ ExceptT $ Checkout.proofTestPatch checkout (Just blob) path
+                      _ -> throwE "Missing pinned test"
+                    session <- lift UUID4.nextRandom
+                    let artifact = proofArtifact script.setup script.command Nothing
+                        verifier = Workspace.RegressionOptions (directory </> "checks") checkout.directory host.image host.bridge 300 shape
+                    check <- except $ Workspace.mkRegressionRequest request.projectId rid attempt session request.base (Workspace.ImageId image.unUUIDId) (Workspace.leasedBaseline $ Just leased) Nothing artifact [("head", request.head)]
+                    result <- lift $ Workspace.verifyRegression verifier check
+                    case (AE.fromJSON @RegressionWire $ AE.toJSON result, Workspace.regressionLogs verifier result) of
+                      (AE.Success RegressionWire{receipts = [receipt]}, [(Workspace.Head, path, _)]) -> do
+                        bytes <- readFileBS path
+                        let fault = case Media.proofCast bytes of
+                              Left _ -> Ours
+                              Right (_, output) -> proofFault [(receipt.status, failedEnvironment (Media.setupReach $ decodeUtf8 bytes) output, output)]
+                        pure (receipt, fault)
+                      _ -> throwE "Missing deployment check receipt"
+    _ -> pure $ Left "Deployment verification is unavailable"
   ResolveImage -> liftIO case hostConfig of
     Right (Just host) -> first show <$> tryAny (Workspace.withSandboxRelease (Workspace.VerifierPool Workspace.Standard) host.bridge (const pass) \rpc -> (\(Workspace.ImageId build) -> UUIDId build) . (.buildId) <$> rpc (Workspace.Resolve host.image))
     _ -> pure $ Left "Agent sandbox is not configured on this host"
@@ -594,6 +634,9 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         Nothing -> throwIO failure
                         Just waiting -> suspend remaining submissions Nothing workflowState >> throwPause waiting
                     active :: (Guest.Session -> IO (Either Text value)) -> IO (Either Text value)
+                    anticipate = for_ callbacks.proofs \hooks -> case hooks.scope of
+                      SetupHead -> pass
+                      ReviewPair{} -> readIORef guest >>= traverse_ (Workspace.preboot . (.standby))
                     active action = readIORef guest >>= maybe (pure $ Left "Guest operations require a host-owned sandbox") action
                     execute privilege argv = active $ \session -> do
                       outcome <- tryAny $ case privilege of
@@ -611,18 +654,24 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         ((Workspace.Exited{}, _, _); (Workspace.LogLimit, _, _)) -> Left "Regression patch file could not be read"
                     protectWorkspace = for_ (["/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path] | path <- ["/workspace", "/workspace/.git"]] <> ["/bin/chown" :| ["-hR", "0:0", "/workspace"], "/bin/chmod" :| ["-R", "u+rwX,go+rX,go-w", "/workspace"], "/usr/bin/git" :| ["update-index", "--refresh"]] :: [NonEmpty Text]) $ void . ExceptT . execute Supervisor
                     -- @shareLogs@ copies each side's raw log into the agent's VM for it to read.
-                    regression :: Bool -> Request run -> Workspace.Baseline -> UUID.UUID -> AE.Value -> [(Text, Text)] -> Outbox.Outbox -> IO (Either Text (RegressionWire, [(Workspace.Side, FilePath, Text)]))
-                    regression shareLogs pinned baseline sessionId artifact revisions outbox = active $ \session -> runExceptT do
+                    regression :: Workspace.CheckGoal -> Bool -> Request run -> Workspace.Baseline -> UUID.UUID -> AE.Value -> [(Text, Text)] -> Outbox.Outbox -> IO (Either Text (RegressionWire, [(Workspace.Side, FilePath, Text)]))
+                    regression goal shareLogs pinned baseline sessionId artifact revisions outbox = active $ \session -> runExceptT do
                       limit <- ExceptT allowance
                       let options = (session.verifier (Outbox.checksPath outbox)){Workspace.sideSeconds = limit}
                       headBaseline <- lift session.headBaseline
                       request <- except $ first (const "Regression arguments do not match the host contract") $ Workspace.mkRegressionRequest pinned.projectId pinned.runId pinned.attemptId sessionId pinned.base session.imageBuildId baseline headBaseline artifact revisions
-                      result <- ExceptT $ first (maybe "Local check could not run" Workspace.regressionErrorText . fromException) <$> tryAny (Workspace.verifyPlanned session.standby options request)
+                      result <- ExceptT $ first (maybe "Local check could not run" Workspace.regressionErrorText . fromException) <$> tryAny (Workspace.verifyPlanned session.standby goal options request)
                       let logs = Workspace.regressionLogs options result
                       when shareLogs $ lift $ for_ logs \(_, hostPath, guestPath) -> session.copyIn hostPath guestPath
                       wire <- except $ first toText $ AET.parseEither AE.parseJSON $ AE.toJSON result
                       lift $ modifyIORef' sideHistory \history -> foldl' (\known receipt -> if receipt.status == TimedOut then known{timedOut = max known.timedOut limit} else known{took = max known.took $ fromIntegral $ (receipt.durationMs + 999) `div` 1000}) history (wire :: RegressionWire).receipts
                       pure (wire, logs)
+                    validateRegression (result :: RegressionWire) logs
+                      | result.isError = pure $ Left $ decodeUtf8 $ AE.encode result.report
+                      | length result.receipts /= length logs = pure $ Left "Missing regression log"
+                      | otherwise = do
+                          outputs <- forM logs \(_, path, _) -> decodeUtf8 <$> readFileBS path
+                          pure $ maybeToLeft result $ testRunError $ zip (map (.status) result.receipts) outputs
                     capturePatch base = runExceptT do
                       void $ ExceptT $ execute Agent $ "/usr/bin/git" :| ["add", "-A"]
                       ExceptT $ execute Agent $ "/usr/bin/git" :| ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", base, "--"]
@@ -652,12 +701,11 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             unless (Native.candidateMatchesPatch captured (Native.candidateIdentity captured) patch) $ reject "Workspace changed; propose and verify a new candidate"
                           comparison artifact revisions = do
                             requireBudget $ length revisions
-                            (result, _) <- io $ regression True request.request session.baseline session.id.unUUIDId (AE.toJSON artifact) [(case side of { Base -> "base"; Head -> "head" }, revisionText revision) | (side, revision) <- toList revisions] outbox
+                            (result, logs) <- io $ regression Workspace.Verify True request.request session.baseline session.id.unUUIDId (AE.toJSON artifact) [(case side of { Base -> "base"; Head -> "head" }, revisionText revision) | (side, revision) <- toList revisions] outbox
                             for_ result.receipts \receipt -> do
                               liftIO (Outbox.deliver outbox (Outbox.Check receipt) record) >>= either fatal pure
                               phase $ Observe receipt
-                            when result.isError $ reject $ "Native regression did not produce usable evidence.\n" <> decodeUtf8 (AE.encode result.report)
-                            pure result
+                            io $ first ("Native regression did not produce usable evidence.\n" <>) <$> validateRegression result logs
                           describe message result = AE.object ["message" AE..= (message :: Text), "report" AE..= result.report]
                           fingerprint = \case Just (InjectedTest value) -> Just value; Just (RetainedTest value) -> Just value; (Nothing; Just ScriptCheck{}) -> Nothing
                           invoke invocation = do
@@ -739,16 +787,19 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             assertWorkspace captured
                             either reject pure $ Native.candidateResult captured receipt summary
                        in FixActions invoke finish
-                    runComparison request outbox identifier invocation = active $ \session -> do
-                      verified <- regression True request session.baseline identifier invocation.arguments [("base", request.base), ("head", request.head)] outbox
-                      case verified of
-                        Left failure -> pure $ Left failure
-                        Right (result, _) -> do
-                          saved <- runExceptT $ for_ result.receipts $ \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
-                          pure $ saved >> if result.isError then Left (decodeUtf8 $ AE.encode result.report) else Right result.report
+                    reviewSides :: Request "pr_review" -> [(Text, Text)]
+                    reviewSides request
+                      | Just ProofHooks{scope = SetupHead} <- callbacks.proofs
+                      , request.base == request.head =
+                          [("head", request.head)]
+                      | otherwise = [("base", request.base), ("head", request.head)]
+                    runComparison request outbox identifier invocation = active $ \session -> runExceptT do
+                      (result, logs) <- ExceptT $ regression Workspace.Verify True request session.baseline identifier invocation.arguments (reviewSides request) outbox
+                      for_ result.receipts $ \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
+                      (.report) <$> ExceptT (validateRegression result logs)
 
                     -- The model's command is never trusted to report its own result: the host
-                    -- replays it on both revisions and keeps only what asciinema recorded.
+                    -- replays it on the pinned revisions and keeps only what asciinema recorded.
                     recordProof checkout request outbox invocation hooks =
                       proofArgs hooks invocation.arguments >>= \case
                         Left err -> pure $ Left err
@@ -756,10 +807,13 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                           let commandWords = words supplied.shellCommand
                               normalized = unwords commandWords
                               browser = "proof-browser " `T.isInfixOf` normalized
-                              setup = (supplied.setup >>= guarded (not . T.null . T.strip)) <|> (guard browser *> hooks.browserSetup)
+                              setup =
+                                (supplied.setup >>= guarded (not . T.null . T.strip)) <|> case hooks.scope of
+                                  ReviewPair ready -> guard browser *> ready
+                                  SetupHead -> Nothing
                               proof = supplied{setup} :: ProofArgs
                               -- A requested replay still needs its own pinned source check.
-                              commandHash = nativeKey proof.shellCommand
+                              commandHash = nativeKey (proof.shellCommand, proof.benchmark)
                               pathHash = maybe (nativeKey proof.testPath) (\script -> nativeKey (proof.testPath, script.testBlob)) regressionScript
                               attempt = (toText $ nativeKey setup, toText commandHash, toText pathHash)
                           previous <- readIORef lastInconclusive
@@ -807,7 +861,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             let patch = frozen >>= snd
                                 recordedCommand = foldMap (\path -> "echo " <> shellQuote ("PR test on both revisions: " <> path) <> "\n") proof.testPath <> proof.shellCommand
                             proofSession <- lift UUID4.nextRandom
-                            (result, logs) <- ExceptT $ regression (null hooks.environment) request session.baseline proofSession (AE.object ["script" AE..= Media.proofScript (exported <> proof.setup) recordedCommand, "testPatch" AE..= patch, "failureMessage" AE..= Media.proofFailure]) [("base", request.base), ("head", request.head)] outbox
+                            (result, logs) <- ExceptT $ regression (maybe Workspace.Verify Workspace.TimeProof proof.benchmark) (null hooks.environment) request session.baseline proofSession (proofArtifact (exported <> proof.setup) recordedCommand patch) (reviewSides request) outbox
                             for_ result.receipts \receipt -> ExceptT $ Outbox.deliver outbox (Outbox.Check receipt) record
                             -- A setup that failed records nothing, so its error is kept for the next attempt to repair. The hooks
                             -- run review effects, which only this thread may unlift, so it happens before the sides render.
@@ -827,7 +881,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                     -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
                                     browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)
                                     reached = (\r -> if r.stage == SessionsReady && browserPassed then r{stage = BrowserReady} else r) <$> reach
-                                    environmentFailed = any ((== SetupFailed) . (.stage)) reach || "monoscope-environment-failed:" `T.isInfixOf` output
+                                    environmentFailed = failedEnvironment reach output
                                 (clip, window) <- except $ Media.clipCast proof.highlight cast
                                 (gif, mp4, card) <- ExceptT $ maybe (Media.renderProof clip cast) (Media.renderVideo browser.page browser.chapters) browser.video
                                 -- Screenshots are the stills; without them, a plain terminal recording is one card.
@@ -835,9 +889,15 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 let summary = AE.object ["setup" AE..= fmap (\r -> AE.object ["reached" AE..= show @Text r.stage, "seconds" AE..= r.seconds, "roles" AE..= r.roles]) reached, "side" AE..= receipt.side, "revision" AE..= receipt.revision, "status" AE..= receipt.status, "exitCode" AE..= receipt.exitCode, "clip" AE..= (window <$ guard @Maybe (isNothing browser.video)), "output" AE..= T.takeEnd 3000 output, "screenshots" AE..= map fst shots, "video" AE..= isJust browser.video, "advice" AE..= Media.proofAdvice browser.shots card output]
                                 pure ((ProofMedia{side = receipt.side, revision = receipt.revision, exitCode = receipt.exitCode, cast, gif, mp4, browser = isJust browser.video, shots, chapters = browser.chapters, setup = reached}, (environmentFailed, output)), summary)
                             let (contrasted, contrast) = Media.contrastSides $ map (fst . fst) recorded
-                                fault = proofFault [(receipt.status, environmentFailed, output) | (receipt, ((_, (environmentFailed, output)), _)) <- zip result.receipts recorded]
+                                observations = [(receipt.status, environmentFailed, output) | (receipt, ((_, (environmentFailed, output)), _)) <- zip result.receipts recorded]
+                                timing = case result.receipts of
+                                  [base, headCheck] | base.side == Base && headCheck.side == Head && base.status == Passed && headCheck.status == Passed -> Workspace.measuredChange base.runtime headCheck.runtime
+                                  _ -> Nothing
+                                fault = case proofFault observations of
+                                  PullRequest | isJust proof.benchmark && isNothing timing -> AgentError
+                                  verdict -> verdict
                             sides <- maybe (throwE "The proof recorded no revision") pure $ nonEmpty contrasted
-                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, testBlob = fst <$> frozen, setup = proof.setup} fault sides
+                            key <- ExceptT $ hooks.save ProofScript{claim = proof.claim, command = proof.shellCommand, testPath = proof.testPath, testBlob = fst <$> frozen, benchmark = proof.benchmark, timing, setup = proof.setup} fault sides
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
                             let outputs = map (snd . snd . fst) recorded
                                 signals = [token | token <- ["locator", "fixture", "missing", "seed", "unauthorized", "forbidden", "401", "403", "role", "login", "not found", "connection refused", "econnrefused", "permission denied"], any (T.isInfixOf token . T.toLower) outputs]
@@ -848,7 +908,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                   | fault /= AgentError -> pure []
                                   | any (T.isInfixOf "ambiguous target" . T.toLower) outputs -> pure ["Read the package manifest and select a qualified package:test:suite target on both revisions."]
                                   | any (\o -> all (\term -> term `T.isInfixOf` T.toLower o) ["locator", "element is not visible"]) outputs -> pure ["Use the visible label or role instead of clicking a hidden input. If still blocked, record an independent claim."]
-                                  | any emptyTestSelection outputs -> pure ["Check the test selector and file on both revisions before retrying."]
+                                  | any (isJust . testRunError . pure . (Passed,)) outputs -> pure ["Check the test selector and file on both revisions before retrying."]
                                   | null signals && isNothing retry -> pure []
                                   | otherwise -> hooks.advise $ DiagnoseProof proof.claim signals retry
                             pure
@@ -861,8 +921,13 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                      , "fault" AE..= fault
                                      , "sides" AE..= map snd recorded
                                      , "advice" AE..= contrast
+                                     , "timing" AE..= timing
                                      , "note" AE..= case fault of
+                                         PullRequest | Just times <- timing -> "The head was " <> (if times.headMedianNs < times.baseMedianNs then "faster" else "slower") <> " across 15 timed runs per side with identical output and separated timing intervals. Cite this key and the measured medians."
+                                         PullRequest | SetupHead <- hooks.scope -> "Summarize this setup check without making a pull request claim."
                                          PullRequest -> "Cite this key in a claim. The PR author sees both recordings." :: Text
+                                         AgentError | Just reason <- testRunError [(status, output) | (status, _, output) <- observations] -> reason
+                                         AgentError | isJust proof.benchmark -> "Performance needs both commands to pass, identical output across runs and separated timing intervals. Check the workload or mark this claim unverified."
                                          AgentError -> "The setup or command was wrong on a side, or both sides failed the same way (see status and output), so this recording cannot show the pull request's effect; fix it and record again, or report the claim unverified."
                                          Ours -> "Monoscope's environment could not run this on either side (see setup and exit codes), so the pull request is not at fault: report claims that rest on it as blocked, never differs. Repairing the setup does not spend the proof budget."
                                      ]
@@ -901,7 +966,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                         Right (Right (Checkout ())) -> case (supplied, artifactStore) of
                           (Nothing, Just configured) -> do
                             prepared <- Checkout.withCheckout configured source \fetched evidence _ -> do
-                              hint <- if role == Policy.Advisory then Checkout.authHint fetched else pure ""
+                              hint <- Checkout.hints role fetched
                               let checkout = fetched{Checkout.policy = Policy.policy role (revisionText fetched.base) (revisionText fetched.head) (fetched.rootInstructions <> hint)}
                                   deliver ready readySession = (writeMessage (Right ready :: Either Text Checkout.Prepared) >> receive (Just ready) readySession remaining submissions accepted) `finally` stop
                                   own :: Request run -> Maybe (UUIDId "guest_image") -> Guest.Setup -> Maybe Checkout.Envelope -> Guest.Host -> IO (Either Text result)
@@ -956,13 +1021,14 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 ((AdvisoryTask{}, Nothing); (SourceTask{}, Nothing)) -> pure $ Left "Regression requires an authorized source review"
                                 ((PatchTask{}, _); (SourcePatchTask{}, _)) -> pure $ Left "Regression requires an authorized source review"
                                 ((FixTask{}, _); (AdmissionTask{}, _); (PeerTask{}, _)) -> pure $ Left "Regression requires an authorized source review"
+                              when (isRight response) anticipate
                               writeMessage response
                               receive supplied guestSession remaining submissions Nothing
                           | invocation.name == Policy.PlanProofs && validTool invocation && remaining > 0 -> do
                               response <- case (task, callbacks.proofs, AET.parseEither (AE.withObject "Plan" (\o -> (,) <$> o AE..: "claims" <*> (o AE..:? "scriptKeys" AE..!= []))) invocation.arguments) of
                                 (AdvisoryTask{}, Just hooks, Right (claims, scripts)) -> do
                                   hooks.progress (Planned claims)
-                                  readIORef guest >>= traverse_ (Workspace.preboot . (.standby))
+                                  anticipate
                                   hints <- hooks.advise (CombineClaims claims scripts)
                                   pure $ Right $ AE.object $ ("planned" AE..= length claims) : ["suggestions" AE..= hints | not (null hints)]
                                 (_, _, Left _) -> pure $ Left "Tool arguments do not match the host contract"
@@ -1081,6 +1147,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 if attempts == 1 && isJust inconclusive
                                   then pure $ "Your only proof was inconclusive. Use its output to correct the command or setup and record again. " <> fromMaybe "If blocked, explain why the claim is unverified." requested
                                   else hoistMaybe requested
+                              when (isJust repair) anticipate
                               checked <- case callbacks.validate of
                                 StructuredDraft validate -> maybe (validate draft) (pure . Left) repair
                                 DraftText{} -> pure $ Left "Review submission requires structured validation"
@@ -1194,6 +1261,7 @@ runCodeReviewTest respond respondFix respondAdmission respondArtifacts respondEx
     Left message -> pure $ Left message
     Right outcome -> localSeqUnliftIO env $ \unlift -> sequenceA <$> traverse (\result -> (>>= matchingReview result) <$> unlift (check result)) outcome
   PrepareRepository{} -> pure $ Right $ Just (Workspace.Cached, Nothing)
+  RecheckProof{} -> pure $ Left "No deployment check fixture"
   ResolveImage -> pure $ Right $ UUIDId UUID.nil
   AdmitRegression _ request _ _ _ _ -> pure $ respondAdmission request
   ReviewVerifiedFix _ request verified _ _ _ _ -> pure $ respondReview request >>= reviewOutcome request verified

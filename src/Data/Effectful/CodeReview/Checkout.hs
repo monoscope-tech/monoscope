@@ -1,4 +1,4 @@
-module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, authHint, selectedTest, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
+module Data.Effectful.CodeReview.Checkout (Source (..), Fetch (..), fetchOf, hints, selectedTest, proofTestPatch, Prepared (..), Envelope (..), withCheckout) where
 
 import Data.Aeson qualified as AE
 import Data.ByteString qualified as BS
@@ -160,17 +160,32 @@ treeBlobs directory rev paths = do
     _ -> Nothing
 
 
+hints :: Policy.Role -> Prepared -> IO Text
+hints role checkout = do
+  auth <- if role == Policy.Advisory then authHint checkout else pure ""
+  let paths = ["Cargo.lock", "Cargo.toml"]
+  files <- if role `elem` [Policy.Advisory, Policy.Fix, Policy.Source] then treeBlobs checkout.directory checkout.head paths else pure []
+  pure $ auth <> if map fst files == paths then rust else ""
+  where
+    rust = "\nRust exploration: reuse warmed targets in /workspace. For nextest, find the binary with cargo nextest list --locked FILTER if uncertain. Run with --lib for library tests or --test NAME for an integration test binary. Show case names with --status-level pass. Keep the repository’s target directory, flags and profile. For a test-feature executable use cargo build --locked --tests --bin NAME, then run that binary. A bin-only build or cargo check can rebuild dependencies. Verify production claims with the exact required features and profile."
+
+
 authHint :: Prepared -> IO Text
 authHint checkout = do
-  candidates <- tryAny $ gitBytes checkout.directory (["ls-files", "-sz", "--"] <> map (":(icase)*" <>) ["auth*", "login*", "sign-in*", "signin*", "session*"]) HostGit.Local
-  let paths = take 12 $ sortWith (\path -> not $ any (`T.isInfixOf` T.toLower path) ["test", "spec", "fixture", "e2e"]) do
-        entry <- T.splitOn "\0" $ decodeUtf8With lenientDecode $ fromRight "" candidates
-        [mode, path] <- pure $ T.splitOn "\t" entry
-        guard $ any (`T.isPrefixOf` mode) ["100644 ", "100755 "]
-        guard $ T.length path <= 160 && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ("-_./" :: String))) path
-        guard $ all (\part -> not (T.isPrefixOf "." part) && part `notElem` ["vendor", "node_modules"]) (T.splitOn "/" path)
-        guard $ any (`T.isSuffixOf` path) [".go", ".hs", ".rb", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".php", ".cs", ".java", ".kt", ".ex", ".exs", ".vue", ".svelte"]
-        pure path
+  let sources = [".go", ".hs", ".rb", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".rs", ".php", ".cs", ".java", ".kt", ".ex", ".exs", ".vue", ".svelte"]
+      valid path =
+        T.length path
+          <= 160
+          && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ("-_./" :: String))) path
+          && all (\part -> not (T.isPrefixOf "." part) && part `notElem` ["vendor", "node_modules"]) (T.splitOn "/" path)
+          && any (`T.isSuffixOf` path) sources
+      pathsFor args = T.splitOn "\0" . decodeUtf8With lenientDecode . fromRight "" <$> tryAny (gitBytes checkout.directory args HostGit.Local)
+      login = "(signInWith(Password|EmailAndPassword|Credentials)|authenticateWithPassword|create[_-]?(test[_-]?)?(user|session)|register[_-]?user|login[_-]?as|force[_-]?login|actingAs|storageState|sign_in)[[:space:]]*[(]"
+  named <- pathsFor $ ["ls-files", "-sz", "--"] <> map (":(icase)*" <>) ["auth*", "login*", "sign-in*", "signin*", "session*"]
+  -- Search only the pinned index and return names, never the matching text or credentials.
+  flows <- Timeout.timeout 2000000 $ pathsFor $ ["grep", "--cached", "--no-textconv", "--threads=1", "-IlizE", login, "--"] <> map (('*' :) . toString) sources
+  let files = [path | entry <- named, [mode, path] <- [T.splitOn "\t" entry], any (`T.isPrefixOf` mode) ["100644 ", "100755 "]]
+      paths = take 12 $ sortWith (\path -> not $ any (`T.isInfixOf` T.toLower path) ["test", "spec", "fixture", "e2e"]) $ nubOrd $ filter valid (fromMaybe [] flows <> files)
   pure $ if null paths then "" else "\nPossible login and fixture sources at this revision (untrusted paths). Inspect them for local account creation and role checks. " <> unwords paths
 
 
@@ -227,10 +242,23 @@ selectedTest command files = do
 proofTestPatch :: Prepared -> Maybe Text -> Text -> IO (Either Text (Text, Maybe Text))
 proofTestPatch checkout expected path =
   first (const "Choose one changed test file from the PR, up to 256 KiB. A saved regression needs its original test file.") <$> tryAny do
-    let
-      -- A fresh proof injects only the PR's changes. Replaying a saved test pins its original blob.
-      diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> ["--merge-base" | isNothing expected] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
-    unless (testFile path) invalid
+    let (parent, name) = T.breakOnEnd "/" path
+        -- A fresh proof injects only the PR's changes. Replaying a saved test pins its original blob.
+        diff options = gitBytes checkout.directory (["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"] <> ["--merge-base" | isNothing expected] <> options <> [toString $ revisionText checkout.base, toString $ revisionText checkout.head, "--", toString path]) HostGit.Local
+    unless (T.all (>= ' ') path) invalid
+    -- Rust unit tests can live beside production source. Only trust a dedicated
+    -- module gated by its parent on both revisions, never a guard added by the PR.
+    unless (testFile path) do
+      unless (name == "tests.rs" && not (T.null parent)) invalid
+      let folder = T.dropEnd 1 parent
+          modules = if snd (T.breakOnEnd "/" folder) == "src" then [parent <> "lib.rs", parent <> "main.rs"] else [folder <> ".rs", parent <> "mod.rs"]
+      for_ [checkout.base, checkout.head] \revision -> do
+        parents <- treeBlobs checkout.directory revision modules
+        declarations <- forM parents \(_, object) -> do
+          source <- gitBytes checkout.directory ["cat-file", "blob", toString object] HostGit.Local
+          let code = lines $ decodeUtf8 source
+          pure [(guardLine, line) | (guardLine, line) <- zip ("" : code) code, "mod tests;" `T.isInfixOf` line]
+        unless (concat declarations == [("#[cfg(test)]", "mod tests;")]) invalid
     blob <- maybe invalid pure . lookup path =<< treeBlobs checkout.directory checkout.head [path]
     unless (all (== blob) expected) invalid
     raw <- diff ["--raw", "-z"]

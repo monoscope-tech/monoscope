@@ -147,6 +147,7 @@ verifyEvidence store repository result baseline candidate directory = do
   requireEvidence $ baseRow.testFilesSha256 == headRow.testFilesSha256
   requireEvidence $ isNothing artifact.benchmark || isJust (Workspace.measuredSpeedup baseline.runtime candidate.runtime)
   (baseLog, headLog) <- (,) <$> verifiedLog execution report (baseRow, baseline) <*> verifiedLog execution report (headRow, candidate)
+  requireEvidence $ isNothing $ testRunError [(baseline.status, decodeUtf8 baseLog), (candidate.status, decodeUtf8 headLog)]
   checkout <- verifyCandidate store repository result directory
   pure (checkout, ReviewEvidence artifact baseLog headLog)
   where
@@ -205,7 +206,11 @@ verifyReproduction store job artifact receipt = do
     requireEvidence $ receipt.side == Base && receipt.status == Failed && receipt.revision == request.base && receipt.imageBuildId == job.imageBuildId.toText && maybe False (\code -> code > 0 && code `notElem` [126, 127]) receipt.exitCode
     (report, retained, directory) <- readEvidence @(NonEmpty Execution) store (request.projectId, request.runId, request.attemptId) receipt
     requireEvidence $ retained == artifact
-    case report.results of row :| [] -> void $ verifiedLog directory report (row, receipt); _ -> fail "Reproduction requires one base execution"
+    case report.results of
+      row :| [] -> do
+        output <- verifiedLog directory report (row, receipt)
+        requireEvidence $ isNothing $ testRunError [(receipt.status, decodeUtf8 output)]
+      _ -> fail "Reproduction requires one base execution"
     root <- canonicalizePath store.usageDir
     let admissions = root </> "fixes" </> toString request.runId.toText </> "checks" </> "admissions"
     entries <- listDirectory admissions
