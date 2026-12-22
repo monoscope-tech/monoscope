@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparing, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Exception.Annotated (try)
@@ -421,9 +421,9 @@ preparationSetup :: DB es => ProjectId -> FixId -> Eff es (Maybe Setup)
 preparationSetup pid fid = Hasql.interpOneJson [HI.sql|SELECT setup FROM (^{liveFixes}) f WHERE id = #{fid} AND project_id = #{pid}|]
 
 
-preparing :: ProjectId -> FixId -> HI.Sql
-preparing pid fid =
-  [HI.sql|EXISTS (SELECT 1 FROM projects.issue_fix_runs f JOIN (^{pendingBuilds}) b
+preparationDelay :: ProjectId -> FixId -> HI.Sql
+preparationDelay pid fid =
+  [HI.sql|(SELECT min(b.delay) FROM projects.issue_fix_runs f JOIN (^{pendingBuilds}) b
     ON (b.project, b.owner, b.repo, b.base) = (f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base')
       AND (b.image IS NULL OR b.image = f.setup->>'imageBuildId')
     WHERE f.id = #{fid} AND f.project_id = #{pid})|]
@@ -461,7 +461,7 @@ queueJob pid uid fid = Hasql.transaction TxS.ReadCommitted TxS.Write do
           void $ Hasql.queryTx @[Text] [HI.sql|SELECT pg_advisory_xact_lock(hashtextextended('workspace:' || #{pid.toText}, 0))::text|]
           Hasql.executeTx
             [HI.sql|INSERT INTO background_jobs_long (run_at, status, payload)
-              SELECT now(), 'queued', #{HI.AsJsonb $ Jobs.PrepareFixWorkspace pid fid} WHERE NOT ^{preparing pid fid}
+              SELECT now(), 'queued', #{HI.AsJsonb $ Jobs.PrepareFixWorkspace pid fid} WHERE ^{preparationDelay pid fid} IS NULL
               UNION ALL SELECT now(), 'queued', #{HI.AsJsonb $ Jobs.FixIssue pid fid}|]
           pure True
 

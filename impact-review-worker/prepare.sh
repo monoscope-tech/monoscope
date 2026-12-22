@@ -6,20 +6,62 @@
 # the review's proofs compile only the change. A stack whose tools are missing or whose build fails is
 # skipped: that base just starts cold.
 set -u
-export CARGO_HOME=$HOME/.cargo COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+runtime=$(dirname "$0")
+export CARGO_HOME=$HOME/.cargo COREPACK_ENABLE_DOWNLOAD_PROMPT=0 npm_config_prefer_offline=true
 try() {
   echo "== $*"
-  "$@" || { echo "!! $1 failed; work at this base starts cold"; if [ -d /run/proof-cache ]; then touch /run/proof-cache/failed; fi; }
+  "$@" || { echo "!! $1 failed; work at this base starts cold"; if [ -d "$runtime/proof-cache" ]; then touch "$runtime/proof-cache/failed"; fi; }
 }
 has() { command -v "$1" >/dev/null; }
 
 # dist-newstyle and target live on the private disk saved alongside this checkpoint.
-if [ -d /run/proof-cache ]; then
+if [ -d "$runtime/proof-cache" ]; then
   for output in dist-newstyle target; do
-    if [ ! -e "$output" ] && [ ! -L "$output" ] && git -c safe.directory='*' check-ignore -q "$output"; then
-      ln -s "/run/proof-build/$output" "$output"
+    disk=$runtime/proof-build/$output
+    if [ ! -e "$output" ] && [ ! -L "$output" ] && git -c safe.directory='*' check-ignore -q "$output/"; then
+      ln -s "$disk" "$output"
+    fi
+    # A directory-only ignore rule does not cover the link. A warm reset replaces .git.
+    if [ -L "$output" ] && [ "$(readlink "$output")" = "$disk" ] && ! git -c safe.directory='*' check-ignore -q "$output"; then
+      printf '\n/%s\n' "$output" >> .git/info/exclude
     fi
   done
+  # Cargo compares source and object times even on a fresh checkout after an image change.
+  if [ -f Cargo.toml ] && [ -L target ] && [ "$(readlink target)" = "$runtime/proof-build/target" ]; then
+    python3 -I - "$runtime/proof-build/target" <<'PY' || touch "$runtime/proof-cache/failed"
+import hashlib, json, os, stat, subprocess, sys, tempfile
+root = sys.argv[1]
+stamp = root + '/.monoscope-sources'
+previous, current = {}, {}
+if os.path.isfile(stamp) and not os.path.islink(stamp):
+    try:
+        with open(stamp) as stream:
+            saved = json.load(stream)
+            if isinstance(saved, dict):
+                previous = saved
+    except ValueError:
+        pass
+for entry in subprocess.check_output(['git', 'ls-files', '-sz']).split(b'\0'):
+    if not entry.startswith((b'100644 ', b'100755 ')):
+        continue
+    path = entry.split(b'\t', 1)[1]
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode):
+        continue
+    # Match the Git mode, blob ID and path. Never take a filename from the cache.
+    key = hashlib.sha256(entry).hexdigest()
+    old = previous.get(key)
+    if isinstance(old, int) and 0 < old < info.st_mtime_ns:
+        os.utime(path, ns=(info.st_atime_ns, old), follow_symlinks=False)
+        current[key] = old
+    else:
+        current[key] = info.st_mtime_ns
+if current != previous:
+    with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as out:
+        json.dump(current, out)
+    os.replace(out.name, stamp)
+PY
+  fi
 fi
 
 # Toolchain versions the repository pins; later steps run on them.
@@ -49,7 +91,7 @@ npm_install() {
       npm ls --all --offline >/dev/null 2>&1; then return; fi
   rm -f "$stamp"
   echo "== npm ci"
-  npm ci --prefer-offline --no-audit --no-fund || return 1
+  npm ci --no-audit --no-fund || return 1
   if [ -f node_modules/.package-lock.json ] && key=$(npm_key 2>/dev/null); then echo "$key" > "$stamp"; fi
 }
 
@@ -88,11 +130,12 @@ if { [ -f cabal.project ] || compgen -G '*.cabal' >/dev/null; } && has cabal; th
   if [ -f cabal.project.local ] && printf '%s\n' "$config" | cmp -s - cabal.project.local; then flags=(); fi
   # Refreshing an unpinned index can replace the guest's prebuilt dependencies.
   build=(cabal build all ${flags[@]+"${flags[@]}"})
-  # Only reuse an update for a single fixed Hackage timestamp and a complete plan.
+  # Only reuse a complete plan for the same Hackage timestamp or versioned Stackage snapshot.
   stamp=$HOME/.monoscope-cabal-index
   index=$(grep -Eih '^[[:space:]]*(index-state|import)[[:space:]]*:' cabal.project{,.local,.freeze} 2>/dev/null)
   pin='^index-state:[[:blank:]]+(hackage\.haskell\.org[[:blank:]]+)?[0-9-]+T[0-9:]+Z$'
-  if [[ -n $index && ( ! $index =~ $pin || ! -f $stamp || $index != "$(cat "$stamp")" ) ]] ||
+  snapshot='^import:[[:blank:]]+https://(www\.)?stackage\.org/(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}|lts-[0-9]+\.[0-9]+)/cabal\.config$'
+  if [[ -n $index && ( ! $index =~ $pin && ! $index =~ $snapshot || ! -f $stamp || $index != "$(cat "$stamp")" ) ]] ||
       ! plan=$("${build[@]}" --dry-run 2>&1) || [[ $plan == *"requires download"* ]]; then
     refresh_index() {
       rm -f "$stamp"
@@ -140,7 +183,7 @@ manifests=$(find . -maxdepth 3 \( -name node_modules -o -name vendor -o -name .v
   \( -name 'docker-compose*.y*ml' -o -name 'compose*.y*ml' -o -name '.env*' -o -name '*.cabal' -o -name package.json -o -name 'requirements*.txt' \
   -o -name pyproject.toml -o -name Cargo.toml -o -name go.mod -o -name Gemfile \) -print)
 if [ -n "$manifests" ] && has proof-service; then
-  for service in 'postgres:postgres|libpq|psycopg|hasql' 'mysql:mysql' 'redis:redis' 'mongodb:mongo' 'minio:minio'; do
+  for service in 'postgres:postgres|libpq|psycopg|hasql' 'mysql:mysql' 'redis:redis' 'mongodb:mongo' 'minio:minio' 'timefusion:monoscope-tech/timefusion:|TIMEFUSION_PG(_TEST)?_URL'; do
     action=bin
     if [ "${service%%:*}" = postgres ] && [ -f /opt/proof-kit/seed.sh ]; then action=warm; fi
     printf '%s\n' "$manifests" | tr '\n' '\0' | xargs -0 grep -qiE "${service#*:}" 2>/dev/null && try proof-service "$action" "${service%%:*}"
@@ -153,5 +196,5 @@ while IFS= read -r dir; do
 done < <(find . -maxdepth 3 \( -name vendor -o -name node_modules -o -name .venv -o -name target -o -name .git \) -prune -o \
   \( -name go.mod -o -name Cargo.lock -o -name uv.lock -o -name poetry.lock -o -name requirements.txt -o -name gradlew -o -name pom.xml -o -name Gemfile \) \
   -exec dirname {} \; | sort -u | grep -v '^\.$')
-if [ -d /run/proof-cache ] && [ ! -e /run/proof-cache/failed ]; then touch /run/proof-cache/clean; fi
+if [ -d "$runtime/proof-cache" ] && [ ! -e "$runtime/proof-cache/failed" ]; then touch "$runtime/proof-cache/clean"; fi
 exit 0

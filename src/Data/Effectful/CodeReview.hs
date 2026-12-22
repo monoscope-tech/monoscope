@@ -9,6 +9,7 @@ import Control.Monad.Trans.State.Strict qualified as State
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
+import Data.Attoparsec.Text qualified as Atto
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum)
@@ -82,6 +83,30 @@ proofArgs hooks raw = case raw of
     pure (args, Nothing)
   where
     parse = first (const "Tool arguments do not match the host contract") . AET.parseEither (AE.parseJSON @ProofArgs)
+
+
+-- | Only look past display labels and the proof kit's @run@ wrapper. An earlier command may create the file.
+--
+-- >>> map sourcesFixture [". /tmp/proof/env", "run 'source /tmp/proof/test.env'", "echo 'Label'; run \". /tmp/proof/env\""]
+-- [True,True,True]
+-- >>> map sourcesFixture ["echo 'run . /tmp/proof/env'", "echo 'x; . /tmp/proof/env'", "touch /tmp/proof/env; . /tmp/proof/env", "source /workspace/env"]
+-- [False,False,False,False]
+-- >>> sourcesFixture "echo \"x\\\"; . /tmp/proof/env\""
+-- False
+sourcesFixture :: Text -> Bool
+sourcesFixture =
+  isRight . Atto.parseOnly do
+    let spaces = Atto.skipMany1 $ Atto.satisfy Atto.isHorizontalSpace
+        quoted = Atto.inClass "'\""
+    Atto.skipSpace
+    Atto.skipMany do
+      ("echo" <|> "printf") *> spaces
+      q <- Atto.satisfy quoted
+      Atto.takeTill (\c -> c == q || (q == '"' && Atto.inClass "\\$`" c)) *> Atto.char q *> Atto.skipWhile Atto.isHorizontalSpace
+      (";" <|> "&&" <|> "\n") *> Atto.skipSpace
+    Atto.option () $ "run" *> spaces *> Atto.satisfy quoted *> Atto.skipSpace
+    ("." <|> "source") *> spaces
+    Atto.skipWhile quoted *> Atto.string "/tmp/proof/"
 
 
 -- | Proof attempts a review may make. Failed attempts count too: each one costs two VM runs.
@@ -747,10 +772,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             , "$(cabal list-bin " `T.isInfixOf` normalized
                             , not $ any (`T.isInfixOf` normalized) ["cabal build", "cabal test", "cabal run", "make "] ->
                                 pure $ Left "Each recording starts in a fresh VM. cabal list-bin only locates a binary. Please provide setup that runs cabal build for the test target on both revisions after the PR test is applied."
-                            | isNothing setup
-                            , op : file : _ <- commandWords
-                            , op `elem` [".", "source"]
-                            , "/tmp/proof/" `T.isPrefixOf` T.dropWhile (\c -> c == '\'' || c == '"') file ->
+                            | isNothing setup && sourcesFixture supplied.shellCommand ->
                                 pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
                             | Just (PullRequest, key) <- known -> pure $ Left $ "These inputs were already recorded as " <> key <> ". Cite it for the behavior it demonstrates. Add a fixture or assertion to test a different claim."
                             | maybe False ((== AgentError) . fst) known || fmap fst previous == Just attempt -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."

@@ -710,7 +710,7 @@ revalidateProofSetups worker = do
 -- | The merge commit a merged pull request left on its base branch, built before the next pull request
 -- reviewed against it asks for it, so that review starts warm instead of waiting for the build.
 prepareBaseWorkspace :: Projects.ProjectId -> Text -> Text -> Text -> ATBackgroundCtx ()
-prepareBaseWorkspace pid owner repo revision = do
+prepareBaseWorkspace pid owner repo revision = whenM (Reviews.baseWorkspaceNeeded pid owner repo revision) do
   -- A merge that changed what the learned setup builds on gets the setup rerun now, not after the next review
   -- and not after this hour-long build.
   whenRightM_ (reviewConnection (pid, owner, repo)) \(_, _, _, conn) -> do
@@ -897,6 +897,9 @@ prepareWorkspace kind image job repository@(pid, owner, repo) fetch = do
     shape <- Reviews.checkShape pid owner repo
     Agent.prepareRepository shape image request >>= either throwError pure
   let outcome = fmap fst <$> result
+      ifCurrent action = case job of
+        Jobs.PrepareBaseWorkspace _ _ _ revision -> whenM (Reviews.baseWorkspaceNeeded pid owner repo revision) action
+        _ -> action
   for_ (join (rightToMaybe result) >>= snd) \cache ->
     Log.logInfo "Sandbox cache" (repository, AE.object ["sandbox.cache.hit" AE..= cache.hit, "sandbox.cache.promoted" AE..= cache.promoted, "sandbox.cache.disk_used_bytes" AE..= cache.diskUsedBytes, "sandbox.prepare.restore_ms" AE..= cache.restoreMs, "sandbox.prepare.script_ms" AE..= cache.scriptMs, "sandbox.prepare.checkpoint_ms" AE..= cache.checkpointMs])
   ended <- liftIO getMonotonicTime
@@ -907,10 +910,10 @@ prepareWorkspace kind image job repository@(pid, owner, repo) fetch = do
     $ either (const "failed") (maybe "deferred" \case Workspace.Cached -> "cached"; Workspace.Restored -> "restored"; Workspace.Built Workspace.Cold _ -> "cold"; Workspace.Built Workspace.Warm _ -> "warm"; Workspace.Built (Workspace.ColdAfterWarm _) _ -> "cold_after_warm"; Workspace.Unfinished _ -> "unfinished") outcome
   case outcome of
     Left err -> Log.logAttention (kind <> " workspace preparation failed") (repository, err)
-    Right Nothing -> Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 30 now) job
+    Right Nothing -> ifCurrent $ Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 30 now) job
     Right (Just (Workspace.Built (Workspace.ColdAfterWarm why) _)) -> Log.logAttention (kind <> " workspace built cold after its warm start failed") (repository, why)
     Right (Just (Workspace.Unfinished n))
-      | n < 4 -> Log.logInfo (kind <> " workspace build ran out of time; resuming") (repository, n) >> Jobs.scheduleJob Jobs.WakeNow job
+      | n < 4 -> ifCurrent $ Log.logInfo (kind <> " workspace build ran out of time; resuming") (repository, n) >> Jobs.scheduleJob Jobs.WakeNow job
       | otherwise -> Log.logAttention (kind <> " workspace build did not finish in four budgets") (repository, n)
     Right (Just prepared) -> Log.logInfo (kind <> " workspace ready") (repository, prepared)
 
@@ -2681,13 +2684,12 @@ data PublishSkip = NotPublishable | MappingRemoved | DuplicatePullRequest Word64
 fixIssue :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()
 fixIssue pid fid = do
   -- A restarted queue worker can arrive before the previous fix lease expires.
-  waiting <-
-    Hasql.interpScalar
-      [HI.sql|SELECT ^{Fixes.preparing pid fid}
-    OR EXISTS (SELECT 1 FROM projects.issue_fix_jobs WHERE run_id = #{fid} AND finished_at IS NULL AND lease_until > now())|]
-  if waiting
-    then Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime 60 now) (Jobs.FixIssue pid fid)
-    else runFix pid fid
+  Hasql.interpScalar @(Maybe Int32)
+    [HI.sql|SELECT CASE WHEN EXISTS (SELECT 1 FROM projects.issue_fix_jobs WHERE run_id = #{fid} AND finished_at IS NULL AND lease_until > now())
+      THEN 60 ELSE ^{Fixes.preparationDelay pid fid} END|]
+    >>= \case
+      Just delay -> Time.currentTime >>= \now -> Jobs.scheduleJob (Jobs.DeferUntil $ addUTCTime (fromIntegral delay) now) (Jobs.FixIssue pid fid)
+      Nothing -> runFix pid fid
 
 
 runFix :: Projects.ProjectId -> Fixes.FixId -> ATBackgroundCtx ()

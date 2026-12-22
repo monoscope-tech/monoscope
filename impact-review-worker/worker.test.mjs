@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -465,6 +466,32 @@ const prepare = root => exec('bash', [fileURLToPath(new URL('./prepare.sh', impo
   cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
 });
 
+test('a fresh checkout restores only unchanged source times and portable ignored output', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'portable-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = join(root, 'prepare.sh'), target = join(root, 'proof-build/target');
+  await writeFile(script, await readFile(new URL('./prepare.sh', import.meta.url)));
+  await mkdir(join(root, 'proof-cache'));
+  await mkdir(target, {recursive: true});
+  for (const rev of [1, 2]) {
+    const cwd = join(root, String(rev));
+    await exec('git', ['init', '-q', cwd]);
+    const file = join(cwd, 'unchanged.rs'), changed = join(cwd, 'src/lib.rs');
+    await mkdir(join(cwd, 'src'));
+    await writeFile(join(cwd, '.gitignore'), '/target/\n');
+    await writeFile(join(cwd, 'Cargo.toml'), '[package]\nname="example"\nversion="1.0.0"\n');
+    await writeFile(file, 'pub fn test() {}\n');
+    await writeFile(changed, `pub const REV: i32 = ${rev};\n`);
+    for (const path of [file, changed]) await utimes(path, rev, rev);
+    await exec('git', ['add', '.'], { cwd });
+    await exec('bash', [script], { cwd, env: { HOME: root, PATH: '/usr/bin:/bin' } });
+    assert.equal((await stat(file)).mtimeMs, 1000);
+    assert.equal((await stat(changed)).mtimeMs, 1000 * rev);
+    assert.equal(await readlink(join(cwd, 'target')), target);
+    assert.equal((await exec('git', ['ls-files', '--others', '--exclude-standard', 'target'], {cwd})).stdout, '');
+  }
+});
+
 test('prepare warms nested services with their own manifests and skips vendored projects', async t => {
   const root = await mkdtemp(join(tmpdir(), 'prepare-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -481,14 +508,15 @@ test('prepare warms nested services with their own manifests and skips vendored 
   }
   await writeFile(join(root, 'services/orders/mvnw'), '#!/bin/sh\necho "wrapper $@" >> "$HOME/calls"\n', { mode: 0o755 });
   // A service the manifests name is installed into the checkpoint; one they do not is not.
-  await writeFile(join(root, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:16\n');
+  await writeFile(join(root, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:16\n  analytics:\n    image: ghcr.io/monoscope-tech/timefusion:latest\n');
   await writeFile(join(root, 'proof-service'), '#!/bin/sh\necho "$@" >> "$HOME/installed"\n', { mode: 0o755 });
   await prepare(root);
   assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').sort(), [
     'api sync --locked --all-extras', 'billing install', 'client test --no-run --locked', "jobs test -run ^$ ./...",
-    'web ci --prefer-offline --no-audit --no-fund', 'wrapper -q -B test-compile',
+    'web ci --no-audit --no-fund', 'wrapper -q -B test-compile',
   ]);
-  assert.equal(await readFile(join(root, 'installed'), 'utf8'), 'bin postgres\n');
+  const postgres = existsSync('/opt/proof-kit/seed.sh') ? 'warm' : 'bin';
+  assert.equal(await readFile(join(root, 'installed'), 'utf8'), `${postgres} postgres\nbin timefusion\n`);
 });
 
 test('prepare warms nextest metadata and tests with the locked runner when configured', async t => {
@@ -515,7 +543,7 @@ test('prepare reuses an unchanged npm install but rebuilds the app and invalidat
   await writeFile(join(root, 'npm'), `#!/bin/sh
 case "$1" in
   ci) mkdir -p node_modules; cp package-lock.json node_modules/.package-lock.json; [ ! -f fail ] || { echo failed >> calls; exit 1; } ;;
-  run) ;;
+  run) [ "$npm_config_prefer_offline" = true ] || { echo refetch >> calls; exit 1; } ;;
   *) exit 0 ;;
 esac
 echo "$1" >> calls
@@ -575,4 +603,13 @@ esac
   assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
     ['build all', 'build all', build, 'update', build, 'update', build, 'update', build, build,
       'update', build, 'update', build, build, 'update', build, 'update', build, 'update', build]);
+  await rm(join(root, 'cabal.project.freeze'));
+  await rm(join(root, 'calls'));
+  for (const snapshot of ['nightly-2026-06-01', 'lts-24.1', 'nightly']) {
+    await writeFile(join(root, 'cabal.project'), `import: https://www.stackage.org/${snapshot}/cabal.config\n`);
+    await prepare(root);
+    await prepare(root);
+  }
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['update', build, build, 'update', build, build, 'update', build, 'update', build]);
 });

@@ -25,6 +25,7 @@ module Models.Projects.ImpactReviews (
   recordFailure,
   getRun,
   workspaceNeeded,
+  baseWorkspaceNeeded,
   pendingBuilds,
   liveFixes,
   claimRun,
@@ -231,6 +232,10 @@ data PullRequestState = Open | Draft | Closed
   deriving (HI.EncodeValue) via WrappedEnumSC 'Nothing "" PullRequestState
 
 
+data Merge = Merge {commit :: Agent.Revision, branch :: Maybe Text, at :: UTCTime}
+  deriving stock (Show)
+
+
 -- Every delivery advances the thread, so a newer head or a closure invalidates an
 -- in-flight publication even when that delivery queues nothing.
 data PullRequestEvent = PullRequestEvent
@@ -242,7 +247,7 @@ data PullRequestEvent = PullRequestEvent
   , base :: Text
   , updatedAt :: UTCTime
   , state :: PullRequestState
-  , mergeCommit :: Maybe Text
+  , merge :: Maybe Merge
   -- ^ Set when the pull request closed by merging: the commit the next pull requests branch from.
   }
   deriving stock (Generic, Show)
@@ -314,8 +319,12 @@ decodeEvent body = do
 -- | The event a fetched pull request implies, as if GitHub had just delivered it. A pull request Monoscope
 -- opened for a verified fix, from a branch of the same repository, is ready for review as a draft.
 pullRequestEvent :: Text -> Text -> Int64 -> Int -> Git.PullRequest -> PullRequestEvent
-pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, mergeCommit = fmap Agent.revisionText . rightToMaybe . Agent.mkRevision =<< (pr.mergeCommitSha <* guard (pr.merged == Just True))}
+pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, merge}
   where
+    merge = do
+      guard $ pr.merged == Just True
+      commit <- pr.mergeCommitSha >>= rightToMaybe . Agent.mkRevision
+      pure $ Merge commit pr.base.ref (fromMaybe pr.updatedAt pr.mergedAt)
     fixBranch = any (Artifacts.fixBranchPrefix `T.isPrefixOf`) pr.head.ref && isJust pr.head.repo && pr.head.repo == pr.base.repo
 
 
@@ -456,11 +465,13 @@ receiveWithComment request event =
     WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId}
       AND lower(m.owner) = #{event.owner} AND lower(m.repo) = #{event.repo}
   ), threads AS (
-    INSERT INTO projects.pr_review_threads (project_id, owner, repo, number, latest_revision, event_at)
-    SELECT project_id, #{event.owner}, #{event.repo}, #{event.number}, #{event.revision}, #{event.updatedAt} FROM eligible
+    INSERT INTO projects.pr_review_threads AS t (project_id, owner, repo, number, latest_revision, event_at, merge_commit, merge_branch, merged_at)
+    SELECT project_id, #{event.owner}, #{event.repo}, #{event.number}, #{event.revision}, #{event.updatedAt}, #{commit}, #{branch}, #{mergedAt} FROM eligible
     ON CONFLICT (project_id, owner, repo, number) DO UPDATE
-      SET latest_revision = EXCLUDED.latest_revision, event_at = EXCLUDED.event_at
-      WHERE projects.pr_review_threads.event_at <= EXCLUDED.event_at
+      SET latest_revision = EXCLUDED.latest_revision, event_at = EXCLUDED.event_at,
+          merge_commit = coalesce(EXCLUDED.merge_commit, t.merge_commit), merge_branch = coalesce(EXCLUDED.merge_branch, t.merge_branch),
+          merged_at = coalesce(EXCLUDED.merged_at, t.merged_at)
+      WHERE t.event_at <= EXCLUDED.event_at
     RETURNING id, project_id, owner, repo, comment_id
   ), decided AS (
     SELECT t.id,
@@ -485,12 +496,18 @@ receiveWithComment request event =
     SELECT r.id, t.project_id, t.owner, t.repo, r.base FROM runs r JOIN threads t ON t.id = r.thread_id WHERE r.state = #{Queued} AND r.id NOT IN (SELECT id FROM prior)
   )|]
           <> reviewBuilds
-          <> [HI.sql|, superseded_base_builds AS (
-    -- A newer merge supersedes an older merge's build that has not started yet.
-    DELETE FROM background_jobs_long j USING eligible e
-    WHERE #{event.mergeCommit}::text IS NOT NULL AND j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status = 'queued'
+          <> [HI.sql|, heads AS (^{branchHeads event.owner event.repo}), merged AS (
+    SELECT t.project_id FROM threads t
+    WHERE #{commit}::text IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM heads h WHERE h.project_id = t.project_id AND h.merge_branch IS NOT DISTINCT FROM #{branch}::text
+        AND (h.merge_commit = #{commit}::text OR (h.merged_at, h.number) > (#{mergedAt}::timestamptz, #{event.number})))
+  ), superseded_base_builds AS (
+    DELETE FROM background_jobs_long j USING merged e
+    WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry')
       AND j.payload->'contents'->>0 = e.project_id::text AND j.payload->'contents'->>1 = #{event.owner} AND j.payload->'contents'->>2 = #{event.repo}
-      AND j.payload->'contents'->>3 <> #{event.mergeCommit}::text
+      AND j.payload->'contents'->>3 <> #{commit}::text
+      AND NOT EXISTS (SELECT 1 FROM heads h WHERE h.project_id = e.project_id AND h.merge_branch IS DISTINCT FROM #{branch}::text
+        AND h.merge_commit = j.payload->'contents'->>3)
       AND NOT EXISTS (SELECT 1 FROM (^{workspaceUsers}) w
         WHERE (w.project_id, w.owner, w.repo, w.base) = (e.project_id, #{event.owner}, #{event.repo}, j.payload->'contents'->>3))
   ), base_builds AS (
@@ -498,13 +515,12 @@ receiveWithComment request event =
     -- them does not wait for that build. Only repositories reviewed this week, so idle ones cost nothing.
     -- Owners, repositories and revisions are lowercased where they enter, so the payload compares verbatim.
     INSERT INTO background_jobs_long (run_at, status, payload)
-    SELECT now(), 'queued', jsonb_build_object('tag', 'PrepareBaseWorkspace', 'contents', jsonb_build_array(e.project_id, #{event.owner}, #{event.repo}, #{event.mergeCommit}::text))
-    FROM eligible e
-    WHERE #{event.mergeCommit}::text IS NOT NULL
-      AND EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+    SELECT now(), 'queued', jsonb_build_object('tag', 'PrepareBaseWorkspace', 'contents', jsonb_build_array(e.project_id, #{event.owner}, #{event.repo}, #{commit}::text))
+    FROM merged e
+    WHERE EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
         WHERE t.project_id = e.project_id AND t.owner = #{event.owner} AND t.repo = #{event.repo} AND r.created_at > now() - interval '7 days')
       AND NOT EXISTS (SELECT 1 FROM background_jobs_long j WHERE j.payload->>'tag' = 'PrepareBaseWorkspace' AND j.status IN ('queued', 'retry', 'locked')
-        AND j.payload->'contents' = jsonb_build_array(e.project_id, #{event.owner}, #{event.repo}, #{event.mergeCommit}::text))
+        AND j.payload->'contents' = jsonb_build_array(e.project_id, #{event.owner}, #{event.repo}, #{commit}::text))
   ), jobs AS (
     INSERT INTO background_jobs_long (run_at, status, payload)
     SELECT now(), 'queued', jsonb_build_object('tag', 'ReviewPullRequest', 'contents', id) FROM queued RETURNING 1
@@ -514,6 +530,18 @@ receiveWithComment request event =
     ELSE #{NotReviewable} END,
     (SELECT max(coalesce(r.progress_comment_id, t.comment_id)) FROM runs r JOIN threads t ON t.id = r.thread_id)|]
       )
+  where
+    commit = (.commit) <$> event.merge
+    branch = event.merge >>= (.branch)
+    mergedAt = (.at) <$> event.merge
+
+
+-- A late webhook or a partial build can arrive after a newer merge on the same branch.
+branchHeads :: Text -> Text -> HI.Sql
+branchHeads owner repo =
+  [HI.sql|SELECT DISTINCT ON (project_id, merge_branch) project_id, merge_branch, merge_commit, merged_at, number
+    FROM projects.pr_review_threads WHERE owner = #{owner} AND repo = #{repo} AND merged_at IS NOT NULL
+    ORDER BY project_id, merge_branch, merged_at DESC, number DESC|]
 
 
 liveFixes :: HI.Sql
@@ -529,17 +557,19 @@ liveFixes =
 -- spelling exact, as it is part of the cache key. Only fixes pin a guest image.
 pendingBuilds :: HI.Sql
 pendingBuilds =
-  [HI.sql|SELECT t.project_id::text AS project, t.owner, t.repo, r.base, NULL::text AS image
+  -- Check a fresh build quickly, then double the polling interval up to half a minute.
+  [HI.sql|SELECT *, greatest(2, least(30, extract(epoch FROM app_now() - created_at)::int)) AS delay FROM (
+    SELECT t.project_id::text AS project, t.owner, t.repo, r.base, NULL::text AS image, j.created_at
     FROM background_jobs_long j JOIN projects.pr_review_runs r ON r.id::text = j.payload->>'contents'
     JOIN projects.pr_review_threads t ON t.id = r.thread_id
     WHERE j.payload->>'tag' = 'PrepareReviewWorkspace' AND j.status IN ('queued', 'retry', 'locked')
     UNION ALL
-    SELECT payload->'contents'->>0, payload->'contents'->>1, payload->'contents'->>2, payload->'contents'->>3, NULL
+    SELECT payload->'contents'->>0, payload->'contents'->>1, payload->'contents'->>2, payload->'contents'->>3, NULL, created_at
     FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace' AND status IN ('queued', 'retry', 'locked')
     UNION ALL
-    SELECT f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base', f.setup->>'imageBuildId'
+    SELECT f.project_id::text, f.setup->>'owner', f.setup->>'repo', f.setup->>'base', f.setup->>'imageBuildId', j.created_at
     FROM background_jobs_long j JOIN (^{liveFixes}) f ON f.id::text = j.payload->'contents'->>1
-    WHERE j.payload->>'tag' = 'PrepareFixWorkspace' AND j.status IN ('queued', 'retry', 'locked')|]
+    WHERE j.payload->>'tag' = 'PrepareFixWorkspace' AND j.status IN ('queued', 'retry', 'locked')) builds|]
 
 
 reviewBuilds :: HI.Sql
@@ -592,6 +622,15 @@ workspaceNeeded run =
     [HI.sql|SELECT EXISTS (SELECT 1 FROM (^{workspaceUsers}) w
       WHERE w.project_id = #{run.projectId} AND w.owner = #{run.owner} AND w.repo = #{run.repo}
         AND (w.id = #{run.id} OR w.base = #{run.base}))|]
+
+
+baseWorkspaceNeeded :: DB es => ProjectId -> Text -> Text -> Text -> Eff es Bool
+baseWorkspaceNeeded pid owner repo revision =
+  Hasql.interpScalar
+    [HI.sql|SELECT coalesce(bool_or(merge_commit = #{revision}), true) OR EXISTS (
+      SELECT 1 FROM (^{workspaceUsers}) w
+      WHERE (w.project_id, w.owner, w.repo, w.base) = (#{pid}, #{owner}, #{repo}, #{revision}))
+    FROM (^{branchHeads owner repo}) h WHERE project_id = #{pid}|]
 
 
 selectRuns :: DB es => HI.Sql -> Eff es [ReviewRun]
@@ -669,12 +708,12 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     ) THEN 3 ELSE 2 END AS saturated FROM capacity
   ), building AS (
     -- Proofs run in the base's prepared workspace, so a review waits while that build is pending.
-    SELECT #{slots.prepares} AND EXISTS (SELECT 1 FROM (^{pendingBuilds}) b
-      WHERE (b.project, b.owner, b.repo, b.base) = (#{run.projectId.toText}, #{run.owner}, #{run.repo}, #{run.base})) AS pending
+    SELECT min(b.delay) AS delay FROM (^{pendingBuilds}) b
+    WHERE #{slots.prepares} AND (b.project, b.owner, b.repo, b.base) = (#{run.projectId.toText}, #{run.owner}, #{run.repo}, #{run.base})
   ), leased AS (
     UPDATE projects.pr_review_threads t SET lease_owner = #{run.id}, lease_token = gen_random_uuid(), lease_node = #{slots.node}, lease_until = now() + make_interval(secs => #{fromIntegral @Int @Int32 (Agent.reviewSeconds + 300)})
     WHERE t.id = #{run.threadId} AND t.latest_revision = #{run.revision}
-      AND (t.lease_until IS NULL OR t.lease_until < now()) AND NOT (SELECT saturated FROM busy) AND NOT (SELECT pending FROM building)
+      AND (t.lease_until IS NULL OR t.lease_until < now()) AND NOT (SELECT saturated FROM busy) AND (SELECT delay FROM building) IS NULL
       AND EXISTS (SELECT 1 FROM projects.pr_review_runs r WHERE r.id = #{run.id} AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}))
     RETURNING t.id, t.lease_token
   ), claimed AS (
@@ -684,10 +723,9 @@ claimRun slots run = Hasql.transaction TxS.ReadCommitted TxS.Write do
     INSERT INTO background_jobs_long (run_at, status, payload)
     -- Another run's lease is rechecked each minute: a superseded or finished holder releases it early.
     SELECT CASE WHEN t.lease_until > now() AND t.lease_owner <> r.id THEN least(t.lease_until, now() + interval '1 minute') + interval '1 second'
-      WHEN t.lease_until > now() THEN now() + interval '1 second' WHEN (SELECT pending FROM building) THEN now() + interval '30 seconds'
-      ELSE now() + interval '15 seconds' END, 'queued', #{payload}
+      WHEN t.lease_until > now() THEN now() + interval '1 second' ELSE now() + make_interval(secs => coalesce((SELECT delay FROM building), 15)) END, 'queued', #{payload}
     FROM projects.pr_review_threads t JOIN projects.pr_review_runs r ON r.thread_id = t.id
-    WHERE r.id = #{run.id} AND t.latest_revision = r.revision AND (t.lease_until > now() OR (SELECT saturated FROM busy) OR (SELECT pending FROM building))
+    WHERE r.id = #{run.id} AND t.latest_revision = r.revision AND (t.lease_until > now() OR (SELECT saturated FROM busy) OR (SELECT delay FROM building) IS NOT NULL)
       AND r.state IN (#{Queued}, #{Reviewing}, #{Incomplete}) AND NOT EXISTS (SELECT 1 FROM claimed)
     RETURNING id
   ) SELECT lease_token, request, result FROM leased CROSS JOIN claimed|]

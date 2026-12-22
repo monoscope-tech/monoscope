@@ -38,22 +38,21 @@ run at all is blocked, one you chose not to test is skipped, each with the reaso
 
 ## Haskell changes
 
-This repository takes the same path as every other: the prepared workspace ran `prepare.sh`, which
-installed Node 22 from `.nvmrc`, ran `npm ci` (and `npm run build` in `web-components/`), `make css`,
-and `cabal build all` with tests, so `dist-newstyle` holds the base's build and one focused test
-recompiles only what changed. A cold build takes over an hour; if `dist-newstyle` is missing, mark
-the claim unverified and say which test would prove it.
+The prepared workspace runs Node 22, `npm ci`, the web component build, `make css assets`
+(including `./chart-cli`) and `cabal build all` with tests. Use the existing `dist-newstyle`.
+If it is missing, mark the claim unverified and name the test that would prove it.
 
-Prove a pure behaviour with the doctest or unit test the pull request adds, as the command (no setup):
-`run "cabal test unit-tests --test-options='--match \"splitReplayPayload\" --fail-on=empty'"`;
-`--fail-on=empty` makes the base, which lacks the new test, fail.
+Run the same focused example on both revisions. For a test added or changed by the PR, give
+`record_proof` its `testPath` so both sides use the same test. An empty selection proves nothing.
+For example, this unit test runs without setup.
 
-Integration tests and the running server need TimescaleDB with `timescaledb_toolkit` (migration 0001)
-and TimeFusion; `proof-service start postgres@16+timescaledb` and `proof-service start timefusion` provide
-both (TimeFusion brings its own MinIO). The harness finds that Postgres through `DB_HOST` and `DB_PORT`
-only, never `DATABASE_URL`; the setup below writes both, with `TIMEFUSION_PG_TEST_URL`, to
-`/tmp/proof/test.env`, so an integration test runs as
-`run ". /tmp/proof/test.env && cabal test integration-tests --test-options='--match \"BillingSpec\"'"`.
+`run "cabal test unit-tests --test-options='--match \"defers stat and table fetches until visible\" --fail-on=empty'"`
+
+Integration tests need TimescaleDB with `timescaledb_toolkit` and TimeFusion. Include the setup
+below in every recording that sources `/tmp/proof/test.env`. For tests, stop after writing the file.
+The harness reads `DB_HOST`, `DB_PORT` and `TIMEFUSION_PG_TEST_URL`.
+
+`run ". /tmp/proof/test.env && cabal test integration-tests --test-options='--match \"an unknown project in a batch keeps\" --fail-on=empty'"`
 
 ## UI changes
 
