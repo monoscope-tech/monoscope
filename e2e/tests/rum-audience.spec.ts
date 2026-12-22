@@ -175,10 +175,10 @@ test("widgets waiting on a picker render as a reload once it is set", async ({ p
     await expect(page.getByRole("button", { name: "Choose Application" })).toHaveCount(2);
     await page.evaluate(() => { const u = new URL(location.href); u.searchParams.set("var-app", "frontend"); history.pushState({}, "", u); window.dispatchEvent(new Event("update-query")); });
     await expect(page.getByRole("button", { name: "Choose Application" })).toHaveCount(0);
-    await expect(page.locator("#page-views canvas")).not.toHaveCount(0);
+    await expect(page.locator("#page-views[data-chart-widget]")).toHaveCount(1);
     const picked = await frames();
     await page.reload();
-    await expect(page.locator("#page-views canvas")).not.toHaveCount(0);
+    await expect(page.locator("#page-views[data-chart-widget]")).toHaveCount(1);
     expect(picked).toEqual(await frames());
     // Clearing it asks again rather than charting "".
     await page.evaluate(() => { const u = new URL(location.href); u.searchParams.set("var-app", ""); history.pushState({}, "", u); window.dispatchEvent(new Event("update-query")); });
