@@ -1962,11 +1962,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
     testPatch <- git ["show", "--format=", "--binary", "HEAD"]
     writeFileBS (repository </> "runtime.sh") "retry_token() { printf '%s\\n' \"$1\"; }\n"
     void $ git ["commit", "--quiet", "-am", "fix retry token"]
-    imageId <- readJSON (image </> "manifest.json") >>= parse (field "buildId") :: IO Text
-    let runOn sides session artifact expectedPatch = do
+    let runOnImage guest sides session artifact expectedPatch = do
           headRevision <- revisionAt
+          imageId <- readJSON (guest </> "manifest.json") >>= parse (field "buildId") :: IO Text
           let request = AE.object ["projectId" AE..= testPid, "runId" AE..= uid 1, "attemptId" AE..= uid 2, "sessionId" AE..= uid session, "base" AE..= base, "imageBuildId" AE..= imageId, "workspace" AE..= AE.object ["tag" AE..= ("Pristine" :: Text)], "artifact" AE..= artifact, "revisions" AE..= sides ([["base", base], ["head", headRevision]] :: [[Text]])]
-              options = Workspace.RegressionOptions artifacts repository (toText image) bridge (15 * 60) Workspace.Standard
+              options = Workspace.RegressionOptions artifacts repository (toText guest) bridge (15 * 60) Workspace.Standard
               requestPath = directory </> "request.json"
           writeFileLBS requestPath $ AE.encode request
           outcome <- runEff $ Workspace.runWorkspaceReal $ Workspace.runRegression options requestPath
@@ -1978,6 +1978,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             readJSON (directory </> toString receipt.id.toText <> ".json") `shouldReturn` AE.object ["tag" AE..= ("Check" :: Text), "contents" AE..= receipt]
             for_ expectedPatch $ \patch -> readFileBS (artifacts </> toString receipt.checkId.toText </> "test.patch") `shouldReturn` patch
           pure (report, rows, receipts)
+        runOn = runOnImage image
         runWith = runOn \sides -> sides
         fixtureArtifact script patch = AE.object ["script" AE..= (script :: Text), "testPatch" AE..= decodeUtf8 @Text patch, "failureMessage" AE..= ("retry token was lost" :: Text)]
         runAs sides session script patch = runOn sides session (fixtureArtifact script patch) (Just patch)
@@ -2076,6 +2077,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ git ["commit", "--quiet", "-m", "weaken candidate test"]
     (_, weakened, _) <- run 5 "bash regression.sh" testPatch
     statuses weakened `shouldReturn` ["failed", "blocked"]
+    -- #1436 (last: it is pending without the Monoscope guest): a check's chart test found no ./chart-cli; the guest's own binary reaches it through CHART_CLI_PATH.
+    monoscopeGuest <- profileImage "impact-review-worker/.guest-monoscope"
+    (_, charted, _) <- runOnImage monoscopeGuest (\sides -> sides) 40 (AE.object ["script" AE..= ("test \"${CHART_CLI_PATH-}\" = /usr/local/bin/chart-cli && test -x \"$CHART_CLI_PATH\" || { echo 'no chart-cli'; exit 1; }" :: Text), "failureMessage" AE..= ("no chart-cli" :: Text)]) Nothing
+    statuses charted `shouldReturn` ["passed", "passed"]
 
   it "reports host maintenance budgets without deleting unknown cache data" \_ -> withSystemTempDirectory "maintenance-budget" \directory -> do
     let config = directory </> "maintenance.json"

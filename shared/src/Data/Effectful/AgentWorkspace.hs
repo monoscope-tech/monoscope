@@ -553,8 +553,9 @@ data LoggedCommand = LoggedCommand {command :: GuestCommand, path :: FilePath, l
 -- guest's egress proxy re-signs HTTPS with its own CA, which the system bundle includes; Node, pip,
 -- uv and curl find it only through these variables, which @--reset-env@ clears.
 agentCommand :: [Text] -> NonEmpty Text
--- Temporary files go to disk: the guest's 486 MB /tmp tmpfs filled during a full GHC build.
-agentCommand command = "/usr/bin/setpriv" :| ["--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs", "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "UV_SYSTEM_CERTS=true", "TMPDIR=/home/review-agent/.tmp"] <> map (<> "=/etc/ssl/certs/ca-certificates.crt") ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] <> ["/bin/sh", "-c", "mkdir -p \"$TMPDIR\" && exec \"$@\"", "agent"] <> command
+-- Temporary files go to disk: the guest's 486 MB /tmp tmpfs filled during a full GHC build. Monoscope's chart
+-- tests otherwise look for ./chart-cli, which a fresh checkout lacks (#1436).
+agentCommand command = "/usr/bin/setpriv" :| ["--reuid=1000", "--regid=1000", "--clear-groups", "--no-new-privs", "--reset-env", "--", "/usr/bin/env", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "UV_SYSTEM_CERTS=true", "TMPDIR=/home/review-agent/.tmp"] <> map (<> "=/etc/ssl/certs/ca-certificates.crt") ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"] <> ["/bin/sh", "-c", "if [ -x /usr/local/bin/chart-cli ]; then export CHART_CLI_PATH=/usr/local/bin/chart-cli; fi; mkdir -p \"$TMPDIR\" && exec \"$@\"", "agent"] <> command
 
 
 checkoutGit :: [Text] -> NonEmpty Text
