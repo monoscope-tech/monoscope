@@ -3524,7 +3524,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
             let plan = Agent.CombineClaims ("Open the receipt" :| ["Check retry count"]) []
                 slow = Agent.DiagnoseProof "Slow check" ["403"] Nothing
                 missing = Agent.DiagnoseProof "Missing answer" ["403"] Nothing
-            answers <- traverse (unlift . hooks.advise) [plan, plan, Agent.DiagnoseProof "Check retry count" ["403"] Nothing, Agent.DiagnoseProof "Open receipt" [] (Just ("Open receipt", ["command"])), slow, slow, missing, missing]
+                retry title attempt = Agent.DiagnoseProof title [] $ Agent.retryClaim attempt (("setup", "old", "path"), "Open receipt")
+            answers <- traverse (unlift . hooks.advise) [plan, plan, Agent.DiagnoseProof "Check retry count" ["403"] Nothing, retry "Open receipt" ("setup", "new", "path"), retry "New setup" ("other", "old", "path"), retry "New path" ("setup", "new", "other"), slow, slow, missing, missing]
             writeIORef results answers
             pure $ Left "stop"
           operation -> pure $ refuse operation
@@ -3533,9 +3534,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     firstPlan `shouldSatisfy` any (T.isInfixOf "covers")
     replay `shouldBe` firstPlan
     diagnosis `shouldBe` ["Check the seeded user's role and session."]
-    fallbacks `shouldBe` replicate 5 []
+    fallbacks `shouldBe` replicate 7 []
     requests <- readIORef calls
-    for_ @[] ["Slow check", "Missing answer", "Open the receipt"] \label -> length (filter (T.isInfixOf label . jsonText . (.state)) requests) `shouldBe` 1
+    let callsFor label = length $ filter (T.isInfixOf label . jsonText . (.state)) requests
+    map callsFor ["Slow check", "Missing answer", "Open the receipt", "Open receipt", "New setup", "New path"] `shouldBe` [1, 1, 1, 1, 0, 0]
 
   -- A fork's head may be an outsider's code: its proofs get no test credentials, and neither its setup nor its
   -- setup log becomes the repository's saved recipe or proof-environment wiki page.
@@ -3783,7 +3785,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     (calls, response) <- deliverEvent tr "issue_comment" (api "write") $ commentPayload "MEMBER" "@monoscope prove it, and check the empty state"
     response `shouldBe` AE.object ["status" AE..= ("ok" :: Text)]
     map fst calls `shouldSatisfy` any ("/issues/comments/55/reactions" `T.isSuffixOf`)
-    map snd calls `shouldSatisfy` any (T.isInfixOf "Request queued for `cccccccc`" . decodeUtf8)
+    map snd calls `shouldSatisfy` any (T.isInfixOf "Request received for `cccccccc`" . decodeUtf8)
     queued `shouldReturn` 2
     asked <- maybe (fail "asked run missing") pure . find ((== sha "c") . (.revision)) =<< runQueryEffect tr (Reviews.latestRuns testPid)
     asked.request `shouldBe` Just Reviews.Ask{login = "ada", source = Just (Git.Comment Git.Conversation 55), command = Reviews.Prove, focus = Just "and check the empty state"}
@@ -3801,7 +3803,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             ]
     dbExec tr "UPDATE projects.pr_review_threads SET comment_id = 88 WHERE id = ?" (Only asked.threadId)
     (inline, _) <- deliverEvent tr "pull_request_review_comment" (api "write") $ reviewPayload False
-    map snd inline `shouldSatisfy` any (T.isInfixOf "https://github.com/impact-org/checkout/pull/7#issuecomment-88" . decodeUtf8)
+    map snd inline `shouldSatisfy` any (T.isInfixOf "[Progress and final result](https://github.com/impact-org/checkout/pull/7#issuecomment-88)" . decodeUtf8)
     map fst inline `shouldSatisfy` any ("/pulls/comments/56/reactions" `T.isSuffixOf`)
     (submittedCalls, _) <- deliverEvent tr "pull_request_review" (api "write") $ reviewPayload True
     map fst submittedCalls `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
@@ -5279,11 +5281,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- askedProof_updatesOneCommentLive: each proof step edits the review's comment, and the
     -- finished review replaces it there rather than posting a second one.
     dbExec tr "UPDATE projects.pr_review_runs SET progress_comment_id = NULL WHERE id = ?" (Only run.id)
-    liveRequests <- review $ fakeAgentWith ["--prove-live"]
+    let observedComment app body = withHTTPResponses \_ endpoint -> pure if "/issues/7/comments?" `T.isInfixOf` toText endpoint then Just $ AE.encode @[AE.Value] [appComment 99 app body] else Nothing
+        preparing = marker <> "\n" <> Impact.renderProgress cfg.hostUrl (T.replicate 40 "d") revision [] []
+    liveRequests <- review $ observedComment 123 preparing . fakeAgentWith ["--prove-live"]
     let sent suffix = [body | (url, body) <- liveRequests, suffix `T.isSuffixOf` url]
     liveBodies <- traverse (either fail pure . (AE.eitherDecode >=> AET.parseEither (field "body"))) (sent "/issues/7/comments" <> sent "/issues/comments/99")
     length (sent "/issues/7/comments") `shouldBe` 0
-    map (\body -> (T.isInfixOf "*Pending*" body, T.isInfixOf "*Running*" body, T.isInfixOf "still running" body)) liveBodies `shouldBe` [(False, False, True), (True, False, True), (True, True, True), (True, False, True), (False, False, False)]
+    map (\body -> (T.isInfixOf "*Pending*" body, T.isInfixOf "*Running*" body, T.isInfixOf "still running" body)) liveBodies `shouldBe` [(True, False, True), (True, True, True), (True, False, True), (False, False, False)]
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL, progress_comment_id = NULL, proof_progress = '[]' WHERE id = ?" (Only run.id)
     let rejectedPublication = withHTTPResponses \_ endpoint -> if "/issues/comments/99" `T.isSuffixOf` toText endpoint then throwIO $ userError "Publication transport interrupted" else pure Nothing
         sentBody recorded = do
@@ -5296,8 +5300,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     rejectedRun.status `shouldBe` Issues.RunFailed
     runQueryEffect tr (Issues.listRunArtifacts reviewPid rejectedRun.id) >>= (`shouldSatisfy` (not . null))
     retainedBody <- sentBody rejectedRequests
-    let observedComment app body = withHTTPResponses \_ endpoint -> pure if "/issues/7/comments?" `T.isInfixOf` toText endpoint then Just $ AE.encode @[AE.Value] [appComment 99 app body] else Nothing
-        recoverPublication app body = within (transport True . observedComment app body . interpose @Agent.CodeReview (\_ _ -> liftIO $ fail "Publication recovery reran the review agent")) $ tryAny $ Impact.reviewPullRequest run.id
+    let recoverPublication app body = within (transport True . observedComment app body . interpose @Agent.CodeReview (\_ _ -> liftIO $ fail "Publication recovery reran the review agent")) $ tryAny $ Impact.reviewPullRequest run.id
         publicationOutcomes = runQueryEffect tr (Investigations.listOperations @AI.OperationPolicy reviewPid rejectedRun.id) <&> \entries -> [entry.outcome | entry <- entries, Catalog.NativeCall Catalog.PublishPullRequestComment{} <- [entry.proposal.call]]
     map (\case Investigations.OperationUnknown -> True; _ -> False) <$> publicationOutcomes `shouldReturn` [True]
     for_ @[] [(456, retainedBody), (123, retainedBody <> "\nEdited")] \(app, body) -> do

@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
-module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, ProofAdvice (..), ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
+module Data.Effectful.CodeReview (CodeReview (..), SessionIdentity (..), SessionSubject (..), NativePause, FixContext (..), ReviewInput (..), ReviewMemory (..), ReviewContext (..), readSessionContext, prepareRepository, resolveImage, Request (..), FixRequest (..), TestArtifact (..), AdmissionRequest (..), AdmissionDecision (..), PhaseReceipt (..), FixResult (..), ArtifactRequest (..), ArtifactStore (..), FixReviewRequest (..), Approval (..), FixReviewDecision (..), Native.FixOutcome (..), Native.FixBlocker (..), ReviewedFix, reviewedFixResult, reviewedFixApproval, FixReviewOutcome (..), VerifiedFix, verifiedFixResult, ExplainedFix, explainedFixResult, fixExplanation, Explanation (..), PricingStatus (..), ThinkingLevel (..), ReviewMode (..), proofBudget, setupRepairs, retryClaim, ProofAdvice (..), ProofHooks (..), ProofProgress (..), ProofScript (..), ProofFault (..), proofFault, SetupStage (..), SetupReach (..), hoistHooks, DraftSubmission (..), TelemetryQuery (..), KnowledgeNote (..), KnowledgeRequest (..), ModelUsage (..), ModelCall (..), AllocationReceipt, allocationId, allocationAttempt, Regression (..), CheckReceipt (..), CheckStatus (..), RevisionSide (..), Revision, mkRevision, revisionText, reviewRepository, reviewPatch, reviewSource, fixRepository, admitRegression, verifyFixArtifacts, reviewVerifiedFix, explainVerifiedFix, runCodeReviewReal, runCodeReviewWith, workerHost, runCodeReviewTest, validExplanation, fetchDocument, pageText) where
 
 import Control.Concurrent.STM qualified as STM
 import Control.Monad.Trans.Except (except, throwE)
@@ -208,6 +208,12 @@ type FixQueryLimit = 60
 
 submissionLimit, fixQueryLimit :: Int
 (submissionLimit, fixQueryLimit) = (natInt @SubmissionLimit, natInt @FixQueryLimit)
+
+
+-- Only a command change leaves the setup and selected test comparable.
+retryClaim :: (Text, Text, Text) -> ((Text, Text, Text), Text) -> Maybe Text
+retryClaim (setup, command, path) ((oldSetup, oldCommand, oldPath), claim) =
+  claim <$ guard (setup == oldSetup && path == oldPath && command /= oldCommand)
 
 
 -- | @proofs@ is absent in checkpoints written before proof recording existed.
@@ -765,7 +771,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                       _ -> Nothing
                                     whenLeft_ recorded $ const $ hooks.progress $ Unproved covered
                                     pure $ (\(_, _, response) -> response) <$> recorded
-                    recordSides checkout request outbox proof expectedBlob hooks previous (setupHash, commandHash, pathHash) =
+                    recordSides checkout request outbox proof expectedBlob hooks previous attempt =
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
@@ -812,9 +818,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                             lift $ hooks.progress $ Recorded (proof.claim :| fold proof.covers) key
                             let outputs = map (snd . snd . fst) recorded
                                 signals = [token | token <- ["locator", "fixture", "missing", "seed", "unauthorized", "forbidden", "401", "403", "role", "login", "not found", "connection refused", "econnrefused", "permission denied"], any (T.isInfixOf token . T.toLower) outputs]
-                                retry =
-                                  previous <&> \((oldSetup, oldCommand, oldPath), oldClaim) ->
-                                    (oldClaim, ["setup" | oldSetup /= setupHash] <> ["command" | oldCommand /= commandHash] <> ["test path" | oldPath /= pathHash])
+                                retry = previous >>= retryClaim attempt
                             hints <-
                               lift
                                 $ if

@@ -595,14 +595,14 @@ requestReview request = runErrorNoCallStack @Text do
         if Reviews.answered reception
           then
             acknowledge "eyes"
-              $ "Request queued for `"
+              $ "Request received for `"
               <> T.take 8 pr.head.revision
               <> "`. "
               <> if request.ask.command == Reviews.Setup
                 then "I’ll check the repository setup."
                 else case comment of
-                  Just cid -> "I’ll update [the proof comment](" <> prUrl <> "#issuecomment-" <> show cid <> ") when the workspace is ready."
-                  Nothing -> "I’ll post a proof comment when the workspace is ready. A first build can take several minutes."
+                  Just cid -> "[Progress and final result](" <> prUrl <> "#issuecomment-" <> show cid <> ") appear in the original proof comment."
+                  Nothing -> "I’ll post progress and the final result in one proof comment."
           else reply $ case reception of
             Reviews.Unmapped -> "I couldn’t queue this request. Connect this repository to a service in Monoscope first."
             _ -> "I couldn’t queue this request. Check that the pull request is open and this repository is connected to Monoscope."
@@ -1437,7 +1437,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                       )
                 Agent.DiagnoseProof claim signals retry ->
                   ( "diagnosis"
-                  , AE.object ["claim" AE..= claim, "failure_terms" AE..= signals, "previous_claim_and_changed_fields" AE..= retry]
+                  , AE.object ["claim" AE..= claim, "failure_terms" AE..= signals, "previous_claim" AE..= retry]
                   , ( if null signals
                         then []
                         else
@@ -1447,7 +1447,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           , ("locator", "Do the failure terms specifically indicate a locator timeout?", "Inspect the rendered page before changing the locator.")
                           ]
                     )
-                      <> [("repeat", "Are both attempts testing the same behavior with unchanged setup and selected test path?", "The same check failed again. Revisit the fixture, role and test selection before another attempt.") | isJust retry]
+                      <> [("repeat", "Do both claims test the same behavior? The setup and test path are unchanged.", "The same check failed again. Revisit the fixture, role and test selection before another attempt.") | isJust retry]
                   )
           scores <- judge cfg phase facts [(k, q) | (k, q, _) <- options]
           pure $ take (if phase == "plan" then 3 else 1) [hint | (k, _, hint) <- options, confident scores k]
@@ -1669,7 +1669,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                           unless (frozen == comment) $ throwIO Investigations.OperationProposalChanged
                           requireActive lease execution
                           void $ require . first AI.toolDenialMessage =<< AI.authorizeRunOperation context Catalog.ExternalPublication
-                          published <- require =<< Git.publishPullRequestComment conn ref run.number existing frozen.body
+                          published <- require =<< Git.publishPullRequestComment conn ref run.number ((.id) <$> existing) frozen.body
                           pure $ Right $ AE.toJSON published
                       )
                       (reconcileComment run conn)
@@ -1678,14 +1678,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               Reviews.finishRun lease (Just (cid, runUrl))
     -- Where a run writes: its progress comment while it still exists, else the latest review. One living comment per
     -- pull request: answering each ask below itself left Talstack #721 with twelve, four stuck "still running".
-    reviewComment :: Reviews.ReviewRun -> Git.GitConn -> Git.RepoRef -> ReviewCtx (Maybe Int64)
+    reviewComment :: Reviews.ReviewRun -> Git.GitConn -> Git.RepoRef -> ReviewCtx (Maybe Git.PullRequestComment)
     reviewComment run conn ref = do
       cfg <- (.config) <$> ask @AuthContext
       comments <- require =<< Git.listPullRequestComments conn ref Git.Conversation run.number
       appId <- maybe (throwError $ ReviewStopped "GITHUB_APP_ID must be numeric") pure $ readMaybe @Int64 $ toString cfg.githubAppId
       progress <- Reviews.progressComment run
-      let ours = [c.id | c <- comments, fmap (.id) c.performedViaGithubApp == Just appId, reviewMarker run `T.isInfixOf` c.body]
-      pure $ find (`elem` ours) progress <|> viaNonEmpty last ours
+      let ours = [c | c <- comments, fmap (.id) c.performedViaGithubApp == Just appId, reviewMarker run `T.isInfixOf` c.body]
+      pure $ find ((`elem` progress) . (.id)) ours <|> viaNonEmpty last ours
 
     -- Bookkeeping, so the PR author can watch claims get proved: a failed update is logged and the
     -- review goes on. Every update happens inside the agent's run, before the finished review replaces it.
@@ -1698,7 +1698,10 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         published <- tryError @ReviewFailure do
           existing <- reviewComment run conn ref
           unlessM (Reviews.currentRun lease) $ throwError $ ReviewStopped "Review authorization is no longer available"
-          require =<< Git.publishPullRequestComment conn ref run.number existing (reviewMarker run <> "\n" <> renderProgress cfg.hostUrl pr.base.revision pr.head.revision claims links)
+          let body = reviewMarker run <> "\n" <> renderProgress cfg.hostUrl pr.base.revision pr.head.revision claims links
+          case existing of
+            Just comment | comment.body == body -> pure comment.id
+            _ -> require =<< Git.publishPullRequestComment conn ref run.number ((.id) <$> existing) body
         either (\(_, failure) -> Log.logAttention "Proof progress comment failed" (run.id, show @Text failure)) (Reviews.setProgressComment lease) published
 
     reconcileComment :: (Error ReviewFailure :> es, HTTP.HTTP :> es, Reader AuthContext :> es) => Reviews.ReviewRun -> Git.GitConn -> Catalog.OperationCall -> Eff es (Maybe (Either Text AE.Value))
