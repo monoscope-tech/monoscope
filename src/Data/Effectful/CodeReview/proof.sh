@@ -82,7 +82,17 @@ trap 'export -p | grep -Ev "^declare -x (PWD|OLDPWD|SHLVL|_)=" > /tmp/monoscope-
 . /tmp/monoscope-proof-lib.sh
 . /tmp/monoscope-setup.sh
 SH
-  if ! bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1; then
+  # A side that times out is cut off mid-setup with nothing printed, so setup reports progress while it runs.
+  bash -eo pipefail /tmp/monoscope-setup-run.sh > /tmp/monoscope-setup.log 2>&1 &
+  setup=$!
+  (while sleep 60 </dev/null >/dev/null 2>&1; do echo "monoscope-setup-heartbeat: $SECONDS $(tail -n 1 /tmp/monoscope-setup.log | cut -c 1-200)"; done) &
+  heartbeat=$!
+  trap 'kill "$heartbeat" "$setup" 2>/dev/null; tail -c 1500 /tmp/monoscope-setup.log; app_logs; exit 143' TERM INT HUP
+  wait "$setup"
+  setup_status=$?
+  { kill "$heartbeat" && wait "$heartbeat"; } 2>/dev/null
+  trap - TERM INT HUP
+  if [ "$setup_status" != 0 ]; then
     tail -c 1500 /tmp/monoscope-setup.log
     app_logs
     echo "monoscope-setup-reached: 0 $SECONDS"

@@ -503,11 +503,13 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
         proofCount <- newIORef (0 :: Int)
         repairs <- newIORef setupRepairs
         proofAttempts <- newIORef []
+        sideHistory <- newIORef $ SideHistory 0 0
         lastInconclusive <- newIORef Nothing
         started <- getMonotonicTime
         -- A review's or fix's agent stops a minute before its job; both run on the long queue. At eight
         -- minutes a fix was killed before its first checkpoint, and its retry could only report the session lost.
         let budget = case task of AdvisoryTask{} -> reviewSeconds - 60; FixTask{} -> fixSeconds - 15 * 60; _ -> 480
+            allowance = getMonotonicTime >>= \now -> sideSeconds (budget - ceiling (now - started)) <$> readIORef sideHistory
         let tagged :: AE.ToJSON value => Text -> value -> AE.Value
             tagged tag contents = AE.object ["tag" AE..= tag, "contents" AE..= contents]
             (scope, source, payload, role) = case task of
@@ -610,20 +612,17 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                     protectWorkspace = for_ (["/usr/bin/git" :| ["config", "--system", "--add", "safe.directory", path] | path <- ["/workspace", "/workspace/.git"]] <> ["/bin/chown" :| ["-hR", "0:0", "/workspace"], "/bin/chmod" :| ["-R", "u+rwX,go+rX,go-w", "/workspace"], "/usr/bin/git" :| ["update-index", "--refresh"]] :: [NonEmpty Text]) $ void . ExceptT . execute Supervisor
                     -- @shareLogs@ copies each side's raw log into the agent's VM for it to read.
                     regression :: Bool -> Request run -> Workspace.Baseline -> UUID.UUID -> AE.Value -> [(Text, Text)] -> Outbox.Outbox -> IO (Either Text (RegressionWire, [(Workspace.Side, FilePath, Text)]))
-                    regression shareLogs pinned baseline sessionId artifact revisions outbox = active $ \session -> do
-                      elapsed <- getMonotonicTime
-                      let options = (session.verifier (Outbox.checksPath outbox)){Workspace.sideSeconds = max 60 $ min (15 * 60) $ (budget - ceiling (elapsed - started) - 120) `div` 2}
-                      headBaseline <- session.headBaseline
-                      case Workspace.mkRegressionRequest pinned.projectId pinned.runId pinned.attemptId sessionId pinned.base session.imageBuildId baseline headBaseline artifact revisions of
-                        Left _ -> pure $ Left "Regression arguments do not match the host contract"
-                        Right request -> do
-                          checked <- tryAny $ Workspace.verifyPlanned session.standby options request
-                          case checked of
-                            Left failure -> pure $ Left $ maybe "Local check could not run" Workspace.regressionErrorText $ fromException failure
-                            Right result -> do
-                              let logs = Workspace.regressionLogs options result
-                              when shareLogs $ for_ logs \(_, hostPath, guestPath) -> session.copyIn hostPath guestPath
-                              pure $ bimap toText (,logs) $ AET.parseEither AE.parseJSON $ AE.toJSON result
+                    regression shareLogs pinned baseline sessionId artifact revisions outbox = active $ \session -> runExceptT do
+                      limit <- ExceptT allowance
+                      let options = (session.verifier (Outbox.checksPath outbox)){Workspace.sideSeconds = limit}
+                      headBaseline <- lift session.headBaseline
+                      request <- except $ first (const "Regression arguments do not match the host contract") $ Workspace.mkRegressionRequest pinned.projectId pinned.runId pinned.attemptId sessionId pinned.base session.imageBuildId baseline headBaseline artifact revisions
+                      result <- ExceptT $ first (maybe "Local check could not run" Workspace.regressionErrorText . fromException) <$> tryAny (Workspace.verifyPlanned session.standby options request)
+                      let logs = Workspace.regressionLogs options result
+                      when shareLogs $ lift $ for_ logs \(_, hostPath, guestPath) -> session.copyIn hostPath guestPath
+                      wire <- except $ first toText $ AET.parseEither AE.parseJSON $ AE.toJSON result
+                      lift $ modifyIORef' sideHistory \history -> foldl' (\known receipt -> if receipt.status == TimedOut then known{timedOut = max known.timedOut limit} else known{took = max known.took $ fromIntegral $ (receipt.durationMs + 999) `div` 1000}) history (wire :: RegressionWire).receipts
+                      pure (wire, logs)
                     capturePatch base = runExceptT do
                       void $ ExceptT $ execute Agent $ "/usr/bin/git" :| ["add", "-A"]
                       ExceptT $ execute Agent $ "/usr/bin/git" :| ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", base, "--"]
@@ -765,6 +764,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                               attempt = (toText $ nativeKey setup, toText commandHash, toText pathHash)
                           previous <- readIORef lastInconclusive
                           known <- List.lookup attempt <$> readIORef proofAttempts
+                          allowed <- allowance
                           if
                             | browser && isNothing setup -> pure $ Left "Browser proofs start in fresh VMs. Please provide setup that starts the app and writes /tmp/proof/app-url."
                             | isNothing setup
@@ -776,6 +776,7 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 pure $ Left "Each recording starts in a fresh VM. Please provide setup that creates the sourced file in this call or remove the source command."
                             | Just (PullRequest, key) <- known -> pure $ Left $ "These inputs were already recorded as " <> key <> ". Cite it for the behavior it demonstrates. Add a fixture or assertion to test a different claim."
                             | maybe False ((== AgentError) . fst) known || fmap fst previous == Just attempt -> pure $ Left "This exact setup and command already produced inconclusive evidence. Fix the fixture, role or locator before retrying, or report the claim unverified."
+                            | Left refused <- allowed -> pure $ Left refused
                             | otherwise -> do
                                 taken <- atomicModifyIORef' proofCount \n -> (n + 1, n)
                                 if taken >= proofBudget
