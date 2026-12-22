@@ -1138,7 +1138,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       settings <- Reviews.runSettings run
       let trigger = maybe Reviews.defaultReviewTrigger (.trigger) settings
           gate = if Reviews.setupOnly run then Reviews.CheckOff else proofPolicy settings
-          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired || (isNothing run.request && pr.draft)
+          mapped = filter ((== credential.id) . (.credentialId)) mappings
+          needsProof = Reviews.proofRequested run || gate == Reviews.CheckRequired || (isNothing run.request && (pr.draft || all (isNothing . (.service)) mapped))
       let event = Reviews.pullRequestEvent run.owner run.repo installationId run.number pr
           -- An automatic run queued before the repository switched to asks only no longer runs.
           eligible = (isJust run.request || trigger /= Reviews.WhenAsked) && (event.state == Reviews.Open || event.state == Reviews.Draft && (isJust run.request || trigger == Reviews.AllPullRequests))
@@ -1160,7 +1161,6 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           if documentationOnly
             then Reviews.finishRun lease Nothing
             else do
-              let mapped = filter ((== credential.id) . (.credentialId)) mappings
               if Reviews.setupOnly run
                 then do
                   result <- analyse lease execution context conn mapped pr files needsProof
@@ -1468,7 +1468,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         focusedProof = case run.request of
           Just Reviews.Ask{command = Reviews.Prove, source = Just _, focus = Just _} -> True
           _ -> False
-        -- Repository-wide mappings allow requested proofs. As with forks, run them
+        -- Repository-wide mappings allow proofs. As with forks, run them
         -- without production data, project memory, saved setup or credentials.
         mappedServices = sort $ nubOrd $ mapMaybe (.service) mappings
         canReview = not (null mappedServices) || (not (null mappings) && needsProof)
