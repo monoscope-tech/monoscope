@@ -17,6 +17,19 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [
     nodePolyfills({ overrides: { fs: null } }), // for @kusto/language-service
+    {
+      // Worker chunks arrive in build order. Keep that ordering noise out of GHC's manifest dependency.
+      name: 'stable-manifest',
+      generateBundle: {
+        order: 'post',
+        handler(_, bundle) {
+          const asset = bundle['manifest.json'];
+          if (asset?.type !== 'asset') return;
+          const entries = JSON.parse(Buffer.from(asset.source).toString());
+          asset.source = JSON.stringify(Object.fromEntries(Object.keys(entries).sort().map(key => [key, entries[key]])), null, 2);
+        },
+      },
+    },
   ],
   optimizeDeps: {
     include: ['monaco-editor', 'xregexp'],

@@ -30,8 +30,10 @@ css-start:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --watch 2>&1 | tee css.log
 post-css:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css
-# The conventional name the proof guest's prepare.sh builds before any cabal build.
+# Conventional targets built by the proof guest before Cabal.
+.PHONY: assets
 css: post-css
+assets: build-chart-cli
 
 kill-web-components-watch:
 	@PIDS=$$(pgrep -f '$(CURDIR)/web-components/node_modules/.bin/[v]ite build --watch' 2>/dev/null || true); \
@@ -397,8 +399,9 @@ show-ghc-version:
 	@echo "GHC Version: $(GHC_VERSION)"
 
 
+CHART_CLI_PATH ?= $(CURDIR)/chart-cli
 build-chart-cli:
-	cd web-components && bun build --compile src/chart-cli.ts --outfile ../chart-cli
+	cd web-components && $(if $(shell command -v bun),bun,npx --yes bun@1.4.5) build --compile src/chart-cli.ts --outfile "$(CHART_CLI_PATH)"
 
 build-chart-cli-linux:
 	cd web-components && bun build --compile --target=bun-linux-x64 src/chart-cli.ts --outfile ../chart-cli

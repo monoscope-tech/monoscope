@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SDK bridge only. Haskell selects commands, paths, resources and cache publication;
 // image resolution preserves builds used by pending creation and retained checkpoints.
-import { cloneDisk, publishDisk } from './cache-disk.mjs';
+import { cloneCheckpoint, cloneDisk, publishDisk } from './cache-disk.mjs';
 import { jsonLines } from './jsonl.mjs';
 import { park, wake } from './standby.mjs';
 import { documentCache } from './egress.mjs';
@@ -73,7 +73,7 @@ delete process.env.PROOF_CACHE_DISK;
 async function attach(base, source) {
   if (process.env.PROOF_CACHE_DRIVES !== '1' || cache) return;
   try {
-    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), source);
+    cache = await cloneDisk(base, join(dirname(scratch()), 'cache.ext4'), source, preparing);
     process.env.PROOF_CACHE_DISK = cache.path.replaceAll(',', ',,');
   } catch (error) {
     console.error('cache disk unavailable', error.code);
@@ -157,6 +157,10 @@ try {
               profile = { backingMs: validated - started, cacheMs: overlayStart - validated, cacheAttached: !!cache,
                 checkpointBytes: statSync(snapshot).blocks * 512 };
             }
+            const fromDisk = disk => {
+              Object.assign(options.sandbox, { rootDiskPath: disk, rootDiskFormat: 'qcow2', rootDiskReadOnly: false });
+              return VM.create(options);
+            };
             if (relocated) {
               try { copyFileSync(snapshot, scratch(), constants.COPYFILE_FICLONE_FORCE); }
               catch (error) {
@@ -170,13 +174,19 @@ try {
               const disk = thin ? scratch() : contents[2];
               execFileSync('qemu-img', ['create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', snapshot, disk]);
               if (!thin) delta = { disk, data };
-              Object.assign(options.sandbox, { rootDiskPath: disk, rootDiskFormat: 'qcow2', rootDiskReadOnly: false });
-              vm = await VM.create(options);
+              vm = await fromDisk(disk);
+            } else if (preparing && tag === 'Resume' && process.platform === 'linux' && data.createdWithVmm === 'qemu' &&
+                       data.compatibleVmm?.includes('qemu') && await cloneCheckpoint(snapshot, scratch())) {
+              vm = await fromDisk(scratch());
             } else vm = await VmCheckpoint.load(snapshot).resume(options);
           }
           controller.signal.throwIfAborted();
           const boot = performance.now();
           await vm.start();
+          if (cache?.grow) {
+            const resize = "grep -qs '^/dev/vdb /cache ext4 ' /proc/mounts && exec /usr/sbin/resize2fs /dev/vdb";
+            if ((await vm.exec(['/bin/sh', '-c', resize], {signal: controller.signal})).exitCode !== 0) throw new Error('Cannot expand guest cache');
+          }
           if (profile) result = { copied: result, profile: { ...profile, overlayMs: boot - overlayStart, bootMs: performance.now() - boot } };
           break;
         }

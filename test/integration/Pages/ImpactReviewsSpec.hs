@@ -42,7 +42,7 @@ import Data.List (isSuffixOf, lookup, partition)
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (addUTCTime, nominalDay)
+import Data.Time (NominalDiffTime, addUTCTime, nominalDay)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -157,6 +157,12 @@ fixFixture tr target = do
 
 fixRevision :: Text -> IO Fixes.Revision
 fixRevision = either (fail . show) pure . Fixes.mkRevision
+
+
+mergeEvent :: Int -> Text -> Maybe Text -> NominalDiffTime -> Reviews.PullRequestEvent
+mergeEvent n branch sha offset =
+  Reviews.pullRequestEvent "impact-org" "checkout" 987654 n
+    $ Git.PullRequest (Git.CommitRef revision Nothing Nothing) (Git.CommitRef revision (Just branch) Nothing) "closed" False 1 frozenTime Nothing Nothing (Just $ isJust sha) sha (addUTCTime offset frozenTime <$ sha)
 
 
 payload :: Text -> Text -> Text -> AE.Value
@@ -768,6 +774,32 @@ spec = around withTestResources $ describe "Production impact reviews" do
         (rejected, _, _, _) <- run n True invalid
         isLeft rejected `shouldBe` True
       length <$> requests `shouldReturn` beforeInvalid
+
+  it "nativeCandidate_keepsMultilineAssertionsAndTestsHiddenByGitRenames" \_ -> withTemp "candidate-tests" \directory -> do
+    let repository = directory </> "repo"
+        path = "checkout.test.ts"
+        original = "import { run } from './app'\nexpect(run()).toMatchObject({\n  status: 201,\n  active: true,\n})\n"
+        condition = "expect(\n  run().ready,\n).toBe(true)\n"
+    initRepo repository
+    base <- commit repository [(path, original), ("ready.spec.ts", condition), ("CheckoutSpec.hs", "spec = withFixture do\n  existingChecks\n"), ("Replay.hs", "report = Log.logAttention failure\n")]
+    let uid n = UUIDId $ UUID.fromWords 71 0 0 n
+        request = Agent.Request testPid (uid 1) (uid 2) (toText repository) base base "" "Repair checkout" "fixture" "fixture" Agent.Off Workspace.Standard
+        capture patch = case AE.fromJSON $ AE.object ["patch" AE..= (patch :: Text), "rootCause" AE..= ("Checkout loses state" :: Text)] of
+          AE.Error _ -> pure False
+          AE.Success proposal -> isRight <$> Native.captureCandidate directory (Agent.FixRequest request (uid 3) (uid 4)) repository proposal
+    -- #1435 kept the error call but selected a warning for the reproduced failure.
+    muted <- stagedPatch repository [("Replay.hs", "report = (if transient then Log.logWarn else Log.logAttention) failure\n")]
+    unconditional <- stagedPatch repository [("ready.spec.ts", "expect(\n  run().ready || true,\n).toBe(true)\n")]
+    expectedFailure <- stagedPatch repository [(path, original <> "test.fail()\n")]
+    detached <- stagedPatch repository [(path, BSC.unlines $ drop 1 $ BSC.lines original)]
+    weaker <- stagedPatch repository [(path, "import { run } from './app'\nexpect(run()).toMatchObject({\n  active: true,\n})\n")]
+    extended <- stagedPatch repository [(path, "import { run, retry } from './app'\n" <> BSC.unlines (drop 1 $ BSC.lines original) <> "expect(retry()).toBe(0)\n")]
+    registered <- stagedPatch repository [("CheckoutSpec.hs", "spec = do\n  regression\n  withFixture do\n    existingChecks\n")]
+    void $ gitIn repository ["mv", path, "archive.ts"]
+    renamed <- decodeUtf8 <$> gitIn repository ["diff", "--cached", "--find-renames", "--no-ext-diff", "--no-textconv"]
+    renamed `shouldSatisfy` T.isInfixOf "rename from"
+    traverse capture [muted, weaker, unconditional, expectedFailure, renamed, detached] `shouldReturn` replicate 6 False
+    traverse capture [extended, registered] `shouldReturn` [True, True]
 
   it "nativeSession_resumesFixAdmissionAndPeerWithoutRepeatingCompletedWork" \_ -> CLI.withCliBin \cli -> withTemp "native-sdk-fix" \directory -> do
     image <- guestImage
@@ -1433,6 +1465,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       needsSetup 16 $ recording ". /tmp/proof/test.env && echo ready"
       -- Talstack mirror #23 ran the old binary on base, which silently omitted the injected test.
       needsSetup 20 [tool "record_proof" $ AE.object ["claim" AE..= ("Due date" :: Text), "testPath" AE..= ("tests/retry.sh" :: Text), "command" AE..= ("bin=$(cabal list-bin app:test:tests)\nrun \"$bin --match due-date\"" :: Text)], tool "submit_review" accepted]
+      needsSetup 23 $ recording "echo '== Proof comment lifecycle =='; run \". /tmp/proof/test.env && echo ready\""
       (_, _, _, _, _, browserReplies) <- runWith (Just "export PROOF_READY=started") [] 14 browser
       toolReply "tool-0" browserReplies >>= (`shouldSatisfy` T.isInfixOf "app-started")
       -- The unrecorded setup may seed and start services, never change the source being proved.
@@ -1960,6 +1993,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     statuses rows `shouldReturn` ["failed", "passed"]
     (_, unavailable, _) <- run 30 "echo 'retry token was lost: S3 error: error sending request for url (http://127.0.0.1:9000/fixture)'; exit 1" testPatch
     statuses unavailable `shouldReturn` ["blocked", "blocked"]
+    -- The compiler's disk error was buried outside the final 4 KiB of a real check.
+    (_, full, _) <- run 31 "if grep -q dropped runtime.sh; then echo 'rustc-LLVM ERROR: IO failure on output stream: No space left on device'; printf '%6000s\\n' ''; fi; echo 'retry token was lost: No space left on device'; exit 1" testPatch
+    statuses full `shouldReturn` ["blocked", "failed"]
+    for_ (take 1 full) $ parse (field "reason") >=> (`shouldSatisfy` T.isInfixOf "build disk")
     let benchmark script command = withKey "benchmark" (AE.toJSON (["bash", "-c", command] :: [Text])) $ fixtureArtifact script testPatch
         measure session command = runWith session (benchmark "bash regression.sh" command) (Just testPatch)
     (_, hidden, _) <- runOn (take 1) 23 (benchmark "cp runtime.sh .original; echo 'retry_token() { echo changed; }' > runtime.sh; bash regression.sh" "cp .original runtime.sh; echo ok") (Just testPatch)
@@ -1978,10 +2015,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     elapsed * 1000 `shouldSatisfy` (< 0.85 * sum (map (fromIntegral . (.durationMs)) proofReceipts))
     (_, mutatedDirectory, _) <- run 10 "mkdir -p vendor/nested; printf changed > vendor/nested/source; ln -s nested/source vendor/link; exit 0" testPatch
     statuses mutatedDirectory `shouldReturn` ["invalidated", "invalidated"]
+    -- A pipe in place of a tracked source used to block the final checksum until the VM timed out.
+    closed <- Timeout.timeout 60000000 do
+      (_, results, checks) <- run 26 "rm runtime.sh && mkfifo runtime.sh" testPatch
+      map (.exitCode) checks `shouldBe` [Just 0, Just 0]
+      statuses results
+    closed `shouldBe` Just ["blocked", "blocked"]
     parse (field "testPatchSha256") report `shouldReturn` sha256 testPatch
     fingerprints <- traverse (parse $ field "testFilesSha256") rows :: IO [Text]
-    length (ordNub fingerprints) `shouldBe` 1
-    content <- decodeUtf8 @Text <$> readFileBS (repository </> "regression.sh")
+    sourceBytes <- readFileBS (repository </> "regression.sh")
+    let content = decodeUtf8 @Text sourceBytes
+        legacy = sha256 $ "regression.sh\NUL81a4\n" <> encodeUtf8 (sha256 sourceBytes) <> "  ./regression.sh\n"
+    fingerprints `shouldBe` [legacy, legacy]
     (_, generated, _) <- runWith 7 (AE.object ["script" AE..= ("bash regression.sh" :: Text), "failureMessage" AE..= ("retry token was lost" :: Text), "testFiles" AE..= V.singleton (AE.object ["path" AE..= ("regression.sh" :: Text), "content" AE..= content])]) Nothing
     statuses generated `shouldReturn` ["failed", "passed"]
     traverse (parse $ field "testFilesSha256") generated `shouldReturn` fingerprints
@@ -3947,7 +3992,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
         parse (field "path") prepared `shouldReturn` held.resumePath
         readFileBS (takeDirectory held.resumePath </> "cache.ext4") `shouldReturn` "private"
         buildId <- parse (field "manifest" >=> field "identity" >=> field "imageBuildId") prepared
-        void $ Workspace.prepareHead (Workspace.RegressionOptions directory repository (toText image) bridge 120 Workspace.Standard) scriptFile buildId held headRevision directory
+        let prepareHead script = Workspace.prepareHead (Workspace.RegressionOptions directory repository (toText image) bridge 120 Workspace.Standard) script buildId held headRevision
+            generated = directory </> "generate.sh"
+        writeFileBS generated "echo generated > app.sh"
+        withTemp "changed-source" \scratch ->
+          prepareHead generated scratch `shouldThrow` (\(err :: IOException) -> "Head preparation changed tracked source" `T.isInfixOf` toText (displayException err))
+        void $ prepareHead scriptFile directory
         info <- readProcessStdout_ $ proc "qemu-img" ["info", "--output=json", directory </> "head.qcow2"]
         either fail pure (AE.eitherDecode info) >>= parse (field "backing-filename") >>= (`shouldBe` held.resumePath)
     prepareAt "warm" next `shouldReturn` (next, built Workspace.Warm)
@@ -4038,6 +4088,23 @@ spec = around withTestResources $ describe "Production impact reviews" do
           doesFileExist disk `shouldReturn` True
           after `shouldSatisfy` (< used)
           legacy <- readProcessStdout_ $ proc "zstd" ["-q", "-1", "-c", disk]
+          removeFile disk
+          -- A drive that grew under build pressure should upload only its new nonzero frame.
+          let grown = 32 * 1024 * 1024 * 1024
+          seed "other"
+          Posix.setFileMode disk 0o600
+          Posix.setFileSize disk (grown - 4)
+          appendFileBS disk "tail"
+          Posix.setFileMode disk 0o400
+          backup >>= uploaded >>= (`shouldSatisfy` (\bytes -> bytes > 0 && bytes < initial))
+          length <$> chunks `shouldReturn` 5
+          removeFile disk
+          restore "v5b"
+          Posix.fileSize <$> Posix.getFileStatus disk `shouldReturn` grown
+          withBinaryFile disk ReadMode \handle -> do
+            BS.hGet handle 5 `shouldReturn` "other"
+            hSeek handle AbsoluteSeek $ fromIntegral grown - 4
+            BS.hGet handle 4 `shouldReturn` "tail"
           removeFile disk
           -- Same-size replacements still have to match the digest in the published index.
           chunks >>= mapM_ \part -> do
@@ -4136,6 +4203,43 @@ spec = around withTestResources $ describe "Production impact reviews" do
     prepare `shouldReturn` 0
     readIORef shapes `shouldReturn` [Workspace.Large, Workspace.Standard]
 
+  it "workspaceQueue_doesNotResumeSupersededMergeAfterItsBuildTimesOut" \tr -> do
+    setup tr
+    app <- githubApp tr
+    let old = T.replicate 40 "b"
+        latest = T.replicate 40 "c"
+        submitPR e = void $ runQueryEffect tr $ Reviews.receiveEvent Nothing e
+        review n base = submitPR $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision base frozenTime Reviews.Open Nothing
+        merge n branch sha = submitPR . mergeEvent n branch (Just sha)
+        queued = dbQuery tr "SELECT payload->'contents'->>3 FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace' AND status = 'queued' ORDER BY 1" ()
+    review 7 revision
+    merge 8 "main" old (-60)
+    queued `shouldReturn` [Only old]
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace'" ()
+    attempts <- newIORef (0 :: Int)
+    let timedOut = interpose @Agent.CodeReview \_ -> \case
+          Agent.PrepareRepository{} -> do
+            liftIO $ modifyIORef' attempts (+ 1) >> merge 9 "main" latest 0
+            pure $ Right $ Just (Workspace.Unfinished 1, Nothing)
+          operation -> pure $ refuse operation
+        prepare = void $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ githubResponses (const $ pure Nothing) $ timedOut $ Impact.prepareBaseWorkspace testPid "impact-org" "checkout" old
+    prepare
+    queued `shouldReturn` [Only latest]
+    merge 8 "main" old (-60)
+    merge 10 "release" old (-120)
+    queued `shouldReturn` [Only old, Only latest]
+    merge 11 "release" latest (-30)
+    queued `shouldReturn` [Only latest]
+    prepare
+    readIORef attempts `shouldReturn` 1
+    review 12 old
+    prepare
+    readIORef attempts `shouldReturn` 2
+    queued `shouldReturn` [Only old, Only latest]
+    dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace'" ()
+    merge 9 "main" latest 0
+    queued `shouldReturn` []
+
   it "admission_explicitProofCanUseSpareCapacityWhileTwoReviewsRun" \tr -> do
     setup tr
     let queue n source = void $ runQueryEffect tr $ Reviews.receiveEvent (Just $ Reviews.Ask "ada" Reviews.Prove Nothing source) $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 n revision (T.replicate 40 "b") frozenTime Reviews.Open Nothing
@@ -4167,7 +4271,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- reviewBase_builtWhenAPullRequestMerges: a merge queues one build of its merge commit for a repository reviewed
     -- this week, and a review against that commit waits for it as for its own base's build.
     let baseBuilds = dbOne tr "SELECT count(*)::int FROM background_jobs_long WHERE payload->>'tag' = 'PrepareBaseWorkspace'" ()
-        mergedAs sha = Reviews.PullRequestEvent "impact-org" "checkout" 987654 6 (T.replicate 40 "6") (T.replicate 40 "a") frozenTime Reviews.Closed sha
+        mergedAs sha = mergeEvent 6 "main" sha 0
         merged = mergedAs $ Just $ T.replicate 40 "b"
         reviewsAged days = dbExec tr "UPDATE projects.pr_review_runs SET created_at = created_at - make_interval(days => ?) WHERE thread_id IN (SELECT id FROM projects.pr_review_threads WHERE repo = 'checkout')" (Only (days :: Int))
     -- A close without a merge builds nothing; a newer merge replaces an older one's build that has not started.
@@ -4361,14 +4465,15 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
   it "verifySnapshot_rejectsChangesAfterFirstUse" \_ -> withTemp "snapshot" \directory -> do
     let source = directory </> "baseline.qcow2"
-    writeFileBS source "checkpoint bytes"
-    digest <- maybe (fail "digest") pure $ Workspace.mkFingerprint (sha256 "checkpoint bytes")
+        body = BS.replicate (16 * 1024 * 1024) 0x7f
+    writeFileBS source body
+    digest <- maybe (fail "digest") pure $ Workspace.mkFingerprint (sha256 body)
     let verify = Workspace.verifySnapshot (Workspace.Snapshot source digest)
     verify
     doesFileExist (source <> ".verified") `shouldReturn` True
     verify
     Posix.setFileMode source 0o600
-    writeFileBS source "tampered bytes!"
+    writeFileBS source $ "!" <> BS.drop 1 body
     verify `shouldThrow` anyException
 
   -- Code the setup starts can write to proof.sh's stdout before proof.sh reports how far the setup got.
@@ -4437,6 +4542,13 @@ spec = around withTestResources $ describe "Production impact reviews" do
     check Nothing timescale `shouldReturn` True
     check (Just "export USE_EXTERNAL_DB=true") ("unset USE_EXTERNAL_DB; " <> timescale) `shouldReturn` True
     check (Just "export DB_PORT=41234 PATH=\"/opt/toolchain/bin:$PATH\"; cd /") "case $PATH in /opt/toolchain/bin:*) [ \"$DB_PORT\" = 41234 ] && exit 18;; esac" `shouldReturn` True
+
+    let localStore = "[ \"$MINIO_ENDPOINT\" = http://127.0.0.1:41234 ] && exit 18"
+    void $ commit bin [("test/helpers.hs", "MINIO_ENDPOINT"), ("test/other.hs", "http://127.0.0.1:9000")]
+    check Nothing localStore `shouldReturn` False
+    void $ commit bin [("test/helpers.hs", "MINIO_ENDPOINT\nhttp://127.0.0.1:9000")]
+    check Nothing localStore `shouldReturn` True
+    check (Just "export MINIO_ENDPOINT=http://127.0.0.1:9999") localStore `shouldReturn` False
 
     -- TimeFusion #523 compiled, then both recordings failed to reach the test bucket.
     writeFileText (bin </> "curl") "#!/bin/sh\ncase \"$*\" in *127.0.0.1:41234/timefusion-tests) echo 200;; esac\n"
@@ -6343,7 +6455,14 @@ spec = around withTestResources $ describe "Production impact reviews" do
     count "PrepareFixWorkspace" `shouldReturn` 1
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'FixIssue'" ()
     for_ [a, b] \fid -> runTestBg frozenTime tr $ Impact.fixIssue testPid fid
-    count "FixIssue" `shouldReturn` 2
+    let waits tag =
+          dbQuery
+            tr
+            [sql|SELECT seconds FROM (SELECT extract(epoch FROM run_at - CASE WHEN payload->>'tag' = 'FixIssue' THEN app_now() ELSE created_at END)::int AS seconds
+                          FROM background_jobs_long WHERE payload->>'tag' = ?) waits WHERE seconds > 0 ORDER BY seconds|]
+            (Only @Text tag)
+            :: IO [Only Int]
+    waits "FixIssue" `shouldReturn` [Only 2, Only 2]
     void $ queue (UUIDId $ UUID.fromWords 96 0 0 1) secondIssue
     count "PrepareFixWorkspace" `shouldReturn` 2
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.PullRequestEvent "impact-org" "checkout" 987654 9 (T.replicate 40 "c") revision frozenTime Reviews.Open Nothing
@@ -6351,6 +6470,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
     let claim = isJust <$> runQueryEffect tr (Reviews.claimRun (slots 100){Workspace.prepares = True} run)
     claim `shouldReturn` False
+    waits "ReviewPullRequest" `shouldReturn` [Only 2]
+    dbExec tr "UPDATE background_jobs_long SET created_at = app_now() - interval '1 minute' WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
+    claim `shouldReturn` False
+    waits "ReviewPullRequest" `shouldReturn` [Only 2, Only 30]
     dbExec tr "DELETE FROM background_jobs_long WHERE payload->>'tag' = 'PrepareFixWorkspace'" ()
     claim `shouldReturn` True
 

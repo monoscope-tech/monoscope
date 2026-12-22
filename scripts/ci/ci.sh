@@ -512,7 +512,8 @@ run_integration() {
   # The checkout is bind-mounted from the host: building to ./chart-cli here would
   # replace the developer's native binary with a Linux one and break their PNG tests.
   export CHART_CLI_PATH=/tmp/ci-chart-cli
-  (cd web-components && bun build --compile src/chart-cli.ts --outfile "$CHART_CLI_PATH")
+  make assets
+  [ -x "$CHART_CLI_PATH" ] || die "No chart renderer at $CHART_CLI_PATH"
   [ -n "${CI_INTEGRATION_BIN:-}" ] || cabal build integration-tests -j $CABAL_FLAGS "$CABAL_OPTS"
   # Same flags as the build above: list-bin resolves against a plan, and a
   # different one points at a path the build never wrote.

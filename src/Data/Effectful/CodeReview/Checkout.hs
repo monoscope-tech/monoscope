@@ -5,7 +5,7 @@ import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum, isAscii)
 import Data.Effectful.AgentWorkspace (CacheAccess (..))
 import Data.Effectful.AgentWorkspace.Guest qualified as Guest
-import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, peerPreparation, sha256, withVerifiedArtifacts)
+import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, conventionalTestFile, peerPreparation, sha256, withVerifiedArtifacts)
 import Data.Effectful.CodeReview.Policy qualified as Policy
 import Data.Effectful.CodeReview.Types (ArtifactRequest (..), FixResult (..), Request (..), Revision, TestArtifact, mkRevision, revisionText)
 import Data.List (lookup)
@@ -196,14 +196,7 @@ invalid = throwIO $ userError "Invalid repository checkout"
 
 
 testFile :: Text -> Bool
-testFile path =
-  let (parent, name) = T.breakOnEnd "/" path
-   in T.all (>= ' ') path
-        && ( any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
-               || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
-               || any (`T.isInfixOf` name) [".spec.", ".test."]
-               || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
-           )
+testFile path = conventionalTestFile path && T.all (>= ' ') path
 
 
 -- Only suggest a unique new test name. The agent still has to request the pinned file explicitly.

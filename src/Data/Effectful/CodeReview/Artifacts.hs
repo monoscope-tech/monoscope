@@ -1,15 +1,16 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, checkFixDiff, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
+module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, checkFixDiff, conventionalTestFile, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
 
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Char (isHexDigit)
+import Data.Char (isAlphaNum, isHexDigit)
 import Data.Effectful.AgentWorkspace qualified as Workspace
 import Data.Effectful.CodeReview.Types hiding (sha256)
+import Data.List (isSubsequenceOf)
 import Data.Map.Strict qualified as Map
 import Data.Scientific (Scientific)
 import Data.Text qualified as T
@@ -250,7 +251,6 @@ verifyCandidate store repository result directory = do
   git checkout ["rev-list", "--parents", "-n", "1", toString $ revisionText result.head] >>= ensure . (== revisionText result.head <> " " <> revisionText result.base)
   void $ git checkout ["checkout", "--quiet", "--detach", toString $ revisionText result.base]
   applyCandidate (git checkout) $ directory </> "fix.patch"
-  git checkout ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0"] >>= either (throwIO . userError . toString) pure . checkFixDiff
   tree <- git checkout ["write-tree"]
   git checkout ["rev-parse", toString $ revisionText result.head <> "^{tree}"] >>= ensure . (== tree)
   pure checkout
@@ -269,6 +269,7 @@ applyCandidate :: ([String] -> IO Text) -> FilePath -> IO ()
 applyCandidate git patch = do
   void $ git ["apply", "--index", patch]
   void $ git ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--", ".github/workflows", ".github/actions"]
+  git ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", "--src-prefix=a/"] >>= either (throwIO . userError . toString) pure . checkFixDiff
 
 
 -- | Candidate input preserves its byte budget and bounded visual explanation.
@@ -304,6 +305,16 @@ mkCandidatePatch patch cause
   | otherwise = Left "Candidate patch must be nonempty and within its 1 MiB limit"
 
 
+conventionalTestFile :: Text -> Bool
+conventionalTestFile path =
+  any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
+    || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
+    || any (`T.isInfixOf` name) [".spec.", ".test."]
+    || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
+  where
+    (parent, name) = T.breakOnEnd "/" path
+
+
 -- | Fast checks on proposed edits, repeated on Git's canonical diff at verification.
 --
 -- >>> let blocked = isLeft . checkFixDiff
@@ -313,6 +324,10 @@ mkCandidatePatch patch cause
 -- [False,False,False,False,False]
 -- >>> map blocked ["-Log.logAttention problem\n+Log.logWarn problem", "-Log.logAttention problem\n+unless knownNoise $ Log.logAttention problem", "-expect(result).toBe(1)\n+expect(result).toBeTruthy()"]
 -- [True,False,True]
+-- >>> map blocked ["-logger.error(e)\n+if (retry) logger.warn(e)\n+else logger.error(e)", "+Log.logInfo ready", "-log.error(e)\n-log.warn(e)\n+log.warn(e)\n+log.error(err)"]
+-- [True,False,False]
+-- >>> map blocked ["+test.fails('checkout', run)", "+it.failing('checkout', run)", "+expect.fail('missing error')"]
+-- [True,True,False]
 -- >>> map blocked ["-t `shouldNotBe` False", "-expect(status).toEqual('OK')\n+expect(status).toEqual('ok')", "+// test.skip('disabled')", "+test.concurrent.skip('fails')", "+catch (ex) {\n+}"]
 -- [True,True,False,True,True]
 -- >>> map blocked ["-expect(x).toBe(1)\n-expect(x).toBe(1)\n+expect(x).toBe(1)", "+test('x', { skip: true })", "+test.skipIf(true)", "+@unittest.expectedFailure", "+[Ignore]", "+catch (ex) { /* ignored */ }", "+OTEL_SDK_DISABLED=true", "+Sentry.init({sampleRate: 0.0})", "+catch { return null; }"]
@@ -323,19 +338,34 @@ checkFixDiff :: Text -> Either Text ()
 checkFixDiff = traverse_ inspect . T.splitOn "\ndiff --git "
   where
     matches expression = TDFA.matchTest (TDFA.makeRegex (expression :: Text) :: TDFA.Regex) :: Text -> Bool
-    disabled = matches "(^|[^a-z0-9_])((it|test|describe|suite|context|specify)\\.(concurrent\\.)?(skip(if|unless)?|only|todo|fixme)|[xf](it|describe|test)|pytest\\.(mark\\.)?(skip|skipif|xfail)|unittest\\.(skip[a-z]*|expectedfailure)|\\[ignore|skiptest|skip[[:space:]]*:[[:space:]]*true|marktestskipped|marktestincomplete|hspec\\.pending|t\\.skip[a-z]*|@(disabled|ignore)|#\\[ignore|pendingwith)([^a-z0-9_]|$)"
+    disabled = matches "(^|[^a-z0-9_])((it|test|describe|suite|context|specify)\\.(concurrent\\.)?(skip(if|unless)?|only|todo|fixme|fail(s|ing)?)|[xf](it|describe|test)|pytest\\.(mark\\.)?(skip|skipif|xfail)|unittest\\.(skip[a-z]*|expectedfailure)|\\[ignore|skiptest|skip[[:space:]]*:[[:space:]]*true|marktestskipped|marktestincomplete|hspec\\.pending|t\\.skip[a-z]*|@(disabled|ignore)|#\\[ignore|pendingwith)([^a-z0-9_]|$)"
     assertion = matches "(^|[^a-z0-9_])(assert[a-z_]*|expect|should(not)?(be|return|satisfy|throw|contain|matchlist|startwith|endwith|match)|refute|expectexception|assertraises|require\\.[a-z]+)([^a-z0-9_]|$)"
     muted = matches "(catch([[:space:]]*\\([^)]*\\))?[[:space:]]*\\{[[:space:]]*(/\\*[^*]*\\*/[[:space:]]*)?(return([[:space:]]+(null|undefined|false))?;?[[:space:]]*)?\\}|otel_sdk_disabled[[:space:]]*[:=][[:space:]]*true|except[^:]*:[[:space:]]*pass|((traces)?samplerate|telemetryenabled|otelenabled)[[:space:]]*[:=][[:space:]]*(0(\\.0+)?|false)([^.a-z0-9_]|$))"
     report = matches "(^|[^a-z0-9_])(logattention|logerror|captureexception|reporterror|recordexception|(logger|log|console)\\.error)([^a-z0-9_]|$)"
+    quieter = matches "(^|[^a-z0-9_])(logwarn(ing)?|loginfo|logdebug|logtrace|(logger|log|console)\\.(warn(ing)?|info|debug|log|trace))([^a-z0-9_]|$)"
+    registration = matches "^(import[[:blank:]]|spec[[:blank:]]*=)"
+    protectedFile raw =
+      let path = T.dropAround (== '"') $ T.strip raw
+       in conventionalTestFile path || "/tests.rs" `T.isSuffixOf` path
     inspect chunk = do
       when (any (\line -> line == "GIT binary patch" || "Binary files " `T.isPrefixOf` line) (lines chunk)) $ Left "Provide a reviewable source patch without binary changes."
       let added = changedCode "+" chunk
           removed = changedCode "-" chunk
-          assertions = Map.fromListWith (+) . map (,1 :: Int) . filter (assertion . T.toLower)
-          reports = length . filter (report . T.toLower)
+          test = any protectedFile $ mapMaybe (T.stripPrefix "--- ") $ takeWhile (not . T.isPrefixOf "@@") $ lines chunk
+          word c = isAlphaNum c || c == '_'
+          testCode = concatMap (T.groupBy (\x y -> word x && word y)) . concatMap words
+          -- Imports and Hspec registration can grow. Keep multiline assertion bodies intact.
+          protected line = (test && not (registration line)) || assertion (T.toLower line)
+          removedTest = test && not (testCode removed `isSubsequenceOf` testCode added)
+          preserves predicate before after =
+            let counts = Map.fromListWith (+) . map (,1 :: Int) . filter predicate
+             in Map.isSubmapOfBy (<=) (counts before) (counts after)
           inserted = map T.toLower added
-      when (any disabled inserted || not (Map.isSubmapOfBy (<=) (assertions removed) (assertions added))) $ Left "Preserve the existing assertions and run the complete test selection. Add a separate regression without disabling tests."
-      when (muted (unlines inserted) || reports removed > reports added) $ Left "Preserve genuine error reporting. Repair the underlying failure and exercise both failing and healthy inputs."
+          deleted = map T.toLower removed
+          reports = length . filter report
+          demoted = any report deleted && not (preserves quieter inserted deleted)
+      when (removedTest || any disabled inserted || not (preserves protected removed added)) $ Left "Preserve existing test code and assertions. Add a separate regression without disabling tests."
+      when (muted (unlines inserted) || demoted || reports deleted > reports inserted) $ Left "Preserve genuine error reporting. Repair the underlying failure and exercise both failing and healthy inputs."
 
 
 changedCode :: Text -> Text -> [Text]

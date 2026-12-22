@@ -49,14 +49,14 @@ import System.Posix.IO qualified as Posix
 import System.Posix.Process (getParentProcessID)
 import System.Posix.Signals qualified as Signal
 import System.Posix.Unistd (SystemID (..), fileSynchronise, getSystemID)
-import System.Process.Typed (ExitCode (..), byteStringInput, createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout_, setCreateGroup, setEnv, setStderr, setStdin, setStdout, startProcess, stopProcess, waitExitCode, withProcessTerm)
+import System.Process.Typed (ExitCode (..), byteStringInput, createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout_, setCreateGroup, setEnv, setStderr, setStdin, setStdout, startProcess, stopProcess, useHandleOpen, waitExitCode, withProcessTerm)
 import UnliftIO.Async (cancel, concurrently, forConcurrently_, pooledForConcurrentlyN, wait, withAsync)
 import UnliftIO.Concurrent (myThreadId, threadDelay)
 import UnliftIO.Exception (bracket, bracketOnError, catchAny, evaluate, handleAny, onException, throwIO, throwTo, tryAny)
 import UnliftIO.MVar (withMVar)
 import UnliftIO.MVar qualified as MVar
 import UnliftIO.Timeout qualified as Timeout
-import "cryptonite" Crypto.Hash (Context, Digest, SHA256, hash, hashFinalize, hashInit, hashUpdate, hashlazy)
+import "cryptonite" Crypto.Hash (Context, Digest, SHA256, digestFromByteString, hash, hashFinalize, hashInit, hashUpdate, hashlazy)
 
 
 data AllocationOutcome = Released | ReleaseFailed
@@ -1442,25 +1442,31 @@ verifierPrefix :: RPC -> IO [Text]
 verifierPrefix rpc = testPrefix \command -> (.stdout) <$> rpc @Execution (Execute $ verifierCommand ["/bin/bash", "--noprofile", "--norc", "-c", command])
 
 
--- TimeFusion assumes its test bucket exists. Set it up once, outside the timed runs.
+-- Supply the local object store before checks start. Retrying an absent default cost over six minutes.
 -- Keep the curl fallback for guests with the earlier proof kit.
 testPrefix :: (Text -> IO Text) -> IO [Text]
 testPrefix run = do
   endpoint <-
     run
       """
-      if [ -d src ] && command -v proof-service >/dev/null && git -c safe.directory='*' grep -q TIMEFUSION_TEST_S3_ENDPOINT -- 'src/*.rs'; then
+      command -v proof-service >/dev/null || exit 0
+      uses() { git -c safe.directory='*' grep -qIF "$@"; }
+      minio() { s3=$(proof-service start minio) && [[ $s3 =~ ^http://minioadmin:minioadmin@127[.]0[.]0[.]1:[0-9]+$ ]]; }
+      if [ -d src ] && uses TIMEFUSION_TEST_S3_ENDPOINT -- 'src/*.rs'; then
         if url=$(proof-service bucket timefusion-tests 2>/dev/null); then
-          echo "$url"
-        elif s3=$(proof-service start minio) && [[ $s3 =~ ^http://minioadmin:minioadmin@127[.]0[.]0[.]1:[0-9]+$ ]]; then
+          echo "TIMEFUSION_TEST_S3_ENDPOINT=$url"
+        elif minio; then
           case $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -X PUT "$s3/timefusion-tests") in
-            200|409) echo "http://${s3#*@}" ;;
+            200|409) echo "TIMEFUSION_TEST_S3_ENDPOINT=http://${s3#*@}" ;;
           esac
         fi
+      elif uses --all-match -e MINIO_ENDPOINT -e http://127.0.0.1:9000 -- 'test/*' 'tests/*' && minio; then
+        echo "MINIO_ENDPOINT=http://${s3#*@}"
       fi
       """
-  pure case T.stripPrefix "http://127.0.0.1:" (T.strip endpoint) >>= readMaybe @Int . toString of
-    Just port | port > 0 && port <= 65535 -> ["/usr/bin/env", "TIMEFUSION_TEST_S3_ENDPOINT=http://127.0.0.1:" <> show port]
+  let (key, address) = T.breakOn "=" $ T.strip endpoint
+  pure case T.stripPrefix "=http://127.0.0.1:" address >>= readMaybe @Int . toString of
+    Just port | key `elem` ["MINIO_ENDPOINT", "TIMEFUSION_TEST_S3_ENDPOINT"], port > 0 && port <= 65535 -> ["/usr/bin/env", key <> "=http://127.0.0.1:" <> show port]
     _ -> []
 
 
@@ -1512,7 +1518,7 @@ withStandby options (Just lease) image baseline readHead revision action | optio
               capable <- rpc $ Preboot ()
               verifier <- startVerifier options checkout image baseline target rpc
               checkoutVerifier verifier target ref invalid
-              digest <- sealVerifier options.artifactDir verifier invalid
+              digest <- sealSource rpc invalid
               prefix <- verifierPrefix rpc
               suspend <- if capable then isNothing <$> MVar.tryReadMVar demand else pure False
               when suspend $ rpc $ Park ()
@@ -1536,7 +1542,6 @@ withStandby options (Just lease) image baseline readHead revision action | optio
         withSlot SparePair do
           checkout <- canonicalizePath options.checkout
           headSnapshot <- readHead
-          writeFileBS (options.artifactDir </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
           park checkout baseline lease.base \base closeBase ->
             park checkout (fromMaybe baseline headSnapshot) revision \candidate closeHead -> do
               pair <- Timeout.timeout 25000000 $ (,) <$> base <*> candidate
@@ -1618,18 +1623,17 @@ checkoutVerifier Verifier{rpc} target revision failed =
   checkoutGuest (checkedRoot rpc failed) (case target of Pristine -> False; PreparedCheckpoint{} -> True) (revisionText revision)
 
 
-sealVerifier :: FilePath -> Verifier -> IO () -> IO Fingerprint
-sealVerifier directory Verifier{rpc} failed = do
-  void $ checkedRoot rpc failed $ "/bin/bash" :| ["--noprofile", "--norc", "-c", "git -c safe.directory=/workspace -C /workspace ls-files -z > /run/monoscope-baseline-paths"]
-  rpc @() $ CopyFile $ Copy (directory </> "fingerprint.sh") "/run/monoscope-fingerprint.sh"
-  verifierHash rpc "/run/monoscope-baseline-paths"
+sealSource :: RPC -> IO () -> IO Fingerprint
+sealSource rpc failed = do
+  void $ checkedRoot rpc failed $ "/bin/sh" :| (["-ec", "exec \"$@\" > /run/monoscope-baseline-paths", "tracked"] <> toList (agentGit ["ls-files", "-z"]))
+  guestFingerprint rpc "/run/monoscope-baseline-paths"
 
 
-verifierHash :: RPC -> Text -> IO Fingerprint
-verifierHash rpc paths = do
-  result <- rpc @Execution $ Execute $ GuestCommand ("/bin/bash" :| ["--noprofile", "--norc", "/run/monoscope-fingerprint.sh", paths]) (Just "/workspace") False
+guestFingerprint :: RPC -> Text -> IO Fingerprint
+guestFingerprint rpc paths = do
+  result <- rpc @Execution $ Execute $ GuestCommand ("/usr/bin/python3" :| ["-IS", "-c", fingerprintScript, paths]) (Just "/workspace") False
   ensure $ result.exitCode == 0
-  maybe invalid pure $ viaNonEmpty head (words result.stdout) >>= mkFingerprint
+  maybe invalid pure $ mkFingerprint $ T.strip result.stdout
 
 
 verifyRegression :: RegressionOptions -> RegressionRequest ArtifactInput -> IO RegressionResult
@@ -1689,7 +1693,6 @@ verifyArtifactRegression standby options request = do
     Posix.setFileMode directory 0o700
     sync root
     privateWrite (directory </> "script.sh") $ encodeUtf8 artifact.script
-    privateWrite (directory </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
     for_ artifact.testPatch $ privateWrite (directory </> "test.patch") . encodeUtf8
     traverse_ sync $ [directory </> "script.sh"] <> [directory </> "test.patch" | isJust artifact.testPatch]
     executions <- newIORef []
@@ -1762,11 +1765,11 @@ verifyArtifactRegression standby options request = do
                       invalid
                     pure Retained
               change $ \measured -> measured{testPatchDisposition = Just placement}
-            before <- maybe (sealVerifier directory verifier preparationFailed) (pure . (.digest)) preloaded
+            before <- maybe (sealSource rpc preparationFailed) (pure . (.digest)) preloaded
             copy rpc (directory </> "script.sh") "/run/monoscope-regression.sh"
             change $ \measured -> measured{sourceBefore = Just before}
             for_ artifact.testPatch \_ -> do
-              frozen <- verifierHash rpc "/run/monoscope-test-paths"
+              frozen <- guestFingerprint rpc "/run/monoscope-test-paths"
               change $ \measured -> measured{testFilesSha256 = Just frozen}
               prior <- readIORef executions
               let firstFrozen = viaNonEmpty head prior >>= \case Measured _ measured -> measured.testFilesSha256; _ -> Nothing
@@ -1783,11 +1786,11 @@ verifyArtifactRegression standby options request = do
               LogLimit -> change $ \measured -> measured{status = OutputLimit, reason = Just "Check output limit"}
               Exited exit -> do
                 change $ \measured -> measured{exitCode = Just exit}
-                afterTest <- verifierHash rpc "/run/monoscope-baseline-paths"
+                afterTest <- guestFingerprint rpc "/run/monoscope-baseline-paths"
                 (after, trial) <- case artifact.benchmark of
                   Just workload | afterTest == before -> do
                     samples <- runWorkload (rpc . Execute . check) workload
-                    (,samples) <$> verifierHash rpc "/run/monoscope-baseline-paths"
+                    (,samples) <$> guestFingerprint rpc "/run/monoscope-baseline-paths"
                   _ -> pure (afterTest, Nothing)
                 let runtime = Just $ timing trial
                 change $ \measured -> measured{runtime}
@@ -2056,9 +2059,7 @@ lookupWorkspace warmFailure options operation request = do
                 tracked <- git ["-C", clean, "ls-files", "-z"]
                 writeFileLBS (source </> "tracked") tracked
                 copy (source </> "tracked") "/run/monoscope-baseline-paths"
-                writeFileBS (source </> "fingerprint.sh") $ encodeUtf8 fingerprintScript
-                copy (source </> "fingerprint.sh") "/run/monoscope-fingerprint.sh"
-                let sourceHash = execute (Just "/workspace") False ("/bin/bash" :| ["--noprofile", "--norc", "/run/monoscope-fingerprint.sh"]) >>= parseHash
+                let sourceHash = guestFingerprint rpc "/run/monoscope-baseline-paths"
                 before <- sourceHash
                 for_ dependency \expected -> do
                   archive <- maybe invalid pure options.dependencyArchive
@@ -2187,14 +2188,15 @@ mkRegressionRequest :: UUIDId "project" -> UUIDId run -> UUIDId "agent_attempt" 
 mkRegressionRequest project run attempt session base image baseline headBaseline artifact revisions = first toText $ AET.parseEither AE.parseJSON $ AE.object ["projectId" AE..= project, "runId" AE..= run, "attemptId" AE..= attempt, "sessionId" AE..= session, "base" AE..= base, "imageBuildId" AE..= image, "headWorkspace" AE..= headBaseline, "workspace" AE..= baseline, "artifact" AE..= artifact, "revisions" AE..= revisions]
 
 
--- Each 16 GiB drive is an ordered list of independent 64 MiB Zstandard frames.
+-- Each drive is an ordered list of independent 64 MiB Zstandard frames.
 -- A chunk is shared only within its project's repository. Publish the index last.
-cacheBlocks :: Int
-cacheBlocks = 256
+cacheFrameBytes, initialCacheBytes :: Word64
+cacheFrameBytes = 64 * 1024 * 1024
+initialCacheBytes = 256 * cacheFrameBytes
 
 
-cacheSize :: Word64
-cacheSize = 16 * 1024 ^ (3 :: Int)
+validCacheSize :: Word64 -> Bool
+validCacheSize bytes = bytes == initialCacheBytes || bytes == 2 * initialCacheBytes
 
 
 cacheScope :: ProjectId -> FilePath -> Text
@@ -2209,7 +2211,7 @@ backupCache :: FilePath -> ProjectId -> FilePath -> IO (Word64, Word64)
 backupCache config project disk = withTempDirectory (takeDirectory disk) ".pack-" \stage -> do
   let source = stage </> "cache.ext4"
       scope = cacheScope project disk
-      blockSize = fromIntegral cacheSize `div` cacheBlocks
+      blockSize = fromIntegral cacheFrameBytes
   key <- withFileLock (disk <> ".lock") Exclusive \_ -> do
     key <- decode @Fingerprint =<< readBounded (disk <> ".pending") 256
     Posix.createLink disk source
@@ -2217,7 +2219,7 @@ backupCache config project disk = withTempDirectory (takeDirectory disk) ".pack-
   remote <- readRemote config
   connection <- connectStorage remote
   -- Sparse cache drives can be almost entirely holes. Encode their shared zero frame once.
-  withFile source \_ bytes -> ensure $ bytes == cacheSize
+  size <- withFile source \_ bytes -> ensure (validCacheSize bytes) $> bytes
   regions <- readProcessStdout_ $ proc "qemu-img" ["map", "-f", "raw", "--output=json", source]
   let hole = AE.withObject "Extent" \extent -> do
         guardM $ extent AE..: "zero"
@@ -2225,7 +2227,7 @@ backupCache config project disk = withTempDirectory (takeDirectory disk) ".pack-
         (start,) . (+ start) <$> extent AE..: "length"
       holes = mapMaybe (AET.parseMaybe hole) $ fromRight [] $ AE.eitherDecode @[AE.Value] regions
       emptyAt i = any (\(start, end) -> start <= i * blockSize && end >= (i + 1) * blockSize) holes
-      blocks = [0 .. cacheBlocks - 1]
+      blocks = [0 .. fromIntegral (size `div` cacheFrameBytes) - 1]
       indices = case find emptyAt blocks of
         Nothing -> blocks
         Just zero -> [if emptyAt i then zero else i | i <- blocks]
@@ -2274,13 +2276,14 @@ hydrateCache config project disk key = withTempDirectory (takeDirectory disk) ".
     liftIO $ ensure $ response.gorObjectInfo.oiSize <= 65536
     runConduit $ response.gorObjectStream .| CC.takeE 65537 .| CC.sinkLazy
   ensure $ LBS.length encoded <= 65536
-  (objectFor, frames) <- case AE.eitherDecode @[FileFingerprint] encoded of
+  (objectFor, frames, size) <- case AE.eitherDecode @[FileFingerprint] encoded of
     Right frames -> do
-      ensure $ length frames == cacheBlocks && all (\frame -> frame.bytes > 0 && frame.bytes <= 2 * cacheSize `div` fromIntegral cacheBlocks) frames
-      pure (frameObject scope, frames)
+      let bytes = fromIntegral (length frames) * cacheFrameBytes
+      ensure $ validCacheSize bytes && all (\frame -> frame.bytes > 0 && frame.bytes <= 2 * cacheFrameBytes) frames
+      pure (frameObject scope, frames, bytes)
     Left _ -> do
       legacy <- decode @FileFingerprint $ toStrict encoded
-      pure (const $ prefix <> ".zst", [legacy])
+      pure (const $ prefix <> ".zst", [legacy], initialCacheBytes)
   ensure $ sum (map (.bytes) frames) <= remote.maxBytes
   void $ pooledForConcurrentlyN 4 (ordNubOn (digestText . (.sha256)) frames) \frame -> do
     withBinaryFile (path frame) WriteMode \handle -> storage connection do
@@ -2289,8 +2292,8 @@ hydrateCache config project disk key = withTempDirectory (takeDirectory disk) ".
       runConduit $ response.gorObjectStream .| CC.takeE (fromIntegral frame.bytes + 1) .| CC.sinkHandle handle
     fingerprint (path frame) >>= ensure . (== frame)
   -- Bash counts file size in KiB. Bound decompression even for a corrupt frame.
-  void $ readProcessStdout_ $ proc "bash" $ ["-c", "ulimit -f 16777216 && exec zstd -qdc --sparse -- \"$@\" >\"$0\"", raw] <> map path frames
-  withFile raw \_ bytes -> ensure $ bytes == cacheSize
+  void $ readProcessStdout_ $ proc "bash" $ ["-c", "ulimit -f " <> show (size `div` 1024) <> " && exec zstd -qdc --sparse -- \"$@\" >\"$0\"", raw] <> map path frames
+  withFile raw \_ bytes -> ensure $ bytes == size
   Posix.setFileMode raw 0o400
   withFileLock (disk <> ".lock") Exclusive \_ -> do
     Posix.createLink raw disk
@@ -2410,8 +2413,12 @@ prepareHead options script image leased revision directory
       let Resources{cpus, memoryMiB} = shapeResources options.shape
       rpc @() $ BuildHead (Sandbox resolved.assetDir cpus memoryMiB RegistryCow $ one ("/checkout", options.checkout), leased.resumePath, headPath)
       checkoutGuest (run $ Just "/") True $ revisionText revision
+      before <- sealSource rpc invalid
       rpc @() $ CopyFile $ Copy script "/run/monoscope-prepare.sh"
       run (Just "/workspace") $ agentCommand ["/bin/bash", "--noprofile", "--norc", "/run/monoscope-prepare.sh"]
+      after <- sealSource rpc invalid
+      actual <- checkedRoot rpc invalid $ agentGit ["rev-parse", "HEAD"]
+      unless (before == after && T.strip actual == revisionText revision) $ throwIO $ userError "Head preparation changed tracked source"
       PreparedCheckpoint <$> captureSnapshot rpc image headPath
 
 
@@ -2473,9 +2480,15 @@ verifySnapshot snapshot = do
 fingerprint :: FilePath -> IO FileFingerprint
 fingerprint path = withFile path \handle size -> do
   ensure $ size > 0
-  bytes <- LBS.hGetContents handle
-  digest <- evaluate (show (hashlazy bytes :: Digest SHA256) :: Text)
-  pure $ FileFingerprint (Fingerprint digest) size
+  -- Let OpenSSL use hardware acceleration on large images. Hash the already
+  -- validated descriptor so the fast path never reopens a path by name.
+  openssl <- if size >= 16 * 1024 * 1024 then findExecutable "openssl" else pure Nothing
+  digest <- case openssl of
+    Just exe -> do
+      raw <- readProcessStdout_ $ setStdin (useHandleOpen handle) $ proc exe ["dgst", "-sha256", "-binary"]
+      maybe invalid pure $ digestFromByteString $ toStrict raw
+    Nothing -> evaluate . hashlazy =<< LBS.hGetContents handle
+  pure $ FileFingerprint (Fingerprint $ show (digest :: Digest SHA256)) size
 
 
 readBounded :: FilePath -> Word64 -> IO ByteString
@@ -2536,20 +2549,47 @@ sha bytes = Fingerprint $ show (hash bytes :: Digest SHA256)
 fingerprintScript :: Text
 fingerprintScript =
   """
-  set -euo pipefail
-  while IFS= read -r -d '' file; do
-    if [ -d "./$file" ] && [ ! -L "./$file" ]; then
-      find -P "./$file" -print0 | LC_ALL=C sort -z
-    else printf '%s\\0' "./$file"; fi
-  done < "${1:-/run/monoscope-baseline-paths}" |
-  while IFS= read -r -d '' file; do
-    file=${file#./}
-    printf '%s\\0' "$file"
-    if [ -e "./$file" ] || [ -L "./$file" ]; then
-      /usr/bin/stat -c '%f' -- "./$file"
-      if [ -L "./$file" ]; then /usr/bin/readlink -z -- "./$file"; elif [ -d "./$file" ]; then printf 'directory\\0'; else /usr/bin/sha256sum -- "./$file"; fi
-    else printf 'missing\\0'; fi
-  done | /usr/bin/sha256sum
+  import hashlib, os, stat, sys
+
+  def tree(path):
+      try:
+          mode = os.lstat(path).st_mode
+      except (FileNotFoundError, NotADirectoryError):
+          mode = 0
+      yield path, mode
+      if stat.S_ISDIR(mode):
+          with os.scandir(path) as entries:
+              for entry in entries:
+                  yield from tree(entry.path)
+
+  files = open(sys.argv[1], 'rb').read().split(b'\\0')
+  if files.pop() or b'' in files:
+      raise ValueError('invalid paths')
+  total = hashlib.sha256()
+  for item in files:
+      for path, mode in sorted(tree(b'./' + item)):
+          total.update(path[2:] + b'\\0')
+          if not mode:
+              total.update(b'missing\\0')
+              continue
+          total.update(b'%x\\n' % mode)
+          if stat.S_ISLNK(mode):
+              total.update(os.readlink(path) + b'\\0')
+          elif stat.S_ISDIR(mode):
+              total.update(b'directory\\0')
+          elif stat.S_ISREG(mode):
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as f:
+                  if os.fstat(f.fileno()).st_mode != mode:
+                      raise ValueError('file mode changed')
+                  digest = hashlib.sha256()
+                  for block in iter(lambda: f.read(131072), b''):
+                      digest.update(block)
+              # Preserve the GNU sha256sum format used by existing checkpoints.
+              escaped = path.replace(b'\\\\', b'\\\\\\\\').replace(b'\\n', b'\\\\n').replace(b'\\r', b'\\\\r')
+              total.update((b'\\\\' if path != escaped else b'') + digest.hexdigest().encode() + b'  ' + escaped + b'\\n')
+          else:
+              raise ValueError('unsupported file')
+  print(total.hexdigest())
   """
 
 
@@ -2705,16 +2745,26 @@ withOwner supplied action = do
   withAsync (catchAny (forever $ threadDelay 250000 >> present) $ throwTo thread) $ const action
 
 
--- A query error caused by the absent local S3 fixture can include the expected failure literal.
+-- | Build and fixture diagnostics can quote the expected failure literal before a test runs.
 --
 -- >>> let connection = "S3 error: error sending request for url (http://" :: ByteString
 -- >>> map (isJust . localStoreError . (connection <>)) ["127.0.0.1:9000/logs)", "localhost:4010/x)", "store.example:9000/x)", "elsewhere)\nhttp://localhost:9000/x"]
 -- [True,True,False,False]
+-- >>> localStoreError ("ld.lld: error: failed to write output: No space left on device\n" <> BS.replicate 6000 32)
+-- Just "The build disk ran out of space. Reuse prepared dependencies and build only the affected test target before retrying."
+-- >>> map (isJust . localStoreError) ["retry token was lost: No space left on device", "ld.lld: error: x\nNo space left on device"]
+-- [False,False]
 localStoreError :: ByteString -> Maybe Text
-localStoreError output =
-  "Local object storage was unreachable. Start MinIO with proof-service and point the test client at its URL before retrying." <$ guard ("S3 error" `BS.isInfixOf` output && any failed (BS.split 10 output))
+localStoreError output
+  | reported "No space left on device" compiler =
+      Just "The build disk ran out of space. Reuse prepared dependencies and build only the affected test target before retrying."
+  | reported "S3 error" loopback =
+      Just "Local object storage was unreachable. Start MinIO with proof-service and point the test client at its URL before retrying."
+  | otherwise = Nothing
   where
-    failed line = all (`BS.isInfixOf` line) ["S3 error", "error sending request"] && any (`BS.isInfixOf` line) ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+    reported message matches = any (\line -> message `BS.isInfixOf` line && matches line) (B8.lines output)
+    compiler line = any (`BS.isInfixOf` line) ["rustc-LLVM ERROR:", "error: failed to write", "final link failed:", "ld.lld: error:"]
+    loopback line = "error sending request" `BS.isInfixOf` line && any (`BS.isInfixOf` line) ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
 
 
 -- | Whether a check's log shows its build failing, for each stack the guest builds: a failure
