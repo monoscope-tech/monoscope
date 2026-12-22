@@ -5375,18 +5375,18 @@ spec = around withTestResources $ describe "Production impact reviews" do
     quiet `shouldNotSatisfy` reaches "/issues/comments/99"
     reviewState `shouldReturn` Just Reviews.Superseded
     runQueryEffect tr $ Reviews.updateSettings reviewPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.ReadyPullRequests False mempty Nothing Nothing)
-    -- Unmapped repositories publish a coverage gap without calling the model.
+    -- A repository-wide mapping used to skip automatic proofs without a telemetry service.
     dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only reviewPid)
-    unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Review agent called without measured evidence")
-    unmapped `shouldSatisfy` T.isInfixOf "Coverage unknown"
-    unmapped `shouldNotSatisfy` T.isInfixOf "test-service]("
-    -- A repository-wide fix PR still gets its requested proof, without service access.
-    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (asked, run.id)
-    proofOnly <- review $ repositoryReview \_ respond knowledge unlift -> do
-      unlift (respond $ Agent.TelemetryQuery "test-service" "| summarize count()") >>= (`shouldSatisfy` isLeft)
-      unlift (knowledge Agent.OpenIssues) >>= (`shouldSatisfy` isLeft)
-      resultText result{Impact.findings = [], Impact.claims = Just [Impact.Claim (Just False) "Checkout retries" Impact.Unverified "The test toolchain is unavailable." []]}
-    sentTo "/issues/comments/99" proofOnly `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
+    let sourceReview :: ATBackgroundCtx a -> ATBackgroundCtx a
+        sourceReview = repositoryReview \_ respond knowledge unlift -> do
+          unlift (respond $ Agent.TelemetryQuery "test-service" "| summarize count()") >>= (`shouldSatisfy` isLeft)
+          unlift (knowledge Agent.OpenIssues) >>= (`shouldSatisfy` isLeft)
+          resultText result{Impact.findings = [], Impact.claims = Just [Impact.Claim (Just False) "Checkout retries" Impact.Unverified "The test toolchain is unavailable." []]}
+    for_ [Nothing, asked] \request -> do
+      dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (request, run.id)
+      proofOnly <- review sourceReview
+      sentTo "/issues/comments/99" proofOnly `shouldSatisfy` T.isInfixOf "The test toolchain is unavailable."
+      sentTo "/issues/comments/99" proofOnly `shouldNotSatisfy` T.isInfixOf "test-service]("
     dbExec tr "UPDATE projects.pr_review_runs SET request = NULL WHERE id = ?" (Only run.id)
     void $ testServant tr $ CodeContextPage.impactReviewSettingsPostH reviewPid (Reviews.ReviewSettingsForm "impact-org" "checkout" Reviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing)
     void $ deliver tr $ payload "synchronize" (T.replicate 40 "b") "2025-01-01T00:01:00Z"
@@ -5513,11 +5513,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Memory.latestPages reviewPid) >>= (\pages -> length pages `shouldBe` length forkPages)
     runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy reviewPid routine.conversationId Issues.Observe
     dbExec tr "DELETE FROM projects.code_mappings WHERE project_id = ? AND service IS NOT NULL" (Only reviewPid)
-    review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Observe coverage-gap review must not call the model") >>= (`shouldNotSatisfy` posts "/issues/")
+    review sourceReview >>= (`shouldNotSatisfy` posts "/issues/")
     Just observedRun <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview run.id
     observedRun.status `shouldBe` Issues.RunSucceeded
     runQueryEffect tr (Issues.listRunArtifacts reviewPid observedRun.id) >>= (\artifacts -> T.intercalate " " (mapMaybe (.content) artifacts) `shouldSatisfy` T.isInfixOf "Observe policy: the GitHub comment was not updated.")
 
+    -- A telemetry review without a service still reports the gap without recording proofs.
+    runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy reviewPid routine.conversationId Issues.Autonomous
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ AE.toJSON $ Reviews.Ask "ada" Reviews.Review Nothing Nothing, run.id)
+    unmapped <- sentTo "/issues/comments/99" <$> review (interpose @Agent.CodeReview \_ _ -> liftIO $ fail "Telemetry review ran without a mapped service")
+    unmapped `shouldSatisfy` T.isInfixOf "Coverage unknown"
     for_ (["policy", "revision", "evidence"] :: [Text]) $ \restriction -> do
       runQueryEffect tr $ Issues.setRoutinePolicy routine.requestedBy reviewPid routine.conversationId Issues.Autonomous
       revisionChanged <- newIORef False
