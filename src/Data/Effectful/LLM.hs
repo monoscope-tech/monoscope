@@ -392,8 +392,9 @@ completeChat t apiKey params = (>>= \obj -> (`Reply` Just (usageOf obj)) <$> fir
 requestChat :: HC.Manager -> Text -> OpenAIV1.CreateChatCompletion -> IO (Either Text OpenAIV1.ChatCompletionObject)
 requestChat mgr apiKey params = do
   base <- Client.parseBaseUrl "https://api.openai.com"
-  -- No response timeout, as OpenAI.V1.getClientEnv sets: long generations need it.
-  let env = (Client.mkClientEnv mgr base){Client.makeClientRequest = \u r -> (\req -> req{HC.responseTimeout = HC.responseTimeoutNone}) <$> Client.defaultMakeClientRequest u r}
+  -- Not streamed, so this bounds the whole generation: 5 min, above the slowest completed call seen (138 s; p99
+  -- 20 s over 16k calls to 2026-12-25). Without one a stalled call held its job ~10 min until the job timeout.
+  let env = (Client.mkClientEnv mgr base){Client.makeClientRequest = \u r -> (\req -> req{HC.responseTimeout = HC.responseTimeoutMicro 300_000_000}) <$> Client.defaultMakeClientRequest u r}
       Methods{createChatCompletion} = makeMethods env apiKey Nothing Nothing
   first (("LLM Error: " <>) . show) <$> tryAny (createChatCompletion params)
 

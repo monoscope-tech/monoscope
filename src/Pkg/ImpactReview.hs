@@ -828,7 +828,7 @@ prepareFixWorkspace pid fid =
 enlargeAfterOutOfMemory :: (DB es, Log.Log :> es) => Projects.ProjectId -> Text -> Text -> Agent.CheckReceipt -> Eff es ()
 enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.OutOfMemory) do
   Reviews.enlargeChecks pid owner repo
-  Log.logAttention "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
+  Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
 
 
 confident :: Map Text Double -> Text -> Bool
@@ -2427,9 +2427,12 @@ projectMemory context attempt authorized request = do
 writeWiki :: Issues.RunContext -> Catalog.WikiWrite -> Tx.Transaction (Either Text AE.Value)
 writeWiki context write = response <$> Memory.writeRunPageTx context.projectId context.id write.edit
   where
+    -- A conflict is the agent's to resolve, so it is a result, not a tool error: pi-otel traces a tool error as a
+    -- failure, and each one became a critical issue (as the in-app agent already answers, in Pkg.AI).
+    conflict guidance = Right $ AE.object ["conflict" AE..= (guidance :: Text)]
     response = \case
-      Left Memory.StaleRevision -> Left "Wiki page changed; read the latest revision before editing again"
-      Left Memory.PathTaken -> Left "Wiki path is already in use; choose another page ID for a new page"
+      Left Memory.StaleRevision -> conflict "Wiki page changed; read the latest revision before editing again"
+      Left Memory.PathTaken -> conflict "Wiki path is already in use; choose another page ID for a new page"
       Right page -> Right $ AE.toJSON page
 
 
