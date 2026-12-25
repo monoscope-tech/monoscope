@@ -191,10 +191,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist-newstyle
-          key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
-            ${{ runner.os }}-container-cabal-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
 
       - name: Download frontend artifacts
         uses: actions/download-artifact@v8

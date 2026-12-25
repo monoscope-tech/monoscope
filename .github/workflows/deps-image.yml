@@ -73,9 +73,38 @@ jobs:
           name: deps-digest-${{ matrix.arch }}
           path: ${{ runner.temp }}/deps-digests/${{ matrix.arch }}
 
+  # A dispatched branch proves a toolchain bump before it merges: its image gets only a :<sha> tag, unsigned,
+  # for the branch to pin by digest. Never latest, which every other PR and production build resolves.
+  branch-manifest:
+    name: Publish branch manifest
+    needs: build-deps
+    if: github.ref != 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DEPS: ghcr.io/monoscope-tech/monoscope-deps
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GH_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deps-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/deps-digests
+      - run: |
+          docker buildx imagetools create -t "$DEPS:$GITHUB_SHA" "$DEPS@$(cat "$RUNNER_TEMP/deps-digests/amd64")" "$DEPS@$(cat "$RUNNER_TEMP/deps-digests/arm64")"
+          echo "Pin: $DEPS@$(docker buildx imagetools inspect "$DEPS:$GITHUB_SHA" --format '{{.Manifest.Digest}}')" | tee -a "$GITHUB_STEP_SUMMARY"
+
   merge-manifest:
     name: Merge Multi-Arch Manifest
     needs: build-deps
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

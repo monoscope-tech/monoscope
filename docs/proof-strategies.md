@@ -47,7 +47,7 @@ pre-bundling on first load, and the recording shows what users get.
 
 ### Haskell
 
-The guest seeds the cabal store with GHC 9.12.2's compiled Hackage packages; anything else builds from
+The guest seeds the cabal store with GHC 9.14.2's compiled Hackage packages; anything else builds from
 Hackage once and stays in the checkpoint. `prepare.sh` builds `make css`, `assets` or `frontend` first
 when the Makefile has them (Template Haskell often embeds their output), then `cabal build all` with
 tests, its configuration in `cabal.project.local` so later plain `cabal build` and `cabal test` reuse

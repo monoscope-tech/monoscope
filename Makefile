@@ -1,5 +1,5 @@
 # Single source of truth for GHC version: cabal.project's `with-compiler: ghc-X.Y.Z`.
-# Dockerfile.deps and .github/workflows/cli-release.yml must be kept in sync manually.
+# Dockerfile.haskell, Dockerfile.deps and ci/compose.yml must be kept in sync manually.
 GHC_VERSION := $(shell awk '/^with-compiler:[[:space:]]*ghc-/ {sub(/^ghc-/, "", $$2); print $$2}' cabal.project)
 GHC := ghc-$(GHC_VERSION)
 ARCH := $(shell uname -m | sed 's/arm64/aarch64/' | tr '[:upper:]' '[:lower:]')

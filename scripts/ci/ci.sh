@@ -73,7 +73,7 @@ PATHSET_cli='cli shared cabal.project cabal.project.freeze'
 # — an edit to the Claude review or CLI release workflow says nothing about the
 # test suite, and invalidating a 40-minute suite over it would train people to
 # distrust the cache.
-PATHSET_meta='Makefile Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml .github/workflows/verified-deps.yml'
+PATHSET_meta='Makefile Dockerfile.haskell Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml .github/workflows/verified-deps.yml'
 
 pathset() { eval "printf '%s' \"\${PATHSET_$1:-}\""; }
 
@@ -744,7 +744,9 @@ COMPOSE_PROJECT="monoscope-ci-$(printf '%s' "$ROOT" | sha256 | cut -c1-12)"
 # first is the original): its next sign-off starts warm, and disk stays bounded at three sets.
 DIST_VOLUMES=(monoscope-ci_dist monoscope-ci_dist-1 monoscope-ci_dist-2)
 export MONOSCOPE_CI_DIST_VOLUME=${DIST_VOLUMES[$(( $( (git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD) | cksum | cut -d' ' -f1) % 3 ))]}
-SHARED_VOLUMES=(monoscope-ci_cabal monoscope-ci_npm "$MONOSCOPE_CI_DIST_VOLUME" monoscope-ci_playwright)
+# Docker seeds only an empty volume from the image, so each GHC gets its own store volume.
+export MONOSCOPE_CI_CABAL_VOLUME=monoscope-ci_cabal-$(sed -n 's/^with-compiler: *//p' cabal.project)
+SHARED_VOLUMES=("$MONOSCOPE_CI_CABAL_VOLUME" monoscope-ci_npm "$MONOSCOPE_CI_DIST_VOLUME" monoscope-ci_playwright)
 # The runner holds the checkout and .git read-write, so it runs the deps image master signed, by digest:
 # the latest tag is one any GH_TOKEN holder can move.
 runner_image() { MONOSCOPE_CI_DEPS_IMAGE=$(scripts/ci/release.sh deps-image) && export MONOSCOPE_CI_DEPS_IMAGE; }

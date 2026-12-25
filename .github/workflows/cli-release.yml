@@ -96,7 +96,7 @@ jobs:
         uses: haskell-actions/setup@v2
         with:
           ghc-version: ${{ steps.ghc.outputs.version }}
-          cabal-version: '3.14'
+          cabal-version: '3.18.2.0' # GHC 9.14.2's jobserver protocol needs cabal >= 3.18
 
       # No Actions cache: the published binary would build on entries any master-scope job can write.
       - name: Build CLI binary
