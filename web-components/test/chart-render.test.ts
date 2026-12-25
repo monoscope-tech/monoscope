@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { renderPng } from '../src/chart-cli';
+import { renderPng } from '../src/chart-render';
 
 describe('widget PNG render', () => {
   // widgetPng_layeredChart_rendersEveryPoint: a progressive series asked zrender for a second canvas, and the
@@ -24,7 +24,7 @@ describe('widget PNG render', () => {
   });
 });
 
-// Pure-red pixels in the image from @fromX@ (a fraction of its width) to just short of its right edge.
+// Pure-red pixels from fromX (a fraction of the width) to just short of the right edge.
 const redPixels = async (png: Buffer, fromX: number) => {
   const image = await loadImage(png);
   const ctx = createCanvas(image.width, image.height).getContext('2d');
