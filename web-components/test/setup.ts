@@ -1,7 +1,7 @@
 // This file will be executed before running tests
 import { afterAll, vi } from 'vitest';
 
-// A file that opts into `@vitest-environment node` (chart-cli renders on a real canvas) has no DOM to shim.
+// A file that opts into `@vitest-environment node` (chart-render draws on a real canvas) has no DOM to shim.
 if (typeof window !== 'undefined') {
   // main.ts runs at import time and calls these globals; stub them so any component
   // (e.g. log-list → widgets → main) is importable in jsdom without throwing.
