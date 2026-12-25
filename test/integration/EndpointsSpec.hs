@@ -5,6 +5,7 @@
 module EndpointsSpec (spec) where
 
 import BackgroundJobs qualified
+import Control.Concurrent (threadDelay)
 import Control.Lens ((.~), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
@@ -118,6 +119,24 @@ spec = around withTestResources do
     runTestBg frozenTime tr $ deciding opaque $ BackgroundJobs.reviewResidualEndpointGroups pid
     (map (length . (.questions)) <$> readIORef asked) `shouldReturn` [4]
     dbQuery @_ @(Text, Text) tr [sql| SELECT verdict, shape FROM apis.endpoint_group_reviews WHERE project_id = ? |] (Only pid) `shouldReturn` [("param", "token")]
+
+  it "endpoint group review limits concurrent decision calls without dropping groups" \tr -> do
+    pid <- createTestProject tr "group-review-concurrency"
+    let prefixes = ["k9f2", "q7x1", "z3m8", "m4n5", "r6s7", "t8u9", "v1w2", "x3y4"]
+        paths = ["/v1/files/" <> prefix <> "/" <> value | prefix <- prefixes, value <- ["a9f2", "b7x1", "c3m8"]]
+    insertEndpoints tr [endpoint pid "GET" host path | path <- paths]
+    inFlight <- newIORef (0 :: Int)
+    maximumInFlight <- newIORef (0 :: Int)
+    let opaque d = do
+          current <- atomicModifyIORef' inFlight (\n -> (n + 1, n + 1))
+          atomicModifyIORef' maximumInFlight (\n -> (max n current, ()))
+          threadDelay 50_000
+          atomicModifyIORef' inFlight (\n -> (n - 1, ()))
+          pure $ answeringAll 0.1 d
+    runTestBg frozenTime tr $ deciding opaque $ BackgroundJobs.reviewResidualEndpointGroups pid
+    observed <- readIORef maximumInFlight
+    unless (observed <= 4) $ expectationFailure $ "endpoint group decision concurrency exceeded cap: " <> show observed
+    dbOne tr [sql| SELECT count(*)::int FROM apis.endpoint_group_reviews WHERE project_id = ? |] (Only pid) >>= (`shouldSatisfy` (>= 8))
 
   it "a new endpoint a decision model settles as a scanner probe is acknowledged, not announced" \tr -> do
     pid <- createTestProject tr "scanned"

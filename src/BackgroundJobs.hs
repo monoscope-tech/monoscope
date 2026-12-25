@@ -4439,7 +4439,9 @@ reportUnwrittenIdRules = do
 askGroupVerdicts :: Projects.ProjectId -> Text -> Decisions.GroupKind -> Decisions.GroupPass -> [(Text, Text, [Text])] -> ATBackgroundCtx (Maybe (HM.HashMap Text (Drain.GroupVerdict, Text)))
 askGroupVerdicts pid failMsg kind stage groups = do
   ctx <- ask @Config.AuthContext
-  (failed, answered) <- partitionEithers <$> forConcurrently groups \(k, context, members) -> bimapF (k,) (k,) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupReview kind stage context members))
+  results <- fmap concat $ forM (chunksOf endpointGroupReviewConcurrency groups) \batch ->
+    forConcurrently batch \(k, context, members) -> bimapF (k,) (k,) (uncurry (Decisions.decide ctx.config pid Projects.UsageBackground) (Decisions.groupReview kind stage context members))
+  let (failed, answered) = partitionEithers results
   unless (null failed) $ Log.logAttention failMsg (pid, failed)
   pure $ HM.fromList answered <$ guard (not (null answered) || null failed)
 
@@ -4673,6 +4675,11 @@ looksLikeRouteWord t = T.length t >= 4 && T.all (\c -> isAsciiLower c || c == '-
 -- few passes rather than spending a project's whole backlog of tokens at once.
 endpointGroupReviewBatch :: Int
 endpointGroupReviewBatch = 30
+
+
+-- | Keep one review batch below the provider's concurrent-request limit.
+endpointGroupReviewConcurrency :: Int
+endpointGroupReviewConcurrency = 4
 
 
 -- | Migrate anomalies/issues onto canonical endpoints and delete the merged-out
