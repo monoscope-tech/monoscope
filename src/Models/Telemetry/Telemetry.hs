@@ -72,7 +72,6 @@ module Models.Telemetry.Telemetry (
   exemplarPoints,
   metricExemplars,
   bulkInsertOtelMetrics,
-  mintMetricIds,
   metricSeriesId,
   bulkInsertOtelLogsAndSpansTF,
   TfWrite (..),
@@ -85,8 +84,6 @@ module Models.Telemetry.Telemetry (
   writeFailureDlqHeaders,
   writeBatchIdentity,
   PoisonMsg,
-  deadIdentityReason,
-  deadIdentityReasonFor,
   BulkInsertResult (..),
   SilentUnderPersistError (..),
   unaccountedRows,
@@ -1812,22 +1809,6 @@ type PoisonMsg =
   -- ^ @(ackId, rawBytes, errorReason)@
 
 
--- | Reason prefix for a payload whose every API key is unknown, revoked, or on a deleted
--- project per a fresh database read. The one poison 'Pkg.Queue.retryDestination' drops
--- (counted and logged) instead of parking once the retry tiers are exhausted.
-deadIdentityReason :: Text
-deadIdentityReason = "unknown api key"
-
-
--- | The reason for a payload whose @keys@ are all dead. Each key is cut to a prefix: the reason
--- rides in Kafka headers and logs, and a dead key may be a live one mistyped.
---
--- >>> deadIdentityReasonFor ["xqBPL8UdPn4znIIa0qZs", "k1"]
--- "unknown api key: xqBPL8Ud\8230, k1\8230"
-deadIdentityReasonFor :: [Text] -> Text
-deadIdentityReasonFor keys = deadIdentityReason <> ": " <> T.intercalate ", " [T.take 8 k <> "…" | k <- keys]
-
-
 -- | Rows inserted by a single-side ('bulkInsertOtelLogsAndSpans') bulk write.
 -- A whole batch either lands or throws (no per-row isolation), so this is just
 -- a count; the dual-write cross-check ('unaccountedRows') compares it against
@@ -3235,8 +3216,7 @@ mintMetricIds = V.map $ \r -> r{id = Just $ fromMaybe (metricId r) r.id}
 
 
 -- | Write raw metrics to TimeFusion, as 'bulkInsertOtelLogsAndSpansTF' does logs and
--- spans. The caller mints ids before calling this function; it is repeated
--- defensively here so ad-hoc producers cannot write random ids.
+-- spans. Mints the deterministic id of any record without one, so a replay keeps its ids.
 bulkInsertOtelMetrics
   :: (Concurrent :> es, Hasql :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
   => MetricCatalogBuffer

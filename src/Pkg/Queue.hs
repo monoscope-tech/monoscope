@@ -70,7 +70,6 @@ import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Instrumentation.Kafka qualified as OKafka
 import OpenTelemetry.Trace (TracerProvider)
 import Pkg.IngestBudget qualified as IngestBudget
-import Pkg.Metrics qualified as Metrics
 import Relude
 import Relude.Extra.Foldable1 (minimum1)
 import System.Config
@@ -431,7 +430,7 @@ stallTicks :: Int
 stallTicks = 300
 
 
-data RetryRoute = RetryTier Text Int | Parking Text | Drop
+data RetryRoute = RetryTier Text Int | Parking Text
   deriving stock (Eq, Show)
 
 
@@ -448,19 +447,13 @@ parkingTopicFor :: Text -> Text
 parkingTopicFor base = base <> "-parking"
 
 
--- | Destination for a message that has now failed @attempt@ times (1-based) for @reason@:
--- the matching tier, or once the tiers are exhausted the parking topic — unless this
--- final pass re-read its identity as dead ('Telemetry.deadIdentityReason'): that is dropped.
+-- | Destination for a message that has now failed @attempt@ times (1-based): the matching
+-- tier, or once the tiers are exhausted the parking topic.
 --
--- >>> let route = retryDestination (retryTiers "dlq") (parkingTopicFor "dlq")
--- >>> map (route "unresolved project") [1, 2, 3, 4, 99]
+-- >>> map (retryDestination (retryTiers "dlq") (parkingTopicFor "dlq")) [1, 2, 3, 4, 99]
 -- [RetryTier "dlq" 5,RetryTier "dlq-retry-60s" 60,RetryTier "dlq-retry-600s" 600,Parking "dlq-parking",Parking "dlq-parking"]
--- >>> map (route "unknown api key: dummy") [1, 2, 3, 4, 99]
--- [RetryTier "dlq" 5,RetryTier "dlq-retry-60s" 60,RetryTier "dlq-retry-600s" 600,Drop,Drop]
-retryDestination :: [(Text, Int)] -> Text -> Text -> Int -> RetryRoute
-retryDestination tiers park reason attempt = maybe exhausted (uncurry RetryTier) (tiers !!? (attempt - 1))
-  where
-    exhausted = if Telemetry.deadIdentityReason `T.isPrefixOf` reason then Drop else Parking park
+retryDestination :: [(Text, Int)] -> Text -> Int -> RetryRoute
+retryDestination tiers park attempt = maybe (Parking park) (uncurry RetryTier) (tiers !!? (attempt - 1))
 
 
 -- | Per-partition commit progress for the decoupled committer. @base@ is the
@@ -956,17 +949,16 @@ subChunksFor chunkTarget role dlqGroupKey nowEpoch byTP =
        in (ackId, fromMaybe "" record.crValue)
 
 
--- | A DB write or intentional drop is ready; an enqueued DLQ copy still needs
--- delivery before its source can be acknowledged.
+-- | A DB write is ready; an enqueued DLQ copy still needs delivery before its source can
+-- be acknowledged.
 data BatchAcks = AckReady {ackIds :: [Text]} | AckBuffered {ackIds :: [Text]}
 
 
--- | Publish failed messages to the dead-letter queue, retaining whether their
--- source acknowledgements still depend on Kafka delivery.
+-- | Publish failed messages to the dead-letter queue. Their source
+-- acknowledgements still depend on Kafka delivery.
 --
 -- The Kafka committer flushes before advancing source offsets. Pub/Sub resolves
 -- buffered acknowledgements with a flush before sending its source acknowledgement.
--- Intentional drops require no Kafka delivery.
 --
 -- Partial-failure semantics: if N-1 messages publish and the last fails, this
 -- throws and the caller holds the whole batch's offsets. On the next
@@ -974,10 +966,7 @@ data BatchAcks = AckReady {ackIds :: [Text]} | AckBuffered {ackIds :: [Text]}
 -- get DLQ'd again, duplicating in DLQ. The trade — duplicate DLQ entries
 -- vs. losing poison data — favors duplicates: DLQ is rare and replay tooling
 -- can dedupe by 'original-ack-id'.
---
--- Each message routes by its own reason: one batch can mix a dead identity, which is
--- dropped and counted at the parking attempt, with poison that must still park.
-publishToDeadLetterQueue :: (IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es BatchAcks
+publishToDeadLetterQueue :: (KE.KafkaProducer :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es ()
 publishToDeadLetterQueue base messages attributes = do
   let tiers = retryTiers base
       park = parkingTopicFor base
@@ -985,25 +974,18 @@ publishToDeadLetterQueue base messages attributes = do
   let nowEpoch = floor (utcTimeToPOSIXSeconds currentTime) :: Int
   -- Throws K.KafkaError on the first enqueue failure (via the producer
   -- interpreter); the caller catches it and refuses to advance offsets.
-  dropped <-
-    catMaybes <$> forM messages \(origTopicOrAckId, msgData, errorReason) -> do
-      -- dlqHeaders bumps monoscope-attempt-count; route by the *new* count to the
-      -- matching retry tier (or parking once exhausted) and stamp the per-message
-      -- due time so the replay consumer enforces the tier's backoff.
-      let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
-          attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
-          -- Raw message bytes verbatim — NEVER JSON-encoded, which would
-          -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
-          publish t attrs = Nothing <$ publishRawToKafka t msgData attrs
-      case retryDestination tiers park errorReason attempt of
-        RetryTier t delay -> publish t (HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
-        Parking t -> publish t baseAttrs
-        Drop -> pure $ Just (origTopicOrAckId, errorReason)
-  unless (null dropped) do
-    LogBase.logInfo "publishToDeadLetterQueue: dead identity exhausted its retries, dropped instead of parked"
-      $ AE.object ["dlq_base" AE..= base, "dropped_messages" AE..= length dropped, "ack_ids" AE..= map fst dropped, "reasons" AE..= ordNub (map snd dropped)]
-    Metrics.count Metrics.deadIdentityDropped (length dropped) [("cloudevents.event_type", OA.toAttribute t) | t <- maybeToList (HM.lookup "ce-type" attributes)]
-  pure $ (if length dropped == length messages then AckReady else AckBuffered) [ackId | (ackId, _, _) <- messages]
+  forM_ messages \(origTopicOrAckId, msgData, errorReason) -> do
+    -- dlqHeaders bumps monoscope-attempt-count; route by the *new* count to the
+    -- matching retry tier (or parking once exhausted) and stamp the per-message
+    -- due time so the replay consumer enforces the tier's backoff.
+    let baseAttrs = dlqHeaders errorReason (toText $ show currentTime) origTopicOrAckId attributes
+        attempt = fromMaybe 1 (readMaybe . toString =<< HM.lookup "monoscope-attempt-count" baseAttrs)
+        -- Raw message bytes verbatim — NEVER JSON-encoded, which would
+        -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
+        publish t = publishRawToKafka t msgData
+    case retryDestination tiers park attempt of
+      RetryTier t delay -> publish t (HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
+      Parking t -> publish t baseAttrs
   where
     -- \| Headers stamped on every DLQ publish. Left-biased '<>' keeps first-failure
     -- forensics (original-topic, original-ack-id, failed-at) intact across
@@ -1034,7 +1016,7 @@ publishToDeadLetterQueue base messages attributes = do
 
 -- | Source acknowledgements selected by the Pub/Sub batch path.
 pubsubBatchAcks
-  :: (Error K.KafkaError :> es, IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
+  :: (Error K.KafkaError :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
   => Text
   -> Text
   -> [(Text, ByteString)]
@@ -1059,7 +1041,7 @@ pubsubBatchAcks dlqBase topic messages attrs outcome =
 --   * Left SomeException (non-write) — Hasql-transient: no commit, broker redelivers.
 --     Otherwise: DLQ the whole batch as opaque poison; commit only if DLQ accepted.
 routeBatchOutcome
-  :: (Error K.KafkaError :> es, IOE :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
+  :: (Error K.KafkaError :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
   => Text
   -- ^ dead-letter base topic (per-service: OTLP DLQ vs rrweb DLQ)
   -> Text
@@ -1076,8 +1058,7 @@ routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
   Right (Right (writeAcks, [])) -> pure $ AckReady writeAcks
   Right (Right (writeAcks, poison)) -> do
     let firstReason = maybe "" (\(_, _, r) -> r) (listToMaybe poison)
-    -- Dead keys alone are expected traffic (see processList); any other poison needs a look.
-    (if all (\(_, _, r) -> Telemetry.deadIdentityReason `T.isPrefixOf` r) poison then LogBase.logInfo else LogBase.logAttention) "routeBatchOutcome: poison messages → DLQ"
+    LogBase.logAttention "routeBatchOutcome: poison messages → DLQ"
       $ AE.object ["service" AE..= svc, "topic" AE..= topic, "poison_count" AE..= length poison, "write_acks" AE..= length writeAcks]
     dlqThen poison (attrs <> one ("monoscope-poison-reason", firstReason)) (writeAcks <> [ackId | (ackId, _, _) <- poison])
   Right (Left wf) -> do
@@ -1096,5 +1077,5 @@ routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
     -- DLQ publish throws KafkaError on enqueue failure; on failure commit nothing
     -- → broker redelivers (writes repeated on retry; need idempotency downstream).
     dlqThen msgs dlqAttrs acks =
-      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const $ AckReady []) (\completion -> completion{ackIds = acks})
+      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const $ AckReady []) (const $ AckBuffered acks)
     withReason reason = map \(ackId, raw) -> (ackId, raw, reason)

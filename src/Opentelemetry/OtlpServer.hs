@@ -110,7 +110,7 @@ import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind,
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
 import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
-import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation)
+import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, truncateText)
 import Web.Auth (stripBearer)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -227,15 +227,15 @@ getLogApiKey = V.mapMaybe (\rl -> getApiKeyAttr (rl ^. PLF.resource . PRF.attrib
 
 -- | Narrow the batch's key→project map to the keys a single message carried.
 pidsForKeys :: HM.HashMap Text Projects.ProjectId -> V.Vector Text -> V.Vector (Text, Projects.ProjectId)
-pidsForKeys keyToId pkeys = V.fromList [kv | kv@(k, _) <- HM.toList keyToId, k `V.elem` pkeys]
+pidsForKeys keyToId pkeys = V.fromList [(k, pid) | k <- hashNub (V.toList pkeys), Just pid <- [HM.lookup k keyToId]]
 
 
-getMetricAttributeValue :: Text -> V.Vector PM.ResourceMetrics -> Maybe Text
-getMetricAttributeValue !attribute !rms = V.mapMaybe (\rm -> getAttr attribute (rm ^. PMF.resource . PRF.attributes)) rms V.!? 0
+getMetricAttributeValue :: Text -> V.Vector PM.ResourceMetrics -> V.Vector Text
+getMetricAttributeValue = resourceAttributeValue (^. PMF.resource . PRF.attributes) (const [])
 
 
-getMetricApiKey :: V.Vector PM.ResourceMetrics -> Maybe Text
-getMetricApiKey !rms = V.mapMaybe (\rm -> getApiKeyAttr (rm ^. PMF.resource . PRF.attributes)) rms V.!? 0
+getMetricApiKey :: V.Vector PM.ResourceMetrics -> V.Vector Text
+getMetricApiKey = V.mapMaybe (\rm -> getApiKeyAttr (rm ^. PMF.resource . PRF.attributes))
 
 
 -- | Best-effort session stamping; falls back to unstamped spans on failure (backfill timer catches them).
@@ -271,6 +271,16 @@ ingestOtelRecords appCtx caches records = do
   -- this hook, Live Tail was silently dead in queue-less deployments.
   fanOutToLiveTail appCtx $ Telemetry.redactOtelSpan <$> minted
   Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker caches minted
+
+
+-- | The metrics counterpart of 'ingestOtelRecords'.
+insertMetrics
+  :: (Concurrent :> es, DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  => AuthContext
+  -> HM.HashMap Projects.ProjectId Projects.ProjectCache
+  -> V.Vector Telemetry.MetricRecord
+  -> Eff es (Either Telemetry.WriteFailure ())
+insertMetrics appCtx caches = Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes <=< sampleMetrics caches
 
 
 -- | Hand each project's records to its active Live Tail subscriptions.
@@ -393,21 +403,14 @@ processList msgs !attrs =
             msgs
             appCtx
             fallbackTime
-            (\req -> maybe V.empty V.singleton $ getMetricApiKey (V.fromList $ req ^. PMF.resourceMetrics))
-            (\req -> maybeToList $ Projects.projectIdFromText =<< getMetricAttributeValue "at-project-id" (V.fromList $ req ^. PMF.resourceMetrics))
+            (\req -> getMetricApiKey (V.fromList $ req ^. PMF.resourceMetrics))
+            (\req -> V.toList $ V.catMaybes $ Projects.projectIdFromText <$> getMetricAttributeValue "at-project-id" (V.fromList $ req ^. PMF.resourceMetrics))
             (\req -> "OTLP metric count exceeds BIGINT maximum" <$ guard (metricRequestHasOverflow req))
             ( \ft caches keyToId req ->
                 let !rms = V.fromList $ req ^. PMF.resourceMetrics
-                    !pidM = getMetricApiKey rms >>= (`HM.lookup` keyToId)
-                    !pid2M = parseKeylessId keyless (getMetricAttributeValue "at-project-id" rms)
-                 in maybe V.empty (\pid -> V.fromList $ convertResourceMetricsToMetricRecords ft caches pid rms) (pidM <|> pid2M)
+                 in V.fromList $ convertResourceMetricsToMetricRecords ft caches (ProjectRouting Nothing (pidsForKeys keyToId (getMetricApiKey rms)) keyless) rms
             )
-            ( \caches perMsg ->
-                checkpoint "processList:metrics:bulkInsert"
-                  $ Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes
-                  . Telemetry.mintMetricIds
-                  =<< sampleMetrics caches (concatRecs perMsg)
-            )
+            (\caches -> checkpoint "processList:metrics:bulkInsert" . insertMetrics appCtx caches . concatRecs)
         _ -> do
           Log.logAttention "processList: unsupported opentelemetry data type" (AE.object ["ce-type" AE..= HM.lookup "ce-type" attrs])
           -- Poison (→ DLQ) instead of Right ([], []): empty acks never
@@ -476,48 +479,49 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         -- 'all capped []' holds, so a payload naming nothing is accounted for either way.
         accounted recs pids = all (`HM.member` projectCachesMap) pids && (not (V.null recs) || all capped pids)
         capped p = any overFreeTierQuota (HM.lookup p projectCachesMap)
-    -- Unresolved keys are re-read past 'projectKeyCache' (it caches misses): only a payload whose
-    -- every identity is dead there gets the reason Pkg.Queue drops once the retry tiers run out.
-    -- A failed read leaves it "unresolved project", so it still parks.
+    -- Unresolved keys are re-read past 'projectKeyCache' (it caches misses): a payload whose every
+    -- identity is dead there belongs to nobody, so it is acked and counted, never stored in the DLQ.
+    -- A failed read leaves it "unresolved project", which is dead-lettered.
     dead <- case hashNub [k | (_, _, keys, _, _) <- converted, k <- V.toList keys, not (HM.member k keyToIdMap)] of
       [] -> pure HS.empty
       ks ->
         try @SomeException (ProjectApiKeys.deadApiKeys ks)
           >>= either (\e -> HS.empty <$ Log.logWarn "processList: dead api key lookup failed" (AE.object ["label" AE..= label, "error" AE..= show @Text e])) (pure . HS.fromList)
-    -- DLQ, never ack, a payload naming an unresolved project, or one converting to zero rows
+    -- DLQ, never ack, a payload naming an unresolved (not dead) project, or one converting to zero rows
     -- unless every project it names is capped (2026-07-27: an ack lost ~200k rows). A mixed
     -- payload goes whole, resolved rows included, so the unresolved part survives. A dead key is
     -- not unresolved beside a live identity: the public collector batches every sender into one
     -- record, and the converter already skips the dead resources.
-    let stuck (_, _, keys, allowed, recs) =
-          maybe True (\pids -> let ps = pids <> allowed in (null ps && not (V.null keys)) || not (accounted recs ps))
+    let allDead (_, _, keys, allowed, _) = null allowed && not (V.null keys) && all (`HS.member` dead) keys
+        stuck (_, _, keys, allowed, recs) =
+          maybe True (not . accounted recs . (<> allowed))
             $ traverse (`HM.lookup` keyToIdMap) (filter (not . (`HS.member` dead)) (V.toList keys))
-        (!unresolved, !written) = L.partition stuck converted
+        (!deadMsgs, !identified) = L.partition allDead converted
+        (!unresolved, !written) = L.partition stuck identified
         !deadSkipped = [(a, n) | (a, _, keys, _, _) <- written, let n = V.length (V.filter (`HS.member` dead) keys), n > 0]
     unless (null deadSkipped)
       $ Log.logAttention
         "processList: resources under a dead api key dropped from records written for their live co-tenants"
         (AE.object ["label" AE..= label, "dropped_resources" AE..= sum (map snd deadSkipped), "ack_ids" AE..= map fst deadSkipped])
-    let !dropPoison =
-          [ (ackId, raw, reason)
-          | (ackId, raw, keys, allowed, _) <- unresolved
-          , let reason
-                  | null allowed && not (V.null keys) && all (`HS.member` dead) keys = Telemetry.deadIdentityReasonFor (V.toList keys)
-                  | otherwise = "unresolved project: payload carried telemetry but did not resolve or convert"
-          ]
-        !dropAckIds = HS.fromList [ackId | (ackId, _, _) <- dropPoison]
-        !writeReady = [(ackId, raw, recs) | (ackId, raw, _, _, recs) <- converted, not (HS.member ackId dropAckIds)]
-        !writeAckIds = emptyAcks <> [ackId | (ackId, _, _) <- writeReady]
+    let !unresolvedPoison = [(ackId, raw, "unresolved project: payload carried telemetry but did not resolve or convert") | (ackId, raw, _, _, _) <- unresolved]
+        !writeReady = [(ackId, raw, recs) | (ackId, raw, _, _, recs) <- written]
+        -- Forced: a lazy tail would hold the dead messages' decoded requests through the insert.
+        !unwrittenAcks = force $ emptyAcks <> [ackId | (ackId, _, _, _, _) <- deadMsgs]
+        !writeAckIds = unwrittenAcks <> [ackId | (ackId, _, _) <- writeReady]
         !allEmpty = all (\(_, _, recs) -> V.null recs) writeReady
-        poison = decodePoison <> invalidPoison <> dropPoison
+        poison = decodePoison <> invalidPoison <> unresolvedPoison
 
     forM_ (decodePoison <> invalidPoison) \(_, raw, err) -> recordProtoError label (toString err) raw
-    -- A dead key is a sender's problem, not ours: it is counted where Pkg.Queue drops it, and at
-    -- attention it raised one issue per retry pass (~2/s from one stale sender on 2026-12-10).
-    let (deadPoison, unresolvedPoison) = L.partition (\(_, _, r) -> Telemetry.deadIdentityReason `T.isPrefixOf` r) dropPoison
-        dlqLog ps = AE.object ["label" AE..= label, "dropped_messages" AE..= length ps, "ack_ids" AE..= [a | (a, _, _) <- ps], "reasons" AE..= ordNub [r | (_, _, r) <- ps]]
-    unless (null unresolvedPoison) $ Log.logAttention "processList: unresolved or zero-row payload — routing to DLQ instead of acking" (dlqLog unresolvedPoison)
-    unless (null deadPoison) $ Log.logInfo "processList: dead api key payload routed to the DLQ" (dlqLog deadPoison)
+    unless (null unresolvedPoison)
+      $ Log.logAttention
+        "processList: unresolved or zero-row payload — routing to DLQ instead of acking"
+        (AE.object ["label" AE..= label, "dropped_messages" AE..= length unresolvedPoison, "ack_ids" AE..= [a | (a, _, _) <- unresolvedPoison]])
+    -- A dead key is a sender's problem, not ours, so info: at attention one stale sender raised ~2
+    -- issues/s (2026-12-10). Keys are cut to a prefix, as a dead key may be a live one mistyped.
+    unless (null deadMsgs) do
+      Log.logInfo "processList: dead api key payloads dropped"
+        $ AE.object ["label" AE..= label, "dropped_messages" AE..= length deadMsgs, "ack_ids" AE..= [a | (a, _, _, _, _) <- deadMsgs], "keys" AE..= ordNub [truncateText 8 k | (_, _, keys, _, _) <- deadMsgs, k <- V.toList keys]]
+      Metrics.count Metrics.deadIdentityDropped (length deadMsgs) [("otlp.signal", OA.toAttribute label)]
 
     if allEmpty
       then pure (Right (writeAckIds, poison))
@@ -533,7 +537,7 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
           Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
             Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
             alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
-            pure $ Right (emptyAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
+            pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
           _ -> pure $ result $> (writeAckIds, poison)
   where
     cp suffix = fromString $ toString $ "processList:" <> label <> suffix
@@ -1467,18 +1471,17 @@ metricRequestHasOverflow req =
 
 
 -- | Convert ResourceMetrics to MetricRecords
-convertResourceMetricsToMetricRecords :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> Projects.ProjectId -> V.Vector PM.ResourceMetrics -> [Telemetry.MetricRecord]
-convertResourceMetricsToMetricRecords !fallbackTime !projectCaches !pid !resourceMetrics =
-  forKnownProject
-    projectCaches
-    pid
-    [ record
-    | rm <- V.toList resourceMetrics
-    , let resourceM = Just $ rm ^. PMF.resource
-    , sm <- rm ^. PMF.scopeMetrics
-    , metric <- sm ^. PMF.metrics
-    , record <- convertMetricToMetricRecords fallbackTime pid resourceM (rm ^. PMF.schemaUrl) (fromIntegral $ rm ^. PMF.resource . PRF.droppedAttributesCount) (Just $ sm ^. PMF.scope) (sm ^. PMF.schemaUrl) metric
-    ]
+convertResourceMetricsToMetricRecords :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector PM.ResourceMetrics -> [Telemetry.MetricRecord]
+convertResourceMetricsToMetricRecords !fallbackTime !projectCaches routing !resourceMetrics =
+  [ record
+  | rm <- V.toList resourceMetrics
+  , let resource = rm ^. PMF.resource
+        attrs = resource ^. PRF.attributes
+  , Just pid <- [resourceProject routing (getApiKeyAttr attrs) (getAttr "at-project-id" attrs)]
+  , sm <- forKnownProject projectCaches pid $ rm ^. PMF.scopeMetrics
+  , metric <- sm ^. PMF.metrics
+  , record <- convertMetricToMetricRecords fallbackTime pid (Just resource) (rm ^. PMF.schemaUrl) (fromIntegral $ resource ^. PRF.droppedAttributesCount) (Just $ sm ^. PMF.scope) (sm ^. PMF.schemaUrl) metric
+  ]
 
 
 -- | Convert a single Metric to MetricRecords
@@ -1628,7 +1631,7 @@ runServer appLogger appCtx tp =
 processTraceRequest :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> TS.ExportTraceServiceRequest -> Eff es ()
 processTraceRequest metadataApiKey req =
   let !resourceSpans = V.fromList $ req ^. TSF.resourceSpans
-   in processSignalRequest "Traces" "traces" "Received trace export request" "spans" "span_count" metadataApiKey (getSpanApiKey resourceSpans) (V.toList $ getSpanAttributeValue "at-project-id" resourceSpans) $ \currentTime projectCaches routing ->
+   in processSignalRequest "Traces" "traces" "Received trace export request" "spans" "span_count" metadataApiKey (getSpanApiKey resourceSpans) (V.toList $ getSpanAttributeValue "at-project-id" resourceSpans) ingestOtelRecords $ \currentTime projectCaches routing ->
         V.fromList $ convertResourceSpansToOtelLogs currentTime projectCaches routing resourceSpans
 
 
@@ -1636,17 +1639,17 @@ processTraceRequest metadataApiKey req =
 processLogsRequest :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> LS.ExportLogsServiceRequest -> Eff es ()
 processLogsRequest metadataApiKey req =
   let !resourceLogs = V.fromList $ req ^. PLF.resourceLogs
-   in processSignalRequest "Logs" "logs" "Received logs export request" "logs" "log_count" metadataApiKey (getLogApiKey resourceLogs) (V.toList $ getLogAttributeValue "at-project-id" resourceLogs) $ \currentTime projectCaches routing ->
+   in processSignalRequest "Logs" "logs" "Received logs export request" "logs" "log_count" metadataApiKey (getLogApiKey resourceLogs) (V.toList $ getLogAttributeValue "at-project-id" resourceLogs) ingestOtelRecords $ \currentTime projectCaches routing ->
         V.fromList $ concatMap (convertResourceLogsToOtelLogs currentTime projectCaches routing) (V.toList resourceLogs)
 
 
--- | Shared gRPC-direct ingestion pipeline for traces and logs: auth-verify, cache-fetch,
--- convert (via the signal-specific converter), then stamp/mint/insert. Throws GrpcUnauthenticated
+-- | Shared gRPC-direct ingestion pipeline for every signal: auth-verify, cache-fetch,
+-- convert, then insert (both signal-specific). Throws GrpcUnauthenticated
 -- on bad auth and throwOnWriteFailure on write failure. @label@ is the human log prefix
--- ("Traces"/"Logs"), @signal@ the checkpoint/span label ("traces"/"logs"), @noun@/@countKey@
+-- ("Traces"), @signal@ the checkpoint/span label ("traces"), @noun@/@countKey@
 -- the converted/inserted record noun and its log count key ("spans"/"span_count").
 processSignalRequest
-  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es)
+  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Log :> es, Time.Time :> es)
   => Text
   -> Text
   -> Text
@@ -1655,9 +1658,10 @@ processSignalRequest
   -> Maybe Text
   -> V.Vector Text
   -> [Text]
-  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector OtelLogsAndSpans)
+  -> (AuthContext -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector rec -> Eff es (Either Telemetry.WriteFailure ()))
+  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector rec)
   -> Eff es ()
-processSignalRequest label signal receivedMsg noun countKey metadataApiKey projectKeys atIds' convert = do
+processSignalRequest label signal receivedMsg noun countKey metadataApiKey projectKeys atIds' insert convert = do
   Log.logTrace receivedMsg AE.Null
 
   currentTime <- Time.currentTime
@@ -1688,11 +1692,11 @@ processSignalRequest label signal receivedMsg noun countKey metadataApiKey proje
       !records = convert currentTime projectCaches routing
 
   Log.logTrace
-    (label <> ": Converted resource " <> noun <> " to OtelLogs")
+    (label <> ": Converted resource " <> noun)
     (AE.object [countKey AE..= V.length records])
 
   unless (V.null records) do
-    ingestOtelRecords appCtx projectCaches records >>= throwOnWriteFailure
+    insert appCtx projectCaches records >>= throwOnWriteFailure
     Log.logTrace
       (label <> ": Successfully inserted " <> noun <> " into database")
       (AE.object ["inserted_count" AE..= V.length records])
@@ -1743,39 +1747,10 @@ logsServiceExport = otlpExport processLogsRequest
 -- | Process metrics request with optional API key from gRPC metadata (extracted for testing)
 processMetricsRequest :: (Concurrent :> es, DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> MS.ExportMetricsServiceRequest -> Eff es ()
 processMetricsRequest metadataApiKey req = do
-  Log.logTrace "Received metrics export request" AE.Null
   when (metricRequestHasOverflow req) $ throwGrpc GrpcInternal "OTLP metric count exceeds BIGINT maximum"
-
-  currentTime <- Time.currentTime
-  appCtx <- ask @AuthContext
-
   let !resourceMetrics = V.fromList $ req ^. PMF.resourceMetrics
-      !projectKey = getMetricApiKey resourceMetrics
-
-  -- Metadata API key first, then the resource attribute key, then a legacy sender's project id
-  -- (see 'processSignalRequest').
-  keyPidM <- asum <$> traverse ProjectApiKeys.getProjectIdByApiKey (maybeToList metadataApiKey <> maybeToList projectKey)
-  case keyPidM <|> parseKeylessId (keylessSet appCtx) (getMetricAttributeValue "at-project-id" resourceMetrics) of
-    Just pid -> do
-      Log.logTrace
-        "Metrics: Authentication successful"
-        (AE.object ["project_id" AE..= unUUIDId pid, "project_key" AE..= projectKey, "metadata_auth" AE..= isJust metadataApiKey])
-
-      !projectCaches <- fetchIngestCaches [pid]
-      let !metricRecords = convertResourceMetricsToMetricRecords currentTime projectCaches pid resourceMetrics
-
-      Log.logTrace
-        "Metrics: Converted resource metrics to MetricRecords"
-        (AE.object ["metric_count" AE..= length metricRecords])
-
-      unless (null metricRecords) do
-        records <- Telemetry.mintMetricIds <$> sampleMetrics projectCaches (V.fromList metricRecords)
-        Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes records >>= throwOnWriteFailure
-        Log.logTrace
-          "Metrics: Successfully inserted metrics into database"
-          (AE.object ["inserted_count" AE..= V.length records])
-    -- Return authentication error for gRPC requests with invalid or missing keys
-    Nothing -> throwGrpc GrpcUnauthenticated "Invalid or missing project API key"
+  processSignalRequest "Metrics" "metrics" "Received metrics export request" "metrics" "metric_count" metadataApiKey (getMetricApiKey resourceMetrics) (V.toList $ getMetricAttributeValue "at-project-id" resourceMetrics) insertMetrics \currentTime projectCaches routing ->
+    V.fromList $ convertResourceMetricsToMetricRecords currentTime projectCaches routing resourceMetrics
 
 
 metricsServiceExport :: Logger -> AuthContext -> TracerProvider -> Proto MS.ExportMetricsServiceRequest -> IO (Proto MS.ExportMetricsServiceResponse)
