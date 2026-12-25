@@ -172,6 +172,9 @@ spec = around withTestResources $ describe "Shared demo guest" do
       before <- shared pid
       writes guest pid did qid `shouldReturn` replicate 10 403
       shared pid `shouldReturn` before
+      -- savedViewsRead_isNotAWrite: the views menu re-renders on every picker change, and its read
+      -- shared the writes' editor check, so each change 403'd for the guest and left the menu stale.
+      httpStatus guest (void $ Dashboards.dashboardViewsGetH pid did []) `shouldReturn` 200
     -- guestInvite_opensNonDemoProject: the guest's session id is public, so an invite elsewhere made
     -- that project anyone's; outside the demo its membership is ignored and the project never resolves.
     -- The test fixtures seed the guest as sudo, which resolves any project; production's guest is not.
@@ -182,6 +185,7 @@ spec = around withTestResources $ describe "Shared demo guest" do
     qid <- seedQuery other
     setRole tr other ProjectMembers.PView
     writes tr other did qid `shouldReturn` replicate 10 403
+    httpStatus tr (void $ Dashboards.dashboardViewsGetH other did []) `shouldReturn` 200
     setRole tr other ProjectMembers.PEdit
     -- 404: the share guard passed and the event lookup ran.
     writes tr other did qid `shouldReturn` [200, 200, 200, 200, 200, 200, 404, 200, 200, 200]
