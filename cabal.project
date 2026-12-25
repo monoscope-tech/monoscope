@@ -25,7 +25,7 @@ source-repository-package
 source-repository-package
   type: git
   location: https://github.com/tonyalaribe/odd-jobs.git
-  tag: abbe2b866c107c847733fd21edce7426f226cc2c
+  tag: ba88f995483a1103b5cbe7e77a2f1bc354438e52
   subdir: .
 
 source-repository-package
@@ -162,6 +162,12 @@ source-repository-package
   type: git
   location: https://github.com/awkward-squad/hasql-interpolate
   tag: 8a13a8b06babc569ffd216fd9561aae58818b66f
+
+-- hasql-interpolate's parser; no release builds with GHC 9.14 (0.1.5.0 needs three GHC API updates).
+source-repository-package
+  type: git
+  location: https://github.com/tonyalaribe/ghc-hs-meta
+  tag: a8d2deb8ffbcdbf6fac66b2c86adfc4019a60681
 
 constraints:
   streamly ^>=0.10.0,
