@@ -25,6 +25,7 @@ module Pages.Issues (
   commentPostH,
   issueViewedPostH,
   linkPostH,
+  ticketPostH,
   triagePostH,
   issueDetailGetH,
   IssueDetail (..),
@@ -152,6 +153,7 @@ import Pkg.Parser (ScopedQuery (..), applyScopedKqlContext, mkScopedQuery)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.SchemaLearning (FieldStruct (..))
 import Pkg.SchemaLearning qualified as SchemaLearning
+import Pkg.Tickets qualified as Tickets
 import PyF (fmt)
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (minimum1)
@@ -163,7 +165,7 @@ import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), 
 import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (parseQueryParamMaybe)
-import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), explorerUrl, urls)
+import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), ProjectsRoutes' (..), explorerUrl, urls)
 
 
 newtype IssueBulkForm = IssueBulk
@@ -2925,6 +2927,8 @@ data IssueActivityFeed = IssueActivityFeed
   , activities :: [Issues.IssueActivity]
   , users :: Map.Map Projects.UserId Projects.User
   , journey :: V.Vector Telemetry.SpanRecord
+  , tracker :: Maybe Tickets.Tracker
+  , ticket :: Maybe Tickets.Ticket
   }
 
 
@@ -2945,6 +2949,13 @@ instance ToHtml IssueActivityFeed where
             faSprite_ "link" "regular" "w-3 h-3 shrink-0"
             span_ [class_ "text-xs text-textWeak shrink-0"] $ toHtml $ linkProvider url
             span_ [class_ "truncate"] $ toHtml title
+        when (isNothing f.ticket) $ div_ [class_ "px-4 pb-2"] case f.tracker of
+          Just tracker ->
+            button_ [type_ "button", class_ "btn btn-xs gap-1", hxPost_ $ (urls.issues f.projectId).ticketPost f.issueId, hxSwap_ "none", term "hx-disabled-elt" "this"]
+              $ toHtml
+              $ "Create ticket in "
+              <> tracker.label
+          Nothing -> a_ [href_ $ urls.projects.integrationGet f.projectId, class_ "text-xs text-textBrand"] "Connect Linear or GitHub Issues to create tickets"
         disclosure_ [class_ "px-4 pb-3"] "text-xs text-textBrand" "+ Link issue" do
           form_ [class_ "mt-2 flex flex-col gap-2", hxPost_ $ (urls.issues f.projectId).linkPost f.issueId, hxSwap_ "none"] do
             input_ [type_ "url", name_ "url", required_ "", placeholder_ "https://github.com/org/repo/issues/42", Aria.label_ "Issue URL", class_ "input input-sm w-full"]
@@ -2994,7 +3005,9 @@ issueActivityGetH projectId issueId traceIdM traceTsM = do
         ["issue_id" AE..= issueId, "trace_id" AE..= tId]
         (Telemetry.getTraceDetailsForView projectId tId (Just tTs) now Nothing)
   users <- Projects.usersByIds (V.fromList $ ordNub $ mapMaybe (.createdBy) activities)
-  addRespHeaders IssueActivityFeed{projectId, issueId, now, activities, users = Map.fromList $ map (\u -> (u.id, u)) users, journey}
+  tracker <- Tickets.getTracker projectId
+  ticket <- Tickets.issueTicket issueId
+  addRespHeaders IssueActivityFeed{projectId, issueId, now, activities, tracker, ticket, users = Map.fromList $ map (\u -> (u.id, u)) users, journey}
 
 
 issueActivityTimeline_ :: Map.Map Projects.UserId Projects.User -> UTCTime -> [Issues.IssueActivity] -> Html ()
@@ -3134,6 +3147,13 @@ linkPostH pid issueId form =
     $ maybeToRight NotAnHttpLink
     $ guarded (\u -> any (`T.isPrefixOf` u) ["https://", "http://"]) (T.strip form.url)
     <&> \url -> (Issues.IELinked, ["url" AE..= url, "title" AE..= mfilter (not . T.null) (T.strip <$> form.title)])
+
+
+-- | Open a ticket for the issue in the project's tracker.
+ticketPostH :: Projects.ProjectId -> Issues.IssueId -> ATAuthCtx (ActionResult Tickets.TicketError TimelineLogged)
+ticketPostH pid issueId = act do
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  Tickets.fileTicket pid issueId (Just sess.user.id) >>= traverse \_ -> TimelineLogged <$ addTriggerEvent "issueActivityChanged" AE.Null
 
 
 -- | Log a user's timeline entry on an existing issue.

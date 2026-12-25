@@ -2745,9 +2745,12 @@ publishIssueFix pid fid = do
                 True -> pure $ Right ()
                 False -> do
                   -- The internal collector counts fix PRs by this title (monoscope.code_agents.project fix_prs_7d).
-                  let link = AE.object ["url" AE..= receipt.url, "title" AE..= ("Draft fix PR #" <> show @Text receipt.number)]
+                  let title = "Draft fix PR #" <> show @Text receipt.number
+                      link = AE.object ["url" AE..= receipt.url, "title" AE..= title]
                   queued <- raise $ runExceptT $ askForProof pid fid published (fromIntegral receipt.number)
-                  whenRight (Left Publication.GitHubFailure) queued $ const $ Right () <$ Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
+                  whenRight (Left Publication.GitHubFailure) queued $ const do
+                    Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
+                    Right () <$ Jobs.insertJob (Jobs.FileFixTicket pid published.run.issueId title receipt.url)
         publishWith credential = runExceptT do
           conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing (Publication.credentialToken credential)
           let repoRef = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref

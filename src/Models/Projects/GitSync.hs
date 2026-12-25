@@ -59,6 +59,8 @@ module Models.Projects.GitSync (
   getGitHubCredential,
   upsertGitHubCredential,
   saveTokenCredential,
+  encryptToken,
+  decryptToken,
   buildSyncPlan,
   dashboardToYaml,
   yamlToDashboard,

@@ -10,6 +10,8 @@ module Pages.Projects (
   PagerdutyConnectForm (..),
   pagerdutyConnectH,
   pagerdutyDisconnectH,
+  trackerConnectH,
+  trackerDisconnectH,
   slackDisconnectH,
   -- ManageMembers
   manageMembersGetH,
@@ -97,6 +99,7 @@ import Lucid.Htmx
 import Lucid.Hyperscript (__)
 import Models.Apis.Integrations (DiscordChannelRefusal, SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
 import Models.Apis.Integrations qualified as Integrations
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamMemberVM (..), TeamVM (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -107,14 +110,16 @@ import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsConten
 import Pages.Bots.Discord qualified as Discord
 import Pages.Bots.Slack qualified as SlackP
 import Pages.Bots.Utils qualified as BotUtils
-import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, signOutButton_, swapTarget_, tagInput_, toggleRow_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, options_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, signOutButton_, swapTarget_, tagInput_, toggleRow_, tonePill_)
 import Pages.Settings qualified as Settings
 import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
+import Pkg.Git qualified as Git
 import Pkg.OnboardingDiscovery qualified as Discovery
+import Pkg.Tickets qualified as Tickets
 import Relude hiding (ask, asks)
 import Servant (addHeader)
 import Servant.API (Header)
@@ -282,6 +287,8 @@ integrationsPage pid = do
   fetchedExtras <- maybe (pure []) (\d -> mapMaybeM (SlackP.getSlackChannelInfo d.botToken) missingIds) slackInfo
   projectM <- Projects.projectById pid
   includeUserIdentityInAlerts <- Projects.includeAlertUserIdentity pid
+  tracker <- Tickets.getTracker pid
+  repositories <- filter (\r -> r.host == Git.GitHub && isJust r.credentialId) <$> GitSync.getRepositories pid
   let extraSlackChannels = seededExtras <> fetchedExtras
   pure
     $ PageCtx
@@ -301,6 +308,8 @@ integrationsPage pid = do
         , slackChannelsError = leftToMaybe channelsE
         , alertsOff = maybe [] (\p -> [l | (l, enabled) <- [("Runtime error alerts", p.errorAlerts), ("New endpoint alerts", p.endpointAlerts)], not enabled]) projectM
         , includeUserIdentityInAlerts
+        , tracker
+        , repositories
         }
 
 
@@ -333,7 +342,7 @@ allChannels = map display [minBound .. maxBound :: ProjectMembers.NotificationCh
 data IntegrationsSaved = IntegrationsSaved IntegrationChange IntegrationsConfig
 
 
-data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected
+data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected | TrackerConnected | TrackerDisconnected
   deriving stock (Eq, Show)
 
 
@@ -354,6 +363,8 @@ instance Outcome IntegrationsSaved where
     PagerdutyConnected -> "PagerDuty connected"
     PagerdutyDisconnected -> "PagerDuty disconnected"
     SlackDisconnected -> "Slack disconnected"
+    TrackerConnected -> "Tickets connected"
+    TrackerDisconnected -> "Tickets disconnected"
 
 
 integrationsSaved :: Projects.ProjectId -> IntegrationChange -> ATAuthCtx IntegrationsSaved
@@ -514,6 +525,24 @@ pagerdutyDisconnectH pid = do
   done =<< integrationsSaved pid PagerdutyDisconnected
 
 
+-- | Connect the tracker that @connect@ validates and saves.
+trackerConnectH :: Projects.ProjectId -> ATAuthCtx (Either Tickets.TicketError Tickets.Tracker) -> ATAuthCtx (ActionResult Tickets.TicketError IntegrationsSaved)
+trackerConnectH pid connect = act do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  connect >>= traverse \tracker -> do
+    logIntegrationAudit pid Projects.AEIntegrationConnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
+    integrationsSaved pid TrackerConnected
+
+
+trackerDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
+trackerDisconnectH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  Tickets.getTracker pid >>= traverse_ \tracker -> do
+    Tickets.disconnectTracker pid
+    logIntegrationAudit pid Projects.AEIntegrationDisconnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
+  done =<< integrationsSaved pid TrackerDisconnected
+
+
 slackDisconnectH :: Projects.ProjectId -> ATAuthCtx (ActionResult SlackNotInstalled IntegrationsSaved)
 slackDisconnectH pid = act do
   void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
@@ -545,6 +574,8 @@ data IntegrationsConfig = IntegrationsConfig
     -- connected Slack with these off delivers nothing, which is invisible here otherwise.
     alertsOff :: [Text]
   , includeUserIdentityInAlerts :: Bool
+  , tracker :: Maybe Tickets.Tracker
+  , repositories :: [GitSync.Repository]
   }
 
 
@@ -603,6 +634,8 @@ integrationsBody IntegrationsConfig{..} = do
           $ toggleRow_ "include-user-identity-in-alerts" "Include affected user identity in alerts" "Includes the telemetry user name and email in Slack error alerts. Enabled by default; turn it off if alerts for this project must not contain PII. Tenant or project context is always included."
           $ name_ "includeUserIdentityInAlerts"
           : [checked_ | includeUserIdentityInAlerts]
+
+      renderTracker projectId tracker repositories
 
     -- Test History
     div_ [class_ "pt-6 border-t border-strokeWeak space-y-2"] do
@@ -715,6 +748,31 @@ renderDiscordIntegration pid =
   a_ [target_ "_blank", class_ "btn btn-xs gap-1.5", href_ $ Links.urls.discordInstallGet pid False] do
     faSprite_ "discord" "solid" "h-3.5 w-3.5"
     "Add to Discord"
+
+
+-- | Where the project's tickets go. One tracker at a time, so connecting is offered only while there is none.
+renderTracker :: Projects.ProjectId -> Maybe Tickets.Tracker -> [GitSync.Repository] -> Html ()
+renderTracker pid trackerM repositories = div_ [class_ "pt-6 space-y-2", id_ "tracker-integration"] do
+  sectionLabel_ "Tickets"
+  p_ [class_ "text-xs text-textWeak"] "Create a ticket from any issue. When Monoscope opens a fix pull request, it also creates the issue's ticket and links the two."
+  case trackerM of
+    Just tracker -> div_ [class_ "flex items-center gap-2 rounded-xl border border-strokeWeak p-3"] do
+      span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ Tickets.providerLabel (Tickets.trackerProvider tracker) <> ": " <> tracker.label
+      connectionBadge_ True
+      button_ ([class_ "btn btn-xs btn-ghost text-textError ml-auto", type_ "button", hxPost_ $ Links.urls.projects.trackerDisconnect pid] <> integrationsSwapAttrs_) "Disconnect"
+    Nothing -> div_ [class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak"] do
+      form_ ([class_ "flex flex-col gap-2 p-3", hxPost_ $ Links.urls.projects.linearConnect pid] <> integrationsSwapAttrs_) do
+        p_ [class_ "text-sm font-medium text-textStrong"] "Linear"
+        formField_ FieldSm def{inputType = "password", hint = Just "Get from: Linear → Settings → Security & access → Personal API keys", extraAttrs = [autocomplete_ "off"]} "API key" "apiKey" True Nothing
+        formField_ FieldSm def{placeholder = "ENG", hint = Just "The letters before the number in your ticket IDs, like ENG in ENG-123"} "Team identifier" "team" True Nothing
+        button_ [class_ "btn btn-sm w-max", type_ "submit"] "Connect Linear"
+      form_ ([class_ "flex flex-col gap-2 p-3", hxPost_ $ Links.urls.projects.githubIssuesConnect pid] <> integrationsSwapAttrs_) do
+        p_ [class_ "text-sm font-medium text-textStrong"] "GitHub Issues"
+        if null repositories
+          then p_ [class_ "text-xs text-textWeak"] "Connect a GitHub repository to this project first."
+          else do
+            formSelectField_ FieldSm "Repository" "repositoryId" True $ options_ Nothing [(r.id.toText, r.owner <> "/" <> r.repo) | r <- repositories]
+            button_ [class_ "btn btn-sm w-max", type_ "submit"] "Connect GitHub Issues"
 
 
 renderPagerdutyIntegration :: Projects.ProjectId -> Bool -> Html ()

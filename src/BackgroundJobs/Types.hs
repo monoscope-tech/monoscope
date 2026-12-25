@@ -77,6 +77,8 @@ data BgJobs
   | AutofixIssues Projects.ProjectId
   | PublishFix Projects.ProjectId (UUIDId "issue_fix")
   | RefreshFixPullRequest Projects.ProjectId (UUIDId "issue_fix")
+  | -- | Record a published fix on its issue's ticket: the pull request's title and URL.
+    FileFixTicket Projects.ProjectId Issues.IssueId Text Text
   | PrepareFixWorkspace Projects.ProjectId (UUIDId "issue_fix")
   | UsageReport
   | AnalyzeRepository Projects.ProjectId (UUIDId "repository")
