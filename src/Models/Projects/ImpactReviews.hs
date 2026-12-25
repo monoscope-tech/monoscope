@@ -1350,9 +1350,9 @@ data ProofRecipe = ProofRecipe {setup :: Text, revision :: Text, stage :: Int16,
   deriving anyclass (HI.DecodeRow)
 
 
--- | The latest earlier review of this pull request: its claims, the scripts whose head recording passed, so a
--- review of a new push re-proves them the same way, and its recorded proofs, which a claim whose code did not
--- change carries over. Their keys gain @\@<revision>@ ('carriedKey'), so they never collide with this review's own.
+-- | The latest earlier review of this pull request: its claims (not blocked ones, which report our VM rather than
+-- the pull request), the scripts whose head recording passed, so a review of a new push re-proves them the same way,
+-- and its recorded proofs, which a claim whose code did not change carries over. Their keys gain @\@<revision>@ ('carriedKey'), so they never collide with this review's own.
 data PriorReview = PriorReview {revision :: Text, base :: Maybe Text, claims :: AE.Value, scripts :: AE.Value, proofs :: AE.Value}
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
@@ -1377,12 +1377,13 @@ latestClaims pid source =
     ORDER BY claim->>'title', a.started_at DESC, a.id DESC|]
 
 
+-- A blocked claim reports our VM, not the pull request, so a retry never re-proves it under that title (Talstack #840).
 unverifiedClaims :: DB es => ReviewRun -> Eff es [(Text, Text)]
 unverifiedClaims run =
   let source = [HI.sql|#{Issues.TriggeredRun $ Issues.PullRequestReview run.id}|]
    in Hasql.interp
         [HI.sql|SELECT title, left(coalesce(claim->>'summary', ''), 400) FROM (^{latestClaims run.projectId source}) latest
-          WHERE status IN ('blocked','unverified') AND char_length(title) BETWEEN 1 AND 120 ORDER BY started_at DESC, title LIMIT 12|]
+          WHERE status = 'unverified' AND char_length(title) BETWEEN 1 AND 120 ORDER BY started_at DESC, title LIMIT 12|]
 
 
 priorReview :: DB es => ReviewRun -> Eff es (Maybe PriorReview)
@@ -1390,7 +1391,7 @@ priorReview run =
   Hasql.interpOne
     [HI.sql|SELECT p.revision, p.base,
       coalesce((SELECT jsonb_agg(jsonb_set(c, '{proofKeys}', coalesce((SELECT jsonb_agg(CASE WHEN k LIKE '%@%' THEN k ELSE k || '@' || left(p.revision, 8) END) FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(c->'proofKeys') = 'array' THEN c->'proofKeys' ELSE '[]' END) k), '[]')))
-        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.result->'claims') = 'array' THEN p.result->'claims' ELSE '[]' END) c), '[]'),
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.result->'claims') = 'array' THEN p.result->'claims' ELSE '[]' END) c WHERE c->>'status' IS DISTINCT FROM 'blocked'), '[]'),
       coalesce((SELECT jsonb_agg(DISTINCT s.script) FROM projects.pr_review_proofs s WHERE s.run_id = p.id AND s.revision = p.revision AND s.side = 'head' AND s.exit_code = 0 AND s.script IS NOT NULL), '[]'),
       CASE WHEN p.dismissed_by IS NULL AND jsonb_typeof(p.result->'proofs') = 'array' THEN p.result->'proofs' ELSE '[]' END
     FROM projects.pr_review_runs p JOIN projects.pr_review_runs r ON r.id = #{run.id}
