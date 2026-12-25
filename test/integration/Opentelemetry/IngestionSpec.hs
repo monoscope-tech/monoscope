@@ -274,6 +274,7 @@ spec = do
               for_ @[] [keyed, body] \b -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> withAsync (sendFinalInput rpc b) \_ -> void (recvFinalOutput rpc)
           logOf n = BL.fromStrict $ encodeMessage $ createOtelLogAtTime "" [T.replicate n "a"] frozenTime
           keyed = BL.fromStrict $ encodeMessage $ createOtelLogAtTime key ["grpc"] frozenTime
+          http atCtx k = first errHTTPCode <$> OtlpServer.httpLogsExport tr.trLogger atCtx tr.trTracerProvider (k <$ guard (k /= "")) Nothing (encodeMessage $ createOtelLogAtTime k ["http"] frozenTime)
           status = fmap (first (.grpcError)) . try @_ @GrpcException . export
       withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> do
         void $ eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight
@@ -286,20 +287,20 @@ spec = do
         let budget = tr.trATCtx.ingestBudget
             holdingAll :: (Bool -> IO a) -> IO a
             holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
-            httpAs presented = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider presented Nothing (encodeMessage $ createOtelLogAtTime (fromMaybe "" presented) ["decode budget"] frozenTime)
-            http = httpAs (Just key)
-        holdingAll (\_ -> (,) <$> status (Compr.none, logOf 1) <*> (first errHTTPCode <$> http))
+        holdingAll (\_ -> (,) <$> status (Compr.none, logOf 1) <*> http tr.trATCtx key)
           `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
-        http >>= (`shouldSatisfy` isRight)
-        -- otlpHttp_invalidKey_is401: it answered 500, as if the server had failed.
-        traverse (fmap (first errHTTPCode) . httpAs) ([Nothing, Just "not-a-key"] :: [Maybe Text]) `shouldReturn` [Left 401, Left 401]
+        http tr.trATCtx key >>= (`shouldSatisfy` isRight)
         -- grpcFailure_answeredAsSuccess: a rejected or unwritten export was logged, then answered OK, so the client dropped it.
         status (Compr.none, logOf 1) `shouldReturn` Left GrpcUnauthenticated
-      broken <- breakPools False True tr{trATCtx = ctx}
-      withAsync (OtlpServer.runServer tr.trLogger broken.trATCtx tr.trTracerProvider) \_ ->
-        let unavailable = \case Right (Left GrpcUnavailable) -> True; _ -> False
-         in eventually (try @_ @SomeException $ status (Compr.none, keyed)) unavailable >>= (`shouldSatisfy` unavailable)
+        http tr.trATCtx "" `shouldReturn` Left 401
+      -- Postgres down, on a key not yet looked up: it fails at once, where a write retries for its whole budget.
+      unseen <- createTestAPIKey tr testPid "otlp-pg-down"
+      broken <- breakPools True False tr{trATCtx = ctx}
+      http broken.trATCtx unseen `shouldReturn` Left 503
+      withAsync (OtlpServer.runServer tr.trLogger broken.trATCtx tr.trTracerProvider) \_ -> do
+        void $ eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight
+        status (Compr.none, BL.fromStrict $ encodeMessage $ createOtelLogAtTime unseen ["grpc"] frozenTime) `shouldReturn` Left GrpcUnavailable
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]

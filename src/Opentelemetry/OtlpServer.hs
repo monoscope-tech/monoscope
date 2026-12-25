@@ -66,7 +66,6 @@ import Data.Vector.Unboxed qualified as VU
 import Effectful
 import Effectful.Concurrent (Concurrent)
 import Effectful.Error.Static (throwError)
-import Effectful.Exception (try)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static (ask)
@@ -109,7 +108,7 @@ import System.Logging qualified as Log
 import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
-import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
+import UnliftIO.Exception (bracket, finally, handle, impureThrow, throwIO, try, tryAny)
 import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, truncateText)
 import Web.Auth (stripBearer)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
@@ -322,13 +321,10 @@ throwGrpc err message =
   liftIO $ throwIO GrpcException{grpcError = err, grpcErrorMessage = Just message, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
 
 
--- | Boundary adapter: convert a 'WriteFailure' to a gRPC INTERNAL error.
--- Used at the gRPC handler edge where clients expect status codes via throw,
--- not Either. Internal pipeline code stays Either-based.
--- | UNAVAILABLE makes an exporter resend, which a store's refusal of the rows would only repeat.
--- Record ids are content-derived, so a resend of rows that did land dedups.
+-- | Answer a 'WriteFailure' on a direct export, which has no DLQ behind it. Always UNAVAILABLE, so the
+-- exporter resends: TimeFusion's error codes do not tell a refused row from a passing fault.
 throwOnWriteFailure :: IOE :> es => Either Telemetry.WriteFailure () -> Eff es ()
-throwOnWriteFailure = either (\wf -> throwGrpc (bool GrpcUnavailable GrpcInternal $ Hasql.isStatementRefusal wf) ("OTLP write failed: " <> Telemetry.writeFailureSummary wf)) pure
+throwOnWriteFailure = either (throwGrpc GrpcUnavailable . ("OTLP write failed: " <>) . Telemetry.writeFailureSummary) pure
 
 
 -- | Process a list of OTLP-encoded messages. On success, returns
@@ -451,7 +447,7 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
     dead <- case hashNub [k | (_, _, from, _, _) <- converted, k <- apiKeys from, not (HM.member k keyToIdMap)] of
       [] -> pure HS.empty
       ks ->
-        try @SomeException (ProjectApiKeys.deadApiKeys ks)
+        tryAny (ProjectApiKeys.deadApiKeys ks)
           >>= either (\e -> HS.empty <$ Log.logWarn "processList: dead api key lookup failed" (AE.object ["label" AE..= label, "error" AE..= show @Text e])) (pure . HS.fromList)
     -- DLQ, never ack, a payload naming an unresolved (not dead) project, or one converting to zero rows
     -- unless every project it names is capped (2026-07-27: an ack lost ~200k rows). A mixed
@@ -459,7 +455,7 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
     -- not unresolved beside a live identity: the public collector batches every sender into one
     -- record, and the converter already skips the dead resources.
     let deadAndNot = L.partition (`HS.member` dead) . apiKeys
-        allDead (_, _, from, allowed, _) = null allowed && bimap null null (deadAndNot from) == (False, True)
+        allDead (_, _, from, allowed, _) = null allowed && case deadAndNot from of (_ : _, []) -> True; _ -> False
         stuck (_, _, from, allowed, recs) =
           maybe True (not . accounted recs . (<> allowed))
             $ traverse (`HM.lookup` keyToIdMap) (snd $ deadAndNot from)
@@ -491,11 +487,8 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
         (AE.object ["label" AE..= label, "dropped_messages" AE..= length deadMsgs, "ack_ids" AE..= [a | (a, _, _, _, _) <- deadMsgs], "keys" AE..= ordNub [truncateText 8 k | (_, _, from, _, _) <- deadMsgs, k <- apiKeys from]])
 
     let !deadCount = length deadMsgs
-        !anonymousCount = sum [anonymous from | (_, _, from, _, _) <- written]
-        -- Not on a 'Left', which dead-letters the whole batch: its replay would count them again.
-        countDropped = do
-          Metrics.count Metrics.deadIdentityDropped deadCount [("otlp.signal", OA.toAttribute label)]
-          Metrics.count Metrics.anonymousResourceDropped anonymousCount [("otlp.signal", OA.toAttribute label)]
+        -- Forced, as is the count above: a lazy one would hold the decoded requests through the insert.
+        !anonymousIn = force [(ackId, n) | (ackId, _, from, _, _) <- written, let n = anonymous from, n > 0]
     outcome <-
       if allEmpty
         then pure (Right (writeAckIds, poison))
@@ -513,7 +506,11 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
               alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
               pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
             _ -> pure $ result $> (writeAckIds, poison)
-    outcome <$ when (isRight outcome) countDropped
+    -- Only what was acked: a dead-lettered message is counted by the replay that lands it.
+    for_ outcome \(acked, _) -> do
+      Metrics.count Metrics.deadIdentityDropped deadCount [("otlp.signal", OA.toAttribute label)]
+      Metrics.count Metrics.anonymousResourceDropped (sum [n | (ackId, n) <- anonymousIn, ackId `elem` acked]) [("otlp.signal", OA.toAttribute label)]
+    pure outcome
   where
     cp suffix = fromString $ toString $ "processList:" <> label <> suffix
 
@@ -1167,7 +1164,8 @@ keylessSet = HS.fromList . (.config.otlpKeylessProjectIds)
 
 
 parseKeylessId :: HS.HashSet Projects.ProjectId -> Maybe Text -> Maybe Projects.ProjectId
-parseKeylessId keyless = mfilter (`HS.member` keyless) . (Projects.projectIdFromText =<<)
+-- An empty set never asks for the id, which can cost a scan of the resource's records.
+parseKeylessId keyless projectId = guard (not $ HS.null keyless) *> mfilter (`HS.member` keyless) (Projects.projectIdFromText =<< projectId)
 
 
 resourceProject :: ProjectRouting -> Sender -> Maybe Projects.ProjectId
@@ -1690,27 +1688,24 @@ maxKeysPerRequest = 64
 -- (hs-opentelemetry's does) and self-hosted setups without a collector in
 -- front. The x-api-key HTTP header plays the role of gRPC metadata auth.
 httpTracesExport, httpLogsExport :: Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
-httpTracesExport = httpExport "ExportTraceServiceRequest" rejectTraces processTraceRequest (TSF.resourceSpans . traverse . PTF.resource . PRF.attributes)
-httpLogsExport = httpExport "ExportLogsServiceRequest" rejectLogs processLogsRequest (LSF.resourceLogs . traverse . PLF.resource . PRF.attributes)
+httpTracesExport = httpExport "traces" "ExportTraceServiceRequest" rejectTraces processTraceRequest (TSF.resourceSpans . traverse . PTF.resource . PRF.attributes)
+httpLogsExport = httpExport "logs" "ExportLogsServiceRequest" rejectLogs processLogsRequest (LSF.resourceLogs . traverse . PLF.resource . PRF.attributes)
 
 
 -- | The sender is recorded on every resource as the collector records it ('placeRecords').
-httpExport :: (Message req, Message res) => Text -> (req -> res) -> (Maybe Text -> req -> ATBackgroundCtx ()) -> ASetter' req [PC.KeyValue] -> Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
-httpExport reqName reject process resourceAttrs appLogger appCtx tp keyM sender body =
+httpExport :: (Message req, Message res) => Text -> Text -> (req -> res) -> (Maybe Text -> req -> ATBackgroundCtx ()) -> ASetter' req [PC.KeyValue] -> Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
+httpExport label reqName reject process resourceAttrs appLogger appCtx tp keyM sender body =
   bracket (IngestBudget.reserveDecode appCtx.ingestBudget (BS.length body)) (`when` IngestBudget.releaseDecode appCtx.ingestBudget (BS.length body)) \case
     False -> Left err503{errBody = decodeBusy} <$ Metrics.bump Metrics.otlpDecodeBusyRejected [("transport", OA.toAttribute ("http" :: Text))]
     True -> case decodeMessage body of
       Left err -> pure $ Left err400{errBody = encodeUtf8 ("invalid " <> reqName <> " protobuf: " <> toText err)}
       Right req' ->
         let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
-         in handleJust callerFault (pure . Left) $ Right . encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runBackground appLogger appCtx tp (process keyM req))
+         in first refusal <$> try (encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runExport appLogger appCtx tp "http" label (process keyM req)))
   where
-    -- A refusal the sender can fix; anything else is ours and stays a 500.
-    callerFault (e :: GrpcException) =
-      (\status -> status{errBody = maybe "" encodeUtf8 e.grpcErrorMessage}) <$> case e.grpcError of
-        GrpcUnauthenticated -> Just err401
-        GrpcInvalidArgument -> Just err400
-        _ -> Nothing
+    -- Exporters resend a 503 and give up on the rest; the 500 an escaping exception makes was dropped.
+    refusal :: GrpcException -> ServerError
+    refusal e = (case e.grpcError of GrpcUnauthenticated -> err401; GrpcInvalidArgument -> err400; _ -> err503){errBody = foldMap encodeUtf8 e.grpcErrorMessage}
 
 
 -- | Shared body of the metadata-less Export handlers below: dispatch the signal's
@@ -1823,7 +1818,7 @@ mkOtlpRpcHandler
 mkOtlpRpcHandler appLogger appCtx tp label reject process = mkRpcHandler $ \call -> do
   metadata <- getRequestMetadata call
   Proto req <- recvFinalInput call
-  res <- withFreeTierGate appCtx metadata.apiKey reject req $ defMessage <$ grpcRunBackground appLogger appCtx tp label (process metadata.apiKey req)
+  res <- withFreeTierGate appCtx metadata.apiKey reject req $ defMessage <$ runExport appLogger appCtx tp "grpc" label (process metadata.apiKey req)
   sendFinalOutput call (Proto res, NoMetadata)
 
 
@@ -1853,16 +1848,18 @@ otlpServerParams budget =
     refusing code msg = GrpcException{grpcError = code, grpcErrorMessage = Just msg, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
     oversize = refusing GrpcResourceExhausted "OTLP export exceeds the 16 MiB limit"
     capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
-    refusal e = find ((`elem` [GrpcResourceExhausted, GrpcUnavailable]) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    -- A handler's own UNAVAILABLE is already answered; only the budget's is ours to send.
+    refusal e overBudget = find ((`elem` (GrpcResourceExhausted : [GrpcUnavailable | overBudget])) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0
+      overBudget <- newIORef False
       let body = do
             chunk@(bytes, _) <- inpObjBody o
-            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (throwIO $ refusing GrpcUnavailable decodeBusy)
+            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (writeIORef overBudget True >> throwIO (refusing GrpcUnavailable decodeBusy))
             n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
             chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
-      handleJust refusal refuse (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
+      handle (\e -> readIORef overBudget >>= maybe (throwIO e) refuse . refusal e) (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
       where
         refuse e = do
           let busy = e.grpcError == GrpcUnavailable
@@ -1874,26 +1871,20 @@ decodeBusy :: IsString s => s
 decodeBusy = "OTLP ingest is decoding too many exports at once; retry"
 
 
--- | Run a background task for gRPC handlers, catching exceptions to prevent server crash.
--- Transient DB errors were propagating up and crashing the entire process via waitAnyCancel.
--- The failure is logged, then answered: a swallowed one used to reach the client as success, so the
--- export was lost. Anything that is not already a gRPC status is ours, hence UNAVAILABLE: resend.
-grpcRunBackground :: Logger -> AuthContext -> TracerProvider -> Text -> ATBackgroundCtx () -> IO ()
-grpcRunBackground appLogger appCtx tp label task =
-  tryAny (runBackground appLogger appCtx tp $ withSpanKind Server ("otlp.grpc." <> label) [("otlp.signal", OA.toAttribute label), ("rpc.system", "grpc")] (const task)) >>= \case
-    Right _ -> pass
-    Left e ->
-      let kind = if isJust (fromException @Hasql.HasqlException e) then "hasql" else "other" :: Text
-       in do
-            runLogT "monoscope" appLogger LogAttention
-              $ LogBase.logAttention "GRPC_HANDLER_CAUGHT"
-              $ AE.object
-                [ "error_id" AE..= ("GRPC_HANDLER_CAUGHT" :: Text)
-                , "handler" AE..= label
-                , "kind" AE..= kind
-                , "error" AE..= show @Text e
-                ]
-            throwIO $ fromMaybe GrpcException{grpcError = GrpcUnavailable, grpcErrorMessage = Just "OTLP ingest failed; retry", grpcErrorMetadata = [], grpcErrorDetails = Nothing} (fromException e)
+-- | Run a direct export. A failure is logged, then answered as a gRPC status ('httpExport' maps it):
+-- swallowed, it reached the client as success and the export was lost. Anything that is not already a
+-- status is ours, hence UNAVAILABLE: resend.
+runExport :: Logger -> AuthContext -> TracerProvider -> Text -> Text -> ATBackgroundCtx () -> IO ()
+runExport appLogger appCtx tp transport label task =
+  tryAny (runBackground appLogger appCtx tp $ withSpanKind Server ("otlp." <> transport <> "." <> label) (("otlp.signal", OA.toAttribute label) : [("rpc.system", "grpc") | transport == "grpc"]) (const task)) >>= flip whenLeft_ \e -> do
+    let kind = if isJust (fromException @Hasql.HasqlException e) then "hasql" else "other" :: Text
+        status = fromException @GrpcException e
+        -- As for a dead key in 'processBatchPipeline': the sender's mistake, so not at attention.
+        level = if any ((`elem` [GrpcUnauthenticated, GrpcInvalidArgument]) . (.grpcError)) status then LogBase.LogInfo else LogAttention
+    runLogT "monoscope" appLogger LogBase.LogInfo
+      $ LogBase.logMessage level "OTLP_EXPORT_FAILED"
+      $ AE.object ["error_id" AE..= ("OTLP_EXPORT_FAILED" :: Text), "transport" AE..= transport, "handler" AE..= label, "kind" AE..= kind, "error" AE..= show @Text e]
+    maybe (throwGrpc GrpcUnavailable "OTLP ingest failed; retry") throwIO status
 
 
 services :: Logger -> AuthContext -> TracerProvider -> [SomeRpcHandler IO]
