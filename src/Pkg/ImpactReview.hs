@@ -15,7 +15,7 @@ import Data.Char (isDigit, isHexDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), CheckRuntime (..), Medians, Outcome (..), Start (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), CheckRuntime (..), Medians, Outcome (..), Start (..), VmShape (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -827,8 +827,10 @@ prepareFixWorkspace pid fid =
 -- keeps one size, since its receipts are compared with each other.
 enlargeAfterOutOfMemory :: (DB es, Log.Log :> es) => Projects.ProjectId -> Text -> Text -> Agent.CheckReceipt -> Eff es ()
 enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.OutOfMemory) do
-  Reviews.enlargeChecks pid owner repo
-  Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
+  -- Moving up is the designed recovery; already at the large VM there is nowhere to move, so a human must look.
+  Reviews.checkShape pid owner repo >>= \case
+    Workspace.Large -> Log.logAttention "Check VM ran out of memory at 12 GiB, the largest size" (pid, owner, repo, receipt.memoryMiB)
+    Workspace.Standard -> Reviews.enlargeChecks pid owner repo >> Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
 
 
 confident :: Map Text Double -> Text -> Bool
