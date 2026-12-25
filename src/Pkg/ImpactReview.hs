@@ -1405,13 +1405,16 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           whenLeft_ changed $ Log.logAttention "Saved proof setup could not be compared" . (run.id,)
           pure $ (stored & field @"failure" %~ (Reviews.setupDefect stored.setup <|>)) <$ guard (either (const False) (not . any (".monoscope/" `T.isPrefixOf`)) changed)
       -- A push re-proves what the last review of this PR proved, with the scripts that worked; a claim whose code
-      -- did not change cites that review's recording instead (Blacksmith's "tested commit"), when GitHub can compare the
-      -- heads and the merge base is the same (a rebase changes what "before" shows). The model judges which files a recording exercises.
+      -- did not change cites that review's recording instead (Blacksmith's "tested commit"), when GitHub can compare both
+      -- sides: the base side proves the base branch's tip, so files it changed since count like the pull request's own.
+      -- The model judges which files a recording exercises.
       prior <-
         (if sourceOnly || Reviews.setupOnly run || focusedProof then pure Nothing else Reviews.priorReview run) >>= traverse \earlier -> do
-          changed <- Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) earlier.revision pr.head.revision
-          pure (earlier, rightToMaybe changed)
-      let carried = [p & field @"key" %~ Reviews.carriedKey earlier.revision | Just (earlier, Just _) <- [prior], earlier.base == Just pr.base.revision, AE.Success earlierProofs <- [AE.fromJSON @[ProofLink] earlier.proofs], p <- earlierProofs]
+          let between from to = if from == to then pure (Right []) else Git.filesBetween conn (Git.RepoRef run.owner run.repo run.revision) from to
+          changed <- between earlier.revision pr.head.revision
+          moved <- maybe (pure $ Left "No base recorded") (`between` pr.base.revision) earlier.base
+          pure (earlier, rightToMaybe (liftA2 (<>) changed moved))
+      let carried = [p & field @"key" %~ Reviews.carriedKey earlier.revision | Just (earlier, Just _) <- [prior], AE.Success earlierProofs <- [AE.fromJSON @[ProofLink] earlier.proofs], p <- earlierProofs]
       outstanding <-
         if needsProof && not forked && not focusedProof && not (Reviews.setupOnly run) && isNothing saved && isNothing run.dismissedBy && run.rating /= Just Reviews.Down
           then Reviews.unverifiedClaims run
@@ -1765,9 +1768,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                                   <> T.take 3000 (T.intercalate ", " since)
                                   <> if canCarry
                                     then ". A matching claim whose recording exercises none of those files still holds: report it again citing its earlier proof key (the key@revision above) instead of recording it, and the author sees the commit it was tested at. Record again the claims whose code changed, reusing a script unchanged when it still applies, and plan new claims only for what the new commits change.\n"
-                                    else
-                                      (if earlier.base /= Just pr.base.revision then ". The pull request's merge base moved since then, so prove the claims again against the new base" else ". Prove the same claims again")
-                                        <> ", reusing a script unchanged when it still applies; plan new claims only for what the new commits change. Cite only proof keys you record in this review.\n"
+                                    else ". Prove the same claims again, reusing a script unchanged when it still applies; plan new claims only for what the new commits change. Cite only proof keys you record in this review.\n"
                             )
                             changed
                     )
@@ -1819,14 +1820,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       for_ (universe @ClaimStatus) \status -> when (tally status > 0) $ Metrics.count Metrics.reviewClaims (tally status) [("status", OA.toAttribute $ T.toLower $ show @Text status), ("project_id", OA.toAttribute run.projectId.toText)]
       recipe <- Reviews.proofRecipe run
       -- How fast proofs began and what the review reused or taught, so the proof guide and cross-PR reuse are measured.
-      (firstRecording, reused) <- Reviews.proofSpeed run
+      (queued, firstRecording, reused) <- Reviews.proofSpeed run
       guideEdits <- whenRight 0 (repositoryPage run.projectId ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> guideEditsBy context.id <$> Memory.pageHistory run.projectId page
       let carried = length $ filter (any ("@" `T.isInfixOf`) . (.proofKeys)) claims
           project = ("project_id", OA.toAttribute run.projectId.toText)
-      for_ firstRecording \seconds -> Metrics.recordMs Metrics.reviewFirstRecordingHist seconds [project]
+      for_ @[] [(Metrics.reviewQueueWaitHist, queued), (Metrics.reviewFirstRecordingHist, firstRecording)] \(hist, seconds) -> for_ seconds \s -> Metrics.recordMs hist s [project]
       for_ ([("carried_claim", carried), ("reused_script", fromIntegral reused), ("guide_edit", guideEdits)] :: [(Text, Int)]) \(kind, n) -> when (n > 0) $ Metrics.count Metrics.reviewLearning n [("kind", OA.toAttribute kind), project]
       Log.logInfo "Impact review finished"
-        $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe), "first_recording_seconds" AE..= firstRecording, "carried_claims" AE..= carried, "reused_scripts" AE..= reused, "guide_edits" AE..= guideEdits]
+        $ AE.object ["project_id" AE..= run.projectId, "owner" AE..= run.owner, "repo" AE..= run.repo, "number" AE..= run.number, "run_id" AE..= run.id, "claims" AE..= length claims, "proven" AE..= proven, "blocked" AE..= tally Blocked, "setup_stage" AE..= fmap (.stage) recipe, "setup_failure" AE..= fmap (T.takeEnd 300) ((.failure) =<< recipe), "queue_seconds" AE..= queued, "first_recording_seconds" AE..= firstRecording, "carried_claims" AE..= carried, "reused_scripts" AE..= reused, "guide_edits" AE..= guideEdits]
       when (not (null claims) && tally Blocked == length claims)
         $ Log.logAttention "Impact review proved nothing: every claim was blocked by its proof environment" (run.owner, run.repo, run.id)
       -- A repository that proved something and has now had its claims blocked twice in a row regressed: flagged once,
