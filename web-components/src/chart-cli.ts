@@ -12,7 +12,7 @@ import { funnelOptions, retentionOptions, sankeyOptions } from "./analytics";
 import { formatNumber, formatBytes, convertToNanoseconds, formatDuration } from "./stat-value";
 import world from "../../static/public/assets/deps/world-110m.json";
 
-interface RenderInput {
+export interface RenderInput {
   echarts: any;
   width?: number;
   height?: number;
@@ -22,14 +22,15 @@ interface RenderInput {
   mode?: PngMode;
 }
 
+// Charts drawn in layers (progressive/large series, zlevel) ask zrender for more canvases; without this it
+// builds them from a DOM that is not here and the render dies, a 500 on /widget.png.
+echarts.setPlatformAPI({ createCanvas: () => createCanvas(1, 1) as any });
+
 // Global formatters for ECharts callbacks (referenced in Haskell-generated formatter strings)
 Object.assign(globalThis, { formatNumber, formatBytes, convertToNanoseconds, formatDuration });
 
 
-async function main() {
-  const chunks: Buffer[] = [];
-  for await (const chunk of Bun.stdin.stream()) chunks.push(Buffer.from(chunk));
-  const input: RenderInput = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+export function renderPng(input: RenderInput): Buffer {
   const { echarts: options, width = 900, height = 300, theme = "default", darkMode = false, profile = "standard", mode = "chart" } = input;
 
   if (process.env.DEBUG_CHART) console.error("INPUT:", JSON.stringify(input, null, 2));
@@ -57,8 +58,13 @@ async function main() {
   if (process.env.DEBUG_CHART) console.error("FINAL OPTIONS:", JSON.stringify(finalOptions, (_, value) => typeof value === "function" ? value.toString() : value, 2));
 
   chart.setOption(finalOptions);
-  await Bun.write(Bun.stdout, canvas.toBuffer("image/png"));
-  chart.dispose();
+  try { return canvas.toBuffer("image/png"); } finally { chart.dispose(); }
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+async function main() {
+  const chunks: Buffer[] = [];
+  for await (const chunk of Bun.stdin.stream()) chunks.push(Buffer.from(chunk));
+  await Bun.write(Bun.stdout, renderPng(JSON.parse(Buffer.concat(chunks).toString("utf-8"))));
+}
+
+if (import.meta.main) main().catch((e) => { console.error(e); process.exit(1); });
