@@ -824,13 +824,15 @@ prepareFixWorkspace pid fid =
 
 
 -- | A check that ran out of memory moves its repository's checks to 12 GiB from the next run; a run
--- keeps one size, since its receipts are compared with each other.
+-- keeps one size, since its receipts are compared with each other. That move is the designed recovery;
+-- already at 12 GiB there is nowhere to move, so a human must look.
 enlargeAfterOutOfMemory :: (DB es, Log.Log :> es) => Projects.ProjectId -> Text -> Text -> Agent.CheckReceipt -> Eff es ()
-enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.OutOfMemory) do
-  -- Moving up is the designed recovery; already at the large VM there is nowhere to move, so a human must look.
-  Reviews.checkShape pid owner repo >>= \case
-    Workspace.Large -> Log.logAttention "Check VM ran out of memory at 12 GiB, the largest size" (pid, owner, repo, receipt.memoryMiB)
-    Workspace.Standard -> Reviews.enlargeChecks pid owner repo >> Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
+enlargeAfterOutOfMemory pid owner repo receipt =
+  when (receipt.status == Agent.OutOfMemory)
+    $ Reviews.checkShape pid owner repo
+    >>= \case
+      Workspace.Large -> Log.logAttention "Check VM ran out of memory at 12 GiB, the largest size" (pid, owner, repo, receipt.memoryMiB)
+      Workspace.Standard -> Reviews.enlargeChecks pid owner repo >> Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
 
 
 confident :: Map Text Double -> Text -> Bool
