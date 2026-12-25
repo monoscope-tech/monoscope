@@ -1795,10 +1795,18 @@ renderParseError q bundle =
 -- >>> isRight (parseQueryToAST "summarize countif(coalesce(attributes.http.response.status_code, 0) >= 500)")
 -- True
 --
+-- @*@ names every field only inside @count(*)@; in a filter it reached TimeFusion as a column, @*::text ~* …@,
+-- which it cannot parse (an agent's MCP search, 2026-12-22):
+-- >>> first (.message) $ parseQueryDiagnosed Nothing "* has \"Brand context is too large\""
+-- Left "\"*\" is not a field"
+-- >>> isRight (parseQueryDiagnosed Nothing "\"Brand context is too large\" | summarize count(*)")
+-- True
+--
 -- Returns the identifier (so callers can locate it in the query), the message and a hint.
 unknownField :: [Section] -> Maybe (Text, Text, Maybe Text)
-unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
+unknownField sections = listToMaybe (starFilter <> mapMaybe check (collectSubjects sections))
   where
+    starFilter = [("*", "\"*\" is not a field", Just "To search all text, write the value alone, e.g. \"timeout\"") | any (\(Subject _ root _) -> root == "*") (collectSubjects (filter (isJust . sectionExpr) sections))]
     -- Metrics read a different table, so they are checked against a different
     -- column set — not skipped. Skipping is what shipped `level == …` to
     -- TimeFusion as an unplannable `No field named level` (2026-08-30).
