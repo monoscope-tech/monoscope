@@ -503,7 +503,7 @@
   details summary > svg:last-child {
     transition: transform 200ms var(--ease-out-expo);
   }
-  details[open] summary > svg:last-child,
+  details[open] summary > svg:last-child:not([class*='rotate-']),
   .dropdown[open] summary > svg:last-child,
   .dropdown.dropdown-open [tabindex] > svg:last-child {
     transform: rotate(180deg);
@@ -822,6 +822,7 @@
   @media (hover: none) and (pointer: coarse) {
     /* Larger tap targets on mobile */
     .btn-sm { min-height: 40px; }
+    details > summary { min-height: 24px; }
     .tab { min-height: 44px; }
 
     /* Touch device visibility for elements normally hidden on hover */
@@ -1280,7 +1281,8 @@ body, :host {
     so the card centres on its bar and is free to extend past it; naming the block axis `center`
     would confine it to the bar's own 20px, which every card overflows.
   */
-  .latency-card {
+  .latency-card,
+  .info-card {
     position: fixed;
     position-area: inline-start;
     inset: auto;
@@ -1302,17 +1304,26 @@ body, :host {
     interest-delay-start: 0.2s;
     interest-delay-end: 0.1s;
   }
+  /* A field label's info text: above its icon, or below when there is no room. */
+  .info-card {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin: 0.375rem 0;
+    max-width: min(20rem, calc(100vw - 2rem));
+    font-size: 0.75rem;
+    line-height: 1.5;
+  }
   /* Top-layer entry needs the discrete properties to be transitionable, or the card snaps in. */
   @supports (transition-behavior: allow-discrete) {
-    .latency-card {
+    .latency-card, .info-card {
       opacity: 0;
       transition: opacity 0.12s ease-out, overlay 0.12s allow-discrete, display 0.12s allow-discrete;
     }
-    .latency-card:popover-open {
+    .latency-card:popover-open, .info-card:popover-open {
       opacity: 1;
     }
     @starting-style {
-      .latency-card:popover-open {
+      .latency-card:popover-open, .info-card:popover-open {
         opacity: 0;
       }
     }
@@ -2815,6 +2826,14 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
    panel's own toggle is the only one that should be visible then. */
 #facets_and_loglist:has(#trace_expanded_view:not(.hidden)) #log_details_container .fs-details-toggle {
   display: none;
+}
+
+/* DaisyUI's 50% placeholder is 3.2:1 in light. */
+:where(.input, .textarea)::placeholder { color: color-mix(in oklab, var(--color-base-content) 68%, transparent); }
+
+/* iOS zooms the page into a focused field under 16px. */
+@media (hover: none) and (pointer: coarse) {
+  .input, .select, .textarea { font-size: 1rem; }
 }
 
 /* Controls need a 3:1 boundary. strokeWeak remains available for decorative dividers. */
