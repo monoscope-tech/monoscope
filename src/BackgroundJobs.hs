@@ -1449,7 +1449,7 @@ checkReadConsistency start end = do
 -- | Kafka pipeline liveness: the mainline + DLQ-replay consumer groups must have
 -- live members (0 = ingestion/replay dead), and fresh inflow into the DLQ /
 -- parking topics is surfaced (parking growth = data silently awaiting a human;
--- DLQ spikes = a write leg failing). Uses the shared producer handle read-only.
+-- DLQ spikes = writes failing or payloads we cannot deliver). Uses the shared producer handle read-only.
 checkKafkaHealth :: Config.EnvConfig -> ATBackgroundCtx ([Text], [Text])
 checkKafkaHealth cfg
   | T.null cfg.kafkaPassword = pure (["kafka checks skipped (no SASL creds)"], [])
@@ -1497,7 +1497,7 @@ topicInflow producer timeout sinceMs topic isParking = do
         , ["parking: " <> show fresh <> " new, backlog " <> show backlog]
         )
       else
-        ( ["🔴 " <> show fresh <> " write-failures entered " <> topic <> " in the last 90m (>" <> show dlqRate <> "/window) — a write leg is failing" | fresh > dlqRate]
+        ( ["🔴 " <> show fresh <> " messages were dead-lettered to " <> topic <> " in the last 90m (>" <> show dlqRate <> "/window) — failed writes or undeliverable payloads; each record's error-reason header says which" | fresh > dlqRate]
         , ["DLQ " <> topic <> ": " <> show fresh <> " new, backlog " <> show backlog]
         )
 

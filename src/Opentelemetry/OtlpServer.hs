@@ -195,47 +195,41 @@ getApiKeyAttr kvs =
     <|> getNestedAttr "http.headers" "x-api-key" kvs
 
 
--- | Per-resource attribute lookup: resource-level attrs, falling back to the
--- first record's attrs that carries the key. Parameterized by the resource-attrs
--- accessor and the flattened per-record attrs accessor so spans/logs share it.
-resourceAttributeValue :: (r -> [PC.KeyValue]) -> (r -> [[PC.KeyValue]]) -> Text -> V.Vector r -> V.Vector Text
-resourceAttributeValue resAttrs recAttrs !attribute =
-  V.mapMaybe (\r -> getAttr attribute (resAttrs r) <|> listToMaybe (mapMaybe (getAttr attribute) (recAttrs r)))
+-- | Who a resource says it belongs to. @projectId@ is lazy: finding it can scan every record.
+data Sender = Sender {apiKey :: Maybe Text, projectId :: ~(Maybe Text)}
+  deriving stock (Eq)
 
 
-getSpanAttributeValue :: Text -> V.Vector PT.ResourceSpans -> V.Vector Text
-getSpanAttributeValue =
-  resourceAttributeValue
-    (^. PTF.resource . PRF.attributes)
-    (\rs -> [s' ^. PTF.attributes | ss <- rs ^. PTF.scopeSpans, s' <- ss ^. PTF.spans])
+apiKeys :: [Sender] -> [Text]
+apiKeys = mapMaybe (.apiKey)
 
 
-getSpanApiKey :: V.Vector PT.ResourceSpans -> V.Vector Text
-getSpanApiKey = V.mapMaybe (\rs -> getApiKeyAttr (rs ^. PTF.resource . PRF.attributes))
+-- | A resource's sender from its own attributes; logs and spans may also carry the
+-- @at-project-id@ on a record.
+senderOf :: [PC.KeyValue] -> [[PC.KeyValue]] -> Sender
+senderOf attrs recordAttrs = Sender{apiKey = getApiKeyAttr attrs, projectId = asum $ getAttr "at-project-id" <$> (attrs : recordAttrs)}
 
 
-getLogAttributeValue :: Text -> V.Vector PL.ResourceLogs -> V.Vector Text
-getLogAttributeValue =
-  resourceAttributeValue
-    (^. PLF.resource . PRF.attributes)
-    (\rl -> [r' ^. PLF.attributes | sl <- rl ^. PLF.scopeLogs, r' <- sl ^. PLF.logRecords])
+spanSender :: PT.ResourceSpans -> Sender
+spanSender rs = senderOf (rs ^. PTF.resource . PRF.attributes) [s ^. PTF.attributes | ss <- rs ^. PTF.scopeSpans, s <- ss ^. PTF.spans]
 
 
-getLogApiKey :: V.Vector PL.ResourceLogs -> V.Vector Text
-getLogApiKey = V.mapMaybe (\rl -> getApiKeyAttr (rl ^. PLF.resource . PRF.attributes))
+logSender :: PL.ResourceLogs -> Sender
+logSender rl = senderOf (rl ^. PLF.resource . PRF.attributes) [l ^. PLF.attributes | sl <- rl ^. PLF.scopeLogs, l <- sl ^. PLF.logRecords]
+
+
+metricSender :: PM.ResourceMetrics -> Sender
+metricSender rm = senderOf (rm ^. PMF.resource . PRF.attributes) []
 
 
 -- | Narrow the batch's key→project map to the keys a single message carried.
-pidsForKeys :: HM.HashMap Text Projects.ProjectId -> V.Vector Text -> V.Vector (Text, Projects.ProjectId)
-pidsForKeys keyToId pkeys = V.fromList [(k, pid) | k <- hashNub (V.toList pkeys), Just pid <- [HM.lookup k keyToId]]
+pidsForKeys :: HM.HashMap Text Projects.ProjectId -> [Text] -> V.Vector (Text, Projects.ProjectId)
+pidsForKeys keyToId keys = V.fromList [(k, pid) | k <- hashNub keys, Just pid <- [HM.lookup k keyToId]]
 
 
-getMetricAttributeValue :: Text -> V.Vector PM.ResourceMetrics -> V.Vector Text
-getMetricAttributeValue = resourceAttributeValue (^. PMF.resource . PRF.attributes) (const [])
-
-
-getMetricApiKey :: V.Vector PM.ResourceMetrics -> V.Vector Text
-getMetricApiKey = V.mapMaybe (\rm -> getApiKeyAttr (rm ^. PMF.resource . PRF.attributes))
+-- | Resources naming no project at all: nothing says whose they are, so they are not stored.
+anonymous :: [Sender] -> Int
+anonymous = length . filter (== Sender Nothing Nothing)
 
 
 -- | Best-effort session stamping; falls back to unstamped spans on failure (backfill timer catches them).
@@ -331,8 +325,10 @@ throwGrpc err message =
 -- | Boundary adapter: convert a 'WriteFailure' to a gRPC INTERNAL error.
 -- Used at the gRPC handler edge where clients expect status codes via throw,
 -- not Either. Internal pipeline code stays Either-based.
+-- | UNAVAILABLE makes an exporter resend, which a store's refusal of the rows would only repeat.
+-- Record ids are content-derived, so a resend of rows that did land dedups.
 throwOnWriteFailure :: IOE :> es => Either Telemetry.WriteFailure () -> Eff es ()
-throwOnWriteFailure = either (throwGrpc GrpcInternal . ("OTLP write failed: " <>) . Telemetry.writeFailureSummary) pure
+throwOnWriteFailure = either (\wf -> throwGrpc (bool GrpcUnavailable GrpcInternal $ Hasql.isStatementRefusal wf) ("OTLP write failed: " <> Telemetry.writeFailureSummary wf)) pure
 
 
 -- | Process a list of OTLP-encoded messages. On success, returns
@@ -364,52 +360,21 @@ processList msgs !attrs =
   where
     process fallbackTime = do
       appCtx <- ask @AuthContext
-      let keyless = keylessSet appCtx
-          concatRecs perMsg = V.concat [recs | (_, _, recs) <- perMsg]
+      let concatRecs perMsg = V.concat [recs | (_, _, recs) <- perMsg]
           spansInsert label caches perMsg = checkpoint (fromString $ "processList:" <> label <> ":bulkInsert") $ ingestOtelRecords appCtx caches (concatRecs perMsg)
       case HM.lookup "ce-type" attrs of
         Just "org.opentelemetry.otlp.logs.v1" ->
-          processBatchPipeline @LS.ExportLogsServiceRequest
-            "logs"
-            msgs
-            appCtx
-            fallbackTime
-            (\req -> getLogApiKey (V.fromList $ req ^. PLF.resourceLogs))
-            (\req -> V.toList $ V.catMaybes $ Projects.projectIdFromText <$> getLogAttributeValue "at-project-id" (V.fromList $ req ^. PLF.resourceLogs))
-            (const Nothing)
-            ( \ft caches keyToId req ->
-                let !rls = V.fromList $ req ^. PLF.resourceLogs
-                    !pids = pidsForKeys keyToId (getLogApiKey rls)
-                 in V.concatMap (V.fromList . convertResourceLogsToOtelLogs ft caches (ProjectRouting Nothing pids keyless)) rls
-            )
-            (spansInsert "logs")
+          processBatchPipeline "logs" msgs appCtx fallbackTime (const Nothing) convertResourceLogsToOtelLogs (spansInsert "logs")
         Just "org.opentelemetry.otlp.traces.v1" ->
-          processBatchPipeline @TS.ExportTraceServiceRequest
-            "traces"
-            msgs
-            appCtx
-            fallbackTime
-            (\req -> getSpanApiKey (V.fromList $ req ^. PTF.resourceSpans))
-            (\req -> V.toList $ V.catMaybes $ Projects.projectIdFromText <$> getSpanAttributeValue "at-project-id" (V.fromList $ req ^. PTF.resourceSpans))
-            (const Nothing)
-            ( \ft caches keyToId req ->
-                let !rss = V.fromList $ req ^. PTF.resourceSpans
-                 in V.fromList $ convertResourceSpansToOtelLogs ft caches (ProjectRouting Nothing (pidsForKeys keyToId (getSpanApiKey rss)) keyless) rss
-            )
-            (spansInsert "traces")
+          processBatchPipeline "traces" msgs appCtx fallbackTime (const Nothing) convertResourceSpansToOtelLogs (spansInsert "traces")
         Just "org.opentelemetry.otlp.metrics.v1" ->
-          processBatchPipeline @MS.ExportMetricsServiceRequest
+          processBatchPipeline
             "metrics"
             msgs
             appCtx
             fallbackTime
-            (\req -> getMetricApiKey (V.fromList $ req ^. PMF.resourceMetrics))
-            (\req -> V.toList $ V.catMaybes $ Projects.projectIdFromText <$> getMetricAttributeValue "at-project-id" (V.fromList $ req ^. PMF.resourceMetrics))
             (\req -> "OTLP metric count exceeds BIGINT maximum" <$ guard (metricRequestHasOverflow req))
-            ( \ft caches keyToId req ->
-                let !rms = V.fromList $ req ^. PMF.resourceMetrics
-                 in V.fromList $ convertResourceMetricsToMetricRecords ft caches (ProjectRouting Nothing (pidsForKeys keyToId (getMetricApiKey rms)) keyless) rms
-            )
+            convertResourceMetricsToMetricRecords
             (\caches -> checkpoint "processList:metrics:bulkInsert" . insertMetrics appCtx caches . concatRecs)
         _ -> do
           Log.logAttention "processList: unsupported opentelemetry data type" (AE.object ["ce-type" AE..= HM.lookup "ce-type" attrs])
@@ -426,20 +391,18 @@ processBatchPipeline
   -> [(Text, ByteString)]
   -> AuthContext
   -> UTCTime
-  -> (req -> V.Vector Text) -- extract project keys
-  -> (req -> [Projects.ProjectId]) -- extract project IDs
   -> (req -> Maybe Text) -- invalid payload reason
-  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> HM.HashMap Text Projects.ProjectId -> req -> V.Vector res) -- per-message converter
+  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> req -> V.Vector res) -- per-message converter
   -> (HM.HashMap Projects.ProjectId Projects.ProjectCache -> [(Text, ByteString, V.Vector res)] -> Eff es (Either Telemetry.WriteFailure ())) -- DB insert; the batch lands or fails as a unit
   -> Eff es (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
-processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds invalidReason convert dbInsert =
+processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbInsert =
   checkpoint (cp "") do
     -- The collector feeding Kafka is the public, unauthenticated edge: as on the direct path, an
     -- @at-project-id@ names a project without a key only for 'Config.otlpKeylessProjectIds'.
     let !keyless = keylessSet appCtx
         !decodedMsgs = [(ackId, msg, decodeMessage msg :: Either String req) | (ackId, msg) <- msgs]
-        !msgMeta = [(ackId, raw, req, extractKeys req, L.partition (`HS.member` keyless) (hashNub (extractIds req))) | (ackId, raw, Right req) <- decodedMsgs]
-        !uniqueProjectKeys = V.fromList $ hashNub $ V.toList $ V.concat [keys | (_, _, _, keys, _) <- msgMeta]
+        !msgMeta = [(ackId, raw, req, from, L.partition (`HS.member` keyless) (hashNub $ mapMaybe ((.projectId) >=> Projects.projectIdFromText) from)) | (ackId, raw, Right req) <- decodedMsgs, let from = senders req]
+        !uniqueProjectKeys = V.fromList $ hashNub [k | (_, _, _, from, _) <- msgMeta, k <- apiKeys from]
         !atIds = concat [allowed | (_, _, _, _, (allowed, _)) <- msgMeta]
 
     (!keyToIdMap, !projectCachesMap) <-
@@ -460,8 +423,8 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
           HM.fromListWith
             (+)
             [ (pid, 1 :: Int)
-            | (_, _, _, keys, (_, unkeyed)) <- msgMeta
-            , let keyed = mapMaybe (`HM.lookup` keyToIdMap) (V.toList keys)
+            | (_, _, _, from, (_, unkeyed)) <- msgMeta
+            , let keyed = mapMaybe (`HM.lookup` keyToIdMap) (apiKeys from)
             , pid <- unkeyed
             , pid `notElem` keyed
             ]
@@ -473,16 +436,19 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         -- An export with no items (the collector's sqlquery receiver sends a bare resource and scope)
         -- converts to zero rows and loses nothing, so it is acked, not dead-lettered as unresolved.
         !emptyAcks = [ackId | (ackId, _, req, _, _) <- msgMeta, items req == 0]
-        !checked = [(ackId, raw, req, keys, allowed, invalidReason req) | (ackId, raw, req, keys, (allowed, _)) <- msgMeta, items req > 0]
+        !checked = [(ackId, raw, req, from, allowed, invalidReason req) | (ackId, raw, req, from, (allowed, _)) <- msgMeta, items req > 0]
         !invalidPoison = [(ackId, raw, err) | (ackId, raw, _, _, _, Just err) <- checked]
-        !converted = [(ackId, raw, keys, allowed, convert fallbackTime projectCachesMap keyToIdMap req) | (ackId, raw, req, keys, allowed, Nothing) <- checked]
+        !converted =
+          [ (ackId, raw, from, allowed, convert fallbackTime projectCachesMap (ProjectRouting Nothing (pidsForKeys keyToIdMap (apiKeys from)) keyless) req)
+          | (ackId, raw, req, from, allowed, Nothing) <- checked
+          ]
         -- 'all capped []' holds, so a payload naming nothing is accounted for either way.
         accounted recs pids = all (`HM.member` projectCachesMap) pids && (not (V.null recs) || all capped pids)
         capped p = any overFreeTierQuota (HM.lookup p projectCachesMap)
     -- Unresolved keys are re-read past 'projectKeyCache' (it caches misses): a payload whose every
-    -- identity is dead there belongs to nobody, so it is acked and counted, never stored in the DLQ.
+    -- identity is dead there belongs to nobody, so it is acked and counted, not dead-lettered.
     -- A failed read leaves it "unresolved project", which is dead-lettered.
-    dead <- case hashNub [k | (_, _, keys, _, _) <- converted, k <- V.toList keys, not (HM.member k keyToIdMap)] of
+    dead <- case hashNub [k | (_, _, from, _, _) <- converted, k <- apiKeys from, not (HM.member k keyToIdMap)] of
       [] -> pure HS.empty
       ks ->
         try @SomeException (ProjectApiKeys.deadApiKeys ks)
@@ -492,13 +458,14 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
     -- payload goes whole, resolved rows included, so the unresolved part survives. A dead key is
     -- not unresolved beside a live identity: the public collector batches every sender into one
     -- record, and the converter already skips the dead resources.
-    let allDead (_, _, keys, allowed, _) = null allowed && not (V.null keys) && all (`HS.member` dead) keys
-        stuck (_, _, keys, allowed, recs) =
+    let deadAndNot = L.partition (`HS.member` dead) . apiKeys
+        allDead (_, _, from, allowed, _) = null allowed && bimap null null (deadAndNot from) == (False, True)
+        stuck (_, _, from, allowed, recs) =
           maybe True (not . accounted recs . (<> allowed))
-            $ traverse (`HM.lookup` keyToIdMap) (filter (not . (`HS.member` dead)) (V.toList keys))
+            $ traverse (`HM.lookup` keyToIdMap) (snd $ deadAndNot from)
         (!deadMsgs, !identified) = L.partition allDead converted
         (!unresolved, !written) = L.partition stuck identified
-        !deadSkipped = [(a, n) | (a, _, keys, _, _) <- written, let n = V.length (V.filter (`HS.member` dead) keys), n > 0]
+        !deadSkipped = [(a, n) | (a, _, from, _, _) <- written, let n = length (fst $ deadAndNot from), n > 0]
     unless (null deadSkipped)
       $ Log.logAttention
         "processList: resources under a dead api key dropped from records written for their live co-tenants"
@@ -518,27 +485,35 @@ processBatchPipeline !label msgs appCtx fallbackTime extractKeys extractIds inva
         (AE.object ["label" AE..= label, "dropped_messages" AE..= length unresolvedPoison, "ack_ids" AE..= [a | (a, _, _) <- unresolvedPoison]])
     -- A dead key is a sender's problem, not ours, so info: at attention one stale sender raised ~2
     -- issues/s (2026-12-10). Keys are cut to a prefix, as a dead key may be a live one mistyped.
-    unless (null deadMsgs) do
-      Log.logInfo "processList: dead api key payloads dropped"
-        $ AE.object ["label" AE..= label, "dropped_messages" AE..= length deadMsgs, "ack_ids" AE..= [a | (a, _, _, _, _) <- deadMsgs], "keys" AE..= ordNub [truncateText 8 k | (_, _, keys, _, _) <- deadMsgs, k <- V.toList keys]]
-      Metrics.count Metrics.deadIdentityDropped (length deadMsgs) [("otlp.signal", OA.toAttribute label)]
+    unless (null deadMsgs)
+      $ Log.logInfo
+        "processList: dead api key payloads dropped"
+        (AE.object ["label" AE..= label, "dropped_messages" AE..= length deadMsgs, "ack_ids" AE..= [a | (a, _, _, _, _) <- deadMsgs], "keys" AE..= ordNub [truncateText 8 k | (_, _, from, _, _) <- deadMsgs, k <- apiKeys from]])
 
-    if allEmpty
-      then pure (Right (writeAckIds, poison))
-      else do
-        -- dbInsert duration is emitted as a separate trace line so dashboards
-        -- alerting on per-batch DB latency keep their metric.
-        (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap writeReady)
-        Log.logTrace "processBatchPipeline: dbInsert complete"
-          $ AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)]
-        case result of
-          -- The chunk shares one insert across tenants: a row the store refuses would send every
-          -- co-tenant's message to the DLQ with it, so each message is written alone instead.
-          Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
-            Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
-            alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
-            pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
-          _ -> pure $ result $> (writeAckIds, poison)
+    let !deadCount = length deadMsgs
+        !anonymousCount = sum [anonymous from | (_, _, from, _, _) <- written]
+        -- Not on a 'Left', which dead-letters the whole batch: its replay would count them again.
+        countDropped = do
+          Metrics.count Metrics.deadIdentityDropped deadCount [("otlp.signal", OA.toAttribute label)]
+          Metrics.count Metrics.anonymousResourceDropped anonymousCount [("otlp.signal", OA.toAttribute label)]
+    outcome <-
+      if allEmpty
+        then pure (Right (writeAckIds, poison))
+        else do
+          -- dbInsert duration is emitted as a separate trace line so dashboards
+          -- alerting on per-batch DB latency keep their metric.
+          (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap writeReady)
+          Log.logTrace "processBatchPipeline: dbInsert complete"
+            $ AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)]
+          case result of
+            -- The chunk shares one insert across tenants: a row the store refuses would send every
+            -- co-tenant's message to the DLQ with it, so each message is written alone instead.
+            Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
+              Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
+              alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
+              pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
+            _ -> pure $ result $> (writeAckIds, poison)
+    outcome <$ when (isRight outcome) countDropped
   where
     cp suffix = fromString $ toString $ "processList:" <> label <> suffix
 
@@ -1195,18 +1170,22 @@ parseKeylessId :: HS.HashSet Projects.ProjectId -> Maybe Text -> Maybe Projects.
 parseKeylessId keyless = mfilter (`HS.member` keyless) . (Projects.projectIdFromText =<<)
 
 
-resourceProject :: ProjectRouting -> Maybe Text -> Maybe Text -> Maybe Projects.ProjectId
-resourceProject routing key projectId =
-  (key >>= \k -> snd <$> find ((== k) . fst) routing.resourceProjects)
-    <|> parseKeylessId routing.keylessProjects projectId
+resourceProject :: ProjectRouting -> Sender -> Maybe Projects.ProjectId
+resourceProject routing from =
+  (from.apiKey >>= \k -> snd <$> find ((== k) . fst) routing.resourceProjects)
+    <|> parseKeylessId routing.keylessProjects from.projectId
     <|> routing.metadataProject
 
 
 -- | Convert ResourceLogs to OtelLogsAndSpans
-convertResourceLogsToOtelLogs :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> PL.ResourceLogs -> [OtelLogsAndSpans]
-convertResourceLogsToOtelLogs !fallbackTime !projectCaches routing resourceLogs =
-  let projectId = resourceProject routing (getApiKeyAttr (resourceLogs ^. PLF.resource . PRF.attributes)) ((V.!? 0) (getLogAttributeValue "at-project-id" (V.singleton resourceLogs)))
-   in maybe [] (\pid -> forKnownProject projectCaches pid $ convertScopeLogsToOtelLogs fallbackTime pid (Just $ resourceLogs ^. PLF.resource) resourceLogs) projectId
+convertResourceLogsToOtelLogs :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> LS.ExportLogsServiceRequest -> V.Vector OtelLogsAndSpans
+convertResourceLogsToOtelLogs !fallbackTime !projectCaches routing req =
+  V.fromList
+    [ record
+    | rl <- req ^. PLF.resourceLogs
+    , Just pid <- [resourceProject routing (logSender rl)]
+    , record <- forKnownProject projectCaches pid $ convertScopeLogsToOtelLogs fallbackTime pid (Just $ rl ^. PLF.resource) rl
+    ]
 
 
 filterEmptyEvents :: OtelLogsAndSpans -> Bool
@@ -1286,12 +1265,14 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
 
 
 -- | Convert ResourceSpans to OtelLogsAndSpans
-convertResourceSpansToOtelLogs :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector PT.ResourceSpans -> [OtelLogsAndSpans]
-convertResourceSpansToOtelLogs !fallbackTime !projectCaches routing !resourceSpans = concatMap convertOne (V.toList resourceSpans)
-  where
-    convertOne rs =
-      let projectId = resourceProject routing (getApiKeyAttr (rs ^. PTF.resource . PRF.attributes)) ((V.!? 0) (getSpanAttributeValue "at-project-id" (V.singleton rs)))
-       in maybe [] (\pid -> forKnownProject projectCaches pid $ convertScopeSpansToOtelLogs fallbackTime pid (Just $ rs ^. PTF.resource) rs) projectId
+convertResourceSpansToOtelLogs :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> TS.ExportTraceServiceRequest -> V.Vector OtelLogsAndSpans
+convertResourceSpansToOtelLogs !fallbackTime !projectCaches routing req =
+  V.fromList
+    [ record
+    | rs <- req ^. PTF.resourceSpans
+    , Just pid <- [resourceProject routing (spanSender rs)]
+    , record <- forKnownProject projectCaches pid $ convertScopeSpansToOtelLogs fallbackTime pid (Just $ rs ^. PTF.resource) rs
+    ]
 
 
 -- | Convert ScopeSpans to OtelLogsAndSpansF
@@ -1471,17 +1452,17 @@ metricRequestHasOverflow req =
 
 
 -- | Convert ResourceMetrics to MetricRecords
-convertResourceMetricsToMetricRecords :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector PM.ResourceMetrics -> [Telemetry.MetricRecord]
-convertResourceMetricsToMetricRecords !fallbackTime !projectCaches routing !resourceMetrics =
-  [ record
-  | rm <- V.toList resourceMetrics
-  , let resource = rm ^. PMF.resource
-        attrs = resource ^. PRF.attributes
-  , Just pid <- [resourceProject routing (getApiKeyAttr attrs) (getAttr "at-project-id" attrs)]
-  , sm <- forKnownProject projectCaches pid $ rm ^. PMF.scopeMetrics
-  , metric <- sm ^. PMF.metrics
-  , record <- convertMetricToMetricRecords fallbackTime pid (Just resource) (rm ^. PMF.schemaUrl) (fromIntegral $ resource ^. PRF.droppedAttributesCount) (Just $ sm ^. PMF.scope) (sm ^. PMF.schemaUrl) metric
-  ]
+convertResourceMetricsToMetricRecords :: UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> MS.ExportMetricsServiceRequest -> V.Vector Telemetry.MetricRecord
+convertResourceMetricsToMetricRecords !fallbackTime !projectCaches routing req =
+  V.fromList
+    [ record
+    | rm <- req ^. PMF.resourceMetrics
+    , let resource = rm ^. PMF.resource
+    , Just pid <- [resourceProject routing (metricSender rm)]
+    , sm <- forKnownProject projectCaches pid $ rm ^. PMF.scopeMetrics
+    , metric <- sm ^. PMF.metrics
+    , record <- convertMetricToMetricRecords fallbackTime pid (Just resource) (rm ^. PMF.schemaUrl) (fromIntegral $ resource ^. PRF.droppedAttributesCount) (Just $ sm ^. PMF.scope) (sm ^. PMF.schemaUrl) metric
+    ]
 
 
 -- | Convert a single Metric to MetricRecords
@@ -1630,17 +1611,13 @@ runServer appLogger appCtx tp =
 -- | Process trace request with optional API key from gRPC metadata (extracted for testing)
 processTraceRequest :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> TS.ExportTraceServiceRequest -> Eff es ()
 processTraceRequest metadataApiKey req =
-  let !resourceSpans = V.fromList $ req ^. TSF.resourceSpans
-   in processSignalRequest "Traces" "traces" "Received trace export request" "spans" "span_count" metadataApiKey (getSpanApiKey resourceSpans) (V.toList $ getSpanAttributeValue "at-project-id" resourceSpans) ingestOtelRecords $ \currentTime projectCaches routing ->
-        V.fromList $ convertResourceSpansToOtelLogs currentTime projectCaches routing resourceSpans
+  processSignalRequest "Traces" "traces" "Received trace export request" "spans" "span_count" metadataApiKey req ingestOtelRecords convertResourceSpansToOtelLogs
 
 
 -- | Process logs request with optional API key from gRPC metadata (extracted for testing)
 processLogsRequest :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> LS.ExportLogsServiceRequest -> Eff es ()
 processLogsRequest metadataApiKey req =
-  let !resourceLogs = V.fromList $ req ^. PLF.resourceLogs
-   in processSignalRequest "Logs" "logs" "Received logs export request" "logs" "log_count" metadataApiKey (getLogApiKey resourceLogs) (V.toList $ getLogAttributeValue "at-project-id" resourceLogs) ingestOtelRecords $ \currentTime projectCaches routing ->
-        V.fromList $ concatMap (convertResourceLogsToOtelLogs currentTime projectCaches routing) (V.toList resourceLogs)
+  processSignalRequest "Logs" "logs" "Received logs export request" "logs" "log_count" metadataApiKey req ingestOtelRecords convertResourceLogsToOtelLogs
 
 
 -- | Shared gRPC-direct ingestion pipeline for every signal: auth-verify, cache-fetch,
@@ -1649,26 +1626,26 @@ processLogsRequest metadataApiKey req =
 -- ("Traces"), @signal@ the checkpoint/span label ("traces"), @noun@/@countKey@
 -- the converted/inserted record noun and its log count key ("spans"/"span_count").
 processSignalRequest
-  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Log :> es, Time.Time :> es)
+  :: (DB es, Eff.Reader AuthContext :> es, IOE :> es, Log :> es, OtlpExport req, Time.Time :> es)
   => Text
   -> Text
   -> Text
   -> Text
   -> AE.Key
   -> Maybe Text
-  -> V.Vector Text
-  -> [Text]
+  -> req
   -> (AuthContext -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector rec -> Eff es (Either Telemetry.WriteFailure ()))
-  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> V.Vector rec)
+  -> (UTCTime -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> ProjectRouting -> req -> V.Vector rec)
   -> Eff es ()
-processSignalRequest label signal receivedMsg noun countKey metadataApiKey projectKeys atIds' insert convert = do
+processSignalRequest label signal receivedMsg noun countKey metadataApiKey req insert convert = do
   Log.logTrace receivedMsg AE.Null
 
   currentTime <- Time.currentTime
   appCtx <- ask @AuthContext
 
   -- Combine API key from metadata with keys from resource attributes
-  let !allApiKeys = V.fromList $ hashNub $ maybe identity (:) metadataApiKey (V.toList projectKeys)
+  let !from = senders req
+      !allApiKeys = V.fromList $ hashNub $ maybeToList metadataApiKey <> apiKeys from
   when (V.length allApiKeys > maxKeysPerRequest) do
     Metrics.bump Metrics.apiKeysOverRequestLimit [("otlp.signal", OA.toAttribute signal)]
     throwGrpc GrpcInvalidArgument $ "An export may carry at most " <> show maxKeysPerRequest <> " distinct project API keys"
@@ -1680,16 +1657,16 @@ processSignalRequest label signal receivedMsg noun countKey metadataApiKey proje
   -- @at-project-id@ alone does only for 'Config.otlpKeylessProjectIds'. It used to for any project whose
   -- UUID was known. The Kafka path ('processBatchPipeline') applies the same rule.
   let keyless = keylessSet appCtx
-      legacyIds = mapMaybe (parseKeylessId keyless . Just) atIds'
+      legacyIds = mapMaybe (parseKeylessId keyless . (.projectId)) from
       allProjectIds = hashNub $ map snd (V.toList projectIdsAndKeys) <> legacyIds
   when (null allProjectIds) $ throwGrpc GrpcUnauthenticated "Invalid or missing project API key"
   Log.logTrace
     (label <> ": Authentication successful")
-    (AE.object ["project_ids" AE..= map unUUIDId allProjectIds, "at_project_ids" AE..= atIds', "project_keys" AE..= V.toList allApiKeys, "metadata_auth" AE..= isJust metadataApiKey])
+    (AE.object ["project_ids" AE..= map unUUIDId allProjectIds, "at_project_ids" AE..= mapMaybe (.projectId) from, "project_keys" AE..= (truncateText 8 <$> allApiKeys), "metadata_auth" AE..= isJust metadataApiKey])
 
   projectCaches <- checkpoint (toAnnotation $ "processList:" <> signal <> ":getProjectCaches") $ fetchIngestCaches allProjectIds
   let routing = ProjectRouting (metadataApiKey >>= \key -> snd <$> find ((== key) . fst) projectIdsAndKeys) projectIdsAndKeys keyless
-      !records = convert currentTime projectCaches routing
+      !records = convert currentTime projectCaches routing req
 
   Log.logTrace
     (label <> ": Converted resource " <> noun)
@@ -1700,6 +1677,7 @@ processSignalRequest label signal receivedMsg noun countKey metadataApiKey proje
     Log.logTrace
       (label <> ": Successfully inserted " <> noun <> " into database")
       (AE.object ["inserted_count" AE..= V.length records])
+  when (isNothing routing.metadataProject) $ Metrics.count Metrics.anonymousResourceDropped (anonymous from) [("otlp.signal", OA.toAttribute signal)]
 
 
 -- | Each distinct key in an export may cost a lookup, so one export can name only this many.
@@ -1755,9 +1733,7 @@ logsServiceExport = otlpExport processLogsRequest
 processMetricsRequest :: (Concurrent :> es, DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> MS.ExportMetricsServiceRequest -> Eff es ()
 processMetricsRequest metadataApiKey req = do
   when (metricRequestHasOverflow req) $ throwGrpc GrpcInternal "OTLP metric count exceeds BIGINT maximum"
-  let !resourceMetrics = V.fromList $ req ^. PMF.resourceMetrics
-  processSignalRequest "Metrics" "metrics" "Received metrics export request" "metrics" "metric_count" metadataApiKey (getMetricApiKey resourceMetrics) (V.toList $ getMetricAttributeValue "at-project-id" resourceMetrics) insertMetrics \currentTime projectCaches routing ->
-    V.fromList $ convertResourceMetricsToMetricRecords currentTime projectCaches routing resourceMetrics
+  processSignalRequest "Metrics" "metrics" "Received metrics export request" "metrics" "metric_count" metadataApiKey req insertMetrics convertResourceMetricsToMetricRecords
 
 
 metricsServiceExport :: Logger -> AuthContext -> TracerProvider -> Proto MS.ExportMetricsServiceRequest -> IO (Proto MS.ExportMetricsServiceResponse)
@@ -1792,21 +1768,26 @@ rejectAll :: (HasField p "errorMessage" Text, HasField res "partialSuccess" p, M
 rejectAll rejected n = defMessage & field @"partialSuccess" .~ (defMessage & rejected .~ fromIntegral n & field @"errorMessage" .~ Projects.freeTierExceededMessage)
 
 
--- | An OTLP export request and the items it carries: spans, log records or metrics.
+-- | An OTLP export request, the items it carries (spans, log records or metrics), and the sender
+-- of each of its resources.
 class Message req => OtlpExport req where
   items :: req -> Int
+  senders :: req -> [Sender]
 
 
 instance OtlpExport TS.ExportTraceServiceRequest where
   items = lengthOf (TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse)
+  senders = map spanSender . (^. TSF.resourceSpans)
 
 
 instance OtlpExport LS.ExportLogsServiceRequest where
   items = lengthOf (LSF.resourceLogs . traverse . PLF.scopeLogs . traverse . PLF.logRecords . traverse)
+  senders = map logSender . (^. LSF.resourceLogs)
 
 
 instance OtlpExport MS.ExportMetricsServiceRequest where
   items = lengthOf (MSF.resourceMetrics . traverse . PMF.scopeMetrics . traverse . PMF.metrics . traverse)
+  senders = map metricSender . (^. MSF.resourceMetrics)
 
 
 rejectTraces :: TS.ExportTraceServiceRequest -> TS.ExportTraceServiceResponse
@@ -1895,22 +1876,24 @@ decodeBusy = "OTLP ingest is decoding too many exports at once; retry"
 
 -- | Run a background task for gRPC handlers, catching exceptions to prevent server crash.
 -- Transient DB errors were propagating up and crashing the entire process via waitAnyCancel.
--- Deliberately swallow & log: the OTLP collector treats no-response as retryable, so the
--- client will resend rather than seeing an INTERNAL status.
+-- The failure is logged, then answered: a swallowed one used to reach the client as success, so the
+-- export was lost. Anything that is not already a gRPC status is ours, hence UNAVAILABLE: resend.
 grpcRunBackground :: Logger -> AuthContext -> TracerProvider -> Text -> ATBackgroundCtx () -> IO ()
 grpcRunBackground appLogger appCtx tp label task =
   tryAny (runBackground appLogger appCtx tp $ withSpanKind Server ("otlp.grpc." <> label) [("otlp.signal", OA.toAttribute label), ("rpc.system", "grpc")] (const task)) >>= \case
     Right _ -> pass
     Left e ->
       let kind = if isJust (fromException @Hasql.HasqlException e) then "hasql" else "other" :: Text
-       in runLogT "monoscope" appLogger LogAttention
-            $ LogBase.logAttention "GRPC_HANDLER_CAUGHT"
-            $ AE.object
-              [ "error_id" AE..= ("GRPC_HANDLER_CAUGHT" :: Text)
-              , "handler" AE..= label
-              , "kind" AE..= kind
-              , "error" AE..= show @Text e
-              ]
+       in do
+            runLogT "monoscope" appLogger LogAttention
+              $ LogBase.logAttention "GRPC_HANDLER_CAUGHT"
+              $ AE.object
+                [ "error_id" AE..= ("GRPC_HANDLER_CAUGHT" :: Text)
+                , "handler" AE..= label
+                , "kind" AE..= kind
+                , "error" AE..= show @Text e
+                ]
+            throwIO $ fromMaybe GrpcException{grpcError = GrpcUnavailable, grpcErrorMessage = Just "OTLP ingest failed; retry", grpcErrorMetadata = [], grpcErrorDetails = Nothing} (fromException e)
 
 
 services :: Logger -> AuthContext -> TracerProvider -> [SomeRpcHandler IO]
