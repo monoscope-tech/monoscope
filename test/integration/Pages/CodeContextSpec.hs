@@ -628,8 +628,8 @@ spec = do
         [repository] <- runQueryEffect tr $ GitSync.getRepositories testPid
         dbExec tr "UPDATE projects.project_members SET permission = 'view' WHERE project_id = ?" (Only testPid)
         details <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
-        details `shouldSatisfy` T.isInfixOf "View source context"
-        details `shouldNotSatisfy` T.isInfixOf "Configure source context"
+        details `shouldSatisfy` T.isInfixOf "View<span class=\"sr-only\"> source context"
+        details `shouldNotSatisfy` T.isInfixOf "Configure<span class=\"sr-only\"> source context"
         let noProvider = interpose @W.HTTP \_ _ -> liftIO $ expectationFailure "Read-only repository settings must not contact the provider" >> throwIO (InvalidUrlException "https://git.invalid" "Unexpected provider call")
         for_ [renderT <$> call tr (noProvider $ PageCodeContext.repositoriesGetH testPid (Just PageCodeContext.Overview) Nothing), renderT <$> call tr (noProvider $ PageCodeContext.repositorySourceGetH testPid repository.id Nothing Nothing), renderT <$> call tr (noProvider $ PageCodeContext.codeMappingsEditorGetH testPid (Just account.id) Nothing)] \rendered -> do
           html <- rendered
@@ -946,6 +946,12 @@ spec = do
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
         _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing (Just True))
+        -- A name without [bot] was dropped under a "saved" toast.
+        let saveBots bots = snd <$> testServant tr (PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "" "" ImpactReviews.WhenAsked False Nothing Nothing (Just bots) Nothing Nothing Nothing))
+            savedBots = foldMap (toList . (.trustedBots)) . filter ((== "checkout") . (.repo)) <$> runQueryEffect tr (ImpactReviews.repositorySettings testPid)
+        saveBots "CI-App[bot]" >>= \case Done (PageCodeContext.SettingsSaved _) -> pass; _ -> expectationFailure "A full app name must save"
+        saveBots "other[bot], my-ci-app" >>= \case Done (PageCodeContext.BotsRefused names _) -> names `shouldBe` one "my-ci-app"; _ -> expectationFailure "A name without [bot] must be refused"
+        savedBots `shouldReturn` ["ci-app[bot]"]
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
         map (.repo) (filter ((== Just True) . (.recheckProofs)) settings) `shouldBe` ["checkout"]
         map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.AllPullRequests)]
@@ -1697,7 +1703,9 @@ spec = do
         rowVersion `shouldReturn` before
         [repository] <- runQueryEffect tr $ GitSync.getRepositories testPid
         status <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
-        for_ ["Both versions changed", "Keep Monoscope", "Compare versions", "Active in Monoscope"] \part -> status `shouldSatisfy` T.isInfixOf part
+        for_ ["Keep Monoscope", "Compare versions", "Active in Monoscope"] \part -> status `shouldSatisfy` T.isInfixOf part
+        -- "Use Git" overwrote the live dashboard on one click, and every row's controls had the same name.
+        for_ ["1 conflict", "Replace this dashboard with the Git version? Changes made in Monoscope are lost.", "<span class=\"sr-only\"> dashboards/overview.yaml</span>"] \part -> status `shouldSatisfy` T.isInfixOf part
         void $ testServant tr $ PageCodeContext.repositoryConflictPostH testPid repository.id conflict.id (PageCodeContext.ConflictForm False)
         void $ pull "remote-conflict" remote
         fmap (.title) <$> dashOf tr did `shouldReturn` Just "Local overview"

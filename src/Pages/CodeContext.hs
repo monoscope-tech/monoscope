@@ -25,7 +25,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
 import Data.Effectful.Wreq qualified as W
 import Data.Foldable1 qualified as F1
-import Data.List (lookup)
+import Data.List (lookup, partition)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
@@ -61,7 +61,7 @@ import Network.HTTP.Types.Header qualified as Header
 import Network.Wai qualified as Wai
 import Numeric (showFFloat)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx, stepUrl)
-import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, externalLink_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, externalLink_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, infoTip_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, submitBtn_)
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
@@ -911,31 +911,32 @@ reviewSettingsFields_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe 
 reviewSettingsFields_ pid owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
-  let trigger = maybe ImpactReviews.defaultReviewTrigger (.trigger) settings
+  let fieldId name = Just $ owner <> "-" <> repo <> "-" <> name
+      trigger = maybe ImpactReviews.defaultReviewTrigger (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
       check = fromMaybe ImpactReviews.CheckOff $ settings >>= (.proofCheck)
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
-  formSelectFieldWith_ FieldSm def{hint = Just "Allow the GitHub App to write checks. To block merging, require Monoscope Proof in your GitHub branch rules."} "GitHub proof check" "proofCheck" False
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "proofCheck", info = Just "The GitHub App needs permission to write checks. To block merging, require Monoscope Proof in your GitHub branch rules."} "GitHub proof check" "proofCheck" False
     $ options_ (Just $ toUrlPiece check) [(toUrlPiece ImpactReviews.CheckOff, "Off"), (toUrlPiece ImpactReviews.CheckReport, "Fail on contradicted claims"), (toUrlPiece ImpactReviews.CheckRequired, "Require every claim to be proven")]
-  formSelectFieldWith_ FieldSm def{hint = Just "Use production traces to find the deployed revision. Rerun saved checks in isolated VMs without credentials. Up to one check per project each hour."} "Recheck proofs after deployment" "recheckProofs" False
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "recheckProofs", info = Just "Finds the deployed revision from production traces, then reruns saved checks in isolated VMs without credentials. At most one check per project each hour."} "Recheck proofs after deployment" "recheckProofs" False
     $ options_ (Just $ bool "false" "true" $ (settings >>= (.recheckProofs)) == Just True) [("false", "Off"), ("true", "Replay passing checks")]
-  formSelectFieldWith_ FieldSm def{hint = Just "With autonomous autofix enabled, reverify a draft against a newer base or repair failed CI. Only unchanged Monoscope branches qualify."} "Update generated drafts" "maintainFixes" False
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "maintainFixes", info = Just "Reverifies a draft against a newer base or repairs its failed CI. Needs autonomous autofix, and a branch nobody else has changed."} "Update generated drafts" "maintainFixes" False
     $ options_ (Just $ bool "false" "true" $ (settings >>= (.maintainFixes)) == Just True) [("false", "Only on request"), ("true", "Allow one automatic revision")]
-  formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
-  formField_ FieldSm def{placeholder = "my-ci-app[bot]", value = foldMap (unwords . toList . (.trustedBots)) settings, inputId = Just (owner <> "-" <> repo <> "-trusted-bots"), hint = Just "GitHub Apps whose pull request comments a review treats as reviewers' asks, like members' comments. List only Apps that never repost other people's text. Comments from other bots are ignored."} "Trusted bots" "trustedBots" False Nothing
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "includeEvidence", info = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
+  formField_ FieldSm def{placeholder = "my-ci-app[bot]", extraAttrs = [pattern_ "[\\s,]*([\\w\\-]+\\[[Bb][Oo][Tt]\\]([\\s,]+|$))*", title_ botNameHint], value = foldMap (unwords . toList . (.trustedBots)) settings, inputId = fieldId "trusted-bots", info = Just "Reviews act on comments from these GitHub Apps as they do on members' comments, and ignore other bots. List only Apps that never repost other people's text."} "Trusted bots" "trustedBots" False Nothing
   let saved = any (.credentials) environment
-  formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = Just (owner <> "-" <> repo <> "-credentials"), hint = Just $ if saved then "Saved and encrypted. Enter KEY=value lines to replace them." else "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
+  div_ [class_ "basis-full sm:col-span-2"] $ formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = fieldId "credentials", hint = if saved then Just "Saved and encrypted. Enter KEY=value lines to replace them." else Nothing, info = Just "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
   when saved $ formCheckbox_ FieldSm "Remove saved test credentials" "removeCredentials" [value_ "true"]
-  environmentStatus_ pid environment
+  environmentStatus_ pid owner repo environment
 
 
 -- | How far a repository's proof environment has got, so a reader sees why its proofs do or do not run.
 -- Monoscope learns it from setup runs; nothing here needs configuring.
-environmentStatus_ :: Monad m => Projects.ProjectId -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
-environmentStatus_ pid environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
-  span_ [class_ "font-medium text-textStrong"] "Proof environment"
+environmentStatus_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+environmentStatus_ pid owner repo environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
+  span_ [class_ "inline-flex items-center gap-1 font-medium text-textStrong"] $ "Proof environment" >> infoTip_ (owner <> "-" <> repo <> "-environment-info") "Proof environment" "Monoscope sets this up and repairs it on its own after reviews and merges."
   uncurry (`colorChip_` "flask") $ case (.stage) =<< environment of
-    Nothing -> (NeutralBadge, "Not learned yet; the next review sets it up")
+    Nothing -> (NeutralBadge, "Set up by the next review")
     Just 0 -> (ErrorBadge, "Setup failing")
     Just 1 -> (WarningBadge, "Builds, but no app answers")
     Just 2 -> (WarningBadge, "App answers, no logins yet")
@@ -950,7 +951,6 @@ environmentStatus_ pid environment = div_ [class_ "flex basis-full flex-wrap ite
     for_ env.failure \failure -> details_ [class_ "basis-full"] do
       summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
       pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
-  span_ [class_ "basis-full"] "Monoscope sets this up and repairs it on its own after reviews and merges."
 
 
 -- | Asks-only reviews are quiet until someone comments, so they read as neutral, not active.
@@ -1156,112 +1156,156 @@ instance Outcome RepositoryRemoval where
     (RemovalBlockedBySync; PullRequestNotClosed _) -> Nothing
 
 
+-- | Posts one change and morphs the repository page around it.
+repositoryForm_ :: Monad m => Text -> [Attribute] -> HtmlT m () -> HtmlT m ()
+repositoryForm_ url attrs = form_ $ [method_ "post", action_ url, hxPost_ url] <> morphTarget_ "repository-detail" <> attrs
+
+
+-- | Files that need a decision come first; once any do, the settled ones collapse below them.
+syncedResources_ :: Bool -> RepositoryGet -> Html ()
+syncedResources_ canEdit page = panel_ Raised def{icon = Just "dashboard"} "Synced resources" do
+  if null conflicts
+    then list settled
+    else div_ [class_ "space-y-3"] do
+      callout_ WarningBadge (Just $ counted (length conflicts) "conflict") "Choose which version of each file to keep."
+      list conflicts
+      unless (null settled) $ disclosure_ [class_ "space-y-1"] "text-sm text-textBrand" (toHtml $ counted (length settled) "other file") $ list settled
+  where
+    pid = page.repository.projectId
+    rid = page.repository.id
+    row, detach, forPath :: RepositorySync.Resource -> Html ()
+    (conflicts, settled) = partition (.conflicted) page.resources
+    list = ul_ [class_ "divide-y divide-strokeWeak"] . foldMap row
+    forPath resource = span_ [class_ "sr-only"] $ toHtml $ " " <> resource.filePath
+    detach resource =
+      repositoryForm_ (urls.repositoryDetachPost pid rid resource.id) [hxConfirm_ "Stop syncing this file? It stays in Monoscope and in the repository."]
+        $ button_ [type_ "submit", class_ "btn btn-sm btn-ghost"]
+        $ "Detach"
+        >> forPath resource
+    resolve resource useGit label consequence =
+      repositoryForm_ (urls.repositoryConflictPost pid rid resource.id) [hxConfirm_ consequence] do
+        input_ [type_ "hidden", name_ "useGit", value_ useGit]
+        button_ [type_ "submit", class_ "btn btn-sm btn-outline"] $ label >> forPath resource
+    row resource = li_ [class_ "space-y-2 p-3"] do
+      let active = join $ lookup resource.id page.conflictVersions
+          noun = if resource.kind == RepositorySync.Dashboard then "dashboard" else "monitor"
+      div_ [class_ "flex flex-wrap items-center justify-between gap-x-6 gap-y-2"] do
+        div_ [class_ "min-w-0 space-y-1"] do
+          code_ [class_ "block text-xs text-textStrong break-all"] $ toHtml resource.filePath
+          when resource.conflicted $ for_ ([t | (t, True) <- [("Deleted in Monoscope", isNothing active), ("Deleted in Git", isNothing resource.remoteDefinition)]] :: [Text]) $ p_ [class_ "text-xs text-textWarning"] . toHtml
+          when (isJust resource.detachedAt) $ p_ [class_ "text-xs text-textWeak"] "Detached: kept in Monoscope, not synced"
+        when canEdit $ div_ [class_ "flex flex-wrap items-center gap-2"] do
+          when resource.conflicted do
+            resolve resource "false" "Keep Monoscope version"
+              $ if isJust active then "Keep the Monoscope version of this " <> noun <> "? Monoscope proposes it to Git, replacing the merged version." else "Keep this " <> noun <> " deleted? Monoscope proposes deleting its file from Git."
+            resolve resource "true" "Use Git version" $ case (active, resource.remoteDefinition) of
+              (_, Nothing) -> "Delete this " <> noun <> " from Monoscope? Its file was deleted in Git."
+              (Nothing, Just _) -> "Restore this " <> noun <> " in Monoscope from the Git version?"
+              (Just _, Just _) -> "Replace this " <> noun <> " with the Git version? Changes made in Monoscope are lost."
+          when (isNothing resource.detachedAt) $ detach resource
+      when resource.conflicted
+        $ disclosure_ [class_ "min-w-0 open:space-y-3"] "text-sm text-textBrand" ("Compare versions" >> forPath resource)
+        $ div_ [class_ "grid min-w-0 gap-4 md:grid-cols-2"]
+        $ for_ ([("Active in Monoscope", Yaml.encode . AE.toJSON <$> active), ("Merged Git version", Yaml.encode <$> resource.remoteDefinition)] :: [(Text, Maybe ByteString)]) \(label, version) -> div_ [class_ "min-w-0 space-y-2"] do
+          h4_ [class_ "text-sm font-medium text-textStrong"] $ toHtml label
+          pre_ [class_ "max-h-80 overflow-auto rounded-lg bg-fillWeak p-3 text-xs text-textWeak"] $ toHtml @Text $ maybe "Deleted" decodeUtf8 version
+    counted :: Int -> Text -> Text
+    counted n noun = show n <> " " <> noun <> (if n == 1 then "" else "s")
+
+
 instance ToHtml RepositoryGet where
   toHtml page = section_ [id_ "repository-detail", class_ "@container/repository w-full min-w-0 space-y-5 p-4 sm:p-6"] do
     let repository = page.repository
         pid = repository.projectId
         rid = repository.id
         canEdit = maybe False (>= ProjectMembers.PEdit) page.permission
-        post url attrs = form_ ([method_ "post", action_ url, hxPost_ url] <> morphTarget_ "repository-detail" <> attrs)
         syncLink = a_ [href_ (urls.repositoryDashboardGet pid rid), class_ "btn btn-sm btn-outline"] $ if canEdit then "Configure sync" else "View sync"
-    header_ [class_ "flex flex-wrap items-center gap-x-6 gap-y-3"] do
-      div_ [class_ "min-w-0 space-y-2 break-words"] do
-        settingsH2_ $ repository.owner <> "/" <> repository.repo
-        p_ [class_ "text-sm text-textWeak break-all"] $ toHtml $ fromMaybe (Git.hostLabel repository.host) repository.apiBase
-      when canEdit $ post (urls.repositoryAnalyzePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-outline gap-2"] do
+    header_ [class_ "flex flex-wrap items-center justify-between gap-x-6 gap-y-3"] do
+      div_ [class_ "min-w-0 space-y-1"] do
+        p_ [class_ "text-sm text-textStrong break-all"] $ toHtml $ fromMaybe (Git.hostLabel repository.host) repository.apiBase
+      when canEdit $ repositoryForm_ (urls.repositoryAnalyzePost pid rid) [] $ button_ [type_ "submit", term "data-tippy-content" "Links matching services and turns on dashboard sync. Runs daily; run it now after new services start reporting.", class_ "btn btn-sm btn-outline gap-2"] do
         faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5"
         "Analyze repository"
-      when canEdit $ p_ [class_ "w-full max-w-[65ch] text-xs text-textWeak"] "Analysis runs when the repository is connected and daily after that: it links the services in your telemetry that match this repository and turns on dashboard sync. Run it now after new services start reporting; existing settings are kept."
     whenJust (page.analysis >>= (.error)) $ \err -> p_ [role_ "status", class_ "text-sm text-textError"] $ toHtml $ "Setup needs attention: " <> err
     whenJust (page.analysis >>= (.suggestions)) $ \suggestions -> when (null page.mappings) $ div_ [class_ "rounded-xl border border-strokeWeak p-4 space-y-2"] do
       p_ [class_ "text-sm font-medium text-textStrong"] "Service mapping needs input"
       p_ [class_ "text-sm text-textWeak break-words"] $ toHtml $ if null suggestions.services then "No service names have been observed yet. Link a service when its telemetry arrives." else "Observed services: " <> T.intercalate ", " (take 12 suggestions.services)
-    div_ [class_ "grid min-w-0 items-start gap-5 @min-[64rem]/repository:grid-cols-2"] do
+    div_ [class_ "grid min-w-0 items-start gap-5 @min-[64rem]/repository:grid-cols-2 @min-[64rem]/repository:grid-rows-[auto_1fr]"] do
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-1 @min-[64rem]/repository:row-start-1", Aria.label_ "Services and source context"]
         $ panel_ Raised def{icon = Just "code-branch"} "Services and source context"
         $ div_ [class_ "space-y-4"] do
           bool (colorChip_ NeutralBadge "circle-info" "Disabled") (colorChip_ SuccessBadge "circle-check" "Enabled") repository.sourceEnabled
           if null page.mappings
-            then p_ [class_ "text-sm text-textWeak"] "No source paths are linked. Link a service to read the failing code directly from its stack trace."
+            then p_ [class_ "text-sm text-textWeak"] "Link a service to see failing code in its stack traces."
             else div_ [class_ "divide-y divide-strokeWeak rounded-lg bg-fillWeak"] $ forM_ page.mappings \mapping -> div_ [class_ "flex flex-wrap items-start justify-between gap-3 p-3"] do
               div_ [class_ "min-w-0 space-y-1"] do
                 p_ [class_ "text-sm font-medium text-textStrong break-words"] $ toHtml $ fromMaybe "All services" mapping.service
                 p_ [class_ "text-xs text-textWeak break-all"] $ toHtml $ scopeLabel mapping
               code_ [class_ "rounded bg-bgBase px-2 py-1 text-xs text-textWeak break-all"] $ toHtml mapping.ref
           div_ [class_ "flex flex-wrap items-center gap-2"] do
-            a_ [href_ (urls.repositorySourceGet pid rid Nothing Nothing), class_ "btn btn-sm btn-outline"] $ if canEdit then "Configure source context" else "View source context"
-            when canEdit $ post (urls.repositorySourceEnabledPost pid rid) [] do
+            a_ [href_ (urls.repositorySourceGet pid rid Nothing Nothing), class_ "btn btn-sm btn-outline"] $ (if canEdit then "Configure" else "View") >> span_ [class_ "sr-only"] " source context"
+            when canEdit $ repositoryForm_ (urls.repositorySourceEnabledPost pid rid) [] do
               input_ [type_ "hidden", name_ "enabled", value_ (if repository.sourceEnabled then "false" else "true")]
-              button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] $ if repository.sourceEnabled then "Disable source context" else "Enable source context"
+              button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] $ (if repository.sourceEnabled then "Disable" else "Enable") >> span_ [class_ "sr-only"] " source context"
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-2 @min-[64rem]/repository:row-start-1 @min-[64rem]/repository:row-span-2", Aria.label_ "Production impact reviews"]
         $ panel_ Raised def{icon = Just "code-pull-request"} "Production impact reviews"
         $ div_ [class_ "space-y-4"] do
-          let setupRequired = (,True) . callout_ WarningBadge (Just "Setup required")
+          let routineUrl = urls.aiRoutinesGet pid <> "#routine-production-impact-review"
+              setupRequired = (,True) . callout_ WarningBadge (Just "Setup required")
               (readiness, blocked) = case page.reviewReadiness of
                 ReviewReady settings -> (,False) do
-                  colorChip_ (triggerBadge settings.trigger) "circle-check" $ triggerLabel settings.trigger
-                  p_ [class_ "text-sm text-textWeak"] $ toHtml askHint
-                ReviewNeedsWorker -> setupRequired "No review worker has checked in for three minutes, so pull requests wait in the queue. Ask your Monoscope administrator to start one (docs/agent-operations.md)."
-                ReviewNeedsRoutine -> setupRequired "Activate or resume the Production impact review routine. Repository settings choose which pull requests it reviews."
-                ReviewNeedsService -> setupRequired "Link a named service so reviews can find the production telemetry for this repository."
-                ReviewNeedsApp -> setupRequired "Link source context through the GitHub App to receive automatic pull request reviews. A token connection can still provide source context and configuration sync."
-                ReviewNeedsServer -> setupRequired "An administrator must configure the GitHub App and webhook before automatic reviews can run."
-                ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic pull request reviews currently support GitHub.com. Source context and configuration sync remain available for this host.", True)
+                  div_ [class_ "flex items-center gap-1"] $ colorChip_ (triggerBadge settings.trigger) "circle-check" (triggerLabel settings.trigger) >> infoTip_ "ask-review-info" "asking for a review" askHint
+                ReviewNeedsWorker -> setupRequired "No review worker has checked in for three minutes, so reviews are waiting. Ask your administrator to start one (docs/agent-operations.md)."
+                ReviewNeedsRoutine -> setupRequired do
+                  p_ "Reviews start once the review routine is active."
+                  a_ [href_ routineUrl, class_ "btn btn-sm btn-outline mt-2"] "Set up review routine"
+                ReviewNeedsService -> setupRequired "Link a named service so reviews can find its production telemetry."
+                ReviewNeedsApp -> setupRequired "Connect this repository through the GitHub App to get automatic reviews."
+                ReviewNeedsServer -> setupRequired "An administrator must configure the GitHub App and webhook first."
+                ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic reviews support GitHub.com only.", True)
           readiness
-          when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ post (urls.repositoryReviewsPost pid rid) [class_ "grid items-end gap-3 sm:grid-cols-2"] do
+          when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ repositoryForm_ (urls.repositoryReviewsPost pid rid) [class_ "grid items-start gap-3 sm:grid-cols-2"] do
             reviewSettingsFields_ pid repository.owner repository.repo page.reviewSettings page.proofEnvironment
             button_ [type_ "submit", class_ $ "btn btn-sm mb-1 justify-self-start sm:col-span-2 " <> bool "btn-primary" "btn-outline" blocked] "Save review settings"
-            when blocked $ p_ [class_ "text-xs text-textWeak sm:col-span-2"] "Saved settings take effect once setup is complete."
           div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
             a_ [href_ (urls.repositoriesGet pid (Just PullRequests) Nothing), class_ "btn btn-sm btn-outline"] "Review history"
-            a_ [href_ (urls.aiRoutinesGet pid <> "#routine-production-impact-review"), class_ "text-sm text-textBrand hover:underline"] "Manage review routine and runs"
+            unless blocked $ a_ [href_ routineUrl, class_ "inline-flex min-h-6 items-center text-sm text-textBrand hover:underline"] "Review routine"
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-1 @min-[64rem]/repository:row-start-2", Aria.label_ "Dashboards and monitors"]
         $ panel_ Raised def{icon = Just "dashboard"} "Dashboards and monitors"
         $ div_ [class_ "space-y-4"] do
           case page.dashboardSync of
             Nothing -> div_ [class_ "space-y-3"] do
-              p_ [class_ "text-sm text-textWeak"] "Keep dashboards and monitors as files in this repository. Monoscope proposes changes as pull requests, and merged changes apply automatically."
+              p_ [class_ "text-sm text-textWeak"] "Keep dashboards and monitors as files, changed through pull requests."
               syncLink
             Just sync -> do
               whenJust sync.lastError \err -> div_ [role_ "status"] $ callout_ ErrorBadge (Just $ case err.operation of GitSync.ImportDashboards -> "Import from the repository failed"; GitSync.ExportDashboard _ -> "Export to the repository failed"; GitSync.ExportDashboards -> "Export to the repository failed") $ span_ [class_ "break-words"] $ toHtml err.message
-              p_ [class_ "text-sm text-textWeak break-all"] $ toHtml $ sync.branch <> " · " <> GitSync.getDashboardsPath sync
-              colorChip_ NeutralBadge "code-branch" $ if not sync.syncEnabled then "Disabled" else if sync.exportPaused then "Export paused" else if any (.conflicted) page.resources then "Conflicts need input" else if isJust sync.lastExportHash then "Changes proposed" else if isJust sync.lastRevision then "Synced" else "Preparing folder"
-              whenJust sync.pullRequestNumber $ \number -> a_ [href_ ("https://github.com/" <> sync.owner <> "/" <> sync.repo <> "/pull/" <> show number), target_ "_blank", rel_ "noopener noreferrer", class_ "text-sm text-textBrand hover:underline"] $ toHtml $ "Configuration PR #" <> show @Text number
-              p_ [class_ "text-sm text-textWeak"] "Monoscope edits are active immediately. Git changes apply after merge into the target branch. Dashboards and monitor definitions share this folder."
+              div_ [class_ "flex items-center gap-1 text-sm text-textWeak"] do
+                span_ [class_ "break-all"] $ toHtml $ sync.branch <> " · " <> GitSync.getDashboardsPath sync
+                infoTip_ "sync-info" "configuration sync" "Edits in Monoscope apply immediately. Git changes apply once merged into this branch."
+              div_ [class_ "flex flex-wrap items-center gap-2"] do
+                let (tone, icon, label)
+                      | not sync.syncEnabled = (NeutralBadge, "circle-info", "Disabled")
+                      | sync.exportPaused = (WarningBadge, "circle-pause", "Export paused")
+                      | any (.conflicted) page.resources = (WarningBadge, "triangle-exclamation", "Conflicts")
+                      | isJust sync.lastExportHash = (BrandBadge, "code-pull-request", "Changes proposed")
+                      | isJust sync.lastRevision = (SuccessBadge, "circle-check", "Synced")
+                      | otherwise = (NeutralBadge, "circle-info", "Preparing folder")
+                colorChip_ tone icon label
+                whenJust sync.pullRequestNumber $ \number -> a_ [href_ ("https://github.com/" <> sync.owner <> "/" <> sync.repo <> "/pull/" <> show number), target_ "_blank", rel_ "noopener noreferrer", class_ "inline-flex min-h-6 items-center text-sm text-textBrand hover:underline"] $ toHtml $ "PR #" <> show @Text number
               syncLink
-              when (canEdit && sync.exportPaused) $ post (urls.repositoryResumePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Resume export"
+              when (canEdit && sync.exportPaused) $ repositoryForm_ (urls.repositoryResumePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Resume export"
               when canEdit $ toHtml $ disclosure_ [class_ "space-y-3"] "text-sm text-textBrand" "Move existing resources into this folder" do
                 for_ ([RepositorySync.Dashboard, RepositorySync.Query, RepositorySync.Uptime, RepositorySync.Cron] :: [RepositorySync.ResourceKind]) \kind -> do
                   let candidates = filter ((== kind) . (.kind)) page.folderCandidates
-                  unless (null candidates) $ post (urls.repositoryFolderPost pid rid) [class_ "flex flex-wrap items-end gap-2"] do
+                  unless (null candidates) $ repositoryForm_ (urls.repositoryFolderPost pid rid) [class_ "flex flex-wrap items-end gap-2"] do
                     input_ [type_ "hidden", name_ "kind", value_ $ T.toLower $ show kind]
                     formSelectField_ FieldSm (show kind) "localId" True $ for_ candidates \candidate -> option_ [value_ $ show candidate.localId] $ toHtml candidate.title
                     button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] "Move into folder"
-    unless (null page.resources)
-      $ panel_ Raised def{icon = Just "dashboard"} "Synced resources"
-      $ ul_ [class_ "divide-y divide-strokeWeak"]
-      $ forM_ page.resources \resource -> li_ [class_ "flex flex-wrap items-center justify-between gap-3 p-3"] do
-        code_ [class_ "text-xs text-textStrong break-all"] $ toHtml resource.filePath
-        if isJust resource.detachedAt
-          then span_ [class_ "text-sm text-textWeak"] "Detached: kept in Monoscope, not synced"
-          else when canEdit $ post (urls.repositoryDetachPost pid rid resource.id) [hxConfirm_ "Stop syncing this file? It stays in Monoscope and in the repository."] $ button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] "Detach"
-        when resource.conflicted do
-          span_ [class_ "text-sm text-textWarning"] "Both versions changed"
-          toHtml
-            $ disclosure_ [class_ "w-full min-w-0 space-y-3"] "text-sm text-textBrand" "Compare versions"
-            $ div_ [class_ "grid min-w-0 gap-4 md:grid-cols-2"]
-            $ for_ ([("Active in Monoscope", Yaml.encode . AE.toJSON <$> join (lookup resource.id page.conflictVersions)), ("Merged Git version", Yaml.encode <$> resource.remoteDefinition)] :: [(Text, Maybe ByteString)]) \(label, version) -> div_ [class_ "min-w-0 space-y-2"] do
-              h3_ [class_ "text-sm font-medium text-textStrong"] $ toHtml label
-              pre_ [class_ "max-h-80 overflow-auto rounded-lg bg-fillWeak p-3 text-xs text-textWeak"] $ toHtml @Text $ maybe "Deleted" decodeUtf8 version
-          when canEdit $ post (urls.repositoryConflictPost pid rid resource.id) [class_ "flex gap-2"] do
-            button_ [type_ "submit", name_ "useGit", value_ "false", class_ "btn btn-sm btn-ghost"] "Keep Monoscope"
-            button_ [type_ "submit", name_ "useGit", value_ "true", class_ "btn btn-sm btn-ghost"] "Use Git"
-    when canEdit $ panel_ Raised def{icon = Just "link-slash"} "Remove connection" $ do
-      div_ [class_ "space-y-3"] do
-        p_ [class_ "max-w-[65ch] text-sm leading-relaxed text-textWeak"] "Stop using this repository for source context, pull request reviews, and configuration sync. Dashboards and monitors stay local and review history is retained. Shared repository accounts remain connected."
-        dialogTrigger_ "remove-repository-dialog" [class_ "btn btn-sm btn-outline text-textError hover:bg-fillError-weak"] "Remove repository"
+    unless (null page.resources) $ toHtml $ syncedResources_ canEdit page
+    when canEdit do
+      dialogTrigger_ "remove-repository-dialog" [class_ "btn btn-sm btn-ghost text-textError hover:bg-fillError-weak"] "Remove repository"
       nativeDialog_ "remove-repository-dialog" ("Remove " <> repository.owner <> "/" <> repository.repo <> "?") "space-y-4 p-6" do
-        p_ [class_ "text-sm text-textWeak"] "Source context, automatic reviews, and configuration sync will stop for this repository. Dashboards, monitors, and review history are retained. You can connect the repository again later."
+        p_ [class_ "text-sm text-textWeak"] "Source context, reviews and sync stop. Dashboards, monitors and review history are kept, and you can reconnect later."
         div_ [id_ "remove-repository-feedback"] ""
         div_ [class_ "flex flex-wrap justify-end gap-2"] do
           form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Cancel"
@@ -1337,27 +1381,35 @@ repositoryReviewsPostH pid rid form = do
   requireReviewWrite pid
   repository <- GitSync.getRepository pid rid >>= maybe (throwError err404) pure
   unless (repository.host == Git.GitHub && isNothing repository.apiBase) $ throwError err403
-  saveReviewSettings pid repository.owner repository.repo form
-  done . SettingsSaved . getResponse =<< repositoryGetH pid rid
+  saved <- saveReviewSettings pid repository.owner repository.repo form
+  done . saved . getResponse =<< repositoryGetH pid rid
+
+
+botNameHint :: Text
+botNameHint = "Use the full app name, such as my-ci-app[bot]"
 
 
 -- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
-saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
-saveReviewSettings pid owner repo form = do
-  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, maintainFixes = form.maintainFixes, recheckProofs = form.recheckProofs, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
-  key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
-  let replacement
-        | form.removeCredentials == Just True = Just Nothing
-        | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
-  for_ replacement \credentials ->
-    whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
-      $ addErrorToast "Test credentials were not saved"
-      . Just
-      . ImpactReviews.credentialsErrorText
+-- A trusted bot without its @[bot]@ suffix refuses the whole form.
+saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (a -> ReviewChange a)
+saveReviewSettings pid owner repo form = maybe (SettingsSaved <$ save) (pure . BotsRefused) $ nonEmpty notBots
+  where
+    (bots, notBots) = partition ("[bot]" `T.isSuffixOf`) $ ordNub $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots
+    save = do
+      ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, maintainFixes = form.maintainFixes, recheckProofs = form.recheckProofs, includeEvidence = form.includeEvidence, trustedBots = V.fromList bots}
+      key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
+      let replacement
+            | form.removeCredentials == Just True = Just Nothing
+            | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
+      for_ replacement \credentials ->
+        whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
+          $ addErrorToast "Test credentials were not saved"
+          . Just
+          . ImpactReviews.credentialsErrorText
 
 
 -- | The view re-rendered after a review change.
-data ReviewChange a = SettingsSaved a | RerunQueued a | Rated a
+data ReviewChange a = SettingsSaved a | BotsRefused (NonEmpty Text) a | RerunQueued a | Rated a
   deriving stock (Foldable, Show)
 
 
@@ -1365,6 +1417,7 @@ instance ToHtml a => Outcome (ReviewChange a) where
   outcomeBody = foldMap toHtml
   outcomeToast = \case
     SettingsSaved _ -> Just "Review settings saved"
+    BotsRefused names _ -> Just $ Toast ErrorToast "Review settings were not saved" (Just $ botNameHint <> ". Check: " <> T.intercalate ", " (toList names)) Nothing
     RerunQueued _ -> Nothing
     Rated _ -> Just "Thanks, your answer is recorded"
 
@@ -1468,7 +1521,7 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
             p_ [class_ "text-sm font-medium text-textStrong break-all"] $ toHtml $ settings.owner <> "/" <> settings.repo
             colorChip_ NeutralBadge "code-branch" $ triggerLabel settings.trigger
             p_ [class_ "text-xs text-textWeak"] $ if settings.includeEvidence then "Production evidence: aggregates and links" else "Production evidence: links only"
-            environmentStatus_ pid (environmentOf settings)
+            environmentStatus_ pid settings.owner settings.repo (environmentOf settings)
   where
     sample = fromMaybe "" sampleM
     editorUrl = maybe (urls.codeMappingsEditor pid Nothing Nothing) (\r -> urls.repositorySourceGet pid r.id Nothing Nothing) repositoryM
@@ -1952,8 +2005,8 @@ scopeLabel cm = from <> " → " <> to
 impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
 impactReviewSettingsPostH pid form = do
   requireReviewWrite pid
-  saveReviewSettings pid form.owner form.repo form
-  done . SettingsSaved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
+  saved <- saveReviewSettings pid form.owner form.repo form
+  done . saved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
 
 
 impactReviewRetryH :: Projects.ProjectId -> ImpactReviews.ReviewId -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoriesGet))))

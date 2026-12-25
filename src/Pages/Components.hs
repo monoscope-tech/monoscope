@@ -1,4 +1,4 @@
-module Pages.Components (codeContextUrl, drawer_, drawerShell_, nativeDialog_, nativeDialogWith_, dialogTrigger_, dialogBackdrop_, ResourceRow (..), resourceList_, PanelStyle (..), PanelCfg (..), panel_, entityDrawer_, entityHeader_, detailSection_, pivotLinks_, disclosure_, settingsSection_, settingsH2_, sectionLabel_, fieldLabel_, headerRow_, navBar, brandLogo_, signOutButton_, resizer_, resizerWith_, detailTab_, httpTab_, tabPanel_, segmented_, segmentedWith_, periodToggle_, Deferred (..), RefreshingDeferred (..), withDeferredBody, deferredShell_, lazyPanel_, swapTarget_, morphTarget_, morphPostAttrs_, pollSelfAttrs_, pollSelfAttrsWith_, timeRefreshListener_, drawerLoadingSkeleton_, tableSkeleton_, chartSkeleton_, EmptyStateCfg (..), EmptyStateSize (..), EmptyStateAction (..), emptyState_, callout_, BadgeColor (..), IconBadgeSize (..), iconBadge_, tonePill_, toneDot_, toneCls, colorChip_, metadataChip_, metaChip_, connectionBadge_, silenceBadge_, statFigure_, factGrid_, kvList_, sparkline_, eventsCountCell_, lastSeenCell_, dateTime, localTimeFmt_, FieldSize (..), FieldCfg (..), formField_, formSelectField_, formSelectFieldWith_, formCheckbox_, teamPicker_, options_, roleOptions_, tagInput_, toggleRow_, searchInput_, copyField_, copyButton_, emDash_, dangerAction_, dangerZone_, floatingDialogShell_, floatingDialog_, floatingCard_, mergedAttrs, dialogField_, kbdHints_, PickerCfg (..), PickerList (..), PickerItem (..), pickerCard_, pickerOption_, pickerItem_, pickerIcon_, pickerBadge_, pickerSeparator_, pickerFilterAttr_, pickerEmpty_, pickerNoMatches_, pickerHints_, pickerPopover_, actionMenu_, durationMenu_, primaryButton_, submitBtn_, inlineIconBtn_, RowAction (..), rowActions_, externalLink_, installationSettingsLink_, SavedView (..), SavedViewsMenu (..), savedViewsMenu_, dirtyFormSaveAttr_, resetFormOnSuccessAttr_, resetFormOnRefusalAttr_, detailsClosedBelowAttr_, keyboardActivateAttr_, listboxNavAttr_, copySourceAttr_, filterInputAttr_, stackTrace_, stackFrames_, curlCommand, getTargetPage, logExplorerUrl, explorerTabs, explorerNavTabs_, infrastructureTabs, infrastructureNavTabs_, abbreviateUnit, agoText, untilLabel, grantsTrial, paymentPlanPicker) where
+module Pages.Components (infoTip_, codeContextUrl, drawer_, drawerShell_, nativeDialog_, nativeDialogWith_, dialogTrigger_, dialogBackdrop_, ResourceRow (..), resourceList_, PanelStyle (..), PanelCfg (..), panel_, entityDrawer_, entityHeader_, detailSection_, pivotLinks_, disclosure_, settingsSection_, settingsH2_, sectionLabel_, fieldLabel_, headerRow_, navBar, brandLogo_, signOutButton_, resizer_, resizerWith_, detailTab_, httpTab_, tabPanel_, segmented_, segmentedWith_, periodToggle_, Deferred (..), RefreshingDeferred (..), withDeferredBody, deferredShell_, lazyPanel_, swapTarget_, morphTarget_, morphPostAttrs_, pollSelfAttrs_, pollSelfAttrsWith_, timeRefreshListener_, drawerLoadingSkeleton_, tableSkeleton_, chartSkeleton_, EmptyStateCfg (..), EmptyStateSize (..), EmptyStateAction (..), emptyState_, callout_, BadgeColor (..), IconBadgeSize (..), iconBadge_, tonePill_, toneDot_, toneCls, colorChip_, metadataChip_, metaChip_, connectionBadge_, silenceBadge_, statFigure_, factGrid_, kvList_, sparkline_, eventsCountCell_, lastSeenCell_, dateTime, localTimeFmt_, FieldSize (..), FieldCfg (..), formField_, formSelectField_, formSelectFieldWith_, formCheckbox_, teamPicker_, options_, roleOptions_, tagInput_, toggleRow_, searchInput_, copyField_, copyButton_, emDash_, dangerAction_, dangerZone_, floatingDialogShell_, floatingDialog_, floatingCard_, mergedAttrs, dialogField_, kbdHints_, PickerCfg (..), PickerList (..), PickerItem (..), pickerCard_, pickerOption_, pickerItem_, pickerIcon_, pickerBadge_, pickerSeparator_, pickerFilterAttr_, pickerEmpty_, pickerNoMatches_, pickerHints_, pickerPopover_, actionMenu_, durationMenu_, primaryButton_, submitBtn_, inlineIconBtn_, RowAction (..), rowActions_, externalLink_, installationSettingsLink_, SavedView (..), SavedViewsMenu (..), savedViewsMenu_, dirtyFormSaveAttr_, resetFormOnSuccessAttr_, resetFormOnRefusalAttr_, detailsClosedBelowAttr_, keyboardActivateAttr_, listboxNavAttr_, copySourceAttr_, filterInputAttr_, stackTrace_, stackFrames_, curlCommand, getTargetPage, logExplorerUrl, explorerTabs, explorerNavTabs_, infrastructureTabs, infrastructureNavTabs_, abbreviateUnit, agoText, untilLabel, grantsTrial, paymentPlanPicker) where
 
 import Data.Default (Default (..))
 import Data.List (elemIndex, findIndex, lookup)
@@ -762,22 +762,24 @@ data FieldCfg = FieldCfg
   , dot :: Maybe Text -- colored circle class before label, e.g. "bg-fillError-strong"
   , suffix :: Maybe Text -- text at right edge of input, e.g. "events"
   , hint :: Maybe Text -- help text under the field, linked via aria-describedby
+  , info :: Maybe Text -- help text behind an info icon beside the label, for detail most readers can skip
   , inputId :: Maybe Text -- element id when the form renders more than once per page; defaults to the name
   }
 
 
-instance Default FieldCfg where def = FieldCfg Nothing "text" "" "" [] Nothing Nothing Nothing Nothing
+instance Default FieldCfg where def = FieldCfg Nothing "text" "" "" [] Nothing Nothing Nothing Nothing Nothing
 
 
 -- | Unified form field: auto-generates input from cfg, or uses custom content when provided
 formField_ :: Monad m => FieldSize -> FieldCfg -> Text -> Text -> Bool -> Maybe (HtmlT m ()) -> HtmlT m ()
 formField_ size cfg lbl name required customM =
   fieldset_ [class_ $ case size of { FieldSm -> "fieldset flex-1 min-w-0"; FieldMd -> "fieldset" }] do
-    label_ [class_ $ case size of { FieldSm -> "label text-xs text-textStrong"; FieldMd -> "label flex w-full items-center gap-1 text-textStrong" }, Lucid.for_ fid] do
-      whenJust cfg.dot \color -> div_ [class_ $ "w-1.5 h-1.5 rounded-full shrink-0 " <> color] ""
-      whenJust cfg.icon \ic -> faSprite_ ic "solid" "w-4 h-4 text-iconNeutral shrink-0"
-      toHtml lbl
-      when required $ span_ [class_ $ case size of { FieldSm -> "text-textError"; FieldMd -> "text-textWeak" }] "*"
+    maybe id (\tip l -> div_ [class_ "flex items-center gap-1"] $ l >> infoTip_ (fid <> "-info") lbl tip) cfg.info
+      $ label_ [class_ $ case size of { FieldSm -> "label text-xs text-textStrong"; FieldMd -> "label flex w-full items-center gap-1 text-textStrong" }, Lucid.for_ fid] do
+        whenJust cfg.dot \color -> div_ [class_ $ "w-1.5 h-1.5 rounded-full shrink-0 " <> color] ""
+        whenJust cfg.icon \ic -> faSprite_ ic "solid" "w-4 h-4 text-iconNeutral shrink-0"
+        toHtml lbl
+        when required $ span_ [class_ $ case size of { FieldSm -> "text-textError"; FieldMd -> "text-textWeak" }] "*"
     fromMaybe
       ( case (cfg.inputType, cfg.suffix) of
           ("textarea", _) -> textarea_ (mergedAttrs $ [class_ $ case size of { FieldSm -> "textarea textarea-sm w-full leading-relaxed"; FieldMd -> "textarea w-full" }, name_ name, id_ fid, placeholder_ cfg.placeholder] <> commonAttrs) $ toHtml cfg.value
@@ -789,9 +791,26 @@ formField_ size cfg lbl name required customM =
       customM
     whenJust cfg.hint $ p_ [id_ $ fid <> "-hint", class_ "text-xs text-textWeak"] . toHtml
   where
-    fid = fromMaybe name cfg.inputId
-    commonAttrs = [required_ "true" | required] <> [Aria.describedby_ $ fid <> "-hint" | isJust cfg.hint] <> cfg.extraAttrs
+    fid = fieldIdOf cfg name
+    commonAttrs = fieldAttrs cfg name required
     inputAttrs = [value_ cfg.value, name_ name, id_ fid, type_ cfg.inputType, placeholder_ cfg.placeholder] <> commonAttrs
+
+
+-- | Info icon beside a label. Its card opens on hover, keyboard focus or tap; @cardId@ is what a
+-- control names in @aria-describedby@, and @about@ is what the text explains.
+infoTip_ :: Monad m => Text -> Text -> Text -> HtmlT m ()
+infoTip_ cardId about tip = do
+  button_ [type_ "button", Aria.label_ $ "About " <> about, term "popovertarget" cardId, term "popovertargetaction" "show", term "interestfor" cardId, class_ "tap-target -my-1 cursor-help rounded text-iconNeutral hover:text-textStrong"]
+    $ faSprite_ "circle-info" "regular" "h-3.5 w-3.5"
+  div_ [id_ cardId, term "popover" "auto", class_ "info-card text-textStrong"] $ toHtml tip
+
+
+fieldIdOf :: FieldCfg -> Text -> Text
+fieldIdOf cfg name = fromMaybe name cfg.inputId
+
+
+fieldAttrs :: FieldCfg -> Text -> Bool -> [Attribute]
+fieldAttrs cfg name required = [required_ "true" | required] <> [Aria.describedby_ $ unwords ids | let { ids = [fieldIdOf cfg name <> sfx | (sfx, Just _) <- [("-hint", cfg.hint), ("-info", cfg.info)]] }, not (null ids)] <> cfg.extraAttrs
 
 
 -- | @\<option\>@ list from (value, label) pairs, marking the given value selected.
@@ -807,7 +826,7 @@ formSelectFieldWith_ :: Monad m => FieldSize -> FieldCfg -> Text -> Text -> Bool
 formSelectFieldWith_ size cfg lbl name required options =
   formField_ size cfg lbl name required
     $ Just
-    $ select_ (mergedAttrs $ [class_ $ case size of { FieldSm -> "select select-sm w-full cursor-pointer"; FieldMd -> "select w-full h-12 cursor-pointer" }, name_ name, id_ (fromMaybe name cfg.inputId)] <> [required_ "true" | required] <> cfg.extraAttrs) options
+    $ select_ (mergedAttrs $ [class_ $ case size of { FieldSm -> "select select-sm w-full cursor-pointer"; FieldMd -> "select w-full h-12 cursor-pointer" }, name_ name, id_ (fieldIdOf cfg name)] <> fieldAttrs cfg name required) options
 
 
 -- | @Collapsible open@ is a details disclosure.
