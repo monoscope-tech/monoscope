@@ -456,15 +456,18 @@ patternIssueEmail subject heading issueUrl stats blocks =
   )
 
 
--- | Summary digest body for the hourly notification flush (rate-limited
--- overflow + low-signal issues). Subject is built at the call site.
-digestEmail :: Text -> Text -> Text -> Int -> Html ()
-digestEmail projectName inboxUrl summary total = emailBody do
-  h1_ "Batched notifications"
-  richP_ ["We batched ", show total <> " notifications", " for ", projectName, " to avoid spam. A sample is below."]
+-- | Body of the daily digest: queued new endpoints and rate-limited alerts.
+-- Subject is built at the call site.
+digestEmail :: Text -> Text -> Text -> [Text] -> Html ()
+digestEmail projectName inboxUrl settingsUrl entries = emailBody do
+  h1_ "What's new today"
+  richP_ [countNoun (length entries) "notification", " for ", projectName, ", in one email instead of one each."]
   emailDivider
-  monoPre $ unlines $ map stripSummaryBadges (lines summary)
+  monoPre $ unlines $ map (("• " <>) . stripSummaryBadges) shown <> ["and " <> show (length rest) <> " more in the inbox" | not (null rest)]
   emailButton inboxUrl "Open inbox"
+  p_ [class_ "sub"] $ a_ [href_ settingsUrl] "Change who gets these emails"
+  where
+    (shown, rest) = splitAt 25 entries
 
 
 -- | @ongoingForM@ surfaces the "Still firing · 3 hours" banner and rewrites the
@@ -585,13 +588,12 @@ anomalyEndpointEmail userName projectName anomalyUrl endpointRows =
 
 -- | Digest for hosts the retention sweep just unarchived because traffic returned.
 -- One email per project per sweep, however many hosts woke up.
-hostsUnarchivedEmail :: Text -> Text -> Text -> [Text] -> (Text, Html ())
-hostsUnarchivedEmail userName projectName catalogUrl hosts =
+hostsUnarchivedEmail :: Text -> Text -> [Text] -> (Text, Html ())
+hostsUnarchivedEmail projectName catalogUrl hosts =
   ctaEmail
     ("[···] Archived hosts are receiving traffic again on \"" <> projectName <> "\"")
     True
     ( do
-        emailGreeting (Just userName)
         richP_ ["These hosts on your ", projectName, " project had been auto-archived after 30 days without traffic, but are now receiving events again, so we unarchived them:"]
         div_ [class_ "highlight-box"]
           $ table_ [width_ "100%", cellpadding_ "0", cellspacing_ "0"]

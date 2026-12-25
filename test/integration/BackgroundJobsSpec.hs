@@ -254,7 +254,8 @@ spec = around withTestResources do
         sweep = clearNotified >> fst <$> captureNotifs tr (BackgroundJobs.sweepErrorSubscriptions testPid)
         delivered = sort . map (\case EmailNotification e -> e.receiver; SlackNotification{} -> "slack"; n -> show n) <$> sweep
         -- The incident is already open, so Slack gets a thread reply and its root edit, in one run.
-        alerted = delivered `shouldReturn` ["hello@monoscope.tech", "slack", "slack", "test@monoscope.tech"]
+        -- droppedRecipient_stillGotErrorEmails: test@monoscope.tech is a member off the recipient list, and was mailed anyway.
+        alerted = delivered `shouldReturn` ["hello@monoscope.tech", "slack", "slack"]
     -- The orphan state seen in prod (last_notified_at NULL) is swept, and stamped so the next tick doesn't double-fire.
     alerted
     dbOne @_ @Int tr [sql|SELECT COUNT(*)::INT FROM apis.error_patterns WHERE project_id = ? AND last_notified_at IS NOT NULL|] (Only testPid) `shouldReturn` 1
@@ -312,8 +313,32 @@ spec = around withTestResources do
     send `shouldReturn` []
     notified `shouldReturn` Nothing
     endpointAlerts True
-    length <$> send `shouldReturn` 3
+    map (\case SlackNotification{} -> "slack"; n -> show n) <$> send `shouldReturn` ["slack" :: Text]
     isJust <$> notified `shouldReturn` True
+
+  -- newEndpoints_mailedEveryMemberPerBatch: each discovery batch mailed every member, up to ten mails an hour.
+  it "new endpoints reach email as one digest a day, sent only to the project's alert recipients" \tr -> do
+    runTestBg frozenTime tr pass
+    dbExec tr [sql|UPDATE projects.projects SET endpoint_alerts = TRUE, error_alerts = FALSE WHERE id = ?|] (Only testPid)
+    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+    let mails ns = [(e.receiver, e.htmlBody) | EmailNotification e <- ns]
+        discover path = do
+          iid <- dbOne @_ @Issues.IssueId tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, endpoint_hash) VALUES (?, 'api_change', ?, ?, ?) RETURNING id|] (testPid, path, path, path)
+          mails . fst <$> captureNotifs tr (BackgroundJobs.sendNewEndpointAlerts testPid path [(iid, Email.EndpointAlertRow{label = path, host = Just "api.example.com", service = Nothing, environment = Nothing})])
+        digest = mails . fst <$> captureNotifs tr (Time.currentTime >>= BackgroundJobs.runNotificationDigest)
+        listing sent = [(to, [path | path <- ["GET /one", "GET /two", "GET /three"], path `T.isInfixOf` body]) | (to, body) <- sent]
+    traverse discover ["GET /one", "GET /two"] `shouldReturn` [[], []]
+    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /one", "GET /two"])]
+    advanceMinutes tr 61
+    discover "GET /three" `shouldReturn` []
+    digest `shouldReturn` []
+    advanceMinutes tr (24 * 60)
+    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /three"])]
+    digest `shouldReturn` []
+    -- With email switched off nothing is queued to arrive later.
+    dbExec tr [sql|UPDATE projects.teams SET disabled_channels = '{email}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+    void $ discover "GET /four"
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.notification_digest_queue WHERE project_id = ? AND sent_at IS NULL|] (Only testPid) `shouldReturn` 0
 
   it "notification budget: 20 per hour, held for the hour, reset by the next, overflow digested on the test clock" \tr -> do
     let consume = runTestBgNoReset tr $ Time.currentTime >>= BackgroundJobs.consumeNotificationToken testPid

@@ -160,7 +160,7 @@ import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
 import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
-import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', toXXHash, truncateHour, usageSettleTime, usageWindowStart)
+import Utils (FreeTierStatus (..), calculateCycleStartDate, countNoun, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', toXXHash, truncateHour, usageSettleTime, usageWindowStart)
 import Web.Links
 
 
@@ -708,9 +708,8 @@ deliverReport authCtx routine templateKey (from, to) digest = do
   -- report reaches the same channels and recipients an alert would: email when chosen, team chat always.
   unless (routine.destination == Issues.DestinationConversation || not shared) $ whenJustM (Projects.activeProjectById pid) \project ->
     whenJustM (ProjectMembers.getEveryoneTeam pid) \team -> do
-      users <- Projects.usersByProjectId pid
       let (subject, html) = ET.routineReportEmail project.title period digest.headline reportUrl items
-          email = FanoutEmail{recipients = map (CI.original . (.email)) users, subject, body = ET.renderEmail subject html} <$ guard (routine.destination == Issues.DestinationEmail)
+          email = FanoutEmail{recipients = teamEmails team, subject, body = ET.renderEmail subject html} <$ guard (routine.destination == Issues.DestinationEmail)
       void $ fanOutToTeam team Fanout{slack = InlineSlack, threads = Nothing, email} (RoutineReportAlert digest.headline period items reportUrl) pid project.title reportUrl
 
 
@@ -1781,6 +1780,19 @@ alertTargets pid subj html teams = do
        in (seen <> to, (t, Fanout{slack = QueuedSlack, threads = Nothing, email = Just FanoutEmail{recipients = map CI.original to, subject = subj, body}}))
 
 
+-- | Who a project's own notifications (digests, host wake-ups) are mailed to: the @everyone
+-- recipient list, or no one while its email channel is off.
+projectAlertEmails :: Projects.ProjectId -> ATBackgroundCtx [Text]
+projectAlertEmails pid =
+  ProjectMembers.getEveryoneTeam pid >>= \case
+    Just team | ProjectMembers.isChannelEnabled ProjectMembers.Email team -> Projects.projectEmailRecipients pid $ teamEmails team
+    _ -> pure []
+
+
+teamEmails :: ProjectMembers.Team -> [Text]
+teamEmails = map CI.original . ordNub . ProjectMembers.resolveTeamEmails
+
+
 -- | Fan an alert out to every enabled non-email channel of the @everyone team.
 -- Email stays with the caller: recipients and body differ per alert kind.
 broadcastToEveryone :: Maybe ProjectMembers.Team -> NotificationAlerts -> Projects.ProjectId -> Text -> Text -> ATBackgroundCtx ()
@@ -1795,8 +1807,7 @@ data ThreadRefs = ThreadRefs {slackTs :: Maybe Text, discordMsgId :: Maybe Text}
   deriving anyclass (Default.Default)
 
 
--- | Email leg of a fan-out. Recipients are resolved by the caller (project
--- members for error alerts, the team's notify_emails for monitors); @body@ is
+-- | Email leg of a fan-out. Recipients are the team's notify_emails; @body@ is
 -- lazy so rendering only happens when the email channel is actually enabled.
 data FanoutEmail = FanoutEmail {recipients :: [Text], subject :: Text, body :: Text}
 
@@ -2068,48 +2079,45 @@ expireLapsedAcks = do
   forM_ unarchived \(pid, iid) -> Issues.logIssueActivity pid iid Issues.IEUnarchived Nothing Nothing
 
 
--- | Flush the digest queue once per hour. Groups pending rows by project and
--- marks them `sent_at = now()`. Delivery today is log-only + email fallback;
--- Slack/Discord digest formatters can be layered on later without changing
--- the queue contract.
+-- | Mail each project's queued notifications as one digest, at most one a day. The job runs hourly,
+-- so a project's first digest goes out within the hour and later ones a day apart. New endpoints and
+-- issue alerts are each held back while their own project toggle is off.
 runNotificationDigest :: UTCTime -> ATBackgroundCtx ()
 runNotificationDigest _scheduledTime = do
   ctx <- ask @Config.AuthContext
   unless ctx.config.pauseNotifications do
     now <- Time.currentTime
+    -- A row waits up to a day for its digest, plus the slack of an hourly job.
     projectIds :: [Projects.ProjectId] <-
       HI.getOneColumn
         <<$>> Hasql.interp
           [HI.sql|
-            SELECT DISTINCT project_id FROM apis.notification_digest_queue
+            SELECT DISTINCT project_id FROM apis.notification_digest_queue q
             WHERE sent_at IS NULL
-              AND created_at >= #{now}::timestamptz - interval '24 hours'
+              AND created_at >= #{now}::timestamptz - interval '48 hours'
+              AND NOT EXISTS (SELECT 1 FROM apis.notification_digest_queue s
+                WHERE s.project_id = q.project_id AND s.sent_at > #{now}::timestamptz - interval '24 hours')
           |]
     forM_ projectIds \pid ->
-      whenJustM (Projects.projectById pid) \project -> when project.errorAlerts do
+      whenJustM (Projects.projectById pid) \project -> do
         rows :: [(UUID.UUID, Text, Text)] <-
           Hasql.interp
             [HI.sql|
               SELECT id, reason, title
               FROM apis.notification_digest_queue
               WHERE project_id = #{pid} AND sent_at IS NULL
+                AND CASE WHEN reason = #{newEndpointReason} THEN #{project.endpointAlerts} ELSE #{project.errorAlerts} END
               ORDER BY created_at ASC
               LIMIT 500
             |]
         unless (null rows) do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
-              summary = unlines ["• [" <> reason <> "] " <> title | (_, reason, title) <- take 10 rows]
-              subj = "[" <> project.title <> "] " <> show (length rows) <> " batched notifications"
+              entries = [bool ("[" <> reason <> "] ") "New endpoint: " (reason == newEndpointReason) <> title | (_, reason, title) <- rows]
+              subj = "[" <> project.title <> "] " <> countNoun (length rows) "notification" <> " today"
               url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
-          Log.logInfo "notification_digest_flushing"
-            $ AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "url" AE..= url]
-          -- Email-only delivery today; Slack/Discord templates TBD.
-          emailEnabled <- ProjectMembers.isEveryoneChannelEnabled ProjectMembers.Email pid
-          when emailEnabled do
-            users <- Projects.usersByProjectId pid
-            let html = ET.digestEmail project.title url summary (length rows)
-                rendered = ET.renderEmail subj html
-            forM_ users \u -> void $ tryAny $ sendRenderedEmail (CI.original u.email) subj rendered
+              rendered = ET.renderEmail subj $ ET.digestEmail project.title url (hostPath ctx.config.hostUrl $ urls.projects.integrationGet pid) entries
+          recipients <- projectAlertEmails pid
+          forM_ recipients \to -> void $ tryAny $ sendRenderedEmail to subj rendered
           -- Mark sent even if a channel silently no-ops; keep retrying patterns
           -- on the fast path via last_notified_at, not here.
           void
@@ -2118,7 +2126,12 @@ runNotificationDigest _scheduledTime = do
               UPDATE apis.notification_digest_queue SET sent_at = #{now}::timestamptz
               WHERE id = ANY(#{idsVec}::uuid[])
             |]
-          Log.logInfo "notification_digest_sent" (AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows])
+          Log.logInfo "notification_digest_sent" (AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "recipients" AE..= length recipients])
+
+
+-- | The digest reason of a newly discovered endpoint.
+newEndpointReason :: Text
+newEndpointReason = "new_endpoint"
 
 
 -- | Eligibility clauses:
@@ -2215,7 +2228,6 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
     case teamM of
       Just team | ProjectMembers.teamHasAnyEnabledChannel team -> do
         installation <- Integrations.getProjectSlackData pid
-        users <- Projects.usersByProjectId pid
         let destinations = slackDestinations installation [team]
         forConcurrently_ dueErrors \sub -> do
           let alertType = case sub.errorState of
@@ -2317,7 +2329,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                   Fanout
                     { slack = QueuedSlack
                     , threads = Just ThreadRefs{slackTs = Nothing, discordMsgId = sub.discordMessageId}
-                    , email = Just FanoutEmail{recipients = map (CI.original . (.email)) users, subject = subj, body = ET.renderEmail subj html}
+                    , email = Just FanoutEmail{recipients = teamEmails team, subject = subj, body = ET.renderEmail subj html}
                     }
                   alert
                   pid
@@ -2363,12 +2375,12 @@ consumeNotificationTokenTx pid now =
 
 
 -- | Push a rate-limited or low-signal notification into the digest queue. The
--- hourly NotificationDigestJob flushes these into a single message per project.
+-- NotificationDigestJob mails these as at most one digest a day per project.
 enqueueDigest
   :: Projects.ProjectId
   -> Maybe ErrorPatterns.ErrorPatternId
   -> Maybe Issues.IssueId
-  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern'
+  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint'
   -> Text -- title (used for the digest body)
   -> ATBackgroundCtx ()
 enqueueDigest pid errorPatternId issueId reason title =
@@ -3607,9 +3619,9 @@ runHostRetentionSweep authCtx pid = do
     Log.logInfo "System-archived hosts unarchived after traffic returned" ("project_id", pid.toText, "hosts", unarchived)
     projectM <- Projects.projectById pid
     whenJust projectM \project -> unless authCtx.config.pauseNotifications do
-      users <- Projects.usersByProjectId pid
       let catalogUrl = hostPath authCtx.config.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-      forM_ users \u -> renderAndSend (CI.original u.email) (ET.hostsUnarchivedEmail u.firstName project.title catalogUrl unarchived)
+      recipients <- projectAlertEmails pid
+      forM_ recipients \to -> renderAndSend to (ET.hostsUnarchivedEmail project.title catalogUrl unarchived)
 
 
 -- | Claim and send new-endpoint alerts, capped per project per hour.
@@ -3671,12 +3683,13 @@ sendNewEndpointAlerts pid alertHash candidates = do
         unless (null overflow)
           $ Log.logInfo "New-endpoint alerts truncated to hourly budget" ("project_id", pid.toText, "sent", length claimedRows, "rolled_up", overflowEndpoints)
         unless (null claimedRows) do
-          users <- Projects.usersByProjectId pid
           let alert = EndpointAlert{project = project.title, endpoints = V.fromList notifiableRows, endpointHash = alertHash}
           teamM <- ProjectMembers.getEveryoneTeam pid
           broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
-          when (maybe False (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-            $ forM_ users \u -> renderAndSend (CI.original u.email) (ET.anomalyEndpointEmail u.firstName project.title (hostPath authCtx.config.hostUrl $ (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) notifiableRows)
+          -- Chat hears of each batch; email gets them in the daily digest. Batches can come every
+          -- few minutes, and a mail per batch per member was most of what Monoscope sent.
+          when (any (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
+            $ forM_ notifiableRows \row -> enqueueDigest pid Nothing Nothing newEndpointReason $ row.label <> foldMap (" on " <>) (row.host <|> row.service)
   where
     -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The families a
     -- decision model settles as probes are acknowledged instead of announced. Only the families about to be sent

@@ -445,6 +445,7 @@ spec = around withTestResources do
           ingestSpanReq tr $ mkSpanRequest (T.replicate 32 "a") spanId Nothing "GET /ping" [] Nothing [mkAttr "server.address" h, mkAttr "http.request.method" "GET", mkAttr "url.path" "/ping"] (mkResource apiKey []) (addUTCTime 120 now)
     runQueryEffect tr $ Endpoints.bulkInsertHosts $ V.fromList [(def :: Endpoints.Endpoint){Endpoints.projectId = pid, Endpoints.host = h, Endpoints.outgoing = False} | h <- [idle, manual]]
     dbExec tr [sql|UPDATE apis.hosts SET last_seen_at = ? WHERE project_id = ? AND host LIKE '%.retention.example'|] (addUTCTime (-40 * 86400) now, pid)
+    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{ops@example.com}' WHERE project_id = ? AND is_everyone|] (Only pid)
     users <- runTestBg now tr $ Projects.usersByProjectId pid
     runQueryEffect tr $ void $ Endpoints.setHostsArchived pid Nothing (Endpoints.ArchiveBy (maybe (error "project has no users") ((.id) . head) (nonEmpty users))) [manual]
     emails <$> sweep `shouldReturn` []
