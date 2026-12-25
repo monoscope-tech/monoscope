@@ -430,8 +430,8 @@ pubsubUnbound = mkCounter "monoscope.ingest.pubsub.unbound" Nothing
 {-# NOINLINE pubsubUnbound #-}
 
 
--- | DLQ messages whose every API key re-read as unknown, revoked, or on a deleted project on
--- each retry tier; dropped instead of parked ('Pkg.Queue.retryDestination').
+-- | OTLP messages whose every API key is unknown, revoked, or on a deleted project per a fresh
+-- database read; acked without being stored or dead-lettered.
 deadIdentityDropped :: Counter Int64
 deadIdentityDropped = mkCounter "monoscope.ingest.dead_identity.dropped" Nothing
 {-# NOINLINE deadIdentityDropped #-}

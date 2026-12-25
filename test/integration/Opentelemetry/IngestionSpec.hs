@@ -52,11 +52,11 @@ import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFina
 import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
 import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
+import Network.GRPC.Common.Protobuf (Proto (..))
 import Network.HTTP.Types (status200, statusCode)
+import Network.Socket qualified as NS
 import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
 import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
-import Network.GRPC.Common.Protobuf (Proto (..))
-import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import OpenTelemetry.Trace (SpanKind (Consumer))
 import OpenTelemetry.Trace.Core (SpanHot (hotName))
@@ -333,7 +333,7 @@ spec = do
               %~ (\resources -> resources <> map (PLF.resource .~ uncredentialed) resources)
           siblingTraces =
             createOtelSpanAtTime key "abc124" "def457" Nothing "GET /resource-only" frozenTime
-            & TSF.resourceSpans
+              & TSF.resourceSpans
               . traverse
               . PTF.resource
               .~ mkResource key [mkAttr "service.name" siblingService]
@@ -588,7 +588,13 @@ spec = do
               ]
               (mkResource key [])
               frozenTime
-            & TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse . PTF.endTimeUnixNano
+              & TSF.resourceSpans
+              . traverse
+              . PTF.scopeSpans
+              . traverse
+              . PTF.spans
+              . traverse
+              . PTF.endTimeUnixNano
               .~ toNanos (addUTCTime (-1) frozenTime)
       ingestSpanReq tr req
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
@@ -814,8 +820,12 @@ spec = do
       let apiKeyOf = T.justifyLeft 48 '0'
       for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
-      let legacy pid = dbExec tr [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
-                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |] (Only pid)
+      let legacy pid =
+            dbExec
+              tr
+              [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
+                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |]
+              (Only pid)
       legacy a
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
@@ -1014,9 +1024,9 @@ spec = do
       -- key projectIdsByProjectApiKeys can't resolve drops out of keyToId, convert yields zero
       -- records for a payload that carried spans, and the allEmpty branch acked every offset.
       -- Converted to zero rows is a DROP: it must surface as poison or a failure, never a clean ack.
-      -- deadKeyClassifiedFresh: a key absent from or revoked in the database is tagged dead, which
-      -- Pkg.Queue drops once the retry tiers run out. A live key behind a cached miss (a key racing
-      -- its own creation) keeps the reason that parks: classifying it from the cache loses its rows.
+      -- deadKeyClassifiedFresh: a payload under a key absent from or revoked in the database is acked
+      -- and never stored. A live key behind a cached miss (a key racing its own creation) still goes
+      -- to the DLQ: classifying it from the cache loses its rows.
       liveBehindMiss <- createTestAPIKey tr testPid "cached-miss-2026-07-27"
       revoked <- createTestAPIKey tr testPid "revoked-2026-07-27"
       dbExec tr [sql| UPDATE projects.project_api_keys SET active = false WHERE key_prefix = ? |] (Only revoked)
@@ -1026,12 +1036,8 @@ spec = do
       send tr [validLogMsg k a | (a, k) <- unresolvable] logsAttrs
         >>= right
         >>= ( `shouldBe`
-                ( []
-                ,
-                  [ ("ack-unknown-key", Telemetry.deadIdentityReason <> ": no-such-…")
-                  , ("ack-revoked-key", Telemetry.deadIdentityReason <> ": " <> T.take 8 revoked <> "…")
-                  , ("ack-cached-miss", "unresolved project: payload carried telemetry but did not resolve or convert")
-                  ]
+                ( ["ack-unknown-key", "ack-revoked-key"]
+                , [("ack-cached-miss", "unresolved project: payload carried telemetry but did not resolve or convert")]
                 )
             )
       traverse (countDemoSpans tr . fst) unresolvable `shouldReturn` unresolvedBefore
@@ -1040,12 +1046,14 @@ spec = do
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
 
-    -- deadKeyFlood_notAttention (2026-12-10): one sender's never-issued key raised two attention
-    -- logs per retry pass (~2/s, the top open issue) and carried the whole key in every reason.
-    it "deadKeyFlood_notAttention" \tr -> do
-      (poison, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ OtlpServer.processList [validLogMsg "no-such-project-key-2026-12-10" "ack-dead-only"] logsAttrs
-      (map (\(a, _, r) -> (a, r)) . snd <$> rightToMaybe poison) `shouldBe` Just [("ack-dead-only", Telemetry.deadIdentityReason <> ": no-such-…")]
-      map (\n -> length (logsNamed n logs)) ["processList: unresolved or zero-row payload — routing to DLQ instead of acking", "processList: dead api key payload routed to the DLQ"] `shouldBe` [0, 1]
+    -- deadKeyFlood_notStored: one sender's never-issued key raised two attention logs per retry pass
+    -- (2026-12-10), and another put ~70k messages through the DLQ in a night (2026-12-24), which
+    -- alerted as write failures. It is acked with one info log that carries only a key prefix.
+    it "deadKeyFlood_notStored" \tr -> do
+      (outcome, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ OtlpServer.processList [validLogMsg "no-such-project-key-2026-12-10" "ack-dead-only"] logsAttrs
+      (second (map (\(a, _, r) -> (a, r))) <$> rightToMaybe outcome) `shouldBe` Just (["ack-dead-only"], [])
+      logsNamed "processList: unresolved or zero-row payload — routing to DLQ instead of acking" logs `shouldBe` []
+      map (logField "keys") (logsNamed "processList: dead api key payloads dropped" logs) `shouldBe` [Just (AE.toJSON @[Text] ["no-such-…"])]
 
     -- kafka_oneUnresolvedKeyParksCobatchedTenantRecords: the public collector batches every sender into one
     -- Kafka record, so a junk or read-only key beside a valid one withheld and parked the valid tenant's rows.
@@ -1060,6 +1068,20 @@ spec = do
         >>= either (const $ fail "processList returned Left WriteFailure") (pure . second (map (\(a, _, r) -> (a, r))))
         >>= (`shouldBe` (["ack-junk", "ack-read"], []))
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+
+    -- metrics_firstKeyOwnsWholeRecord: a metrics record was filed whole under its first key's project,
+    -- so a dead key ahead of live ones lost their metrics and a live one received its neighbours'.
+    it "metrics_firstKeyOwnsWholeRecord" \tr -> do
+      pids <- traverse (createTestProject tr) ["metrics-cobatched-a", "metrics-cobatched-b"]
+      keys <- traverse (\pid -> createTestAPIKey tr pid "metrics-cobatched") pids
+      let resourcesOf name k = createGaugeMetricAtTime k [] [] name 1 frozenTime ^. MSF.resourceMetrics
+          cobatched name = defMessage & MSF.resourceMetrics .~ concatMap (resourcesOf name) ("no-such-project-key-metrics" : keys)
+          stored name = traverse (\pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_metrics WHERE project_id = ? AND metric_name = ? |] (pid, name :: Text)) pids
+      runTestBg frozenTime tr (OtlpServer.processList [("ack-metrics", encodeMessage $ cobatched "cobatched.queue")] (HM.singleton "ce-type" "org.opentelemetry.otlp.metrics.v1"))
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map (\(a, _, r) -> (a, r))))
+        >>= (`shouldBe` (["ack-metrics"], []))
+      runTestBg frozenTime tr $ OtlpServer.processMetricsRequest Nothing (cobatched "cobatched.direct")
+      traverse stored ["cobatched.queue", "cobatched.direct"] `shouldReturn` [[1, 1], [1, 1 :: Int]]
 
     -- tfInsert_oneTenantsPoisonRow_failsCoTenants: a chunk is one TimeFusion insert, so one row TF rejects
     -- (JSON nested past its depth limit, a number past a double) sent every tenant's rows to the DLQ.
@@ -1088,9 +1110,9 @@ spec = do
             ]
       withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
       split <-
-        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row"] logsAttrs)
+        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs)
           `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
-      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-kept"], ["tf-refused-row"])
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-dead", "ack-split-kept"], ["tf-refused-row"])
 
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
@@ -1195,26 +1217,28 @@ spec = do
               KE.produceMessage record >> KE.flushProducer >> KE.flushProducer
         outcome `shouldBe` Just (Right ())
 
-    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored or dropped messages" \tr -> do
+    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored messages" \tr -> do
       broker <- newTVarIO emptyBroker
       let messages = [("source-ack", "poison bytes")]
           poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
           unavailable = K.KafkaBadSpecification "delivery unavailable"
-          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
-            $ runErrorNoCallStack @K.KafkaError
-            $ runMockProducer broker
-            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
-                FlushProducer | failFlush -> throwError unavailable
-                other -> passthrough handlerEnv other)
-            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          settle failFlush attrs outcome =
+            runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+              $ runErrorNoCallStack @K.KafkaError
+              $ runMockProducer broker
+              $ interpose @KafkaProducer
+                ( \handlerEnv operation -> case operation of
+                    FlushProducer | failFlush -> throwError unavailable
+                    other -> passthrough handlerEnv other
+                )
+              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
       settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
       delivered 1
-      -- Neither a stored batch nor an intentional drop depends on a Kafka connection.
+      -- A stored batch does not depend on a Kafka connection.
       settle True mempty (Right $ Right (["source-ack"], [])) `shouldReturn` Right ["source-ack"]
-      settle True (one ("monoscope-attempt-count", "3")) (poison Telemetry.deadIdentityReason) `shouldReturn` Right ["source-ack"]
       delivered 1
       settle True mempty (poison "invalid payload") `shouldReturn` Left unavailable
       (length . (.pending) <$> readTVarIO broker) `shouldReturn` 1
@@ -1253,12 +1277,10 @@ spec = do
       (length deadLetters, null dlq.pending, Map.lookup ("otlp_logs", 0) dlq.committed) `shouldBe` (5, True, Just 5)
       let firstHeaders = foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters)
       map (\name -> snd <$> find ((== name) . fst) firstHeaders) ["monoscope-attempt-count", "original-topic"] `shouldBe` [Just "1", Just "otlp_logs"]
-      -- deadIdentityDroppedAtParking: on the attempt that would park, a dead identity is dropped
-      -- (nothing published) while other poison in the same batch still parks; all of it commits.
+      -- Poison that has exhausted the retry tiers parks, and commits.
       parkVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList [("monoscope-attempt-count", "3")]) (offsets [0 .. 4]) emptyBroker
-      let deadOrParked raw = if raw `elem` offsets [0, 2, 4] then Telemetry.deadIdentityReason <> ": dummy" else "forced poison"
-      parked <- drive tr parkVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, deadOrParked raw) | (t, raw) <- tuples]))) (committedTo 5 parkVar)
-      (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [1, 3], Just 5)
+      parked <- drive tr parkVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, "forced poison") | (t, raw) <- tuples]))) (committedTo 5 parkVar)
+      (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [0 .. 4], Just 5)
       -- 2026-06-25 commit-starvation wedge: a no-ack chunk pinned the commit base while the poll
       -- cursor moved on, and librdkafka never redelivers in-session (a 7.6M-lag stall). The loop
       -- seeks back to an un-acked base, including partial acks; ≥2 calls proves a retry happened.

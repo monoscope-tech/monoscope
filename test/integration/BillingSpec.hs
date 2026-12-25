@@ -1071,8 +1071,8 @@ spec = around withTestResources do
     ingestLog tr key "over the cap" frozenTime
     logCount tr pid `shouldReturn` 5
     -- Capped data is acked, not dead-lettered as unresolved (~10k capped messages/hour looped the
-    -- DLQ tiers, 2026-10-22). An unresolved key still is; an export carrying no records has nothing
-    -- to lose and is acked; a dead key mixed in beside a live one is dropped without holding the rest back.
+    -- DLQ tiers, 2026-10-22). So are an export carrying no records and one under a dead key; a dead
+    -- key mixed in beside a live one is dropped without holding the rest back.
     uncappedPid <- createTestProject tr "uncapped"
     uncappedKey <- createTestAPIKey tr uncappedPid "uncapped-key"
     let logs k = createOtelLogAtTime k ["capped?"] frozenTime
@@ -1082,7 +1082,7 @@ spec = around withTestResources do
         $ OtlpServer.processList
           [("capped-ack", encodeMessage $ logs key), ("unknown-ack", encodeMessage $ logs "no-such-key"), ("mixed-ack", encodeMessage mixed), ("empty-ack", encodeMessage $ createOtelLogAtTime uncappedKey [] frozenTime)]
           (HM.singleton "ce-type" "org.opentelemetry.otlp.logs.v1")
-    (acks, map (^. _1) poison) `shouldBe` (["empty-ack", "capped-ack", "mixed-ack"], ["unknown-ack"])
+    (acks, map (^. _1) poison) `shouldBe` (["empty-ack", "unknown-ack", "capped-ack", "mixed-ack"], [])
     Right body <- OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["rejected"] frozenTime)
     Right (res :: LS.ExportLogsServiceResponse) <- pure $ decodeMessage body
     (res ^. LSF.partialSuccess . LSF.rejectedLogRecords, "00:00 UTC" `T.isInfixOf` (res ^. LSF.partialSuccess . LSF.errorMessage)) `shouldBe` (1, True)
