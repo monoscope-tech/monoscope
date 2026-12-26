@@ -318,7 +318,7 @@ promptForm_ pid current = form_ [class_ "flex flex-col gap-3", hxPost_ (urls.tra
     Just (name, _) -> input_ [type_ "hidden", name_ "name", value_ name]
     Nothing -> formField_ FieldSm def{placeholder = "support-reply", extraAttrs = [maxlength_ "80"], inputId = Just "prompt-name"} "Name" "name" True Nothing
   formField_ FieldSm def{inputType = "textarea", value = foldMap snd current, placeholder = "You help customers of {{company}}. Answer from the order record only.", extraAttrs = [rows_ "8", class_ "font-mono"], inputId = Just "prompt-template", info = Just "Write variables as {{name}}. Your code fills them in."} "Template" "template" True Nothing
-  formField_ FieldSm def{placeholder = "Shorter, names the order", extraAttrs = [maxlength_ "500"], inputId = Just "prompt-note"} "What changed" "note" False Nothing
+  when (isJust current) $ formField_ FieldSm def{placeholder = "Shorter, names the order", extraAttrs = [maxlength_ "500"], inputId = Just "prompt-note"} "What changed" "note" False Nothing
   primaryButton_ [type_ "submit", class_ "self-start"] $ maybe "Create prompt" (const "Save new version") current
 
 

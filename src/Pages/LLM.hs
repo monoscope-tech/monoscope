@@ -631,7 +631,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
         rows <- Library.prompts pid Nothing
         let t =
               listing LLMLibrary.promptColumns rows (\p -> (urls.traces pid).llmPromptGetH p.name Nothing Nothing Nothing) (countNoun (length rows) "prompt")
-                $ ZeroState{icon = "file-lines", title = "No prompts yet", description = "Create one above. Your code fetches the live version, so you can change it without a deploy.", action = docs "Use a prompt"}
+                $ ZeroState{icon = "file-lines", title = "No prompts yet", description = "Create one above. Your code fetches the live version, so you can change it without a deploy.", action = ESNone}
         pure $ PromptsBody t{features = t.features{header = Just $ div_ [class_ "mt-3"] $ LLMLibrary.newPrompt_ pid (null rows) Nothing}}
       TopicsView -> do
         (conversations, capped) <- conversationsIn
