@@ -814,17 +814,17 @@ tabs:
         layout: { w: 12, h: 6 }
 
   # Results sent as events: model, code and people evals. The built-in rules are computed on the LLM & Agents page.
+  # No service filter: results of model and people evals are Monoscope's own events, under no service of yours.
   - name: Evals
     icon: list-check
-    variables: [service]
+    variables: []
     widgets:
       - type: 'timeseries'
         title: 'Failed results by eval'
         theme: 'roma'
         query: >-
           name == "gen_ai.evaluation.result"
-          and ("{{var-service}}" == "" or resource.service.name == "{{var-service}}")
-          and attributes.gen_ai.evaluation.score.label in ("fail", "failed", "false", "incorrect", "Fail", "Failed", "False", "Incorrect")
+          and attributes.gen_ai.evaluation.score.label matches /^ *(fail|failed|false|incorrect) *$/
           | summarize count() by bin_auto(timestamp), attributes.gen_ai.evaluation.name
         unit: results
         layout: { w: 6, h: 4 }
@@ -833,7 +833,6 @@ tabs:
         title: 'Results by eval'
         query: >-
           name == "gen_ai.evaluation.result"
-          and ("{{var-service}}" == "" or resource.service.name == "{{var-service}}")
           | summarize count() by bin_auto(timestamp), attributes.gen_ai.evaluation.name
         unit: results
         layout: { w: 6, h: 4 }
@@ -844,7 +843,6 @@ tabs:
         layout: { w: 12, h: 6 }
         query: >-
           name == "gen_ai.evaluation.result"
-          and ("{{var-service}}" == "" or resource.service.name == "{{var-service}}")
         columns:
           - field: eval_name
             title: Eval
@@ -872,8 +870,9 @@ tabs:
             AVG(score) AS avg_score, MAX(at) AS last_seen
           FROM (
             SELECT COALESCE(attributes -> 'gen_ai' -> 'evaluation' ->> 'name', 'score') AS eval_name,
-              LOWER(attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'label') AS label,
-              (attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value')::float8 AS score,
+              LOWER(TRIM(attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'label')) AS label,
+              CASE WHEN attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value' ~ '^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$'
+                THEN (attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value')::float8 END AS score,
               timestamp AS at
             FROM otel_logs_and_spans
             WHERE {{query_ast_filters}}

@@ -1693,7 +1693,8 @@ instance ToHtml AlertForm where
   toHtmlRaw = toHtml
   toHtml (AlertForm project selectedEnvironment titleM alertM teams) = toHtml @(Html ()) do
     let pid = project.id
-        monitorEnvironment = maybe selectedEnvironment (.environment) alertM
+        -- An eval's results are Monoscope's own events, in no environment.
+        monitorEnvironment = maybe (selectedEnvironment <* guard (isNothing titleM)) (.environment) alertM
         monitorService = alertM >>= (.service)
     div_ [class_ "surface-raised h-full flex flex-col group/alt"] do
       div_ [class_ "flex items-center justify-between px-4 py-2.5"] do

@@ -15,7 +15,6 @@ module Pages.LLMEvals (
   flagTone,
   selectEvaluations,
   evaluationsOf,
-  latest,
   failedQuery,
   summarise,
   digest,
@@ -116,13 +115,12 @@ failWords = ["fail", "failed", "false", "incorrect"]
 failedQuery :: Giver -> Text -> Maybe Text
 failedQuery giver name = case giver of
   BuiltIn ToolError -> Just "attributes.gen_ai.operation.name == \"execute_tool\" and status_code == \"ERROR\""
-  BuiltIn ModelError -> Just $ "attributes.gen_ai.operation.name in " <> oneOf GenAI.inferenceOps <> " and status_code == \"ERROR\""
+  BuiltIn ModelError -> Just $ "attributes.gen_ai.operation.name in (" <> T.intercalate ", " (map encodeText GenAI.inferenceOps) <> ") and status_code == \"ERROR\""
   BuiltIn (Truncated; Filtered; Looping; ContextPressure) -> Nothing
   Model _; Member _ -> result "== \"fail\"" -- the word 'evaluationEvent' writes
-  Evaluator -> result $ "in " <> oneOf (failWords <> map T.toTitle failWords)
+  Evaluator -> result $ "matches /^ *(" <> T.intercalate "|" failWords <> ") *$/" -- in any case, as 'verdictOf' reads it
   where
     result label = Just $ "name == " <> encodeText eventName <> " and attributes.gen_ai.evaluation.name == " <> encodeText name <> " and attributes.gen_ai.evaluation.score.label " <> label
-    oneOf xs = "(" <> T.intercalate ", " (map encodeText xs) <> ")"
 
 
 eventName, humanSource, judgeSource :: Text
@@ -179,10 +177,11 @@ numberIn = (GenAI.num . AE.String =<<)
 -- | The window's scores, newest first, and a note when the cap cut them; @scope@ narrows them to one
 -- conversation (its id and traces). A person who rates again, or a judge that judges
 -- again (deleted and re-created under its name), replaces what it gave the conversation before.
+-- "Happens" evals are left out: their stored verdicts are complete, and would use up the cap.
 selectEvaluations :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe (Text, [Text]) -> Eff es ([Evaluation], Text)
 selectEvaluations pid from to scope =
   ( \rows ->
-      ( latest $ map evaluation rows
+      ( ordNubOn scoreKey $ map evaluation rows
       , bool "" (" (newest " <> show evaluationCap <> " scores)") (length rows >= fromIntegral evaluationCap)
       )
   )
@@ -192,30 +191,27 @@ selectEvaluations pid from to scope =
               attributes -> 'gen_ai' -> 'evaluation' ->> 'name', attributes -> 'gen_ai' -> 'evaluation' ->> 'target',
               attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'label', attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value',
               attributes -> 'gen_ai' -> 'evaluation' ->> 'explanation', attributes -> 'error' ->> 'type',
-              attributes -> 'gen_ai' -> 'evaluation' -> 'evaluator' ->> 'source', attributes___user___id, attributes -> 'monoscope' -> 'eval' ->> 'kind'
+              attributes -> 'gen_ai' -> 'evaluation' -> 'evaluator' ->> 'source', attributes___user___id
             FROM otel_logs_and_spans
-            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND name = #{eventName} |]
+            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND name = #{eventName}
+              AND COALESCE(attributes -> 'monoscope' -> 'eval' ->> 'kind', '') <> #{toUrlPiece KindSignal} |]
           <> foldMap (\(key, traces) -> [HI.sql| AND (attributes___gen_ai___conversation___id = #{key} OR context___trace_id = ANY(#{V.fromList traces})) |]) scope
           <> [HI.sql| ORDER BY timestamp DESC LIMIT #{evaluationCap} |]
       )
   where
-    evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user kind) =
-      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Model (if kind == Just (toUrlPiece KindSignal) then KindSignal else KindJudge) else maybe Evaluator Member (user <* guard (source == Just humanSource))}
-
-
--- | Newest first in, without what a newer one replaced.
-latest :: [Evaluation] -> [Evaluation]
-latest = ordNubOn \e ->
-  ( e.score.name
-  , e.giver
-  , case e.giver of
-      (Evaluator; BuiltIn _) -> Left (e.at, e.traceId, e.parentId, e.conversation, e.target)
-      (Model _; Member _) -> Right (e.conversation <|> Just e.traceId)
-  )
+    scoreKey (e :: Evaluation) =
+      ( e.score.name
+      , e.giver
+      , case e.giver of
+          (Evaluator; BuiltIn _) -> Left (e.at, e.traceId, e.parentId, e.conversation, e.target)
+          (Model _; Member _) -> Right (e.conversation <|> Just e.traceId)
+      )
+    evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user) =
+      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Model KindJudge else maybe Evaluator Member (user <* guard (source == Just humanSource))}
 
 
 -- | A 'selectEvaluations' row, positionally as its query selects it.
-data EvaluationRow = EvaluationRow UTCTime Text (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text)
+data EvaluationRow = EvaluationRow UTCTime Text (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text)
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 

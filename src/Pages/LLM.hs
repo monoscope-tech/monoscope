@@ -459,7 +459,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
           let results from to = Evals.selectEvaluations pid from to Nothing
           (units, ((during, scoresCapped), (after, _))) <- concurrently (windowUnits pid window) $ concurrently (results (unitsStart window) window.toTime) $ if window.toTime >= now then pure ([], "") else results window.toTime (addUTCTime nominalDay window.toTime)
           let convs = conversationsOf units
-          given <- Evals.latest . ((after <> during) <>) <$> selectVerdicts pid (map (.key) convs)
+          given <- ((after <> during) <>) <$> selectVerdicts pid (map (.key) convs)
           pure (withFlags given convs, given, bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
@@ -498,7 +498,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
               , features =
                   base.features
                     { rowLink = Just \c -> windowed window ((urls.traces pid).llmConversationGetH c.key)
-                    , header = evalStrip_ <$> filtered
+                    , header = base.features.header <> (evalStrip_ <$> filtered)
                     , zeroState = Just $ if null conversations then zero else ZeroState{icon = "circle-check", title = "No matching conversations", description = "None of this time range's " <> countNoun (length conversations) "conversation" <> " match.", action = ESLink reset "Show all"}
                     , resultSummary = Just $ show (V.length shown) <> " of " <> show (V.length all') <> " conversations" <> capped
                     , facets =
@@ -516,8 +516,9 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         ctx <- ask @AuthContext
         (described, (conversations, given, capped)) <- concurrently (selectSignals pid) conversationsIn
         let owned = Evals.evaluationsOf [(c.key, c.units) | c <- conversations] given
-            -- A verdict given after the window counts only for the window's own conversations.
-            inWindow = [e | e <- given, e.at <= window.toTime] <> [e | e <- concat (M.elems owned), e.at > window.toTime]
+            -- A verdict given after the window, and any a model gave, counts only for the window's own conversations.
+            inWindow = [e | e <- given, M.member (e.traceId, e.conversation) owner || e.at <= window.toTime && not (byModel e)]
+            byModel e = case e.giver of Evals.Model _ -> True; (Evals.BuiltIn _; Evals.Evaluator; Evals.Member _) -> False
             owner = M.fromList [((e.traceId, e.conversation), key) | (key, es) <- M.toList owned, e <- es]
             subject e = M.findWithDefault (fromMaybe e.traceId e.conversation) (e.traceId, e.conversation) owner
             isOf d s = s.giver == Evals.Model d.kind && s.name == d.name
@@ -548,7 +549,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
               , rows = V.fromList $ sortWith (Down . (.flagged)) $ rows <> builtIn
               , features =
                   base.features
-                    { header = Just $ div_ [class_ "mt-3"] $ newEval_ (null rows) (null described)
+                    { header = base.features.header <> Just (div_ [class_ "mt-3"] $ newEval_ (null rows) (null described))
                     , rowLink = Just (.url)
                     , resultSummary = Just $ countNoun (length rows + length builtIn) "eval" <> " · " <> countNoun (length conversations) "conversation" <> capped
                     }
@@ -707,7 +708,9 @@ evalName_ giver name =
 
 deleteSignal_ :: Projects.ProjectId -> LLMSignal -> Html ()
 deleteSignal_ pid s =
-  LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) $ "Delete “" <> s.name <> "”? It stops running. Results it already gave stay."
+  LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) $ "Delete “" <> s.name <> "”? It stops running. " <> case s.kind of
+    Decisions.KindSignal -> "Conversations it flagged lose the flag."
+    Decisions.KindJudge -> "Results it already gave stay."
 
 
 -- | A share as a bar. Neutral: it carries no action, and brand blue means clickable.
@@ -738,7 +741,7 @@ conversationGetH pid key fromP toP sinceP = do
       (maybe (pure []) (\c -> fst <$> Evals.selectEvaluations pid c.started (max now c.lastSeen) (Just (c.key, c.units))) unscored)
       (maybe (pure []) (\c -> selectCalls pid c.started c.lastSeen 2000 c.units) unscored)
   datasets <- map (.name) <$> Library.datasets pid Nothing
-  let evals = Evals.latest $ given <> verdicts
+  let evals = given <> verdicts
       summary = viaNonEmpty head . withFlags evals . one =<< unscored
   addRespHeaders
     $ ConversationPage
@@ -977,8 +980,7 @@ selectSignals pid =
       WHERE s.project_id = #{pid} GROUP BY s.id ORDER BY s.created_at |]
 
 
--- | Verdicts of the evals that flag on a match, among these conversations. They were not sent as events before
--- 2026-12-26; drop this read once those conversations are past retention.
+-- | The stored verdicts of the "Happens" evals, among these conversations.
 -- An unsettled answer is stored as no match, so its probability tells it apart.
 selectVerdicts :: DB es => Projects.ProjectId -> [Text] -> Eff es [Evals.Evaluation]
 selectVerdicts pid keys =
@@ -1029,8 +1031,9 @@ evaluateSignals pid = do
           (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`elem` due) . (.id)) signals
           (scoredTrace, conversation) = scoreTarget c.key steps
       ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
+      judgedAt <- Time.currentTime -- not the run's start: a monitor's window may have passed that by now
       let verdicts = [(sig, Decisions.settle p, Decisions.signalReason sig.kind p) | (sig, p) <- zip asked ps]
-          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf sig.kind settled) (Just reason), at = now, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model sig.kind} | (sig, settled, reason) <- verdicts]
+          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf sig.kind settled) (Just reason), at = judgedAt, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model sig.kind} | (sig, settled, reason) <- verdicts]
       -- Events first: a verdict recorded without its event would never be given again.
       sent <-
         if V.null scores

@@ -143,10 +143,10 @@ reason shown. A conversation is checked once.
 
 Because it is checked once, a conversation waits until it has been quiet for 10 minutes. An "is not
 true" eval skips one without a captured reply unless its last call failed. Results are events dated
-when given, so monitors see them, and outlive the eval: `pass` or `fail`, whichever way the eval asks,
+when given, so monitors see them: `pass` or `fail`, whichever way the eval asks,
 with the way in `monoscope.eval.kind` (`signal`, or `judge` when absent). The hourly run includes
-projects with an eval even when they are idle. "Happens" evals sent no events before 2026-12-26, so
-their earlier results are read from Postgres (`selectVerdicts`).
+projects with an eval even when they are idle. The LLM page reads "Happens" results from their stored
+verdicts, not their events, so they use none of its cap on events; deleting one removes its flags.
 
 **Alerts.** Conversations filtered by a flag name the eval and offer "Create alert": the Explorer's
 monitor form with `Evals.failedQuery` as its query, already named and set to fire on any result.

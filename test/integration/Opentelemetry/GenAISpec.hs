@@ -111,12 +111,15 @@ spec = around withTestResources do
       (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Judged 90% likely" `T.isInfixOf` html
       -- The list says which eval it is filtered by, and opens an alert on it: a query that finds the result just given.
       renderT flagged `shouldContainAll` ["The user asks why checkout is slow.", "Create alert", "alert_title=Slow%20checkout"]
+      -- listHeader_keepsTimeRange: a header of its own replaced the listener that refetches on a new time range.
+      renderT flagged `shouldContainAll` ["update-query"]
       V.length . (.logsData) <$> call tr (Log.logExplorerDataH pid def{Log.query = Evals.failedQuery (Evals.Model Decisions.KindSignal) "Slow checkout", Log.from = from, Log.to = Just $ toText $ iso8601Show $ addUTCTime 3600 now}) `shouldReturn` 1
-      -- signalVerdict_countedOnce: read from its event and from its stored verdict, it is one flag.
+      -- signalVerdict_countedOnce: sent as an event and stored as a verdict, it is one flag.
       [(e.score.name, e.giver) | c <- toList flagged.rows, e <- c.flags, e.score.name == "Slow checkout"] `shouldBe` [("Slow checkout", Evals.Model Decisions.KindSignal)]
       -- The verdict reaches the conversation page too.
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      renderT evals `shouldContainAll` ["update-query"]
       -- Plain-language signals list their verdicts; every built-in rule is listed beside them.
       sort [(e.name, e.flagged, length e.results, isJust e.described) | e <- toList evals.rows] `shouldBe` sort (("Slow checkout", 1, 1, True) : [(LLM.ruleLabel r, fromEnum (r == LLM.Truncated), 1, False) | r <- universe])
       -- Rows open the full span view in the drawer: a partial response is a lone hidden tab panel.
@@ -333,7 +336,9 @@ spec = around withTestResources do
       [(r.name, "log_explorer" `T.isInfixOf` r.url) | r <- toList scores.rows, r.name `elem` ["batch", "grounded"]] `shouldMatchList` [("batch", True), ("grounded", False)]
       -- evals_flaggedCountsConversations: two failed traces of one conversation are one flagged conversation.
       chat "a3" "b3" "conv-two" >> chat "a4" "b4" "conv-two"
-      forM_ ([(0xa3, "No source"), (0xa4, "Wrong source")] :: [(Word8, Text)]) \(t, why) -> evaluate t "" "citations" [("gen_ai.evaluation.score.label", "fail"), ("gen_ai.evaluation.explanation", why)]
+      forM_ ([(0xa3, "No source"), (0xa4, "Wrong source")] :: [(Word8, Text)]) \(t, why) -> evaluate t "" "citations" [("gen_ai.evaluation.score.label", "FAIL"), ("gen_ai.evaluation.explanation", why)]
+      -- evalAlert_findsAnyCase: an evaluator may shout, and its alert must still hear it.
+      V.length . (.logsData) <$> call tr (Log.logExplorerDataH pid def{Log.query = Evals.failedQuery Evals.Evaluator "citations", Log.from = from, Log.to = to}) `shouldReturn` 2
       -- evals_unsettledIsNotAPass: a coin flip is stored as no match, and read as a pass.
       _ <- dbExec tr [sql| WITH s AS (INSERT INTO apis.llm_signals (project_id, name, description) VALUES (?, 'User frustration', 'The user gives up.') RETURNING id)
         INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason) SELECT id, v.k, false, v.r FROM s, (VALUES ('conv-good', 'Judged 55% likely by a decision model'), ('conv-bad', 'Judged 4% likely by a decision model')) v(k, r) |] (Only pid)
