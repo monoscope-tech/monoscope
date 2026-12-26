@@ -234,7 +234,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
     stackLinks =
       [ ("explore", "Logs & traces", logExplorerUrl d.pid)
       , ("web", "Real user monitoring", urls.rumRedirect d.pid [] [])
-      , ("sparkles", "LLM & agents", (urls.traces d.pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+      , ("sparkles", "LLM & agents", (urls.traces d.pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
       , ("list-check", "Monitors", (urls.monitors d.pid).listGet Nothing Nothing)
       , ("heart-pulse", "Uptime", (urls.monitors d.pid).uptimeGet)
       , ("satellite-dish", "Status pages", (urls.monitors d.pid).statusPagesGet)
