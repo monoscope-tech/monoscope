@@ -280,7 +280,7 @@ spec = around withTestResources do
       call tr (LLMLibrary.datasetExportGetH pid "refunds") `shouldReturn` exported
       AE.toJSON exported ^.. key "cases" . values . key "expected_output" . _String `shouldBe` ["It ships Monday.", "It ships Monday."]
       toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing from to Nothing Nothing
       map (\(d :: Library.Dataset) -> (d.name, d.cases)) (toList listed.rows) `shouldBe` [("refunds", 2)]
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
