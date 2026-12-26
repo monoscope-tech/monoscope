@@ -3307,13 +3307,17 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
                 [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.incident_episodes
                   WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
                     AND phase <> 'active' AND closed_at > #{onset}::timestamptz - INTERVAL '1 hour')|]
-            -- A monitor is mailed for one episode in 24 hours. Only the mailed episode counts, so a monitor
-            -- that fires every few hours is still mailed daily.
+            -- A monitor is mailed for one episode in 24 hours, and for a later one that is worse than was mailed.
+            -- Only the mailed episode counts, so a monitor that fires every few hours is still mailed daily.
             refired <-
               Hasql.oneTx @Bool
                 [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.incident_episodes
                   WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
-                    AND started_at < #{onset} AND mailed_at > #{onset}::timestamptz - INTERVAL '24 hours')|]
+                    AND started_at < #{onset} AND mailed_at > #{onset}::timestamptz - INTERVAL '24 hours'
+                    AND (mailed_alerting OR #{status /= Monitors.MSAlerting}))
+                  AND NOT EXISTS (SELECT 1 FROM apis.incident_episodes
+                  WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
+                    AND phase = 'active' AND mailed_at IS NOT NULL)|]
             -- One long-lived issue per monitor, written on a transition only:
             -- the write bumps occurrence_count, so every tick would inflate it.
             persistedId <-
@@ -3338,9 +3342,9 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
               $ Tx.statement ()
               $ HI.interp
                 True
-                [HI.sql|UPDATE apis.incident_episodes SET mailed_at = #{observedAt}
+                [HI.sql|UPDATE apis.incident_episodes SET mailed_at = COALESCE(mailed_at, #{observedAt}), mailed_alerting = mailed_alerting OR #{status == Monitors.MSAlerting}
                   WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
-                    AND phase = 'active' AND mailed_at IS NULL|]
+                    AND phase = 'active'|]
             case result of
               Incidents.Recorded{}; Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping, digestMail)
               -- A recovery with no open episode has nothing left to close; any

@@ -797,6 +797,12 @@ spec = describe "Monitoring" do
       dbExec tr [sql|UPDATE monitors.query_monitors SET teams = ARRAY[?]::uuid[] WHERE id = ?|] (ops, free)
       void $ evalMonitorValueWithNotifs (addUTCTime (25 * 3600 + 60) t0) tr free 50
       emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (27 * 3600) t0) tr free 150 `shouldReturn` ["ops@example.com"]
+      -- worseRefire_waitedForDigest: a warning in the morning held back that afternoon's alert. A repeat worse than what was mailed
+      -- is mailed, and so is its recovery; after that a repeat waits again.
+      let worse = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 905
+          mailsAt minutes value = length . emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (minutes * 60) t0) tr worse value
+      insertPipelineMonitor tr worse 100 (Just 50) Nothing
+      zipWithM mailsAt [0, 1, 120, 121, 240, 241, 360, 361] [75, 10, 75, 10, 150, 10, 150, 10] `shouldReturn` [2, 2, 0, 0, 2, 2, 0, 0]
 
       -- The email embeds a bounded snapshot of actual readings with a gap, not a rewritten scalar query.
       let earlier = addUTCTime (-300) t0
