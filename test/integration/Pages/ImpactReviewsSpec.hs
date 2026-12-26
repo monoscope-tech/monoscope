@@ -233,13 +233,6 @@ commentPayload association body =
 
 -- | The GitHub App configuration plus a transport answering its token exchange
 -- and then @respond@ (by URL; 'Nothing' falls through to the recorder).
-githubApp :: TestResources -> IO EnvConfig
-githubApp tr = do
-  -- Throwaway RSA fixture generated only for these JWT tests; never registered with a GitHub App.
-  pem <- readFileBS "test/fixtures/github-app-test.pem"
-  pure tr.trATCtx.config{githubAppId = "123", githubAppPrivateKey = extractBase64 $ B64.encodeBase64 pem}
-
-
 githubResponses :: (HTTP.HTTP :> es, IOE :> es) => (Text -> IO (Maybe AE.Value)) -> Eff es a -> Eff es a
 githubResponses respond = withHTTPResponses \_ endpoint ->
   if "/access_tokens" `T.isSuffixOf` toText endpoint

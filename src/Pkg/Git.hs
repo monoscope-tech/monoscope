@@ -73,6 +73,7 @@ module Pkg.Git (
   PublicationPullRequest (..),
   OpenPullRequest (..),
   githubJson,
+  createIssue,
   PullNumber (..),
   getRepositoryAccess,
   getPublicationPullRequest,
@@ -887,6 +888,20 @@ publishPullRequestComment conn repo number commentId body
         Nothing -> W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/comments")) payload
         Just cid -> W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show cid)) payload
       pure $ result >>= fmap (.id) . first (const "GitHub did not return a comment ID") . AE.eitherDecode @GitHubObjectId . (^. W.responseBody)
+
+
+data CreatedIssue = CreatedIssue {number :: Int, htmlUrl :: Text}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CreatedIssue
+
+
+-- | Open a GitHub issue, returning its number and page.
+createIssue :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text (Int, Text))
+createIssue conn repo title body
+  | conn.host /= GitHub = pure $ Left "Issues require GitHub"
+  | otherwise =
+      tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/issues") $ AE.object ["title" AE..= title, "body" AE..= body])
+        <&> (>>= bimap toText (\issue -> (issue.number, issue.htmlUrl)) . AE.eitherDecode @CreatedIssue . (^. W.responseBody))
 
 
 data CommitChecks = CommitChecks {totalCount :: Int, checkRuns :: [CommitCheck]}

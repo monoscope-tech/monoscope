@@ -140,6 +140,7 @@ import Pkg.Queue (getOrInitKafkaProducer, kafkaSaslExtraProps)
 import Pkg.Queue qualified as Queue
 import Pkg.SchemaLearning (SummaryDoc (..))
 import Pkg.SchemaLearning qualified as SchemaLearning
+import Pkg.Tickets qualified as Tickets
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (classifyUrlPath, classifyUrlPathWith, extractObservation, mkBatchPathClassifiers, mkPathClassifier, processSpanToEntities)
 import PyF (fmtTrim)
@@ -372,6 +373,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       github <- liftIO $ findExecutable "gh"
       Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
     RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
+    FileFixTicket pid iid title url -> Tickets.fileFixTicket pid iid title url
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
     RepositorySyncTick scheduled -> unlessStale scheduled 300 do

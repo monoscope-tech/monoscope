@@ -82,6 +82,7 @@ import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Git qualified as Git
 import Pkg.Parser qualified as Parser
+import Pkg.Tickets qualified as Tickets
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import Relude hiding (ask)
 import Servant
@@ -604,6 +605,7 @@ issuesServer projectTools pid =
     , viewSavePost = IssuesPage.saveViewPostH pid
     , viewDeletePost = IssuesPage.deleteViewPostH pid
     , linkPost = IssuesPage.linkPostH pid
+    , ticketPost = IssuesPage.ticketPostH pid
     , unarchiveGet = \iid -> IssuesPage.archiveIssueGetH pid iid Nothing
     , bulkActionsPost = IssuesPage.issueBulkActionsPostH pid
     , listGet = IssuesPage.issueListGetH pid
@@ -701,6 +703,9 @@ projectsServer =
     , notificationsUpdateChannelPost = Integrations.updateNotificationsChannel
     , pagerdutyConnect = Integrations.pagerdutyConnectH
     , pagerdutyDisconnect = Integrations.pagerdutyDisconnectH
+    , linearConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectLinear pid
+    , githubIssuesConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectGitHub pid
+    , trackerDisconnect = Integrations.trackerDisconnectH
     , slackDisconnect = Integrations.slackDisconnectH
     , notificationsTestPost = Settings.notificationsTestPostH
     , notificationsTestHistoryGet = Settings.notificationsTestHistoryGetH
@@ -1225,6 +1230,9 @@ type instance Opaque "Integrations.IntegrationsConfig" = Integrations.Integratio
 type instance Opaque "Integrations.IntegrationsSaved" = Integrations.IntegrationsSaved
 type instance Opaque "Integrations.NotifListForm" = Integrations.NotifListForm
 type instance Opaque "Integrations.PagerdutyConnectForm" = Integrations.PagerdutyConnectForm
+type instance Opaque "Tickets.LinearForm" = Tickets.LinearForm
+type instance Opaque "Tickets.GitHubForm" = Tickets.GitHubForm
+type instance Opaque "Tickets.TicketError" = Tickets.TicketError
 type instance Opaque "Integrations.PagerdutyKeyTooShort" = Integrations.PagerdutyKeyTooShort
 type instance Opaque "Integrations.SlackNotInstalled" = Integrations.SlackNotInstalled
 type instance Opaque "IssuesPage.AIChatForm" = IssuesPage.AIChatForm

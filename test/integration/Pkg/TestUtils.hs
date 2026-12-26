@@ -83,6 +83,7 @@ module Pkg.TestUtils (
   slackInteraction,
   setupDiscordData,
   withHTTPResponses,
+  githubApp,
   mockResponse,
   signSlackBody,
   signDiscordPayload,
@@ -162,8 +163,10 @@ import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types (KeyValue (..))
+import Data.Base64.Types (extractBase64)
 import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
 import Data.Cache (Cache (..), newCache)
 import Data.Char (isAlphaNum)
@@ -1439,6 +1442,14 @@ slackInteraction cmd query teamId = SlackBot.SlackInteraction teamId cmd query (
 
 setupDiscordData :: TestResources -> Projects.ProjectId -> Text -> IO ()
 setupDiscordData tr pid guildId = dbExec tr [sql|INSERT INTO apis.discord (project_id, guild_id) VALUES (?,?) ON CONFLICT (project_id) DO UPDATE SET guild_id = EXCLUDED.guild_id|] (pid, guildId)
+
+
+-- | The app's config with a usable GitHub App identity.
+githubApp :: TestResources -> IO EnvConfig
+githubApp tr = do
+  -- Throwaway RSA fixture generated only for these JWT tests; never registered with a GitHub App.
+  pem <- readFileBS "test/fixtures/github-app-test.pem"
+  pure tr.trATCtx.config{githubAppId = "123", githubAppPrivateKey = extractBase64 $ B64.encodeBase64 pem}
 
 
 -- | Override the bodies of the responses @fixture@ answers; every request is still recorded.
