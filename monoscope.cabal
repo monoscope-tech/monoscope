@@ -508,6 +508,7 @@ library
       Pages.Infrastructure
       Pages.Issues
       Pages.LLM
+      Pages.LLMEvals
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -1104,6 +1105,7 @@ test-suite test-dev
       Pages.Infrastructure
       Pages.Issues
       Pages.LLM
+      Pages.LLMEvals
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem

@@ -57,6 +57,7 @@ import Pages.Home qualified as Home
 import Pages.Infrastructure qualified as Infrastructure
 import Pages.Issues qualified as IssuesPage
 import Pages.LLM qualified as LLM
+import Pages.LLMEvals qualified as LLMEvals
 import Pages.LogExplorer.LiveTail qualified as LiveTail
 import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
@@ -642,6 +643,8 @@ telemetryServer pid =
     , llmGetH = LLM.llmGetH pid
     , llmSignalPost = LLM.llmSignalPostH pid
     , llmSignalRunPost = LLM.llmSignalRunPostH pid
+    , llmConversationRatePost = LLMEvals.conversationRatePostH pid
+    , llmExperimentGetH = LLMEvals.experimentGetH pid
     , llmConversationGetH = LLM.conversationGetH pid
     , hostsGetH = Infrastructure.hostsGetH pid
     , hostDetailGetH = Infrastructure.hostDetailGetH pid
@@ -1217,6 +1220,10 @@ type instance Opaque "GitSync.RepositoryDashboardForm" = GitSync.RepositoryDashb
 type instance Opaque "GitSync.RepositoryDashboardGet" = GitSync.RepositoryDashboardGet
 type instance Opaque "GitSync.SelectRejection" = GitSync.SelectRejection
 type instance Opaque "GitSync.SyncPanels" = GitSync.SyncPanels
+type instance Opaque "LLMEvals.ExperimentGet" = LLMEvals.ExperimentGet
+type instance Opaque "LLMEvals.Rated" = LLMEvals.Rated
+type instance Opaque "LLMEvals.RatingForm" = LLMEvals.RatingForm
+type instance Opaque "LLMEvals.RatingRejection" = LLMEvals.RatingRejection
 type instance Opaque "LLM.LLMGet" = LLM.LLMGet
 type instance Opaque "LLM.ConversationGet" = LLM.ConversationGet
 type instance Opaque "LLM.SignalForm" = LLM.SignalForm

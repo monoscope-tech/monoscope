@@ -107,6 +107,7 @@ module Pkg.TestUtils (
   ingestLogWithResource,
   ingestErrorLog,
   ingestLogRecord,
+  ingestLogRecordWith,
   ingestTrace,
   ingestSpanLinked,
   ingestSpanReq,
@@ -1743,7 +1744,12 @@ ingestErrorLog tr apiKey = ingestLogRecord tr apiKey ("ERROR", PL.SEVERITY_NUMBE
 
 -- | One log record with the given severity, body and string attributes.
 ingestLogRecord :: TestResources -> Text -> (Text, PL.SeverityNumber) -> Text -> [(Text, Text)] -> UTCTime -> IO ()
-ingestLogRecord tr apiKey (severityText, severityNumber) bodyText extras timestamp =
+ingestLogRecord = ingestLogRecordWith id
+
+
+-- | 'ingestLogRecord' with the record adjusted first, for its event name or the span it was logged in.
+ingestLogRecordWith :: (PL.LogRecord -> PL.LogRecord) -> TestResources -> Text -> (Text, PL.SeverityNumber) -> Text -> [(Text, Text)] -> UTCTime -> IO ()
+ingestLogRecordWith adjust tr apiKey (severityText, severityNumber) bodyText extras timestamp =
   let attrs = [mkAttr k v | (k, v) <- extras]
       logRecord =
         defMessage
@@ -1757,7 +1763,7 @@ ingestLogRecord tr apiKey (severityText, severityNumber) bodyText extras timesta
           .~ severityNumber
             & PLF.attributes
           .~ attrs
-      scopeLog = defMessage & PLF.logRecords .~ [logRecord]
+      scopeLog = defMessage & PLF.logRecords .~ [adjust logRecord]
       req = defMessage & LSF.resourceLogs .~ [defMessage & PLF.resource .~ mkResource apiKey [] & PLF.scopeLogs .~ [scopeLog]]
    in void $ OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto req)
 

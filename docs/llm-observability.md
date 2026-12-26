@@ -82,7 +82,7 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
 - **Overview:** the first widgets of `llm-observability.yaml` (model calls, cost, error rate,
   tokens), rendered by the shared `Widget`, so the page and the dashboard cannot disagree.
 - **Tabs.** *Conversations*; *Topics* (opening messages clustered with `Pkg.Drain`);
-  *Signals* (plain-language signals); *LLM calls* is the Log Explorer with
+  *Signals* (plain-language signals); *Scores* and *Experiments* (below); *LLM calls* is the Log Explorer with
   `attributes.gen_ai.operation.name != null`, so calls get every Explorer feature for free.
 - **Promoted columns.** `gen_ai.operation.name`, `request.model`, `conversation.id`,
   `agent.name`, `tool.name`, `usage.input_tokens`, `usage.output_tokens` and `usage.cost` are
@@ -129,6 +129,34 @@ request, latest message history, failed tools). A key the judge answers twice is
 project, built-in labels included. A conversation is judged once; one that keeps growing
 afterwards is not re-judged (follow-up: re-judge on new turns).
 
+### Scores (`Pages.LLMEvals`)
+A score is one `gen_ai.evaluation.result` log event (OpenTelemetry GenAI conventions), whoever gave
+it: an online evaluator (Pydantic Evals sends these by default), your own judge, or a person
+pressing Good or Bad on a conversation. Nothing is stored outside the telemetry store, so a score
+is queried and alerted on like any log: `name == "gen_ai.evaluation.result"`.
+
+| Attribute | Meaning |
+|---|---|
+| `gen_ai.evaluation.name` | the evaluator |
+| `gen_ai.evaluation.score.label` | `pass`/`fail` (also passed, true, correct and their opposites) is a verdict; anything else a category |
+| `gen_ai.evaluation.score.value` | a number, averaged when there is no pass or fail label |
+| `gen_ai.evaluation.explanation` | shown as the reason |
+| `error.type` | the evaluator itself failed; never counted as a failed score |
+| `gen_ai.evaluation.target` | what was judged; scores are grouped by evaluator and target |
+
+A score belongs to the conversation it names (`gen_ai.conversation.id`), else to the one its trace is
+part of; a parent span id puts it on that timeline step. Failed scores are `Flag`s, so they filter
+conversations beside the signals. Rating again replaces your earlier rating. A page reads the
+window's newest 5,000 scores.
+
+### Experiments
+A run is one span with `gen_ai.operation.name = experiment` and a child span per case carrying
+`case_name`, `inputs`, `expected_output`, `output` and the `assertions`, `scores` and `labels` maps:
+what `Dataset.evaluate` in Pydantic Evals exports. The detail page compares a run with the previous
+one of its dataset, or any other you pick, with regressions first. Only pass/fail results and crashes
+decide whether a case regressed; a number shows its difference, since higher is not always better.
+Crashed cases are counted separately because SDKs leave them out of the pass rate.
+
 ### Signals (deterministic)
 | Signal | Rule |
 |---|---|
@@ -174,6 +202,7 @@ the self-telemetry project shows tokens, cost, models and tools there, and trans
   promoted columns. Until then a window crossing that date counts older conversations in the
   table but not in the overview widgets or LLM calls, which read the columns.
 - Signal matches as issues/alerts (route a signal through the issues pipeline).
+- Read Langfuse's experiment attributes (`langfuse.experiment.*`) as experiments too.
 - Resolve `gen_ai.*_ref` content URIs.
 - Normalise per dialect in a pre-pass (detector + alias table + fixups) so new dialects do not
   touch the shared derivation; stamp an `inference` marker so KQL filters stop listing operations.

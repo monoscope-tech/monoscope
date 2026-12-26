@@ -110,7 +110,7 @@ import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind,
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
 import UnliftIO.Exception (bracket, finally, handleJust, impureThrow, throwIO, tryAny)
-import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, truncateText)
+import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, truncateText)
 import Web.Auth (stripBearer)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
@@ -1238,6 +1238,7 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
 
       !parentId = hexIdMaybe (logRecord ^. PLF.spanId)
       !severity' = Telemetry.parseSeverity severityText
+      !attributes = jsonToMap $ recordAttributesToJSON $ logRecord ^. PLF.attributes
 
       otelLog =
         OtelLogsAndSpans
@@ -1262,7 +1263,7 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
                   , severity_number = severityNumber
                   }
           , body = Just $ AesonText $ anyValueToJSON $ logRecord ^. PLF.body
-          , attributes = fmap AesonText $ jsonToMap $ recordAttributesToJSON $ logRecord ^. PLF.attributes
+          , attributes = AesonText <$> attributes
           , resource = fmap AesonText $ jsonToMap $ resourceToJSON resourceM
           , hashes = Just V.empty
           , kind = Just "log"
@@ -1273,7 +1274,8 @@ convertLogRecordToOtelLog !fallbackTime !pid resourceM logRecord =
           , end_time = Nothing
           , events = Nothing
           , links = Nothing
-          , name = Nothing
+          , -- SDKs that predate the event_name field send it as an attribute.
+            name = nonEmptyT $ nonEmptyT (Just $ logRecord ^. PLF.eventName) <|> Telemetry.atMapText "event.name" attributes
           , parent_id = parentId
           , summary = V.empty -- Will be populated after creation
           , date = validTimestamp
