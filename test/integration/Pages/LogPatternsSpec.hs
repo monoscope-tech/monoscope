@@ -4,7 +4,7 @@ import BackgroundJobs qualified
 import Control.Lens (has, (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key)
-import Data.Effectful.Notify (Notification (..), SlackData (..))
+import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, zonedTimeToUTC)
@@ -118,7 +118,14 @@ spec = around withTestResources $ describe "Log patterns" do
     upsert tr "url_path" "url-path-pat-001" "/api/users/<*>" Nothing 50 >> stat tr "url_path" "url-path-pat-001" frozenTime 1500
     -- created_at defaults to the DB's wall clock; new patterns are only picked up once 15 minutes old.
     forM_ ("url-path-pat-001" : newHashes) \h -> anchor "created_at" h (addUTCTime (-900) frozenTime)
-    job tr $ BackgroundJobs.processNewLogPatterns testPid tr.trATCtx
+    dbExec tr [sql| UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}' WHERE project_id = ? AND is_everyone |] (Only testPid)
+    -- newLogPatterns_mailedEveryRecipientPerPattern: a day of new query shapes sent one inbox 18 mails (2026-12-26).
+    -- Chat hears of each pattern at once; email lists them in the daily digest.
+    seedSlackChannel tr
+    let mails ns = [(e.receiver, [h | h <- newHashes, h `T.isInfixOf` e.htmlBody]) | EmailNotification e <- ns]
+    (alerts, ()) <- captureNotifs tr $ BackgroundJobs.processNewLogPatterns testPid tr.trATCtx
+    (mails alerts, length [() | SlackNotification _ <- alerts]) `shouldBe` ([], 2)
+    mails . fst <$> captureNotifs tr (BackgroundJobs.runNotificationDigest frozenTime) `shouldReturn` [("test@monoscope.tech", newHashes)]
     dbQuery @_ @(Only Text) tr [sql| SELECT target_hash FROM apis.issues WHERE project_id = ? AND issue_type = 'log_pattern' ORDER BY 1 |] (Only testPid)
       `shouldReturn` map Only newHashes
     states (("url_path", "url-path-pat-001") : map ("summary",) newHashes) `shouldReturn` replicate 3 LPSAcknowledged
