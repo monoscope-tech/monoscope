@@ -482,7 +482,7 @@ dashboardPage_ pid dashId dash dashVM allParams = do
     $ div_ [class_ "p-3"]
     $ actionPickerField_ "Tab name" "newName" "Enter tab name" (maybe "" ((.name) . snd) activeTabInfo) [autofocus_]
 
-  when (isJust dash.variables || isJust dash.tabs) $ div_ [class_ "flex bg-bgRaised backdrop-blur-xs max-md:px-2 px-4 py-1 max-md:py-0.5 gap-4 max-md:gap-2 items-center flex-wrap md:flex-nowrap sticky top-0 z-10"] do
+  when (isJust dash.variables || isJust dash.tabs) $ div_ [class_ "flex bg-bgRaised backdrop-blur-xs max-md:px-2 px-4 py-1 md:min-h-[49px] max-md:py-0.5 gap-4 max-md:gap-2 items-center flex-wrap md:flex-nowrap sticky top-0 z-10"] do
     -- Tabs section (on the left) - now using htmx for lazy loading
     whenJust dash.tabs \tabs -> dashboardTabStrip_ pid dashId activeTabIdx (fold dash.variables) tabs allParams []
 
