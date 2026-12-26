@@ -1088,7 +1088,9 @@ catalogued name = fromMaybe (Git.Label name "ededed" "") $ find ((== name) . (.n
 -- | What a finished review says at a glance. A change with nothing to prove gets no proof label.
 --
 -- >>> let claim s = Claim (Just False) "Orders" s "Save order" ["proof"]
--- >>> let labels claims grade = reviewLabels (emptyResult NoFinding [] (read "2026-01-01 00:00:00 UTC") (read "2026-01-01 00:00:00 UTC")){claims = Just claims, assessments = (\g -> [Assessment d g [] | d <- universe]) <$> grade}
+-- >>> :set -Wno-ambiguous-fields
+-- >>> let at = UTCTime (fromGregorian 2026 1 1) 0
+-- >>> let labels claims grade = reviewLabels (emptyResult NoFinding [] at at){claims = Just claims, assessments = (\g -> [Assessment d g [] | d <- universe]) <$> grade}
 -- >>> map (\cs -> labels (map claim cs) Nothing) [[], [Matches], [Matches, Unverified], [Matches, Differs]]
 -- [[],["proof: verified"],["proof: incomplete"],["proof: contradicted"]]
 -- >>> map (labels [] . Just) [Good, Fair, Poor]
