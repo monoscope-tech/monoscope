@@ -485,7 +485,7 @@ for root, _, files in os.walk(sys.argv[1]):
 # resource-pool lifecycle (see test/integration/Main.hs). Keep shards * ~9 conns
 # under the server's max_connections.
 run_integration() {
-  local shards bin i shard_rc=0
+  local shards bin i crash_so shard_rc=0
   local -a shard_pids=()
   shards=${CI_SHARDS:-4}
   # Without a reachable TimeFusion the URL must go, or every example dies dialling
@@ -519,9 +519,13 @@ run_integration() {
   # different one points at a path the build never wrote.
   bin=${CI_INTEGRATION_BIN:-$(cabal list-bin integration-tests $CABAL_FLAGS | tail -n 1)}
   rm -f build-shard-*.log
+  # Evidence for the rare abort at shutdown; a shard runs without it when it does not compile.
+  crash_so=/tmp/crash-backtrace.so
+  gcc -shared -fPIC -O1 -o "$crash_so" scripts/ci/crash-backtrace.c || crash_so=''
   for i in $(seq 0 $((shards - 1))); do
-    ( start=$(date +%s); SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1
-      rc=$?
+    ( rc=0 start=$(date +%s); SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m env ${crash_so:+"LD_PRELOAD=$crash_so"} "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1 || rc=$?
+      # Static functions have no dynamic symbol, so name the binary's own frames from their addresses.
+      [ "$rc" -le 128 ] || sed -n "s|^$bin.*\[\(0x[0-9a-f]*\)\]\$|\1|p" "build-shard-$i.log" | addr2line -apfe "$bin" >> "build-shard-$i.log" || true
       echo "[shard-time] $(( $(date +%s) - start ))s" >> "build-shard-$i.log"
       echo "[shard-exit] $rc" >> "build-shard-$i.log"
       exit "$rc" ) &
