@@ -2,7 +2,7 @@
 # Runs as root on the proof-worker host, every 2 minutes (monoscope-worker-follow.timer; install with
 # `make worker-follow-install`). Keeps the worker on the build CapRover runs, however it got deployed:
 # CI, `make ship` or a rollback. Pull-based, so CI needs no way into this host. A restart happens only
-# when the worker's own inputs changed (release.sh worker_inputs), and only once no review is running.
+# when the worker's own inputs changed (release.sh worker_inputs), at most hourly, and only once no review is running.
 set -euo pipefail
 export HOME=${HOME:-/root} # systemd sets none, and cosign reads the registry login from ~/.docker
 W=ghcr.io/monoscope-tech/monoscope-impact-worker
@@ -40,6 +40,22 @@ report() {
     say "could not report to Monoscope: $1"
 }
 
+# due: whether a new build may restart the worker yet. A drain turns new reviews away until the running ones
+# finish, and 13 merges on 2026-12-26 kept the worker closed for 6.5 of 10.5 hours. So a worker serves for an
+# hour, then restarts at its first quiet moment, and is drained only once it is two hours old.
+due() {
+  local started age scratch
+  started=$(docker inspect -f '{{.State.StartedAt}}' monoscope-impact-worker 2>/dev/null) || return 0
+  age=$(($(date +%s) - $(date -d "$started" +%s)))
+  ((age < 7200)) || return 0
+  if ((age >= 3600)); then
+    scratch=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/tmp"}}{{.Source}}{{end}}{{end}}' monoscope-impact-worker)
+    ! flock -xn "$scratch/monoscope-active.lock" true || return 0
+  fi
+  say "a new worker build waits: the running one is $((age / 60)) minutes old"
+  return 1
+}
+
 # Hold both locks through restart. The worker takes admission only until it has
 # registered its job on active, so long builds cannot starve the deployer.
 drain() {
@@ -73,6 +89,7 @@ case "${1:-}" in
   canaries) canaries "$2" "$3"; exit ;;
   report) report "$2" "$3"; exit ;;
   restart) restart_when_idle; exit ;;
+  due) due; exit ;;
 esac
 
 # The timer and `make deploy-worker` may run it at once; the second has nothing to add.
@@ -99,6 +116,7 @@ want=$pulled
 new=$(label "$want" io.monoscope.worker-inputs || true)
 running=$(docker inspect --format '{{.Image}}' monoscope-impact-worker 2>/dev/null || true)
 [ -z "$running" ] || [ "$new" != "$(label "$running" io.monoscope.worker-inputs || true)" ] || exit 0
+[ "${1:-}" = now ] || due || exit 0 # `make deploy-worker` does not wait
 
 # A new worker image serves reviews only after the canaries prove it on the host's guest. A failure is kept per
 # image, so the timer does not rerun a known-bad build every two minutes; a fixed build has a new digest.
