@@ -523,20 +523,25 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
                       )
                       & withAttrs [class_ "w-48"]
                   , col "Judged" (num . fromIntegral . (.judged)) & withAttrs [class_ "w-20 text-right"]
-                  , col "" (\s -> whenJust s.custom $ deleteSignal_ pid) & withAttrs [class_ "w-12 text-right"]
+                  , col "" (maybe (span_ [class_ "sr-only"] "Built-in") (deleteSignal_ pid) . (.custom)) & withAttrs [class_ "w-12 text-right"]
                   ]
               , rows = V.fromList rows
               , features =
                   base.features
-                    { header = Just $ div_ [class_ "mt-3"] $ describe_ Decisions.KindSignal (null signals)
+                    { header = Just $ div_ [class_ "mt-3"] $ describe_ Decisions.KindSignal (null signals) (null signals)
                     , rowLink = Just \s -> link ConversationsView Nothing Nothing (Just s.name) Nothing Nothing
                     , resultSummary = Just $ countNoun (length signals) "custom signal" <> " · built-ins over " <> countNoun (length conversations) "conversation" <> capped
                     }
               }
       ScoresView -> do
+        ctx <- ask @AuthContext
         judges <- filter ((== Decisions.KindJudge) . (.kind)) <$> selectSignals pid
         (evals, capped) <- Evals.selectEvaluations pid window.fromTime window.toTime Nothing
         let summaries = Evals.summarise evals
+            status j
+              | j.judged > 0 = countNoun j.judged "conversation" <> " checked"
+              | T.null ctx.config.typesafeApiKey = "Not running: this server has no TYPESAFE_API_KEY"
+              | otherwise = "Waiting for conversations"
             t =
               listing Evals.scoreColumns summaries (scoreExplorerUrl . (.name)) (countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result" <> capped)
                 $ ZeroState{icon = "circle-check", title = "No scores yet", description = "Create a judge above, send gen_ai.evaluation.result events from your evaluators, or rate a conversation Good or Bad.", action = docs "Send scores"}
@@ -546,13 +551,12 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
               { features =
                   t.features
                     { header = Just $ div_ [class_ "mt-3 flex flex-col gap-3"] do
-                        describe_ Decisions.KindJudge (null judges && null evals)
+                        describe_ Decisions.KindJudge (null judges && null evals) (null judges)
                         unless (null judges) $ ul_ [Aria.label_ "Judges", class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak bg-bgRaised"] $ forM_ judges \j ->
                           li_ [class_ "flex items-center gap-3 px-4 py-2"] do
                             div_ [class_ "flex min-w-0 flex-1 flex-col"] do
                               span_ [class_ "truncate text-sm font-medium text-textStrong"] $ toHtml j.name
-                              span_ [class_ "truncate text-xs text-textWeak", title_ j.description] $ toHtml j.description
-                            span_ [class_ "whitespace-nowrap text-xs tabular-nums text-textWeak"] $ toHtml $ if j.judged == 0 then "Waiting for conversations" else countNoun j.judged "conversation" <> " checked"
+                              span_ [class_ "text-xs text-textWeak line-clamp-2", title_ j.description] $ toHtml $ status j <> " · " <> j.description
                             deleteSignal_ pid j
                     }
               }
@@ -603,16 +607,16 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
     num :: Double -> Html ()
     num = span_ [class_ "tabular-nums text-textWeak"] . toHtml . prettyPrintCount . round
 
-    -- The form that describes a signal or a judge, with examples that fill it.
-    describe_ :: Decisions.SignalKind -> Bool -> Html ()
-    describe_ kind open = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
+    -- The form that describes a signal or a judge, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
+    describe_ :: Decisions.SignalKind -> Bool -> Bool -> Html ()
+    describe_ kind open isFirst = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
       let (title, blurb, name, description, label, submit) = case kind of
             Decisions.KindSignal -> ("New signal", "Describe a behaviour in plain language. A model checks each day's conversations and flags the ones that match.", "User frustration", "The user repeats a request, says the answer is wrong, or gives up.", "What to look for", "Create and judge today's conversations")
             Decisions.KindJudge -> ("New judge", "Describe what a good conversation does. A model passes or fails each one once it has been quiet for 10 minutes.", "Request resolved", "The assistant gave the user what they asked for.", "What must be true to pass", "Create judge") :: (Html (), Html (), Text, Text, Text, Html ())
       summary_ [class_ "flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 [&::-webkit-details-marker]:hidden"] do
         span_ [class_ "inline-flex items-center gap-2 text-sm font-semibold text-textStrong"] $ span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] (faSprite_ "plus" "regular" "h-3 w-3") >> title
-        span_ [class_ "min-w-0 flex-1 text-sm text-textWeak"] blurb
-        unless open $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Judge new conversations now"
+        span_ [class_ "min-w-0 flex-1 text-sm text-textWeak max-sm:order-last max-sm:basis-full"] blurb
+        unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Judge new conversations now"
         faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
       form_ [class_ "flex flex-col gap-5 border-t border-strokeWeak p-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
         input_ [type_ "hidden", name_ "kind", value_ $ toUrlPiece kind]
