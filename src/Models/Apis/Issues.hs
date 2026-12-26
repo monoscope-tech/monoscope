@@ -59,6 +59,12 @@ module Models.Apis.Issues (
   reopenOrInsertIssueTx,
   selectIssueById,
   selectIssues,
+  Signals (..),
+  Signal (..),
+  SignalEvidence (..),
+  SignalVerdict (..),
+  signalVerdict,
+  selectSignals,
   NavIssue (..),
   searchNavIssues,
   IssueProjection (..),
@@ -337,7 +343,7 @@ import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
-import Data.Time (Day (ModifiedJulianDay), DayOfWeek (..), UTCTime (..), addDays, addUTCTime, dayOfWeek, defaultTimeLocale, diffUTCTime, formatTime)
+import Data.Time (Day (ModifiedJulianDay), DayOfWeek (..), UTCTime (..), addDays, addUTCTime, dayOfWeek, defaultTimeLocale, diffUTCTime, formatTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.LocalTime (LocalTime (..), TimeOfDay (..), ZonedTime, utc, utcToZonedTime, zonedTimeToUTC)
 import Data.Time.Zones (utcTZ, utcToLocalTimeTZ)
@@ -1066,7 +1072,7 @@ selectIssues pid projection f = do
   let (seriesStart, stepSql) = case f.period of
         "24h" -> (addUTCTime (-(23 * 3600)) now, [HI.sql|interval '1 hour'|])
         _ -> (UTCTime (addDays (-6) (utctDay now)) 0, [HI.sql|interval '1 day'|])
-      lastSeenAt pfx =
+      activeAt pfx =
         let col = rawSql pfx
          in [HI.sql| COALESCE(
                CASE WHEN ^{col}issue_type = ^{enumLit RuntimeException} THEN GREATEST(
@@ -1076,13 +1082,27 @@ selectIssues pid projection f = do
                     AND ((^{col}is_framework AND ep.parent_hash = ^{col}target_hash)
                       OR (NOT ^{col}is_framework AND ep.hash = ^{col}target_hash))),
                  (^{col}issue_data->>'last_seen')::timestamptz)
-               WHEN ^{col}issue_type = ^{enumLit ApiChange} THEN COALESCE(
+               END, ^{col}updated_at) |]
+      lastSeenAt pfx =
+        let col = rawSql pfx
+         in [HI.sql| CASE WHEN ^{col}issue_type = ^{enumLit ApiChange} THEN COALESCE(
                  (SELECT MAX(an.created_at) FROM apis.anomalies an
                   WHERE an.project_id = ^{col}project_id
                     AND an.target_hash IN (SELECT jsonb_array_elements_text(^{col}issue_data->'anomaly_hashes'))),
                  ^{col}created_at)
-               END, ^{col}updated_at) |]
-      orderBy pfx | f.order == Just "-last_seen" = lastSeenAt pfx <> [HI.sql| DESC, ^{rawSql pfx}created_at DESC, ^{rawSql pfx}seq_num DESC, ^{rawSql pfx}id DESC|]
+               ELSE ^{activeAt pfx} END |]
+      latestFirst at pfx = at pfx <> [HI.sql| DESC, ^{rawSql pfx}created_at DESC, ^{rawSql pfx}seq_num DESC, ^{rawSql pfx}id DESC|]
+      orderBy pfx | f.order == Just "-last_seen" = latestFirst lastSeenAt pfx
+      -- Most open issues are old, whatever their severity: rank what is happening now above them.
+      -- Sorts on 'activeAt': 'lastSeenAt' reads every anomaly behind every open API change, seconds on a large inbox.
+      orderBy pfx
+        | f.order == Just "-attention" =
+            let col = rawSql pfx
+             in [HI.sql|EXISTS (SELECT 1 FROM apis.incident_episodes ep WHERE ep.project_id = ^{col}project_id AND ep.issue_id = ^{col}id AND ep.source_kind = 'monitor' AND ep.phase = 'active') DESC,
+              (^{activeAt pfx}) > #{addUTCTime (-nominalDay) now}::timestamptz DESC,
+              array_position(ARRAY['critical', 'warning', 'info', 'low'], COALESCE(NULLIF(^{col}severity, ''), CASE WHEN ^{col}critical THEN 'critical' ELSE 'info' END)),
+              COALESCE((SELECT ep.users_count FROM apis.error_patterns ep WHERE ep.project_id = ^{col}project_id AND ep.hash = ^{col}target_hash), 0) DESC,
+              ^{latestFirst activeAt pfx}|]
       orderBy pfx = rawSql case T.uncons =<< f.order of
         Just (s, c) | s == '-' || s == '+', c `elem` ["created_at", "updated_at", "title"] -> pfx <> c <> bool " ASC" " DESC" (s == '-')
         -- Output aliases of the IssueL projection; only that query (prefix "i.") has them.
@@ -1170,6 +1190,102 @@ selectIssues pid projection f = do
       <$> Hasql.interpOne
         [HI.sql| SELECT COUNT(*)::bigint FROM apis.issues WHERE project_id = #{pid} ^{cFilters} |]
   pure (issues, total)
+
+
+-- | Everything one finding was raised from inside a window: the issue, and what fed into it.
+data Signal = Signal {issue :: Issue, evidence :: SignalEvidence}
+
+
+data SignalEvidence = SignalEvidence
+  { issueId :: IssueId
+  , latestAt :: UTCTime
+  , events :: Int
+  -- ^ Alerts and detections, over every issue merged into this one.
+  , sources :: V.Vector IssueType
+  , issues :: Int
+  , firing :: Bool
+  , recoveries :: Int
+  , longestAlertSecs :: Maybe Double
+  -- ^ Over monitor alerts that recovered on their own.
+  , markedSpam :: Bool
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
+data SignalVerdict = SignalSpam | SignalFlapping | SignalImprovement | SignalIssue
+  deriving stock (Bounded, Enum, Eq, Show)
+
+
+-- | What a signal amounts to. An alert flaps when it keeps clearing by itself within half an hour;
+-- one long outage among them, or one still firing, is worth a look.
+--
+-- >>> let verdict firing n mins = signalVerdict QueryAlert firing n (Just $ mins * 60) False
+-- >>> (verdict False 79 17, verdict False 7 203, verdict True 79 17, verdict False 2 5)
+-- (SignalFlapping,SignalIssue,SignalIssue,SignalIssue)
+-- >>> let slow = signalVerdict Performance False 0 Nothing
+-- >>> (slow False, slow True)
+-- (SignalImprovement,SignalSpam)
+signalVerdict :: IssueType -> Bool -> Int -> Maybe Double -> Bool -> SignalVerdict
+signalVerdict issueType firing recoveries longestSecs spam
+  | spam = SignalSpam
+  | not firing && recoveries >= 3 && any (<= 30 * 60) longestSecs = SignalFlapping
+  | issueType == Performance = SignalImprovement
+  | otherwise = SignalIssue
+
+
+data Signals = Signals
+  { signals :: [Signal]
+  , filtered :: [(Text, Int)]
+  -- ^ Endpoint changes acknowledged automatically, by reason.
+  }
+
+
+-- | The latest @limit@ findings that had signals since @since@. Endpoint changes are left out: they
+-- outnumber the rest and have their own list.
+selectSignals :: DB es => Projects.ProjectId -> ScopedQuery -> UTCTime -> Int -> Eff es Signals
+selectSignals pid scope since limit = do
+  evidence :: [SignalEvidence] <-
+    Hasql.interp
+      [HI.sql|
+      WITH merged AS (
+        SELECT DISTINCT ON (a.issue_id) a.issue_id, CASE WHEN a.event = #{IEMerged} THEN (a.metadata->>'into')::uuid END AS into_id
+        FROM apis.issue_activity_log a JOIN apis.issues i ON i.id = a.issue_id
+        WHERE i.project_id = #{pid} AND a.event IN (#{IEMerged}, #{IEUnmerged})
+        ORDER BY a.issue_id, a.created_at DESC, a.id DESC
+      ), signal AS (
+        SELECT issue_id, started_at AS at, source_kind = 'monitor' AND phase = 'active' AS firing,
+          CASE WHEN source_kind = 'monitor' AND phase = 'recovered' THEN extract(epoch FROM closed_at - started_at)::float8 END AS recovered_secs
+        FROM apis.incident_episodes
+        WHERE project_id = #{pid} AND issue_id IS NOT NULL AND (started_at >= #{since} OR phase = 'active' AND source_kind = 'monitor')
+        UNION ALL
+        SELECT i.id, i.created_at, FALSE, NULL FROM apis.issues i
+        WHERE i.project_id = #{pid} AND i.created_at >= #{since}
+          AND NOT EXISTS (SELECT 1 FROM apis.incident_episodes ep WHERE ep.project_id = #{pid} AND ep.issue_id = i.id AND ep.started_at >= #{since})
+      ), grouped AS (
+        SELECT COALESCE(m.into_id, s.issue_id) AS finding, max(s.at) AS at, count(*) AS events,
+          array_agg(DISTINCT i.issue_type) AS sources, count(DISTINCT s.issue_id) AS issues,
+          bool_or(s.firing) AS firing, count(s.recovered_secs) AS recoveries, max(s.recovered_secs) AS longest
+        FROM signal s JOIN apis.issues i ON i.id = s.issue_id LEFT JOIN merged m ON m.issue_id = s.issue_id
+        WHERE i.issue_type <> ^{enumLit ApiChange}
+        GROUP BY 1
+      )
+      SELECT f.id, g.at, g.events::bigint, g.sources, g.issues::bigint, g.firing, g.recoveries::bigint, g.longest, f.spam_at IS NOT NULL
+      FROM grouped g JOIN apis.issues f ON f.id = g.finding
+      WHERE f.project_id = #{pid}
+        AND (#{scope.service}::text IS NULL OR f.service = #{scope.service})
+        AND (#{scope.environment}::text IS NULL OR f.environment = #{scope.environment})
+      ORDER BY g.at DESC, f.id LIMIT #{limit} |]
+  issues <- Hasql.interp @[Issue] (selectFrom @Issue <> [HI.sql| WHERE project_id = #{pid} AND id = ANY(#{V.fromList $ (.issueId) <$> evidence}) |])
+  filtered <-
+    Hasql.interp
+      [HI.sql| SELECT a.metadata->>'reason', count(DISTINCT a.issue_id)::bigint
+               FROM apis.issue_activity_log a JOIN apis.issues i ON i.id = a.issue_id
+               WHERE i.project_id = #{pid} AND a.event = #{IEAcknowledged} AND a.created_by IS NULL
+                 AND a.metadata->>'reason' IS NOT NULL AND a.created_at >= #{since}
+               GROUP BY 1 ORDER BY 2 DESC |]
+  let byId = Map.fromList [(i.id, i) | i <- issues]
+  pure Signals{signals = [Signal{issue, evidence = e} | e <- evidence, Just issue <- [Map.lookup e.issueId byId]], filtered}
 
 
 -- | Fold observed schema drift into an open issue without inferring consumer compatibility.

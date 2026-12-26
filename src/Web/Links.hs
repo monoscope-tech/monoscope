@@ -516,6 +516,7 @@ data IssuesRoutes' mode = IssuesRoutes'
   , unarchiveGet :: mode :- Capture "issueID" Issues.IssueId :> "unarchive" :> Post '[HTML] (RespHeaders (Opaque "IssuesPage.IssueAction"))
   , bulkActionsPost :: mode :- "bulk_actions" :> Capture "action" Issues.IssueBulkAction :> QueryParam "duration" Int :> QueryParam "value" Text :> ReqBody '[FormUrlEncoded] (Opaque "IssuesPage.IssueBulkForm") :> Post '[HTML] (RespHeaders (Opaque "IssuesPage.IssueAction"))
   , listGet :: mode :- QPT "filter" :> QPT "sort" :> QPT "since" :> QPT "page" :> QPT "per_page" :> QPT "load_more" :> QPT "period" :> QueryParams "service" Text :> QueryParams "type" Text :> Get '[HTML] (RespHeaders ((Opaque1 "Table.TableResponse") (Opaque "IssuesPage.IssueVM")))
+  , signalsGet :: mode :- "signals" :> QPT "since" :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "IssuesPage.IssueSignals")))
   , stepGet :: mode :- Capture "issueID" Issues.IssueId :> "step" :> QueryParam "dir" Telemetry.EventStep :> QueryParam "event" Issues.EventRef :> LocationRedirect NoContent
   , detailGet :: mode :- Capture "issueID" Issues.IssueId :> QPT "first_occurrence" :> QPT "since" :> QPT "from" :> QPT "to" :> QueryParam "event" Issues.EventRef :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "IssuesPage.IssueDetail")))
   , detailHashGet :: mode :- "by_hash" :> Capture "issueHash" Text :> QPT "first_occurrence" :> QPT "since" :> QPT "from" :> QPT "to" :> QueryParam "event" Issues.EventRef :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "IssuesPage.IssueDetail")))
