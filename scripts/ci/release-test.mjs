@@ -576,6 +576,24 @@ test('deps-image moves latest only once signed, and skips a push that changes no
   release(['deps-current'], false);
 });
 
+// depsInputs_omitsChartRenderer: the deps image compiles chart-cli, which review guests copy, but its hash covered
+// only the entry file, so a rebuild that would have refreshed the renderer was skipped.
+test('the deps hash covers every file chart-cli bundles', () => {
+  const root = new URL('../../', import.meta.url), seen = new Set();
+  const visit = file => {
+    if (seen.has(file.href)) return;
+    seen.add(file.href);
+    if (!file.pathname.endsWith('.ts')) return;
+    for (const [, path] of readFileSync(file, 'utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g))
+      visit(new URL(/\.\w+$/.test(path) ? path : `${path}.ts`, file));
+  };
+  visit(new URL('web-components/src/chart-cli.ts', root));
+  const [, listed] = read('scripts/ci/release.sh').match(/^deps_inputs\(\) \{[^]*?git ls-files -s -- ([^]*?)\n    git/m);
+  const hashed = execFileSync('bash', ['-c', `git ls-files -- ${listed.replaceAll('\\\n', ' ')}`], { cwd: root, encoding: 'utf8' }).split('\n');
+  assert.ok(seen.size > 5);
+  assert.deepEqual([...seen].map(href => href.slice(root.href.length)).filter(file => !hashed.includes(file)), []);
+});
+
 // unsignedDepsLatestContainer_buildsCliReleaseAndCi: CI jobs, CLI releases and `make ci` ran monoscope-deps:latest,
 // a tag any GH_TOKEN holder can move, as their toolchain.
 test('CI containers and the local CI runner use only the dependency image master signed', () => {

@@ -44,14 +44,15 @@ deps_image() {
   fi
   digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
 }
-# Everything at HEAD that decides what Dockerfile.deps installs, matching deps-image.yml's paths. The layer cache
+# Everything at HEAD that decides what Dockerfile.deps installs. The layer cache
 # alone cannot spare a rebuild: it shares 10GB with every open PR's build cache and is evicted first.
 deps_inputs() {
   local f
   { echo monoscope-deps-v1
     git ls-files -s -- Dockerfile.deps scripts/ci/dep-manifests.awk 'cabal.project*' proto/Setup.hs proto/opentelemetry \
       package.json package-lock.json web-components/package.json web-components/package-lock.json \
-      e2e/package.json e2e/package-lock.json web-components/src/chart-cli.ts
+      e2e/package.json e2e/package-lock.json LICENSE static/public/assets/deps/world-110m.json \
+      'web-components/src/chart-*.ts' web-components/src/{analytics,colorMapping,geomap,stat-value}.ts
     git ls-files -- '*.cabal' | while read -r f; do echo "$f"; awk -f scripts/ci/dep-manifests.awk "$f"; done; } | sha256
 }
 # Whether master's deps-image run already built :latest from these inputs.
