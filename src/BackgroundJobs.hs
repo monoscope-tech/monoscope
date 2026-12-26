@@ -1,7 +1,7 @@
 {-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (notifyPlanChange, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
@@ -1546,6 +1546,7 @@ runHourlyJob scheduledTime hour = do
   tryStep "metric-catalog-flush" $ Telemetry.flushMetricCatalog ctx.metricCatalogBuffer
   tryStep "metric-catalog-reconcile" Telemetry.reconcileMetricCatalog
   tryStep "endpoint-shape-report" reportUnwrittenIdRules
+  tryStep "deployments" $ recordDeployments scheduledTime
   let oneHourAgo = addUTCTime (-3600) scheduledTime
   spanProjects <-
     withHasqlTimefusion
@@ -1606,6 +1607,31 @@ runHourlyJob scheduledTime hour = do
       for_ requests \(project, identifier) ->
         whenJustM (Issues.runContextFor project $ Issues.ConversationClaim identifier) \context ->
           void $ Issues.completeRun context $ Issues.FailedResult queuedFailure
+
+
+-- | Record the service versions first reported in the last two hours: the scan misses spans TimeFusion has
+-- yet to flush, and the next run finds them.
+-- Browsers keep reporting old builds, and a version made per instance or client is no deployment.
+recordDeployments :: UTCTime -> ATBackgroundCtx ()
+recordDeployments now = do
+  seen :: [(Text, Text, Text, Text, UTCTime)] <-
+    withHasqlTimefusion
+      $ Hasql.interp
+        [HI.sql| SELECT project_id::text, resource___service___name, COALESCE(resource___deployment___environment___name, ''), resource___service___version, min(timestamp)
+                 FROM otel_logs_and_spans
+                 WHERE timestamp >= #{addUTCTime (-7200) now}::timestamptz AND timestamp <= #{now}::timestamptz
+                   AND resource___service___name <> '' AND resource___service___version <> '' AND COALESCE(resource___telemetry___sdk___language, '') <> 'webjs'
+                 GROUP BY 1, 2, 3, 4 |]
+  let byService = Map.fromListWith (<>) [((pid, service, env), [(version, at)]) | (pid, service, env, version, at) <- seen]
+      (deployed, perClient) = Map.partition ((<= 5) . length) byService
+      (pids, services, environments, versions, firsts) = V.unzip5 $ V.fromList [(pid, service, env, version, at) | ((pid, service, env), found) <- Map.toList deployed, (version, at) <- found]
+  unless (null perClient) $ Log.logInfo "Services reporting too many versions to be deployments" ("service_count", AE.toJSON $ length perClient)
+  Hasql.interpExecute_
+    [HI.sql| INSERT INTO apis.deployments (project_id, service, environment, version, first_seen_at)
+             SELECT p.id, d.service, d.environment, d.version, d.at
+             FROM unnest(#{pids}::text[], #{services}::text[], #{environments}::text[], #{versions}::text[], #{firsts}::timestamptz[]) AS d(pid, service, environment, version, at)
+             JOIN projects.projects p ON p.id::text = d.pid
+             ON CONFLICT DO NOTHING |]
 
 
 -- | Create dashboards from templates whose @discovery_metrics@ prefixes match
