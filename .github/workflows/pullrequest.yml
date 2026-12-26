@@ -255,12 +255,8 @@ jobs:
       # alongside .o files in dist-newstyle, which weeder walks.
       - name: Check unused code (weeder)
         if: ${{ !cancelled() }}
-        # Informational only for now — there's a real backlog of findings we want
-        # to surface but not block PRs on. Note it is NOT attested while it can't
-        # fail: a check that always passes proves nothing worth caching.
         # The frontend from the step above is current; rebuilding it rewrites
         # manifest.json and recompiles the modules that embed it.
-        continue-on-error: true
         run: CI_FRONTEND_PREPARED=true scripts/ci/ci.sh run weeder
 
       # The step above prints the failures; this keeps the surrounding output
