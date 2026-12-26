@@ -242,14 +242,22 @@ datasetDetail_ d = page_ do
   disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Run it against your agent"
     $ snippet_
     $ unlines
-      [ "import os, httpx"
-      , "from pydantic_evals import Dataset"
-      , "from pydantic_evals.evaluators import EqualsExpected"
+      [ "import json, os, httpx"
+      , "from opentelemetry import trace  # set up to export to Monoscope"
       , ""
       , "r = httpx.get(\"" <> d.host <> "api/v1/llm_datasets/" <> toUriStr d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
-      , "dataset = Dataset[str, str, dict].from_dict(r.raise_for_status().json())"
-      , "dataset.add_evaluator(EqualsExpected())"
-      , "dataset.evaluate_sync(my_agent, name=\"prompt v2\")  # appears under Experiments"
+      , "cases, passed = r.raise_for_status().json()[\"cases\"], 0"
+      , "tracer = trace.get_tracer(\"experiments\")"
+      , "with tracer.start_as_current_span(\"experiment\") as run:"
+      , "    run.set_attributes({\"gen_ai.operation.name\": \"experiment\", \"name\": \"prompt v2\", \"dataset_name\": " <> decodeUtf8 (AE.encode d.dataset.name) <> ", \"n_cases\": len(cases)})"
+      , "    for case in cases:"
+      , "        with tracer.start_as_current_span(\"case\") as span:"
+      , "            span.set_attributes({\"case_name\": case[\"name\"], \"inputs\": case[\"inputs\"], \"expected_output\": case[\"expected_output\"] or \"\"})"
+      , "            output = my_agent(case[\"inputs\"])  # returns its answer as text"
+      , "            ok = output == case[\"expected_output\"]  # or any check of your own"
+      , "            passed += ok"
+      , "            span.set_attributes({\"output\": output, \"assertions\": json.dumps({\"exact match\": {\"value\": ok}})})"
+      , "    run.set_attribute(\"assertion_pass_rate\", passed / len(cases))"
       ]
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
     h2_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"

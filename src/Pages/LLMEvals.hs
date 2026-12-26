@@ -1,7 +1,7 @@
 -- | Scores and experiments: how good LLM output is, read from the telemetry evaluators already send.
 -- A score is one @gen_ai.evaluation.result@ event (OpenTelemetry GenAI conventions), whoever gave it: an
 -- online evaluator, a judge or a person on the conversation page. An experiment is one @experiment@ span
--- with a child span per case, the shape pydantic-evals exports. See docs/llm-observability.md.
+-- with a child span per case, the shape evaluation SDKs export. See docs/llm-observability.md.
 module Pages.LLMEvals (
   Verdict (..),
   Score (..),

@@ -165,7 +165,7 @@ page reads the window's newest 5,000 events.
 ### Experiments
 A run is one span with `gen_ai.operation.name = experiment` and a child span per case carrying
 `case_name`, `inputs`, `expected_output`, `output` and the `assertions`, `scores` and `labels` maps:
-what `Dataset.evaluate` in Pydantic Evals exports. The detail page compares a run with the previous
+the shape evaluation SDKs export, and what the snippet on a dataset page sends. The detail page compares a run with the previous
 one of its dataset, or any other you pick, with regressions first. Only pass/fail results and crashes
 decide whether a case regressed; a number shows its difference, since higher is not always better.
 Crashed cases are counted separately because SDKs leave them out of the pass rate.
@@ -176,7 +176,7 @@ time range applies.
 
 A **dataset** holds up to 1,000 test cases. "Save as test case" on a conversation fills in its last
 question and answer, to correct before saving; saving the same input again replaces the expected
-answer. `GET /api/v1/llm_datasets/{name}` returns what `Dataset.from_dict` in Pydantic Evals loads.
+answer. `GET /api/v1/llm_datasets/{name}` returns its cases to run.
 A run of it appears under Experiments and on the dataset, matched by dataset name.
 
 A **prompt** is a template with numbered versions that never change. The first goes live by itself;

@@ -385,7 +385,7 @@ spec = around withTestResources do
       undatasetted <- open (pad "c5") Nothing
       ((.cases) <$> undatasetted.run, (.name) . fst <$> undatasetted.baseline) `shouldBe` (Just Nothing, Nothing)
 
-    it "saves conversations as test cases and exports them for Pydantic Evals" \tr -> do
+    it "saves conversations as test cases and exports them to run" \tr -> do
       pid <- createTestProject tr "LLM datasets"
       other <- createTestProject tr "LLM datasets, another project"
       apiKey <- createTestAPIKey tr pid "datasets"
