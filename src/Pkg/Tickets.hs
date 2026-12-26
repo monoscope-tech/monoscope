@@ -1,5 +1,5 @@
 -- | Tickets in a project's own tracker, a Linear team or a GitHub repository, opened for Monoscope issues.
-module Pkg.Tickets (Tracker (..), Target (..), Provider (..), Ticket (..), TicketError (..), LinearForm (..), GitHubForm (..), connectLinear, connectGitHub, disconnectTracker, getTracker, trackerProvider, providerLabel, issueTicket, fileTicket, fileFixTicket, updateTicket) where
+module Pkg.Tickets (Tracker (..), Target (..), Provider (..), Ticket (..), TicketError (..), LinearForm (..), GitHubForm (..), TrackerSettings (..), saveTrackerSettings, connectLinear, connectGitHub, disconnectTracker, getTracker, trackerProvider, providerLabel, issueTicket, fileTicket, fileFixTicket, updateTicket) where
 
 import Control.Lens ((.~), (?~), (^.), (^?))
 import Control.Monad.Trans.Except (throwE)
@@ -44,7 +44,7 @@ data Target = LinearTeam {teamId :: UUID.UUID, sealedKey :: Text} | GitHubReposi
 
 
 -- | Where a project's tickets go. @label@ is how its people know it: a team or repository name.
-data Tracker = Tracker {label :: Text, target :: Target}
+data Tracker = Tracker {label :: Text, target :: Target, closeOnResolve :: Bool}
 
 
 trackerProvider :: Tracker -> Provider
@@ -100,9 +100,10 @@ type Ticketing es = (DB es, Log :> es, Reader AuthContext :> es, Time :> es, W.H
 
 getTracker :: DB es => Projects.ProjectId -> Eff es (Maybe Tracker)
 getTracker pid =
-  Hasql.interpOne [HI.sql| SELECT label, linear_team_id, linear_key, repository_id FROM projects.issue_trackers WHERE project_id = #{pid} |] <&> \row -> do
-    (label, teamM, keyM, repoM) <- row
-    Tracker label <$> (LinearTeam <$> teamM <*> keyM <|> GitHubRepository <$> repoM)
+  Hasql.interpOne [HI.sql| SELECT label, linear_team_id, linear_key, repository_id, close_on_resolve FROM projects.issue_trackers WHERE project_id = #{pid} |] <&> \row -> do
+    (label, teamM, keyM, repoM, closeOnResolve) <- row
+    target <- LinearTeam <$> teamM <*> keyM <|> GitHubRepository <$> repoM
+    pure Tracker{label, target, closeOnResolve}
 
 
 saveTracker :: DB es => Projects.ProjectId -> Tracker -> Eff es ()
@@ -119,6 +120,16 @@ saveTracker pid tracker =
 
 disconnectTracker :: DB es => Projects.ProjectId -> Eff es ()
 disconnectTracker pid = Hasql.interpExecute_ [HI.sql| DELETE FROM projects.issue_trackers WHERE project_id = #{pid} |]
+
+
+-- | An unchecked box is absent from the form.
+newtype TrackerSettings = TrackerSettings {closeOnResolve :: Maybe Bool}
+  deriving stock (Generic)
+  deriving anyclass (FromForm)
+
+
+saveTrackerSettings :: DB es => Projects.ProjectId -> TrackerSettings -> Eff es ()
+saveTrackerSettings pid settings = Hasql.interpExecute_ [HI.sql| UPDATE projects.issue_trackers SET close_on_resolve = #{fromMaybe False settings.closeOnResolve} WHERE project_id = #{pid} |]
 
 
 data LinearForm = LinearForm {apiKey :: Text, team :: Text}
@@ -141,14 +152,14 @@ connectLinear pid form = runExceptT do
   (teamId, name) <- hoistEither $ maybeToRight (UnknownTeam identifier) $ listToMaybe found
   cfg <- lift $ (.config) <$> ask @AuthContext
   sealedKey <- lift $ GitSync.encryptToken (encodeUtf8 cfg.apiKeyEncryptionSecretKey) apiKey
-  let tracker = Tracker{label = name, target = LinearTeam{teamId, sealedKey}}
+  let tracker = Tracker{label = name, target = LinearTeam{teamId, sealedKey}, closeOnResolve = False}
   lift $ tracker <$ saveTracker pid tracker
 
 
 connectGitHub :: (IOE :> es, Ticketing es) => Projects.ProjectId -> GitHubForm -> Eff es (Either TicketError Tracker)
 connectGitHub pid form = runExceptT do
   (_, ref) <- ExceptT $ openRepository pid form.repositoryId
-  let tracker = Tracker{label = ref.owner <> "/" <> ref.repo, target = GitHubRepository form.repositoryId}
+  let tracker = Tracker{label = ref.owner <> "/" <> ref.repo, target = GitHubRepository form.repositoryId, closeOnResolve = False}
   lift $ tracker <$ saveTracker pid tracker
 
 
@@ -217,9 +228,9 @@ fileFixTicket pid iid title url =
     fix = FixLink{title, url}
     failed err = Log.logAttention "Fix pull request was not recorded on its ticket" (pid, iid, show @Text err) >> throwIO err
     attachFix filed =
-      ticketTarget pid ticket >>= \case
+      ticketTracker pid ticket >>= \case
         Nothing -> pure $ Right ()
-        Just target -> case (target, filed) of
+        Just Tracker{target} -> case (target, filed) of
           -- Linear keys attachments by URL, so a repeat updates the same one.
           (LinearTeam{sealedKey}, _) -> runExceptT do
             apiKey <- ExceptT $ openKey sealedKey
@@ -233,8 +244,16 @@ fileFixTicket pid iid title url =
 
 -- | Where the ticket can still be written to: nowhere once the project's tracker has changed, which
 -- leaves later changes recorded on the Monoscope issue alone.
-ticketTarget :: DB es => Projects.ProjectId -> Ticket -> Eff es (Maybe Target)
-ticketTarget pid ticket = mfilter ((== ticket.openedIn) . targetId) . fmap (.target) <$> getTracker pid
+ticketTracker :: DB es => Projects.ProjectId -> Ticket -> Eff es (Maybe Tracker)
+ticketTracker pid ticket = mfilter ((== ticket.openedIn) . targetId . (.target)) <$> getTracker pid
+
+
+-- | The repository and issue number behind a GitHub ticket.
+githubTicket :: (IOE :> es, Ticketing es) => Projects.ProjectId -> Ticket -> GitSync.RepositoryId -> ExceptT TicketError (Eff es) (Git.GitConn, Git.RepoRef, Int)
+githubTicket pid ticket rid = do
+  (conn, ref) <- ExceptT $ openRepository pid rid
+  number <- hoistEither $ maybeToRight (ProviderFailed Github "Unreadable issue number") $ readMaybe $ toString ticket.externalId
+  pure (conn, ref, number)
 
 
 commentOnTicket :: (IOE :> es, Ticketing es) => Projects.ProjectId -> Ticket -> Target -> Text -> Eff es (Either TicketError ())
@@ -243,13 +262,40 @@ commentOnTicket pid ticket target body = runExceptT case target of
     apiKey <- ExceptT $ openKey sealedKey
     ExceptT $ linear apiKey "mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }" ["input" AE..= AE.object ["issueId" AE..= ticket.externalId, "body" AE..= body]] $ const pass
   GitHubRepository rid -> do
-    (conn, ref) <- ExceptT $ openRepository pid rid
-    number <- hoistEither $ maybeToRight (ProviderFailed Github "Unreadable issue number") $ readMaybe $ toString ticket.externalId
+    (conn, ref, number) <- githubTicket pid ticket rid
     void $ ExceptT $ first (ProviderFailed Github) <$> Git.publishPullRequestComment conn ref number Nothing body
 
 
+-- | Close the ticket, or open it again. In Linear a finished ticket stays as it is when closing, and only a
+-- completed one reopens, so a ticket someone cancelled or is working on keeps its state.
+setTicketClosed :: (IOE :> es, Ticketing es) => Projects.ProjectId -> Ticket -> Target -> Bool -> Eff es (Either TicketError ())
+setTicketClosed pid ticket target closed = runExceptT case target of
+  GitHubRepository rid -> do
+    (conn, ref, number) <- githubTicket pid ticket rid
+    ExceptT $ first (ProviderFailed Github) <$> Git.setIssueClosed conn ref number closed
+  LinearTeam{sealedKey} -> do
+    apiKey <- ExceptT $ openKey sealedKey
+    (current, states) <- ExceptT $ linear apiKey "query($id: String!) { issue(id: $id) { state { type } team { states { nodes { id type position } } } } }" ["id" AE..= ticket.externalId] \d -> do
+      issue <- d AE..: "issue"
+      current <- issue AE..: "state" >>= (AE..: "type")
+      states <- issue AE..: "team" >>= (AE..: "states") >>= (AE..: "nodes")
+      pure (current :: Text, states :: [LinearState])
+    when (if closed then current `notElem` ["completed", "canceled", "duplicate"] else current == "completed") do
+      let wanted = if closed then ["completed"] else ["unstarted", "backlog"]
+          candidates = [candidate | kind <- wanted, candidate <- sortOn (.position) states, candidate.type_ == kind]
+      next <- hoistEither $ maybeToRight (ProviderFailed Linear "The team has no state to move this ticket to") $ listToMaybe candidates
+      ExceptT $ linear apiKey "mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }" ["id" AE..= ticket.externalId, "input" AE..= AE.object ["stateId" AE..= next.id]] $ const pass
+
+
+data LinearState = LinearState {id :: Text, type_ :: Text, position :: Double}
+
+
+instance AE.FromJSON LinearState where
+  parseJSON = AE.withObject "state" \o -> LinearState <$> o AE..: "id" <*> o AE..: "type" <*> o AE..: "position"
+
+
 -- | Post a logged status change on the issue's ticket, unless a later one has replaced it. A failure
--- is thrown so the job retries.
+-- is thrown so the job retries; the comment goes last, so a retry cannot repeat it.
 updateTicket :: (IOE :> es, Ticketing es) => Int64 -> Eff es ()
 updateTicket activity = do
   changeM <-
@@ -264,11 +310,19 @@ updateTicket activity = do
                  WHERE later.issue_id = a.issue_id AND later.id > a.id AND later.event = ANY(#{V.fromList statusEvents})) |]
   for_ changeM \(pid, event, actor, openedIn, externalId, url) -> for_ (statusLine actor event) \line -> do
     let ticket = Ticket{openedIn, externalId, url}
-    ticketTarget pid ticket >>= traverse_ \target ->
-      commentOnTicket pid ticket target line
+    ticketTracker pid ticket >>= traverse_ \tracker ->
+      runExceptT (for_ (guard tracker.closeOnResolve *> ticketCloses event) (ExceptT . setTicketClosed pid ticket tracker.target) *> ExceptT (commentOnTicket pid ticket tracker.target line))
         >>= either (\err -> Log.logAttention "Issue update was not posted on its ticket" (pid, activity, show @Text err) >> throwIO err) pure
   where
     statusEvents = [e | e <- [minBound .. maxBound :: Issues.IssueEvent], isJust $ statusLine Nothing e]
+
+
+-- | Whether an event closes the issue's ticket or, when the problem is back, opens it again.
+ticketCloses :: Issues.IssueEvent -> Maybe Bool
+ticketCloses event
+  | event `elem` [Issues.IEResolved, Issues.IEAutoResolved] = Just True
+  | event `elem` [Issues.IEReopened, Issues.IERegressed] = Just False
+  | otherwise = Nothing
 
 
 -- | What a ticket hears about an issue: where it stands, not who is looking at it.

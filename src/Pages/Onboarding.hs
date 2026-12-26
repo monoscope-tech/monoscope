@@ -217,7 +217,7 @@ onboardingQuickStartPostH pid form = do
   dest <- case form.next of
     "auto" -> do
       hasGitHub <- any (isJust . (.installationId)) <$> GitSync.getGitHubCredentials pid
-      pure $ if hasGitHub then stepUrl pid AutoInstrument else urls.githubAppInstall pid (Just "onboarding")
+      pure $ if hasGitHub then stepUrl pid AutoInstrument else urls.githubAppInstall pid (Just "onboarding") Nothing
     "repositories" -> pure $ stepUrl pid AutoInstrument
     "url" -> pure $ stepUrl pid MonitorUrl
     "alerts" -> pure $ stepUrl pid Alerts
@@ -1011,7 +1011,7 @@ step2InstrumentPage pid inOnboarding repositoryCount apiKey host initialTab repo
           case repositorySetup of
             InstallGitHub -> do
               p_ [class_ "text-sm text-textWeak"] "Connect your code for PR reviews, then use your coding agent or ask Monoscope to add monitoring."
-              a_ [href_ $ urls.githubAppInstall pid (Just "onboarding"), class_ "btn btn-primary gap-2 h-11 px-5 max-sm:w-full"] do
+              a_ [href_ $ urls.githubAppInstall pid (Just "onboarding") Nothing, class_ "btn btn-primary gap-2 h-11 px-5 max-sm:w-full"] do
                 faSprite_ "github" "solid" "size-4"
                 "Connect GitHub"
             PickRepositories account -> do

@@ -516,6 +516,24 @@ spec = do
         (account.account, account.installationId, account.accessToken) `shouldBe` ("team", Just 42, Nothing)
         runQueryEffect tr (GitSync.getGitSyncs owned) >>= (`shouldSatisfy` null)
 
+        -- githubAppInstall_offersInstallationsOfTheUsersOtherProjects: GitHub's install page never returns
+        -- from an account that already has the App, so a second project could not connect to it.
+        another <- createTestProject tr "Second project"
+        void $ runQueryEffect tr $ GitSync.upsertGitHubCredential (encKeyOf tr) owned Git.GitHub Nothing "elsewhere" (Just 77) Nothing
+        let install = fmap renderT . call configured . GitSyncPage.githubAppInstallH another (Just "code")
+        offered <- install Nothing
+        for_ ["installation_id=42", "installation_id=77", "elsewhere", "/installations/new?state="] \part -> offered `shouldSatisfy` T.isInfixOf part
+        offered `shouldNotSatisfy` T.isInfixOf "http-equiv=\"refresh\""
+        reused <- install $ Just 42
+        reused `shouldSatisfy` T.isInfixOf "https://github.com/login/oauth/authorize?client_id=fixture-client"
+        runQueryEffect tr (GitSync.getGitHubCredentials another) >>= (`shouldSatisfy` null)
+        Just (HI.OneColumn reuse) <- runQueryEffect tr $ Hasql.interpOne @(HI.OneColumn UUID.UUID) [HI.sql| SELECT id FROM projects.github_installation_attempts WHERE project_id = #{another} AND installation_id = 42 |]
+        void $ call configured $ provider $ GitSyncPage.githubAppCallbackH Nothing Nothing (Just $ UUID.toText reuse) (Just "private-code")
+        map (.installationId) <$> runQueryEffect tr (GitSync.getGitHubCredentials another) `shouldReturn` [Just 42]
+        runQueryEffect tr $ Hasql.interpExecute_ [HI.sql| UPDATE projects.project_members SET active = FALSE WHERE project_id = #{owned} |]
+        afterLeaving <- install Nothing
+        for_ ["elsewhere", "installation_id=42"] \part -> afterLeaving `shouldNotSatisfy` T.isInfixOf part
+
         -- installationSelection_rejectsAnInstallationWithoutAProjectGrant
         let isolated = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppPrivateKey = ""}}}
         status <- runAuthHandler isolated $ catchError @ServerError (GitSyncPage.githubAppSelectRepoH testPid (GitSyncPage.RepoSelectForm ["foreign/private"] "main" Nothing 424242) $> 200) (\_ err -> pure err.errHTTPCode)
@@ -551,7 +569,7 @@ spec = do
         assertNonMemberDenied tr victim $ GitSyncPage.gitSyncSettingsPostH victim syncForm
         assertNonMemberDenied tr victim $ GitSyncPage.gitSyncSettingsDeleteH victim
         assertNonMemberDenied tr victim $ GitSyncPage.githubAppSelectRepoH victim (GitSyncPage.RepoSelectForm ["attacker/evil"] "main" Nothing 42)
-        assertNonMemberDenied tr victim $ GitSyncPage.githubAppInstallH victim Nothing
+        assertNonMemberDenied tr victim $ GitSyncPage.githubAppInstallH victim Nothing Nothing
         assertNonMemberDenied tr victim $ PageCodeContext.codeMappingsPostH victim (mappingForm "attacker-repo" "/evil/")
         forM_ seeded $ assertNonMemberDenied tr victim . PageCodeContext.codeMappingsDeleteH victim
         -- @state@ is a session-bound nonce, so a project id in it is no grant at all.

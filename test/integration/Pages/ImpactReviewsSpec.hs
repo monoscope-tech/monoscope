@@ -6,11 +6,12 @@ import BackgroundJobs.Types qualified as Jobs
 import CLI.Harness qualified as CLI
 import Codec.Compression.Zlib qualified as Zlib
 import Conduit (runConduit, (.|))
-import Control.Lens ((.~))
+import Control.Lens ((%~), (.~), (^?))
 import Control.Monad.Trans.Except (throwE)
 import Data.Aeson qualified as AE
 import Data.Aeson.Encoding qualified as Encoding
 import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson.Lens qualified as AEL
 import Data.Aeson.Types qualified as AET
 import Data.Base64.Types (extractBase64)
 import Data.ByteArray qualified as BA
@@ -3293,7 +3294,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         edits calls = [edit | (url, sent) <- calls, any (`T.isSuffixOf` url) ["/pulls/7", "/issues/7/labels"], Just edit <- [AE.decode @AE.Value sent]]
     -- Older fix PRs were never asked for a review.
     dbExec tr "DELETE FROM projects.pr_review_runs" ()
-    edits <$> refresh oldBody `shouldReturn` [AE.object ["labels" AE..= (["severity: critical"] :: [Text])], AE.object ["title" AE..= ("fix(test-service): preserve retry tokens" :: Text), "body" AE..= refreshed]]
+    edits <$> refresh oldBody `shouldReturn` [AE.object ["labels" AE..= (["severity: critical", "monoscope: fix"] :: [Text])], AE.object ["title" AE..= ("fix(test-service): preserve retry tokens" :: Text), "body" AE..= refreshed]]
     proving `shouldReturn` (1 :: Int)
     edits <$> refresh refreshed `shouldReturn` []
     -- A rerun neither rewrites the current body nor asks for the review again.
@@ -3641,16 +3642,44 @@ spec = around withTestResources $ describe "Production impact reviews" do
         dbExec tr "UPDATE projects.pr_review_runs SET result = ? WHERE id = ?" (Aeson $ AE.toJSON result, review.id)
         cfg <- githubApp tr
         found <- newIORef (Nothing :: Maybe Text)
+        pushedMeanwhile <- newIORef False
         let serve url
               | "/check-runs?" `T.isInfixOf` url = do
                   existing <- readIORef found
                   pure $ Just $ AE.object ["check_runs" AE..= [AE.object ["id" AE..= (5 :: Int), "external_id" AE..= review.id, "status" AE..= s] | s <- maybeToList existing]]
               | "/check-runs" `T.isSuffixOf` url = writeIORef found (Just "in_progress") $> Just (AE.object [])
               | "/check-runs/5" `T.isSuffixOf` url = writeIORef found (Just "completed") $> Just (AE.object [])
+              | "/issues/7/labels?" `T.isInfixOf` url = pure $ Just $ AE.toJSON [AE.object ["name" AE..= name] | name <- ["bug", "proof: incomplete"] :: [Text]]
+              | "/issues/7/labels" `T.isSuffixOf` url = writeIORef pushedMeanwhile (mode == Reviews.CheckOff) $> Just (AE.object [])
+              | "/pulls/7" `T.isSuffixOf` url = readIORef pushedMeanwhile <&> \moved -> guard moved $> pullRequestAt (T.replicate 40 "d") (T.replicate 40 "e") 1
+              | "/labels/" `T.isInfixOf` url = pure $ Just $ AE.object ["color" AE..= ("ededed" :: Text)]
               | otherwise = pure Nothing
             worker = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") revision 1) $ githubResponses serve $ BackgroundJobs.processBackgroundJob tr.trATCtx $ Jobs.ReviewPullRequest review.id
             checks calls = [(T.takeWhileEnd (/= '/') url, AET.parseMaybe (AE.withObject "check" \o -> (,,) @Text @(Maybe Text) @(Maybe Text) <$> o AE..: "status" <*> o AE..:? "conclusion" <*> o AE..:? "head_sha") =<< AE.decode body) | (url, body) <- calls, "/check-runs" `T.isInfixOf` url, not ("?" `T.isInfixOf` url)]
-        checks . fst <$> worker `shouldReturn` maybe [] (\outcome -> [("check-runs", Just ("in_progress", Nothing, Just revision)), ("5", Just ("completed", Just outcome, Nothing))]) expected
+        (calls, _) <- worker
+        checks calls `shouldBe` maybe [] (\outcome -> [("check-runs", Just ("in_progress", Nothing, Just revision)), ("5", Just ("completed", Just outcome, Nothing))]) expected
+        -- The outcome replaces an older one as a colored label, whatever the check setting; a policy that withholds publication labels nothing.
+        let outcomeLabel = case verdict of Impact.Matches -> "proof: verified"; Impact.Differs -> "proof: contradicted"; (Impact.Blocked; Impact.Skipped; Impact.Unverified) -> "proof: incomplete" :: Text
+            relabels = policy == Issues.Autonomous && outcomeLabel /= "proof: incomplete"
+            added sent = [body | (url, body) <- sent, "/issues/7/labels" `T.isSuffixOf` url]
+            removed sent = [T.takeWhileEnd (/= '/') url | (url, _) <- sent, "/issues/7/labels/" `T.isInfixOf` url]
+            colored sent = [body ^? AEL.key "color" . AEL._String | (url, body) <- sent, "/checkout/labels/" `T.isInfixOf` url, isJust $ body ^? AEL.key "color"]
+        added calls `shouldBe` [AE.encode $ AE.object ["labels" AE..= ([outcomeLabel] :: [Text])] | relabels]
+        -- With the check off, a push lands while the label is added: the review labels are taken off again.
+        removed calls `shouldBe` concat [["proof%3A%20incomplete" | relabels], ["proof%3A%20incomplete" | mode == Reviews.CheckOff]]
+        colored calls `shouldBe` [Just $ if verdict == Impact.Matches then "0e8a16" else "b60205" | relabels]
+        -- staleProofLabel_removedByAPush: the recording says nothing about new commits.
+        when (verdict == Impact.Matches && relabels) do
+          let push sha names = void $ deliver tr $ payload "synchronize" sha "2025-01-01T00:02:00Z" & AEL.key "pull_request" %~ withKey "labels" (AE.toJSON [AE.object ["name" AE..= name] | name <- names :: [Text]])
+              clearing = map fromOnly <$> Test.dbQuery @_ @(Only (Aeson Jobs.BgJobs)) tr "SELECT payload FROM background_jobs WHERE payload->>'tag' = 'ClearReviewLabels'" ()
+          push (T.replicate 40 "e") ["bug"]
+          length <$> clearing `shouldReturn` 0
+          push (T.replicate 40 "f") ["bug", "proof: incomplete"]
+          clearing >>= \case
+            [Aeson job] -> do
+              (cleared, _) <- runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses serve $ BackgroundJobs.processBackgroundJob tr.trATCtx job
+              (removed cleared, added cleared) `shouldBe` (["proof%3A%20incomplete"], [])
+            jobs -> expectationFailure $ "Expected one clearing job, got " <> show (length jobs)
         when (verdict == Impact.Differs) do
           void $ deliver tr $ payload "closed" revision "2025-01-01T00:01:00Z"
           checks . fst <$> worker `shouldReturn` []

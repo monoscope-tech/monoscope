@@ -158,17 +158,18 @@ spec = around withTestResources $ describe "Issues" do
   it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
     [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
     linearUp <- newIORef True
+    linearState <- newIORef ("started" :: Text)
     issuesPermission <- newIORef ("read" :: Text)
     githubVisibility <- newIORef ("private" :: Text)
     let secret = "lin_api_fixture" :: Text
         prUrl = "https://github.com/acme/shop/pull/7" :: Text
         linearUrl = "https://linear.app/acme/issue/ENG-1" :: Text
         -- One reply holding every field the Linear calls read, so each parses its own.
-        linearReply up
-          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}}}|]
+        linearReply current up
+          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}, "issue": {"id": "lin-1", "url": #{linearUrl}, "state": {"type": #{current}}, "team": {"states": {"nodes": [{"id": "st-done-2", "type": "completed", "position": 5}, {"id": "st-done", "type": "completed", "position": 3}, {"id": "st-todo", "type": "unstarted", "position": 1}]}}}}}|]
           | otherwise = [aesonQQ|{"errors": [{"message": "Authentication required", "extensions": {"code": "AUTHENTICATION_ERROR"}}]}|]
         reply url
-          | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearUp
+          | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearState <*> readIORef linearUp
           | "/access_tokens" `T.isSuffixOf` url = pure [aesonQQ|{"token": "fixture-token", "expires_at": "2030-01-01T00:00:00Z"}|]
           | "/app/installations/" `T.isInfixOf` url = readIORef issuesPermission <&> \level -> [aesonQQ|{"events": [], "permissions": {"issues": #{level}}}|]
           | "/issues" `T.isSuffixOf` url = pure [aesonQQ|{"number": 42, "html_url": "https://github.com/acme/shop/issues/42"}|]
@@ -234,6 +235,19 @@ spec = around withTestResources $ describe "Issues" do
     log' c Issues.IEAutoResolved
     updates `shouldReturn` []
 
+    -- A project can have its tickets close with their issue. Off by default, as the changes above show; the
+    -- state moves before the comment, and a ticket someone cancelled is left alone.
+    let closing enabled = call tr $ ProjectsPage.trackerSettingsH testPid $ Tickets.TrackerSettings $ guard enabled $> True
+        moves event = log' a event >> map (T.isInfixOf "commentCreate" &&& find (`elem` (["st-done", "st-todo"] :: [Text])) . T.splitOn "\"") . concatMap snd <$> updates
+    void $ closing True
+    moves Issues.IEResolved `shouldReturn` [(False, Nothing), (False, Just "st-done"), (True, Nothing)]
+    writeIORef linearState "completed"
+    moves Issues.IERegressed `shouldReturn` [(False, Nothing), (False, Just "st-todo"), (True, Nothing)]
+    writeIORef linearState "canceled"
+    moves Issues.IEResolved `shouldReturn` [(False, Nothing), (True, Nothing)]
+    void $ closing False
+    moves Issues.IEResolved `shouldReturn` [(True, Nothing)]
+
     -- A claim another worker holds is refused, until it is old enough that the worker must have died.
     let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (?, gen_random_uuid(), ?) |] (iid, addUTCTime (negate age) frozenTime)
     claim c 30
@@ -257,6 +271,9 @@ spec = around withTestResources $ describe "Issues" do
     [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies
     log' d Issues.IEArchived
     updates >>= \sent -> filter (T.isInfixOf "**Archived** in Monoscope") (concatMap snd sent) `shouldSatisfy` ((== 1) . length)
+    void $ closing True
+    log' d Issues.IEResolved
+    updates >>= \sent -> concatMap snd sent `shouldSatisfy` any (T.isInfixOf "\"state\":\"closed\"")
     -- movedTracker_commentedOnAnotherReposIssue: the same number in a different repository is a different issue.
     fst <$> fixed a `shouldReturn` []
     dbExec tr [sql| UPDATE apis.issue_tickets SET opened_in = gen_random_uuid() WHERE issue_id = ? |] (Only d)

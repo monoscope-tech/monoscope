@@ -1604,7 +1604,7 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
           div_ [class_ "flex items-center gap-2"] do
             button_ [class_ "btn btn-sm btn-primary", type_ "submit"] $ if isJust repositoryM then "Link service" else "Link repository"
             htmxIndicator_ "code-mapping-indicator" LdXS
-          p_ [class_ "text-2xs text-textWeak"] "Spans that report their commit sha are read at that revision; the branch above is the fallback for those that don't."
+          p_ [class_ "text-2xs text-textWeak"] "Fix pull requests target the branch above, so choose the one you deploy from. Source code is read from it too, unless a span reports its commit. To change the branch later, link the same service again."
 
 
 -- | Cache successful provider listings; an unavailable account is distinct from an empty one.
@@ -1776,7 +1776,7 @@ instance ToHtml RepositoryConnectGet where
       accountOptions do
         whenJust (page.credential >>= (.installationId)) $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
         div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
-          a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code")), class_ "btn btn-sm btn-outline gap-2"] do
+          a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code") Nothing), class_ "btn btn-sm btn-outline gap-2"] do
             faSprite_ "github" "regular" "h-4 w-4"
             if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
           unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"

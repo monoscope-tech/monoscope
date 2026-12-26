@@ -409,7 +409,7 @@ data CookieProtectedRoutes mode = CookieProtectedRoutes
   , prometheusSettingsToggle :: mode :- "p" :> ProjectId :> "settings" :> "prometheus" :> Capture "cfgID" PromCfg.PrometheusScrapeConfigId :> Patch '[HTML] (RespHeaders (Opaque "Settings.PrometheusMut"))
   , prometheusSettingsDelete :: mode :- "p" :> ProjectId :> "settings" :> "prometheus" :> Capture "cfgID" PromCfg.PrometheusScrapeConfigId :> Delete '[HTML] (RespHeaders (Opaque "Settings.PrometheusMut"))
   , -- GitHub App routes
-    githubAppInstall :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> "install" :> QueryParam "to" Text :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "GitSync.GitHubConnect")))
+    githubAppInstall :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> "install" :> QueryParam "to" Text :> QueryParam "installation_id" Int64 :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "GitSync.GitHubConnect")))
   , githubAppCallback :: mode :- "github" :> "callback" :> QueryParam "installation_id" Int64 :> QueryParam "setup_action" Text :> QueryParam "state" Text :> QueryParam "code" Text :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "GitSync.GitHubConnect")))
   , githubAppRepos :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> "repos" :> QueryParam "installationId" Int64 :> Get '[HTML] (RespHeaders (Html ()))
   , githubAppSelectRepo :: mode :- "p" :> ProjectId :> "settings" :> "git-sync" :> "select" :> ReqBody '[FormUrlEncoded] (Opaque "GitSync.RepoSelectForm") :> Action 'POST (Opaque "GitSync.SelectRejection") (Opaque "GitSync.SyncPanels")
@@ -649,6 +649,7 @@ data ProjectsRoutes' mode = ProjectsRoutes'
   , pagerdutyDisconnect :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "pagerduty" :> "disconnect" :> Unrefusable 'POST (Opaque "Integrations.IntegrationsSaved")
   , linearConnect :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "linear" :> ReqBody '[FormUrlEncoded] (Opaque "Tickets.LinearForm") :> Action 'POST (Opaque "Tickets.TicketError") (Opaque "Integrations.IntegrationsSaved")
   , githubIssuesConnect :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "github_issues" :> ReqBody '[FormUrlEncoded] (Opaque "Tickets.GitHubForm") :> Action 'POST (Opaque "Tickets.TicketError") (Opaque "Integrations.IntegrationsSaved")
+  , trackerSettings :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "tracker" :> "settings" :> ReqBody '[FormUrlEncoded] (Opaque "Tickets.TrackerSettings") :> Unrefusable 'POST (Opaque "Integrations.IntegrationsSaved")
   , trackerDisconnect :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "tracker" :> "disconnect" :> Unrefusable 'POST (Opaque "Integrations.IntegrationsSaved")
   , slackDisconnect :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "slack" :> Action 'DELETE (Opaque "Integrations.SlackNotInstalled") (Opaque "Integrations.IntegrationsSaved")
   , notificationsTestPost :: mode :- "p" :> Capture "projectId" Projects.ProjectId :> "settings" :> "integrations" :> "test" :> ReqBody '[FormUrlEncoded] (Opaque "Settings.TestForm") :> Unrefusable 'POST (Opaque "Settings.TestOutcome")
