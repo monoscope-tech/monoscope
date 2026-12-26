@@ -1661,9 +1661,14 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                     when (V.length snapshot.examples > 3) $ details_ do
                       summary_ [class_ "cursor-pointer text-xs text-textBrand py-1"] $ toHtml $ "Show " <> countNoun (V.length snapshot.examples - 3) "more sample value"
                       samples (V.drop 3 snapshot.examples)
+                -- One row per field, its latest change first. Every detection is recorded, and servers that learn a
+                -- field separately each record it as added: one issue had 3,048 rows for 292 fields, a 10s freeze.
+                latest = sortWith (Down . fst) $ map lastChange $ NE.groupAllWith ((.path) . snd) snapshots
+                lastChange (firstChange :| later) = last $ firstChange :| filter (isJust . (.before) . snd) later
+                (shownFields, foldedFields) = splitAt 50 latest
                 -- One tbody per detection time, headed by that time.
                 detectedBatches :: [(Maybe UTCTime, a)] -> (a -> Html ()) -> Html ()
-                detectedBatches rows row = forM_ (NE.groupAllWith fst rows) \batch@((timestamp, _) :| _) -> tbody_ do
+                detectedBatches rows row = forM_ (NE.groupAllWith (Down . fst) rows) \batch@((timestamp, _) :| _) -> tbody_ do
                   tr_
                     $ th_ [scope_ "rowgroup", colspan_ "4", class_ "px-2 py-2 text-xs font-normal text-textWeak bg-fillWeaker/40 border-t border-strokeWeak"]
                     $ case timestamp of
@@ -1685,7 +1690,7 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                             col_ [class_ "w-[32%]"]
                             col_ [class_ "w-[32%]"]
                           thead_ $ tr_ $ forM_ (["Field", "Change", "Before", "After"] :: [Text]) $ th_ [scope_ "col", class_ "p-2 font-medium text-textWeak"] . toHtml
-                          detectedBatches (first Just <$> snapshots) \change -> tr_ [class_ "border-t border-strokeWeak align-top"] do
+                          forM_ [(Relude.id, shownFields), (template_, foldedFields)] \(wrap, changes) -> unless (null changes) $ wrap $ detectedBatches (first Just <$> changes) \change -> tr_ [class_ "border-t border-strokeWeak align-top"] do
                             let typeChanged = maybe True ((/= change.after.structure.types) . (.structure.types)) change.before
                                 formatChanged = maybe True ((/= change.after.structure.formats) . (.structure.formats)) change.before
                             th_ [scope_ "row", class_ "p-2 font-mono text-xs font-normal break-normal [overflow-wrap:anywhere]"] $ toHtml change.path
@@ -1717,6 +1722,11 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                               Just current -> do
                                 div_ [class_ "text-xs text-textWeak mb-1"] "Current observations"
                                 snapshotCell False False (Just current)
+                        unless (null foldedFields)
+                          $ button_ [type_ "button", class_ "py-2 text-xs text-textBrand cursor-pointer hover:underline", [__|on click put (previous <template/>).content after previous <template/> then remove me|]]
+                          $ toHtml
+                          $ "Show "
+                          <> countNoun (length foldedFields) "more field"
                       else
                         let (heading, message) = case schemaSubjectFor view of
                               Just (ApiChanges.SpanSchema _) -> ("Span schema observed", "Matching events below show the recorded spans.")
