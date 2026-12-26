@@ -11,6 +11,7 @@ import Data.UUID qualified as DataUUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful.Reader.Static qualified as Reader
 import Hasql.Interpolate qualified as HI
 import Lucid (toHtml)
@@ -293,6 +294,13 @@ spec = around withTestResources $ describe "Issues" do
 
     pages <- forM [java, go, noTrace, traced, alert, logPattern, spanSchema] (detail tr)
     goldenHtml "issue-detail-types" $ traverse_ toHtml pages
+
+    -- An API change stored before issues kept their source takes it from the learned schema.
+    let source = SchemaLearning.emptyScope{SchemaLearning.service = Just "orders-api", SchemaLearning.method = Just "PATCH", SchemaLearning.urlPath = Just "/orders/{id}", SchemaLearning.host = Just "shop.example"}
+    dbExec tr [sql| INSERT INTO apis.schema_template (template_hash, key_kind, fields) VALUES ('sourceless-template', 'http_endpoint', '{}') |] ()
+    dbExec tr [sql| INSERT INTO apis.schema_catalog (project_id, key_kind, key_hash, template_hash, scope, first_seen, last_seen) VALUES (?, 'http_endpoint', 'sourceless', 'sourceless-template', ?, ?, ?) |] (testPid, Aeson source, frozenTime, frozenTime)
+    void $ seedIssue tr (issueSeed Issues.ApiChange "sourceless"){payload = [aesonQQ|{ "endpoint_method": "UNKNOWN", "endpoint_path": "/", "endpoint_host": "Unknown", "anomaly_hashes": [], "shape_changes": [], "format_changes": [], "new_fields": [], "deleted_fields": [], "modified_fields": [] }|]}
+    (renderT <$> (listHtml =<< list tr "Inbox" Nothing (Just "100") Nothing [] ["api_change"])) >>= (`shouldContainAll` ["shop.example"])
 
     forM_ ([("status_code;badge-4xx", Nothing, "ERROR"), ("status_code;badge-5xx", Nothing, "ERROR"), ("status;badge-error⇒ERROR", Nothing, "ERROR"), ("status_code;badge-5xx", Just "warning", "WARN"), ("plain message", Nothing, "Unknown")] :: [(Text, Maybe Text, Text)]) \(patternText, level, chip) -> do
       let hash = patternText <> fold level
