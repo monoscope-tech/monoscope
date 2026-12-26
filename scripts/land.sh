@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Land the current branch's PR: sign off, wait for its image, and merge only while origin/master
-# is still the base the image was built for; if master moved, rebase and repeat. A busy master
-# otherwise outruns the image build, and a merge without that exact tree's image cannot deploy.
+# Land the current branch's PR: sign off, and merge only while origin/master is still the base that was
+# tested; if master moved, rebase and repeat. GitHub builds the image after the merge.
 # Usage: scripts/land.sh <pr-number> [attempts]
 set -uo pipefail
 PR=${1:?usage: scripts/land.sh <pr-number> [attempts]}; ATTEMPTS=${2:-3}
@@ -18,10 +17,8 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
   make ci-signoff || true
   # Captured, not piped into `grep -q`: under pipefail its early exit SIGPIPEs make and reads as "nothing pending".
   status=$(make ci-status 2>&1) || { echo "land: ci-status failed"; exit 1; }
+  ./scripts/ci/migration-rehearsal.sh || { echo "land: a migration fails on production's schema"; exit 1; }
   if grep '^run ' <<<"$status"; then echo "land: checks still unproven after sign-off"; exit 1; fi
-  until docker buildx imagetools inspect "ghcr.io/monoscope-tech/monoscope:tree-$(git rev-parse 'HEAD^{tree}')" >/dev/null 2>&1; do
-    make deploy-image || { echo "land: image build failed"; exit 1; }
-  done
   git fetch -q origin
   if [ "$(git merge-base HEAD origin/master)" = "$(git rev-parse origin/master)" ]; then
     gh pr merge "$PR" --squash --delete-branch && { echo "land: merged #$PR"; exit 0; }

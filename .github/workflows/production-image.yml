@@ -6,16 +6,6 @@ on:
       revision:
         required: true
         type: string
-      wait_minutes:
-        description: How long to wait for the Mac to push the image before building it here (or failing)
-        required: false
-        type: number
-        default: 0
-      build:
-        description: Build and keylessly sign the image on the runner when the Mac has not pushed it in time
-        required: false
-        type: boolean
-        default: false
     secrets:
       GH_TOKEN:
         required: true
@@ -28,11 +18,11 @@ jobs:
   image:
     name: Production image
     runs-on: ubuntu-24.04
-    timeout-minutes: 180 # covers the longest wait_minutes; expressions cannot do arithmetic
+    timeout-minutes: 120
     # Permissions are the caller's, and any branch can grant id-token while calling this file @master,
     # so release.sh verify trusts a keyless signature only from a master run of this repository.
     outputs:
-      digest: ${{ steps.resolve.outputs.digest || steps.build.outputs.digest }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,17 +34,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GH_TOKEN }}
-      # The Mac gets wait_minutes to push the image; after that, only a `build` caller compiles it here.
-      - name: Resolve production image
-        id: resolve
-        env:
-          IMAGE_WAIT_MINUTES: ${{ inputs.wait_minutes }}
-          IMAGE_BUILD_FALLBACK: ${{ inputs.build }}
-        run: scripts/ci/release.sh await
       # Compiled cold: any job in master's cache scope can save an Actions cache entry this would restore.
-      - name: Build production image on the runner
-        if: steps.resolve.outputs.digest == ''
+      - name: Build production image, or reuse this tree's
         id: build
-        env:
-          IMAGE_BUILD_FALLBACK: true
         run: scripts/ci/release.sh build

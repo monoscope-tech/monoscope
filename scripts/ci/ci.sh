@@ -592,7 +592,8 @@ cmd_gate() {
   echo "skip_all=$skip_all" >> "$out"
 }
 
-stop_early() { [ "$1" -ne 0 ] && [ "${CI_KEEP_GOING:-}" != true ]; }
+# One run reports every failure; only these leave nothing for the rest to run against.
+stops_sweep() { case "$1" in frontend|build) ;; *) return 1 ;; esac; }
 
 # Background lanes live in $BG_DIR as <check>.{pid,log,result}.
 start_background() { # <check>
@@ -643,7 +644,6 @@ cmd_run() {
       if [ "${CI_ALLOW_DEGRADED:-}" != "true" ]; then
         note "CANNOT RUN $c here — needs [$req], have [$CAPS]"
         unrunnable="$unrunnable $c"; rc=1
-        stop_early "$rc" && break
         continue
       fi
       note "running $c DEGRADED — needs [$req], have [$CAPS]; result will not be attested"
@@ -684,7 +684,6 @@ cmd_run() {
       if ! inputs_unchanged "$c"; then
         note "PASSED $c, but inputs changed during the run — NOT attested; rerun required"
         rc=1
-        stop_early "$rc" && break
         continue
       fi
       # A green check stays green even if we cannot record it. Publishing touches
@@ -701,8 +700,8 @@ cmd_run() {
     else
       rc=1
       note "FAILED $c"
+      ! stops_sweep "$c" || break
     fi
-    stop_early "$rc" && break
   done
   for c in $bg; do collect_background "$c" || rc=1; done
   [ -z "$unrunnable" ] || note "not run here (CI will still have to):$unrunnable"
@@ -868,7 +867,6 @@ cmd_local() {
     wait "$host_pid" || host_rc=$?
     cat "$host_log"
     rm -f "$host_log" "$host_fp"
-    [ "$host_rc" -eq 0 ] || [ "${CI_KEEP_GOING:-}" = true ] || return "$host_rc"
   fi
   rm -f .ci/attest.tsv
   local rc=0
@@ -889,7 +887,7 @@ cmd_local() {
   # long enough that editing it meanwhile is a normal thing to do, not a mistake.
   compose run --rm ${git_mount[@]+"${git_mount[@]}"} ${refs_mount[@]+"${refs_mount[@]}"} \
     -e CI_ROOT=/build \
-    -e "CI_ALLOW_DEGRADED=${CI_ALLOW_DEGRADED:-}" -e "CI_FORCE=${CI_FORCE:-}" -e "CI_KEEP_GOING=${CI_KEEP_GOING:-}" \
+    -e "CI_ALLOW_DEGRADED=${CI_ALLOW_DEGRADED:-}" -e "CI_FORCE=${CI_FORCE:-}" \
     -e "CI_NO_ATTEST=${CI_NO_ATTEST:-}" -e "CI_LOCAL_ASYNC_SERVICES=$needs_integration" \
     -e "E2E_WORKERS=${E2E_WORKERS:-6}" \
     runner sh -c 'cp scripts/ci/ci.sh /tmp/ci-run.sh && exec bash /tmp/ci-run.sh run "$@"' ci-run "$@" || rc=$?
@@ -951,22 +949,8 @@ with open(sys.argv[1], "w") as lock:
 ' "${TMPDIR:-/tmp}/monoscope-$1-$(id -u).lock" "$1" "${@:2}"
 }
 
-# Run argv in its own process group, stopping the group if <pid> exits first or this shell is stopped.
-tethered() { # <pid> <argv...>
-  local watched=$1 run; shift
-  set -m; "$@" & run=$!; set +m
-  trap 'kill -- "-$run" 2>/dev/null' EXIT INT TERM HUP
-  while kill -0 "$run" 2>/dev/null; do
-    kill -0 "$watched" 2>/dev/null || { note "process $watched exited; stopping: $*"; kill -- "-$run" 2>/dev/null; }
-    sleep 5
-  done
-  trap - EXIT INT TERM HUP
-  wait "$run"
-}
-
+# GitHub builds every master commit's image; this is the by-hand route for `make ship` or a GitHub outage.
 cmd_image() { # [sha] — build and push the production image for a commit
-  # A sign-off's build stops with its sign-off rather than building on for nobody.
-  [ -z "${CI_IMAGE_PARENT:-}" ] || { tethered "$CI_IMAGE_PARENT" env -u CI_IMAGE_PARENT "$0" image "$@"; return; }
   # One build at a time: concurrent builds split the emulated builder (four ran at 346s/module),
   # and a build queued behind one of the same tree reuses the image it pushed.
   [ "${CI_IMAGE_LOCKED:-}" = true ] || { locked image env CI_IMAGE_LOCKED=true "$0" image "$@"; return; }
@@ -984,9 +968,8 @@ cmd_image() { # [sha] — build and push the production image for a commit
     || note "WARNING: no worker image for $sha — the proof worker stays on its build until \`make deploy-worker\`"
 }
 
-# Keep image-follow running under launchd, so every master head gets its image whether or not
-# anyone has a pane open: CI deploys wait for that image, and nobody running image-follow is how
-# master's deploys timed out. It runs master's copy of the script from its own clone.
+# Keep image-follow running under launchd, so every deploy gets its proof worker image whether or not
+# anyone has a pane open. It runs master's copy of the script from its own clone.
 FOLLOW_AGENT=tech.monoscope.image-follow
 cmd_image_follow_install() {
   local dir=${IMAGE_FOLLOW_DIR:-$HOME/.cache/monoscope-image-follow} plist=$HOME/Library/LaunchAgents/$FOLLOW_AGENT.plist
@@ -1291,11 +1274,7 @@ cmd_ship() {
     cmd_image "$sha" > "$ship_image_log" 2>&1 &
     ship_image_pid=$!
   fi
-  # Keep going past a failure. The sweep runs in checks.tsv order, so stopping at
-  # the first one would let a red `weeder` — which does not gate the deploy —
-  # prevent `e2e`, which does, from ever running. Decide what blocks below, on
-  # evidence, rather than on which check happened to fail first.
-  CI_KEEP_GOING=true cmd_local "$@" || rc=$?
+  cmd_local "$@" || rc=$?
   # weeder and hlint are not on the deploy path (they gate pull requests, not
   # this), so a failure there must not block a ship the same way a failed test
   # does. Anything on the deploy path failing is fatal.
@@ -1320,7 +1299,7 @@ cmd_ship() {
     wait "$ship_image_pid" || { tail -n 40 "$ship_image_log" >&2; die "production image build failed"; }
     tail -n 3 "$ship_image_log"
   elif image_exists "$sha"; then
-    # Published before the checks started, or while they ran (image-follow builds every master head).
+    # Published before the checks started, or while they ran (GitHub builds every master commit).
     note "image for $sha is already published — skipping the build"
   else
     cmd_image "$sha"
@@ -1401,8 +1380,8 @@ cmd_selftest() {
   assert "kafka-topics runs without SASL creds" ok "$(env -i PATH="$BG_DIR:$PATH" HOME="$HOME" KAFKA_BROKERS=stub:1 /bin/bash scripts/kafka-topics.sh >/dev/null 2>&1 && echo ok)"
   assert "kafka-topics converges live_tail" yes "$(grep -q 'alter-config live_tail' "$BG_DIR/calls" 2>/dev/null && echo yes || echo no)"
   rm -rf "$BG_DIR"
-  assert "failure stops sweep" yes "$(stop_early 1 && echo yes)"
-  assert "keep-going continues sweep" no "$(CI_KEEP_GOING=true stop_early 1 && echo yes || echo no)"
+  assert "a failed build stops the sweep" yes "$(stops_sweep build && echo yes || echo no)"
+  assert "other failures continue it" no "$(stops_sweep weeder && echo yes || echo no)"
 
   assert "caps superset"      ok "$(caps_satisfy 'ghc pg minio tf-real' 'ghc pg' && echo ok)"
   assert "caps exact"         ok "$(caps_satisfy 'ghc' 'ghc' && echo ok)"

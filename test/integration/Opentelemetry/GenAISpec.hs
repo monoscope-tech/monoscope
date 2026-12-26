@@ -292,6 +292,13 @@ spec = around withTestResources do
           evaluate trByte spanBytes name attrs = ingestLogRecordWith ((PLF.eventName .~ "gen_ai.evaluation.result") . (PLF.traceId .~ (BS.replicate 15 0 <> one trByte)) . (PLF.spanId .~ spanBytes)) tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) "evaluation" (("gen_ai.evaluation.name", name) : attrs) (ago 30)
           span1 = BS.replicate 7 0 <> one 0xb1
           page view signal = call tr $ LLM.llmGetH pid (Just view) Nothing Nothing signal Nothing from to Nothing (Just "1")
+          opensWhole view =
+            call tr (LLM.llmGetH pid (Just view) Nothing Nothing Nothing Nothing from to Nothing Nothing) <&> \case
+              LLM.LLMPage _ (PageCtx _ (DeferredBody _)) -> True
+              LLM.LLMPage _ (PageCtx _ DeferredShell{}) -> False
+      -- Without any LLM data the tabs still switch without a skeleton.
+      void $ page "topics" Nothing
+      opensWhole "signals" `shouldReturn` True
       chat "a1" "b1" "conv-good" >> chat "a2" "b2" "conv-bad"
       evaluate 0xa1 span1 "grounded" [("gen_ai.evaluation.score.label", "pass"), ("gen_ai.evaluation.score.value", "1")]
       evaluate 0xa1 span1 "relevance" [("gen_ai.evaluation.score.value", "0.87")]
@@ -310,10 +317,6 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody failing))) <- page "conversations" (Just "grounded failed")
       map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded failed" (Just "Cites a missing order")])]
       -- A tab opened next reuses those reads and arrives whole; a rating forgets them.
-      let opensWhole view =
-            call tr (LLM.llmGetH pid (Just view) Nothing Nothing Nothing Nothing from to Nothing Nothing) <&> \case
-              LLM.LLMPage _ (PageCtx _ (DeferredBody _)) -> True
-              LLM.LLMPage _ (PageCtx _ DeferredShell{}) -> False
       traverse opensWhole ["topics", "signals", "scores"] `shouldReturn` [True, True, False]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody scores))) <- page "scores" Nothing
       sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]

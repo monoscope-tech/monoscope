@@ -94,8 +94,10 @@ spec = around withTestResources $ describe "Issues" do
     goldenHtml "issue-list-api-change-groups" do grouped; singleton
 
     -- Detail resolves the originating trace and honours relative and absolute ranges on both routes.
+    -- Read after the page: other shards write to this project too, and a trace the page found must be in here.
+    shownTrace <- fmap fst . (.traceRef) <$> detailView tr iid
     endpointTraces <- map fromOnly <$> telemetryDbQuery tr [sql| SELECT DISTINCT context___trace_id FROM otel_logs_and_spans WHERE project_id=? AND attributes___url___path='/' AND context___trace_id IS NOT NULL |] (Only testPid)
-    fmap fst . (.traceRef) <$> detailView tr iid >>= (`shouldSatisfy` maybe False (`elem` endpointTraces))
+    shownTrace `shouldSatisfy` maybe False (`elem` endpointTraces)
     hashed <- viewOf tr $ IssuesPage.issueDetailHashGetH testPid i0.targetHash Nothing (Just "14D") Nothing Nothing Nothing
     hashed.tp.since `shouldBe` Just "14D"
     let (from, to) = ("2026-09-02T06:04:43Z", "2026-09-02T10:04:43Z")

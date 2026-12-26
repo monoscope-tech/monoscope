@@ -207,41 +207,36 @@ Not every finding has to be taken: if one is wrong or the cost outweighs it, say
 so explicitly and move on. What is not acceptable is updating the pull request
 without having run them.
 
-### Build production images on this Mac
+### GitHub builds production images
 
-**Generate production images on this Mac with OrbStack.** Use `linux/amd64`
-emulation through Rosetta. Do not use production servers, SSH builders, or
-GitHub runners to generate these images.
+**Every push to `master` builds its image on a GitHub runner, straight away.** Do not
+build production images on this Mac as part of a pull request, sign-off or merge:
+emulated builds are slower and starve every other session's checks. Never use
+production servers or SSH builders.
 
-A command started on this Mac can still compile on a remote host. Inspect the
-Docker context and builder endpoint before an image build. The endpoint must
-use the local `orbstack` context, whose Docker socket is local to this Mac.
-
-Set `DOCKER_CONTEXT=orbstack` and `MONOSCOPE_BUILDER=monoscope-local-amd64`
-explicitly for `ci-signoff`, `deploy-image`, and `ship`. Image generation checks
-the Mac host, local Unix socket, builder name, and sole OrbStack node; missing or
-remote builders cannot fall back. GitHub can reuse a completed image, but a cache
-miss fails instead of compiling there. `builder-setup` creates only a local node
-and rejects `BUILD_HOST`. See the procedure in `docs/local-ci.md`.
+The Mac still builds the proof worker image (`make image-follow`, under launchd), and
+`make deploy-image` / `make ship` build a production image by hand when GitHub cannot.
+Set `DOCKER_CONTEXT=orbstack` and `MONOSCOPE_BUILDER=monoscope-local-amd64` for those.
+They reject a missing or remote builder. See `docs/local-ci.md`.
 
 ### Sign off locally before updating the pull request — never push and wait on CI
 
 **Run sign-off only at the end, after all requested work, reviews, and focused
 verification are complete. Sign-off is expensive: do not start or queue
-`make ci-signoff`, full CI, or deploy-image builds while implementation or UI
+`make ci-signoff` or full CI while implementation or UI
 iteration is still in progress. Use the existing watchers and focused tests
 during development. If more work is requested after sign-off starts, stop that
 run and finish the work before starting the final sign-off again.**
 
 **A push to `master` IS a deploy, and remote CI is far too slow to be a feedback
-loop: an image build alone runs ~85 minutes.** So `make ci-signoff` must be green
+loop: an image build alone runs ~45 minutes.** So `make ci-signoff` must be green
 *before* you push the branch. It runs the checks locally and publishes
 attestations, which CI's gate then reuses — a signed-off pull-request update can
 reuse those results instead of re-running everything.
 
 ```bash
-DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ci-signoff
-DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ci-signoff CHECKS="fmt lint"
+make ci-signoff
+make ci-signoff CHECKS="fmt lint"
 ```
 
 This is a rule, not a preference: on 2026-09-08 five consecutive deploys failed,
@@ -263,12 +258,11 @@ never slow every check down for it. The precedent: after another branch built in
 the shared `dist`, GHC left some live modules without `.hie` files and weeder reported
 their callees dead, so the weeder check recompiles any tracked module missing one.
 
-**`make land PR=<n>` merges without losing the race to a busy master**: it signs off, waits for
-the tree's image, and merges only while `origin/master` is still the base; if master moved, it
-rebases and repeats. Merging after master moved leaves a tree with no image, so the deploy fails.
+**`make land PR=<n>` merges without losing the race to a busy master**: it signs off
+and merges only while `origin/master` is still the base; if master moved, it rebases and repeats.
 
 **`make ship` is the whole deploy from here** — checks, image, push, CapRover —
-so the slow half stops being a queue you wait on:
+for when GitHub cannot do it:
 
 ```bash
 DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make ship
@@ -279,8 +273,7 @@ It refuses to deploy a commit `origin/master` does not contain, and refuses when
 any deploy-path check (`build doctests unit-tests cli-tests integration-tests
 e2e`) lacks an attestation for that exact tree. CI still runs, but the gate skips
 every attested check, the image is already in the registry, and the deploy job
-asks `ci.sh deployed <sha>` and skips too. Use the local OrbStack builder for
-image generation, as required above. Production hosts receive completed images
+asks `ci.sh deployed <sha>` and skips too. Production hosts receive completed images
 only when deployment is authorized.
 
 Two things this does **not** cover, so check them yourself:
@@ -336,7 +329,7 @@ Things that are load-bearing and easy to break:
 The deploy image is deliberately **not** fingerprinted: it produces an artifact
 rather than a verdict, so its cache is the registry and its identity is the
 commit SHA. `build-image` skips when `ghcr.io/…:<sha>` already exists, and
-`make deploy-image` lets a big machine pre-build it. Because an image cannot be
+`make deploy-image` can pre-build it. Because an image cannot be
 re-derived from source to check (Haskell builds are not bit-reproducible), that
 path refuses a dirty tree and records who built it; the deploy job prints
 `built by: …` every time.

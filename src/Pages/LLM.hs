@@ -82,6 +82,7 @@ import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
+import System.Clock (TimeSpec (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
@@ -459,7 +460,8 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
     let conversationsIn = do
           (units, (evals, scoresCapped)) <- flip fromMaybe (pure <$> cached) do
             fresh <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
-            fresh <$ unless (null $ fst fresh) (liftIO $ Cache.purgeExpired llmReads >> Cache.insert llmReads (snapshotKey pid window) fresh)
+            -- An empty read is kept briefly, so an app connected meanwhile still shows up soon.
+            fresh <$ liftIO (Cache.purgeExpired llmReads >> Cache.insert' llmReads (Just $ TimeSpec (if null $ fst fresh then 15 else 60) 0) (snapshotKey pid window) fresh)
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}

@@ -528,15 +528,10 @@ ci:
 	./scripts/ci/ci.sh local $(CHECKS)
 
 # Run local checks, publish passing results, then show what GitHub still needs.
-# A committed, clean tree also gets its deploy image, built alongside the checks so
-# `make ship` only has to deploy it.
+# Migrations are rehearsed on production's schema here, before merge: GitHub cannot reach it.
 ci-signoff: fmt-check hpack-check
-	@result=0; image_pid=''; mkdir -p .ci; \
-	if [ -z "$$(git status --porcelain)" ]; then \
-	  CI_IMAGE_PARENT=$$PPID ./scripts/ci/ci.sh image > .ci/image.log 2>&1 & image_pid=$$!; \
-	else echo "── uncommitted changes: skipping the deploy image (commit and rerun to build it)"; fi; \
-	./scripts/ci/ci.sh local $(CHECKS) || result=$$?; \
-	if [ -n "$$image_pid" ]; then wait $$image_pid && tail -n 1 .ci/image.log || { result=1; tail -n 30 .ci/image.log; }; fi; \
+	@result=0; ./scripts/ci/ci.sh local $(CHECKS) || result=$$?; \
+	./scripts/ci/migration-rehearsal.sh || result=1; \
 	./scripts/ci/ci.sh gate || exit $$?; \
 	exit $$result
 
@@ -563,16 +558,15 @@ ci-clean:
 ci-selftest:
 	./scripts/ci/ci.sh selftest
 
-# Build and push the production image for HEAD locally, so CI's build-image
-# job can resolve the completed registry artifact. Requires a clean
-# tree (the image must match the SHA it is tagged with) and `docker login ghcr.io`.
-# Generate linux/amd64 locally through OrbStack/Rosetta; missing or remote
-# builders are rejected. Set DOCKER_CONTEXT and MONOSCOPE_BUILDER explicitly.
+# Build and push HEAD's production image from this Mac: for `make ship`, or when GitHub cannot, since it
+# builds every master commit itself. Requires a clean tree (the image must match the SHA it is tagged with)
+# and `docker login ghcr.io`. Set DOCKER_CONTEXT and MONOSCOPE_BUILDER explicitly; missing or remote
+# builders are rejected.
 deploy-image:
 	./scripts/ci/ci.sh image $(SHA)
 
-# Builds the image for master's head, and only that one, so deploys never wait on a missing
-# image; a newer head cancels an older build. Leave it running in a pane (tmux-image-follow).
+# Builds the proof worker image for each production image GitHub pushes. Leave it running in a pane
+# (tmux-image-follow) or under launchd.
 image-follow:
 	DOCKER_CONTEXT=$${DOCKER_CONTEXT:-orbstack} MONOSCOPE_BUILDER=$${MONOSCOPE_BUILDER:-monoscope-local-amd64} scripts/ci/image-follow.sh
 
