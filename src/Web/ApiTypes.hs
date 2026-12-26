@@ -712,7 +712,7 @@ data DatasetSummary = DatasetSummary {name :: Text, cases :: Int64, updatedAt ::
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetSummary
 
 
--- | A dataset as Pydantic Evals reads it: @Dataset[str, str, dict].from_dict(...)@.
+-- | Evaluation SDKs load this shape as it is, so its field names are a contract.
 data DatasetExport = DatasetExport {name :: Text, cases :: [ExportCase]}
   deriving stock (Eq, Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetExport
