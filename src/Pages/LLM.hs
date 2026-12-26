@@ -639,7 +639,8 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         , menuItem = Just "LLM & Agents"
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
-            let jump_ icon label to' = a_ [class_ "btn btn-sm", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
+            -- Phones need the room for the tabs; both pages are also under Explorer and Dashboards.
+            let jump_ icon label to' = a_ [class_ "btn btn-sm max-md:hidden", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
             jump_ "list-tree" "LLM calls" $ llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery
             jump_ "dashboard" "Dashboard" $ urls.llmDashboardRedirect pid []
             unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
