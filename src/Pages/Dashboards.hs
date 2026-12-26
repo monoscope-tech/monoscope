@@ -1035,10 +1035,21 @@ dashboardWidgetReorderPatchH pid dashId tabSlugM widgetOrder = act do
       -- Safety: if patch has IDs but none match existing widgets, it's a stale/race request — skip
       when (null oldWidgets || Map.null widgetOrder || not (null reorderedWidgets)) do
         -- Delete alerts for removed widgets first (before updating dashboard to avoid orphaned monitors)
-        unless (null deletedWidgetIds) $ void $ Monitors.deleteMonitorsByWidgetIds pid (Just dashId) deletedWidgetIds
+        unless (null deletedWidgetIds) do
+          void $ monitorsNeedingMember pid \m -> m.dashboardId == Just dashId && any (`elem` deletedWidgetIds) m.widgetId
+          void $ Monitors.deleteMonitorsByWidgetIds pid (Just dashId) deletedWidgetIds
         _ <- updateSchema ed (overDashWidgets tabSlugM (const reorderedWidgets) dash) Nothing
         syncDashboardAndQueuePush pid dashId
       pure LayoutSaved
+
+
+-- | The project's monitors an edit would change or delete. Any at all takes a real member: the demo
+-- guest edits dashboards, never the monitors on them.
+monitorsNeedingMember :: Projects.ProjectId -> (Monitors.QueryMonitor -> Bool) -> ATAuthCtx [Monitors.QueryMonitor]
+monitorsNeedingMember pid affected = do
+  monitors <- filter affected <$> Monitors.queryMonitorsAll pid
+  unless (null monitors) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  pure monitors
 
 
 data LayoutSaved = LayoutSaved
@@ -1729,7 +1740,7 @@ data WidgetMonitorRemoved = WidgetMonitorRemoved
 
 widgetAlertDeleteH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done WidgetMonitorRemoved))
 widgetAlertDeleteH pid widgetId dashboardIdM = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   _ <- Monitors.deleteMonitorsByWidgetIds pid dashboardIdM [widgetId]
   addTriggerEvent "closeModal" ""
   done WidgetMonitorRemoved
@@ -2309,8 +2320,7 @@ data DashboardRenameForm = DashboardRenameForm
 dashboardRenamePatchH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardRenameForm -> ATAuthCtx (ActionResult EditRefusal DashboardRenamed)
 dashboardRenamePatchH pid dashId form = act do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
-  monitors <- filter ((== Just dashId) . (.dashboardId)) <$> Monitors.queryMonitorsAll pid
-  unless (null monitors) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  monitors <- monitorsNeedingMember pid $ (== Just dashId) . (.dashboardId)
   withEditableDash pid dashId \ed dashVM _ ->
     Right <$> do
       _ <- updateTitle ed form.title
@@ -2386,6 +2396,7 @@ dashboardDeleteH :: Projects.ProjectId -> Dashboards.DashboardId -> ATAuthCtx (R
 dashboardDeleteH pid dashId = do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   dashVM <- Dashboards.getDashboardByProjectId pid dashId `whenNothingM` throwError err404{errBody = "Dashboard not found or does not belong to this project"}
+  void $ monitorsNeedingMember pid $ (== Just dashId) . (.dashboardId)
   _ <- Dashboards.deleteDashboardsByIds pid (V.singleton dashId)
   Projects.logAudit pid Projects.AEDashboardDeleted sess (Just $ Projects.AuditTarget Projects.ATDashboard dashId.toText dashVM.title) Nothing
   redirectCS $ dashboardsListUrl pid
@@ -2406,6 +2417,7 @@ dashboardBulkActionPostH pid action DashboardBulkActionForm{..} = do
   _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   case action of
     BADelete -> do
+      void $ monitorsNeedingMember pid $ any (`elem` itemId) . (.dashboardId)
       _ <- Dashboards.deleteDashboardsByIds pid $ V.fromList itemId
       addSuccessToast "Selected dashboards were deleted successfully" Nothing
       redirectCS $ dashboardsListUrl pid

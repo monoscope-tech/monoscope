@@ -327,16 +327,18 @@ onboardingFinishPostH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done Onbo
 onboardingFinishPostH pid = ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid >>= uncurry completeOnboarding >>= done
 
 
--- | Onboarding ends on Home. The first time, the project starts on its unpaid plan (upgrades live
--- in billing settings) with an internal status page and error-rate and p95 monitors that notify
--- the everyone team; monitors are matched by title, so neither a retry nor a rename duplicates them.
+-- | Onboarding ends on Home. The first time, the project gets an internal status page and error-rate and
+-- p95 monitors that notify the everyone team; monitors are matched by title, so neither a retry nor a
+-- rename duplicates them. An admin also starts it on its unpaid plan (upgrades live in billing settings);
+-- the plan is not an editor's to choose, so after theirs the next admin to open the project finishes on this step.
 completeOnboarding :: Projects.Session -> Projects.Project -> ATAuthCtx OnboardingRedirect
 completeOnboarding sess project = do
   let pid = project.id
   markStepCompleted pid (show Alerts)
   when (Projects.isOnboarding project.paymentPlan) do
     openSource <- (.config.basicAuthEnabled) <$> ask @AuthContext
-    startUnpaidPlan (bool Free OpenSource openSource) sess project
+    whenM (any (>= ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id)
+      $ startUnpaidPlan (bool Free OpenSource openSource) sess project
     now <- Time.currentTime
     teams <- maybeToList . fmap (.id) <$> ProjectMembers.getEveryoneTeam pid
     let interval = (Projects.planLimits $ bool "Free" "Open Source" openSource).minCheckIntervalMins

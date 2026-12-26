@@ -270,7 +270,7 @@ instance ToHtml Alert where
 
 alertTeamDeleteH :: Projects.ProjectId -> Monitors.QueryMonitorId -> ManageMembers.TeamId -> ATAuthCtx (RespHeaders Alert)
 alertTeamDeleteH pid monitorId teamId = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   _ <- Monitors.monitorRemoveTeam pid monitorId teamId
   addSuccessToast "Team removed from monitor successfully" Nothing
   addRespHeaders $ AlertNoContent ""

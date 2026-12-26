@@ -15,6 +15,7 @@ import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Effectful.Concurrent (runConcurrent)
 import Effectful.Error.Static (catchError)
+import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as MonitorsM
 import Models.Apis.Uptime qualified as UptimeM
 import Models.Projects.Dashboards qualified as DashboardsM
@@ -32,11 +33,13 @@ import Pages.CommandPalette qualified as CommandPalette
 import Pages.Dashboards qualified as Dashboards
 import Pages.Endpoints qualified as ApiCatalog
 import Pages.Home qualified as Home
+import Pages.Issues qualified as IssuesPage
 import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.QueryLibrary qualified as QueryLibrary
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
 import Pages.Projects (TBulkActionForm (..))
+import Pages.Projects qualified as ProjectsPage
 import Pages.Settings (PrometheusForm (..))
 import Pages.Settings qualified as Settings
 import Pages.Share qualified as Share
@@ -46,6 +49,7 @@ import Pkg.Parser (QueryComponents (finalSqlQuery), TemplateLang (..), defSqlQue
 import Pkg.Parser.Expr (Expr (And, FreeText), Subject (..), ToQueryText (toQText), pExpr)
 import Pkg.Parser.Stats (AggFunction (Count), ArithOp (Add), ScalarExpr (SAgg, SArith), definedNames)
 import Pkg.TestUtils
+import Pkg.Tickets qualified as Tickets
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Servant qualified
@@ -136,6 +140,61 @@ spec = around withTestResources $ describe "Shared demo guest" do
     plainWid <- maybe (fail "the plain widget has no id") pure plainWidget.id
     httpStatus guest (void $ Dashboards.dashboardDuplicateWidgetPostH testPid plain plainWid Nothing) `shouldReturn` 200
     writes tr `shouldReturn` replicate 7 200
+
+  -- demoGuest_removesMonitoringAndTickets: creating these took a member, but removing or rerouting them did not.
+  it "demoGuest_monitorRemovalsAndTrackerWrites_needARealMember" \tr -> do
+    guest <- asDemoGuest tr
+    issue <- seedIssue tr $ issueSeed Issues.RuntimeException "guest-ticket"
+    let newDash t = do
+          void $ testServant tr $ Dashboards.dashboardsPostH testPid Dashboards.DashboardForm{Dashboards.title = t, Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
+          did <- dbOne tr [sql|SELECT id FROM projects.dashboards WHERE project_id = ? AND title = ?|] (testPid, t)
+          widget <- (.widget) . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid did Nothing Nothing def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "W", Widget.query = Just "name == \"x\""})
+          (did,) <$> maybe (fail "the saved widget has no id") pure widget.id
+        monitored t = do
+          (did, wid) <- newDash t
+          void $ call tr $ Dashboards.widgetAlertUpsertH testPid wid (Just did) (formOf $ "widgetId=" <> wid <> "&query=name%20%3D%3D%20%22x%22&alertThreshold=1&direction=above")
+          pure (did, wid)
+        clear did = void $ Dashboards.dashboardWidgetReorderPatchH testPid did Nothing mempty
+        delete did = void $ Dashboards.dashboardDeleteH testPid did
+        bulkDelete dids = void $ Dashboards.dashboardBulkActionPostH testPid Dashboards.BADelete (Dashboards.DashboardBulkActionForm dids [])
+        assign who = void $ IssuesPage.triagePostH testPid issue $ IssuesPage.TriageForm Nothing who
+        severity = void $ IssuesPage.triagePostH testPid issue $ IssuesPage.TriageForm (Just Issues.Warning) Nothing
+        monitors = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND deleted_at IS NULL|] (Only testPid)
+    [(d1, w1), (d2, _), (d3, _), (d4, _)] <- traverse monitored ["Alerted 1", "Alerted 2", "Alerted 3", "Alerted 4"]
+    [(p1, _), (p2, _), (p3, _)] <- traverse newDash ["Plain 1", "Plain 2", "Plain 3"]
+    mid <- dbOne tr [sql|SELECT id FROM monitors.query_monitors WHERE project_id = ? AND widget_id = ?|] (testPid, w1)
+    let writes who =
+          traverse
+            (httpStatus who)
+            [ void $ Monitors.alertTeamDeleteH testPid (MonitorsM.QueryMonitorId mid) (UUIDId UUID.nil)
+            , void $ Dashboards.widgetAlertDeleteH testPid w1 (Just d1)
+            , clear d2
+            , delete d3
+            , bulkDelete [p3, d4]
+            , void $ ProjectsPage.pagerdutyDisconnectH testPid
+            , void $ ProjectsPage.trackerSettingsH testPid (Tickets.TrackerSettings $ Just True)
+            , void $ ProjectsPage.trackerDisconnectH testPid
+            , void $ IssuesPage.ticketPostH testPid issue
+            , void $ IssuesPage.errorSubscriptionPostH testPid UUID.nil (IssuesPage.ErrorSubscriptionForm $ Just 1)
+            , assign $ Just (Servant.getResponse tr.trSessAndHeader).user.id.toText
+            ]
+    before <- monitors
+    writes guest `shouldReturn` replicate 11 403
+    monitors `shouldReturn` before
+    -- The demo stays editable where no monitor or recipient is involved.
+    traverse (httpStatus guest) [clear p1, delete p1, bulkDelete [p2], severity] `shouldReturn` replicate 4 200
+    writes tr `shouldReturn` replicate 11 200
+    monitors `shouldReturn` before - 4
+
+  it "demoGuest_newProject_isSentToSignIn" \tr -> do
+    guest <- asDemoGuest tr
+    let projects = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM projects.projects|] ()
+        refusedTo who = runAuthHandler who $ catchError @Servant.ServerError (Nothing <$ ProjectsPage.projectOnboardingH) (\_ e -> pure $ snd <$> find ((== "Location") . fst) e.errHeaders)
+    before <- projects
+    refusedTo guest `shouldReturn` Just "/to_login?redirect_to=/p/new"
+    projects `shouldReturn` before
+    refusedTo tr `shouldReturn` Nothing
+    projects `shouldReturn` before + 1
 
   -- demoGuest_bindsDiscordGuild: the guest's session id is public, so a scripted callback carrying it and a
   -- state cookie of its own rebound the demo to the visitor's guild. demoGuest_renamesDemoProject: the

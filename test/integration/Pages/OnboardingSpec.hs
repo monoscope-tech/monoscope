@@ -4,6 +4,7 @@ import BackgroundJobs (checkTriggeredQueryMonitors)
 import Data.Effectful.LLM qualified as ELLM
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
+import Data.UUID.V4 (nextRandom)
 import Models.Apis.Monitors qualified as Monitors
 import Effectful.Dispatch.Dynamic (interpose, send)
 import Models.Apis.Uptime qualified as Health
@@ -11,6 +12,7 @@ import Models.Projects.OnboardingInstrument.Types (PatchFile (..), PatchPlan (..
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client qualified as HC
+import Pages.Home qualified as Home
 import Pages.Onboarding qualified as Onboarding
 import Pages.Uptime qualified as Uptime
 import Pkg.OnboardingDiscovery qualified as Discovery
@@ -102,6 +104,29 @@ spec = around withTestResources $ describe "Onboarding" do
     replicateM_ 2 $ httpStatus tr (void $ quickStart "Renamed by an editor") `shouldReturn` 200
     title `shouldReturn` "Renamed by an editor"
     dbOne @_ @Int tr "SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ? AND deactivated_at IS NULL" (Only pid) `shouldReturn` 0
+
+  -- editorFinish_leavesPlanAndMembers: finishing settled the project on Free, which deactivates everyone but the owner.
+  it "onboardingFinish_byAnEditor_leavesThePlanToAnAdmin" \tr -> do
+    pid <- createTestProject tr "Acme Shop"
+    dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
+    colleague <- UUIDId @"user" <$> nextRandom
+    dbExec tr [sql|INSERT INTO users.users (id, email) VALUES (?, 'colleague@acme.test')|] (Only colleague)
+    dbExec tr [sql|INSERT INTO projects.project_members (project_id, user_id, permission) VALUES (?, ?, 'admin')|] (pid, colleague)
+    let plan = dbOne @_ @Text tr [sql|SELECT payment_plan FROM projects.projects WHERE id = ?|] (Only pid)
+        colleagueActive = dbOne @_ @Bool tr [sql|SELECT active FROM projects.project_members WHERE project_id = ? AND user_id = ?|] (pid, colleague)
+        monitors = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ?|] (Only pid)
+        home = httpStatus tr $ void $ Home.homeGetH pid
+    setRole tr pid ProjectMembers.PEdit
+    home `shouldReturn` 302
+    void $ testServant tr $ Onboarding.onboardingFinishPostH pid
+    (,,) <$> plan <*> colleagueActive <*> monitors `shouldReturn` ("ONBOARDING", True, 2)
+    home `shouldReturn` 200
+    -- An admin still settles the plan, on the last step, without a second set of defaults.
+    setRole tr pid ProjectMembers.PAdmin
+    home `shouldReturn` 302
+    void $ testServant tr $ Onboarding.onboardingFinishPostH pid
+    (,) <$> plan <*> monitors `shouldReturn` ("Free", 2)
+    home `shouldReturn` 200
 
   -- The same audit: discover-urls is an outbound fetch the caller chooses, so it must refuse
   -- the share-nothing demo guest and a viewer before any request leaves the host.

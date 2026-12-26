@@ -115,13 +115,15 @@ import System.Types (Mime)
 import Web.Wire (ApiProblem (..), ApiProblemBody (..), Paged (..), ProblemCode (..))
 
 
-data ApiActor = ApiKeyPrincipal | MemberPrincipal Projects.UserId
+-- | Who is behind a call. An agent acts for the member who asked, if any, and may show its conversation
+-- only what the permission allows; its operations are authorized before they reach the API.
+data ApiActor = ApiKeyPrincipal | AgentPrincipal (Maybe Projects.UserId) PM.Permissions
   deriving stock (Eq, Show)
 
 
 principalUser :: ApiActor -> Maybe Projects.UserId
 principalUser ApiKeyPrincipal = Nothing
-principalUser (MemberPrincipal userId) = Just userId
+principalUser (AgentPrincipal userM _) = userM
 
 
 -- | The one error body JSON endpoints refuse with. @code@ is the stable snake_case

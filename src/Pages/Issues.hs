@@ -281,9 +281,9 @@ triagePostH pid issueId form = act do
     Nothing -> pure $ Left UnknownIssue
     Just issue ->
       forM (first TriageAssignee $ parseAssignee members form.assigneeId) \assigneeM -> do
+        assignIssues pid sess.user.id [issue] assigneeM
         whenJust form.severity $ void . Issues.setIssuePriority pid [issueId]
         addTriggerEvent "issuesListChanged" AE.Null
-        assignIssues pid sess.user.id [issue] assigneeM
         saved <- fromMaybe issue <$> Issues.selectIssueById pid issueId
         pure $ IssueTriage pid saved members
 
@@ -308,6 +308,7 @@ issueTriage_ pid issue members =
 assignIssues :: Projects.ProjectId -> Projects.UserId -> [Issues.Issue] -> Maybe Projects.UserId -> ATAuthCtx ()
 assignIssues pid actor issues assigneeM = do
   let changed = filter ((/= assigneeM) . (.assigneeId)) issues
+  unless (null changed) $ memberToAssign pid assigneeM
   void $ Issues.setIssueAssignee pid ((.id) <$> changed) assigneeM
   forM_ changed \i -> Issues.logIssueActivity pid i.id (maybe Issues.IEUnassigned (const Issues.IEAssigned) assigneeM) (Just actor) (assigneeM <&> \u -> AE.object ["assignee_id" AE..= u])
   issueErrors pid changed >>= traverse_ (assignError pid assigneeM . snd)
@@ -316,10 +317,16 @@ assignIssues pid actor issues assigneeM = do
 -- | Set an error pattern's assignee, queueing the assignment email.
 assignError :: Projects.ProjectId -> Maybe Projects.UserId -> ErrorPatterns.ErrorPattern -> ATAuthCtx ()
 assignError pid assigneeM err = do
+  memberToAssign pid assigneeM
   now <- Time.currentTime
   appCtx <- ask @AuthContext
   void $ ErrorPatterns.setErrorPatternAssignee err.id assigneeM now
   whenJust assigneeM \a -> BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.ErrorAssigned pid err.id a]
+
+
+-- | Assigning mails the assignee, so it needs a real member; clearing an assignee does not.
+memberToAssign :: Projects.ProjectId -> Maybe Projects.UserId -> ATAuthCtx ()
+memberToAssign pid assigneeM = when (isJust assigneeM) $ void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
 
 
 -- | An assignee field: empty means unassigned, anything else must be one of @members@' user ids. A
@@ -2112,7 +2119,7 @@ instance ToHtml ErrorSubscribed where
 
 errorSubscriptionPostH :: Projects.ProjectId -> UUID.UUID -> ErrorSubscriptionForm -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorSubscribed)
 errorSubscriptionPostH pid errUuid form = act do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   withErrorPattern pid errUuid \err -> do
     let notifyEveryRaw = fromMaybe 0 form.notifyEveryMinutes
         notifyEvery = clamp (1, 1440) $ if notifyEveryRaw == 0 then 30 else notifyEveryRaw
@@ -3312,7 +3319,7 @@ linkPostH pid issueId form =
 -- | Open a ticket for the issue in the project's tracker.
 ticketPostH :: Projects.ProjectId -> Issues.IssueId -> ATAuthCtx (ActionResult Tickets.TicketError TimelineLogged)
 ticketPostH pid issueId = act do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   Tickets.fileTicket pid issueId (Just sess.user.id) >>= traverse \_ -> TimelineLogged <$ addTriggerEvent "issueActivityChanged" AE.Null
 
 
