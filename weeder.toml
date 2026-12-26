@@ -31,6 +31,4 @@ root-modules = [
   "^Pages\\.Monitors\\.Testing$",
   "^Pages\\.Endpoints\\.ApiCatalog$",
   "^Pages\\.Onboarding",
-  "^Models\\.Apis\\.Issues\\.Enhancement$",
-  "^Models\\.Telemetry\\.SummaryGenerator$",
 ]
