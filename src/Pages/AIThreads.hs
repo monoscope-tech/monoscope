@@ -474,7 +474,7 @@ threadPageGetH pid convId docM runM hxTarget = do
           , conversations
           , pageActions =
               conversationM >>= \conversation -> case Issues.conversationIssueId conversation of
-                Just issueId -> Just $ a_ ([href_ $ (urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing Nothing, class_ "btn btn-sm btn-ghost gap-2 active:scale-[0.96] transition-transform", Aria.label_ "View issue"] <> navTabAttrs) do
+                Just issueId -> Just $ a_ ([href_ $ (urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing Nothing Nothing, class_ "btn btn-sm btn-ghost gap-2 active:scale-[0.96] transition-transform", Aria.label_ "View issue"] <> navTabAttrs) do
                   faSprite_ "bug" "regular" "h-3.5 w-3.5"
                   span_ [class_ "max-md:hidden"] "View issue"
                 Nothing -> scheduleControl_ conversation.conversationId routineM <$ guard (canEdit && conversation.conversationType == Issues.CTWeb && (isNothing conversation.routineKind || isJust conversation.routineInterval))

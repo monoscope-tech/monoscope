@@ -503,7 +503,7 @@ spec = around withTestResources $ describe "Error patterns" do
     seed tr ty shape hms = do
       void $ bg tr $ ErrorPatterns.batchUpsertErrorPatterns testPid (V.fromList [mkErr ty shape h m | (h, m) <- hms]) frozenTime
       forM hms (byHash tr . fst)
-    detail tr pid iid = (\(PageCtx _ x) -> x) <$> call tr (Pages.Issues.issueDetailGetH pid iid Nothing Nothing Nothing Nothing Nothing)
+    detail tr pid iid = (\(PageCtx _ x) -> x) <$> call tr (Pages.Issues.issueDetailGetH pid iid Nothing Nothing Nothing Nothing Nothing Nothing)
     found = \case
       Pages.Issues.IssueFound v -> pure v
       Pages.Issues.IssueNotFound _ -> fail "issue not found"

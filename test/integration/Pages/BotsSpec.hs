@@ -1,4 +1,3 @@
-
 module Pages.BotsSpec (spec) where
 
 import BackgroundJobs qualified as Jobs
@@ -1386,8 +1385,8 @@ spec = around withTestResources do
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
             ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           transport secondPage = withHTTPResponses \opts url -> case url of
-            "https://slack.com/api/conversations.members";
-              "https://slack.com/api/agents.sessions.setStatus" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
+            "https://slack.com/api/conversations.members"
+            "https://slack.com/api/agents.sessions.setStatus" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
             "https://slack.com/api/chat.postMessage" -> pure $ Just "{\"ok\":true,\"ts\":\"1735689610.000001\",\"members\":[\"U0123ABCDEF\"]}"
             "https://slack.com/api/conversations.replies" -> do
               opts ^. Wreq.param "latest" `shouldBe` ["1735689603.000001"]
@@ -3606,7 +3605,7 @@ spec = around withTestResources do
         when (origin == "issue") do
           html <- renderT <$> call tr (model $ issueSubmit form)
           (T.count "The project evidence is retained." html, T.count "name=\"requestId\"" html, T.isInfixOf "hx-swap-oob=\"outerHTML\"" html, T.isInfixOf ("name=\"requestId\" value=\"" <> request.toText <> "\"") html) `shouldBe` (1, 1, True, False)
-          page <- renderT <$> call tr (IssuePage.issueDetailGetH testPid issueId Nothing Nothing Nothing Nothing Nothing)
+          page <- renderT <$> call tr (IssuePage.issueDetailGetH testPid issueId Nothing Nothing Nothing Nothing Nothing Nothing)
           (T.isInfixOf "id=\"issue-ai-form\"" page, T.count "name=\"requestId\"" page) `shouldBe` (True, 2)
         history <- runQueryEffect tr $ Issues.selectChatHistory testPid conv
         [(m.role, m.content) | m <- history, m.role `elem` [Issues.ChatUser, Issues.ChatAssistant]] `shouldBe` [(Issues.ChatUser, "Inspect the project"), (Issues.ChatAssistant, "The project evidence is retained.")]

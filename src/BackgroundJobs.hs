@@ -241,7 +241,7 @@ projectUrl ctx pid = hostPath ctx.config.hostUrl $ urls.homeGet pid
 
 
 issuePageUrl :: Config.AuthContext -> Projects.ProjectId -> Issues.IssueId -> Text
-issuePageUrl ctx pid iid = hostPath ctx.config.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+issuePageUrl ctx pid iid = hostPath ctx.config.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing Nothing
 
 
 widgetMonitorUrl :: Text -> Monitors.QueryMonitor -> Maybe Text
@@ -310,7 +310,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
               userName = if T.null user.firstName then userEmail else user.firstName
           issueM <- Issues.selectIssueByHash pid err.hash Issues.AnyIssue
           let (issueTitle, issuePath) = case issueM of
-                Just issue -> (issue.title, (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing)
+                Just issue -> (issue.title, (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing Nothing)
                 Nothing -> (err.errorType <> ": " <> err.message, (urls.issues pid).detailHashGet err.hash Nothing Nothing Nothing Nothing Nothing)
               issueUrl = hostPath authCtx.config.hostUrl issuePath
           recipients <- Projects.projectEmailRecipients pid [userEmail]
@@ -5684,7 +5684,7 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
     let issue = (fresh :: Issues.Issue){Issues.id = persisted}
     whenJust projectM \project -> do
       chartUrl <- patternVolumeChartUrl authCtx pid (Map.findWithDefault [] (lpRate.sourceField, lpRate.patternHash) volumes) sr.mean scheduledTime
-      let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+      let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing Nothing
           changePct = if sr.mean > 0 then (sr.currentRate - sr.mean) / sr.mean * 100 else 0
           rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
           alert = LogPatternRateChangeAlert rateChange
@@ -5731,7 +5731,7 @@ processNewLogPatterns pid authCtx = do
           Issues.insertIssue issue
           Log.logInfo "Created issue for new log pattern" (pid, lp.id, issue.id)
           whenJust projectM \project -> do
-            let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
+            let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
             void $ notifyIssue mempty issue project newPatternCooldownHours newLogPatternReason (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl Nothing
           pure issue.id

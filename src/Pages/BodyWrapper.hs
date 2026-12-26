@@ -1468,7 +1468,7 @@ navIssueRows_ pid is
             , Components.trailing = maybe mempty (span_ [class_ "max-w-20 shrink-0 truncate text-2xs text-textWeak"] . toHtml) (mfilter (not . T.null) i.service)
             }
           i.title
-          (href_ ((urls.issues pid).detailGet i.id Nothing Nothing Nothing Nothing Nothing) : title_ i.title : navTabAttrs)
+          (href_ ((urls.issues pid).detailGet i.id Nothing Nothing Nothing Nothing Nothing Nothing) : title_ i.title : navTabAttrs)
       when (length is > navFlyoutLimit)
         $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
 
