@@ -522,6 +522,7 @@ data IssuesRoutes' mode = IssuesRoutes'
   , detailHashGet :: mode :- "by_hash" :> Capture "issueHash" Text :> QPT "first_occurrence" :> QPT "since" :> QPT "from" :> QPT "to" :> QueryParam "event" Issues.EventRef :> Get '[HTML] (RespHeaders (Opaque1 "PageCtx" (Opaque "IssuesPage.IssueDetail")))
   , assignErrorPost :: mode :- "errors" :> Capture "errorID" UUID.UUID :> "assign" :> ReqBody '[FormUrlEncoded] (Opaque "IssuesPage.AssignErrorForm") :> Action 'POST (Opaque "IssuesPage.ErrorPatternRejection") (Opaque "IssuesPage.AssigneeChanged")
   , resolveErrorPost :: mode :- "errors" :> Capture "errorID" UUID.UUID :> "resolve" :> QueryFlag "next_release" :> Action 'POST (Opaque "IssuesPage.ErrorPatternRejection") (Opaque "IssuesPage.ErrorResolved")
+  , reopenErrorPost :: mode :- "errors" :> Capture "errorID" UUID.UUID :> "reopen" :> Action 'POST (Opaque "IssuesPage.ErrorPatternRejection") (Opaque "IssuesPage.ErrorReopened")
   , errorSubscriptionPost :: mode :- "errors" :> Capture "errorID" UUID.UUID :> "subscribe" :> ReqBody '[FormUrlEncoded] (Opaque "IssuesPage.ErrorSubscriptionForm") :> Action 'POST (Opaque "IssuesPage.ErrorPatternRejection") (Opaque "IssuesPage.ErrorSubscribed")
   , aiChatPost :: mode :- Capture "issueID" Issues.IssueId :> "ai_chat" :> ReqBody '[FormUrlEncoded] (Opaque "IssuesPage.AIChatForm") :> Post '[HTML] (RespHeaders (Html ()))
   , aiChatHistoryGet :: mode :- Capture "issueID" Issues.IssueId :> "ai_chat" :> "history" :> Get '[HTML] (RespHeaders (Opaque "IssuesPage.IssueChatHistory"))
