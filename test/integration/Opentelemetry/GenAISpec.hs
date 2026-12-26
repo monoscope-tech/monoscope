@@ -414,6 +414,12 @@ spec = around withTestResources do
       renderT datasets `shouldContainAll` ["+17 pts", "67%", "1 crashed"]
       renderT <$> call tr (LLMLibrary.datasetGetH pid "refunds") >>= (`shouldContainAll` ["No cases saved here", "run e1", "run e2"])
       renderT <$> call tr (LLMLibrary.datasetGetH pid "nobody") >>= (`shouldContainAll` ["no experiments in the last 30 days"])
+      -- datasetRow_failedRun_saysError: a run that broke before any case showed only a dash. One naming a blank dataset is no dataset.
+      forM_ ([("e6", "c6", "broken"), ("e7", "c7", "")] :: [(Text, Text, Text)]) \(trId, root, dataset) ->
+        ingestSpanReq tr $ mkSpanRequest trId root Nothing "evaluate" [] (Just $ defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR & PTF.message .~ "boom") [mkAttr "gen_ai.operation.name" "experiment", mkAttr "dataset_name" dataset] (mkResource apiKey []) (addUTCTime (-55) now)
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody broken))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
+      [(d.name, map (.failed) d.runs) | d <- toList broken.rows, d.name `notElem` ["refunds", "other"]] `shouldBe` [("broken", [True])]
+      renderT broken `shouldContainAll` ["Error"]
       -- A case saved from a conversation leads back to it from every run.
       call tr (LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm "refunds" "breaks" Nothing (Just "conv-9")) >>= (`shouldSatisfy` isRight)
       renderT <$> open (pad "c2") Nothing >>= (`shouldContainAll` ["Original conversation", "/llm/conversations/conv-9?from="])
