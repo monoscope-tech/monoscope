@@ -188,6 +188,8 @@ test('every sidebar section swaps in place, without a reload or a stray flyout',
     const w = window as any;
     w.sameDocument = true;
     w.strayFlyout = '';
+    w.swaps = 0;
+    document.addEventListener('htmx:after:swap', (e: any) => { if (e.detail.ctx.request.headers['HX-Boosted']) w.swaps++; });
     const watch = () => {
       for (const el of document.querySelectorAll<HTMLElement>('.nav-flyout:not([data-placed])'))
         if (getComputedStyle(el).visibility === 'visible') w.strayFlyout ||= el.innerText.slice(0, 40);
@@ -198,9 +200,10 @@ test('every sidebar section swaps in place, without a reload or a stray flyout',
   const sections = page.locator('#main-sidenav a.main-nav-link[href^="/p/"]');
   expect(await sections.count()).toBeGreaterThan(8);
   for (const name of await sections.evaluateAll((as) => as.map((a) => a.getAttribute('aria-label')!))) {
-    const swapped = page.evaluate(() => new Promise<string>((done) => document.addEventListener('htmx:after:swap', (e: any) => e.detail.ctx.request.headers['HX-Boosted'] && done(location.pathname))));
+    const swaps = await page.evaluate(() => (window as any).swaps);
     await page.locator(`#main-sidenav a.main-nav-link[aria-label="${name}"]`).click();
-    expect(await swapped, name).toContain(project);
+    await expect.poll(() => page.evaluate(() => (window as any).swaps), { message: name }).toBe(swaps + 1);
+    expect(new URL(page.url()).pathname, name).toContain(project);
   }
   expect(await page.evaluate(() => [(window as any).sameDocument, (window as any).strayFlyout])).toEqual([true, '']);
 });
@@ -260,9 +263,12 @@ test('elements that render themselves survive a swap to the page they are on', a
   for (const [path, parts] of [['/live_tail', ['live-tail']], ['/log_explorer', ['query-editor', 'query-builder', 'analysis-builder']]] as const) {
     await page.goto(project + path);
     for (const part of parts) await expect(page.locator(`#main-content ${part} > *`).first()).toBeAttached();
-    const swapped = page.evaluate(() => new Promise<void>((done) => document.addEventListener('htmx:after:swap', () => done(), { once: true })));
-    await page.evaluate(() => (window as any).setQueryParamAndReload('env', 'staging'));
-    await swapped;
+    // Polled: Playwright can report a promise left pending across the URL change as a destroyed page. A reload loses the mark.
+    await page.evaluate(() => {
+      document.addEventListener('htmx:after:swap', (e: any) => { if (e.detail.ctx.request.action.includes('env=staging')) (window as any).swapped = true; });
+      (window as any).setQueryParamAndReload('env', 'staging');
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).swapped)).toBe(true);
     for (const part of parts) await expect(page.locator(`#main-content ${part} > *`).first(), `${part} on ${path}`).toBeAttached();
   }
 });
