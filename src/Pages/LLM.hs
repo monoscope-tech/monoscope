@@ -72,7 +72,7 @@ import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, mes
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LogItem qualified as LogItem
-import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs)
+import Pkg.Components.Table (Column, Features (..), Pagination (..), SearchMode (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs, withQuery)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.Decisions qualified as Decisions
@@ -83,7 +83,7 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
-import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
+import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links
@@ -436,19 +436,43 @@ overview_ :: Projects.ProjectId -> Html ()
 overview_ pid = div_ [class_ "px-4 pt-3"] $ Widget.embeddedWidgets_ pid $ take 3 $ DashboardTemplates.templateTab "llm-observability.yaml" "Overview" []
 
 
-llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
-llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM currentUrlM = do
+-- | One page of the rows that match @search@, which covers every page. A page past the end shows the last one.
+pagedBy :: Text -> Text -> Maybe Int -> Maybe Int -> (a -> [Text]) -> Table a -> Table a
+pagedBy url search pageM perPageM terms t =
+  t
+    { rows = V.slice from (min perPage $ total - from) matching
+    , features =
+        t.features
+          { search = Just $ ServerPage url search
+          , pagination = Pagination{currentPage, perPage, totalCount = total, baseUrl = bool (withQuery url $ "search=" <> toUriStr search) url $ T.null search, targetId = "llmContainer"} <$ guard (total > min 25 perPage)
+          , resultSummary = bool (Just $ countNoun total "result") t.features.resultSummary $ T.null search
+          , zeroState = bool (Just ZeroState{icon = "magnifying-glass", title = "Nothing matches “" <> search <> "”", description = "Search looks through every page in this time range.", action = ESNone}) t.features.zeroState $ T.null search
+          }
+    }
+  where
+    matching = bool (V.filter (any ((T.toCaseFold search `T.isInfixOf`) . T.toCaseFold) . terms)) identity (T.null search) t.rows
+    total = V.length matching
+    perPage = maybe 25 (max 1 . min 100) perPageM
+    currentPage = max 0 $ min ((total - 1) `div` perPage) $ fromMaybe 0 pageM
+    from = currentPage * perPage
+
+
+llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
+llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP sinceP deferredM currentUrlM = do
   (_, _, bw) <- mkPageCtx pid
   let view = fromMaybe ConversationsView $ find ((== viewM) . Just . viewParam) universe
       -- Experiments run far less often than conversations happen.
       defaultWindow = if view == ExperimentsView then "7D" else "24H"
   window <- mkWindowOr defaultWindow fromP toP sinceP
   now <- Time.currentTime
-  let link v a m s t = windowed window ((urls.traces pid).llmGetH (Just $ viewParam v) a m s t)
-      url = link view agentM modelM signalM topicM (Just "1")
+  let link v a m s t = windowed window ((urls.traces pid).llmGetH (Just $ viewParam v) a m s t Nothing Nothing Nothing)
+      url = windowed window ((urls.traces pid).llmGetH (Just $ viewParam view) agentM modelM signalM topicM pageM perPageM searchM) (Just "1")
+      search = foldMap T.strip searchM
+      paged :: (a -> [Text]) -> Table a -> Table a
+      paged = pagedBy (link view agentM modelM signalM topicM Nothing) search (readMaybe . toString =<< pageM) (readMaybe . toString =<< perPageM)
       want m xs = maybe True (`elem` xs) m
       -- An unset picker stays unset, so each tab opens on its own default window.
-      tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
+      tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
       -- Datasets and prompts are kept, not observed: no time range applies, and their short lists arrive with the page.
       kept = view `elem` [DatasetsView, PromptsView]
       path = T.takeWhile (/= '?')
@@ -458,7 +482,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
     let conversationsIn = do
           (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
-        reset = link view Nothing Nothing Nothing Nothing Nothing
+        reset = windowed window ((urls.traces pid).llmGetH (Just $ viewParam view) Nothing Nothing Nothing Nothing Nothing perPageM searchM) Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
         scoreExplorerUrl name = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
@@ -477,6 +501,8 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
             shown = V.filter (\c -> want agentM c.agents && want modelM c.models && want signalM (labels c) && inTopic c) all'
         pure
           $ ConversationsBody
+          $ paged
+            (\c -> displayTitle c : c.key : c.agents <> c.models <> c.users <> c.services <> labels c)
             base
               { columns = conversationColumns
               , rows = shown
@@ -561,6 +587,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         runs <- (\rs -> Evals.withTotals pid rs rs) =<< Evals.selectExperiments pid window.fromTime window.toTime Nothing
         pure
           $ ExperimentsBody
+          $ paged (\r -> r.name : maybeToList r.dataset)
           $ listing (Evals.experimentColumns True) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
           $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "Run a dataset through your agent with Pydantic Evals and export its spans here to compare runs.", action = docs "Run an experiment"}
       DatasetsView -> do
@@ -580,6 +607,8 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         let topics = topicsOf now conversations
         pure
           $ TopicsBody
+          $ paged
+            (pure . (.template))
             base
               { columns = topicColumns
               , rows = V.fromList topics
@@ -753,7 +782,7 @@ conversationGetH pid key fromP toP sinceP = do
     $ PageCtx
       bw
         { pageTitle = "LLM & Agents"
-        , pageTitleUrl = Just $ windowed window ((urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing) Nothing
+        , pageTitleUrl = Just $ windowed window ((urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) Nothing
         , pageTitleSuffix = Just $ maybe key (truncateText 60 . fromMaybe "Conversation" . (.title)) summary
         , menuItem = Just "LLM & Agents"
         , pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
@@ -1119,7 +1148,7 @@ instance Outcome SignalQueued where
     SignalDeleted pid kind -> listed pid kind
     SignalsRequeued -> Nothing
     where
-      listed pid kind = Just $ (urls.traces pid).llmGetH (Just $ viewParam $ case kind of Decisions.KindSignal -> SignalsView; Decisions.KindJudge -> ScoresView) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      listed pid kind = Just $ (urls.traces pid).llmGetH (Just $ viewParam $ case kind of Decisions.KindSignal -> SignalsView; Decisions.KindJudge -> ScoresView) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   outcomeToast =
     Just . \case
       SignalDeleted _ Decisions.KindSignal -> "Signal deleted"

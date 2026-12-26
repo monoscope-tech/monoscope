@@ -550,7 +550,7 @@ data TelemetryRoutes' mode = TelemetryRoutes'
   , metricCardGetH :: mode :- "metrics" :> "card" :> Capture "metric_name" Text :> QPT "label" :> QPT "metric_source" :> Get '[HTML] (RespHeaders (Opaque "Metrics.MetricFragment"))
   , serviceMapGetH :: mode :- "service_map" :> QPT "from" :> QPT "to" :> QPT "since" :> QPT "env" :> QPT "endpoint_hash" :> Get '[HTML] (RespHeaders (Opaque "ServiceMap.ServiceMapGet"))
   , metricServicesGetH :: mode :- "metrics" :> "services" :> QPT "service_search" :> QPT "metric_source" :> Get '[HTML] (RespHeaders (Opaque "Metrics.MetricServices"))
-  , llmGetH :: mode :- "llm" :> QPT "view" :> QPT "agent" :> QPT "model" :> QPT "signal" :> QPT "topic" :> QPT "from" :> QPT "to" :> QPT "since" :> QPT "deferred" :> HXCurrentURL :> Get '[HTML] (RespHeaders (Opaque "LLM.LLMGet"))
+  , llmGetH :: mode :- "llm" :> QPT "view" :> QPT "agent" :> QPT "model" :> QPT "signal" :> QPT "topic" :> QPT "page" :> QPT "per_page" :> QPT "search" :> QPT "from" :> QPT "to" :> QPT "since" :> QPT "deferred" :> HXCurrentURL :> Get '[HTML] (RespHeaders (Opaque "LLM.LLMGet"))
   , llmSignalPost :: mode :- "llm" :> "signals" :> ReqBody '[FormUrlEncoded] (Opaque "LLM.SignalForm") :> Action 'POST (Opaque "LLM.SignalRejection") (Opaque "LLM.SignalQueued")
   , llmSignalDelete :: mode :- "llm" :> "signals" :> Capture "signal" (UUIDId "llm_signal") :> Action 'DELETE (Opaque "LLM.SignalRejection") (Opaque "LLM.SignalQueued")
   , llmSignalRunPost :: mode :- "llm" :> "signals" :> "run" :> Unrefusable 'POST (Opaque "LLM.SignalQueued")
