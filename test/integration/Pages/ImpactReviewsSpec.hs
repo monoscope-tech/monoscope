@@ -112,6 +112,7 @@ import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (IOException, bracket, bracket_, finally, throwIO, tryAny)
 import UnliftIO.MVar qualified as MVar
 import UnliftIO.Timeout qualified as Timeout
+import Web.ApiHandlers qualified as ApiH
 import Web.HttpApiData (parseUrlPiece)
 import Web.Links (proofRatingPath)
 import Web.Routes qualified as Routes
@@ -4164,6 +4165,29 @@ spec = around withTestResources $ describe "Production impact reviews" do
     map fst closedCalls `shouldNotSatisfy` any ("/reactions" `T.isSuffixOf`)
     map fst closedCalls `shouldSatisfy` any ("/issues/7/comments" `T.isSuffixOf`)
     queued `shouldReturn` 4
+
+  it "apiReview_queuesForTheCallersProjectOnlyAndRefusesWithAReason" \tr -> do
+    setup tr
+    other <- createTestProject tr "review-other"
+    setupProject tr other
+    app <- githubApp tr
+    runQueryEffect tr $ Reviews.updateSettings testPid (Reviews.ReviewSettings "impact-org" "checkout" Reviews.WhenAsked False mempty Nothing Nothing Nothing)
+    let open = pullRequestAt (T.replicate 40 "d") revision 1
+        askAs pr pid reference = runAsBaseRecordingHTTP tr{trATCtx = tr.trATCtx{config = app}} $ githubResponses (\url -> pure $ pr <$ guard ("/pulls/7" `T.isSuffixOf` url)) $ ApiH.apiReviewRequest Impact.requestProjectReview pid $ ApiH.ReviewAsk reference
+        refused pr pid reference reason = (tryAny (askAs pr pid reference >>= evaluateWHNF . snd) <&> either (toText . displayException) (("accepted: " <>) . (.status))) >>= (`shouldSatisfy` T.isInfixOf reason)
+        queuedFor pid = length . filter ((== Reviews.Queued) . (.state)) <$> runQueryEffect tr (Reviews.latestRuns pid)
+    refused open testPid "checkout 7" "owner/repo#number"
+    refused open testPid "impact-org/elsewhere#7" "Connect the repository"
+    refused (withKey "state" "closed" open) testPid "impact-org/checkout#7" "Only an open pull request"
+    queuedFor testPid `shouldReturn` 0
+    (calls, asked) <- askAs open testPid "https://github.com/Impact-Org/Checkout/pull/7/files"
+    asked.status `shouldBe` "queued"
+    map fst calls `shouldNotSatisfy` any ("/comments" `T.isSuffixOf`)
+    traverse queuedFor [testPid, other] `shouldReturn` [1, 0]
+    askAs open testPid "impact-org/checkout#7" >>= (`shouldBe` "already_queued") . (.status) . snd
+    -- Nothing would report a run without its routine, as this ask has no comment to answer.
+    dbExec tr "UPDATE apis.ai_routines SET active = false WHERE project_id = ?" (Only testPid)
+    refused open testPid "impact-org/checkout#7" "Production impact review"
 
   it "proveIt_pausedRoutineExplainsWhyProofCannotStart" \tr -> do
     setup tr
