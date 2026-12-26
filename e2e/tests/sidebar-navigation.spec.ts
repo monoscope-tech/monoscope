@@ -266,3 +266,17 @@ test('elements that render themselves survive a swap to the page they are on', a
     for (const part of parts) await expect(page.locator(`#main-content ${part} > *`).first(), `${part} on ${path}`).toBeAttached();
   }
 });
+
+// Regression: every view is a projection of one cached snapshot, but each tab still answered with a
+// skeleton and a second request, and the two asked for differently spelled windows, so neither reused it.
+test("switching views shows the loaded inventory without a skeleton between them", async ({ page }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/infrastructure/hosts`);
+  await expect(page.locator("#hostsContainer:not([data-deferred-shell])")).toBeVisible();
+  const requests: string[] = [];
+  page.on("request", (r) => new URL(r.url()).pathname.endsWith("/infrastructure/images") && requests.push(r.url()));
+  await page.locator('#main-navbar a[href*="/infrastructure/images"]').click();
+  await expect(page.locator("#imagesContainer")).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(requests.filter((url) => url.includes("deferred=1"))).toEqual([]);
+  await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
+});

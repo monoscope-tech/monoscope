@@ -218,7 +218,8 @@ spec = do
       ((\w -> (Widget.id w, Widget.hideValue w, Widget.standalone w, Widget.legendPosition w)) <$> renderedWidget containerHtml) `shouldReturn` (Just "container-detail-cpu", Just True, Just True, Just "top-right")
       (shellHtml tr (Containers.containerDetailGetH pid (Just "ghost") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)) >>= (`shouldContainAll` ["no longer reporting"])
 
-      -- The first request renders chrome and a self-fetching skeleton, not rows.
+      -- With nothing cached, the first request renders chrome and a self-fetching skeleton, not rows.
+      Cache.purge tr.trATCtx.infrastructureCache
       firstLoads <-
         sequence
           [ shellHtml tr $ Infrastructure.hostsGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
@@ -229,6 +230,10 @@ spec = do
           ]
       map (\h -> map (`T.isInfixOf` h) ["vps-bare-01", "checkout-7fb5b4f859-nlcjs", "data-visible-host-label"]) firstLoads `shouldBe` replicate 5 [False, False, False]
       goldenParts "infrastructure-skeletons" $ concatMap (ordNub . tagsWith ["hx-trigger=\"load, update-query from:window\"", "data-deferred-shell", "Loading host map"]) firstLoads
+      -- Once one view has loaded the window (the skeleton spells it from=&to=), the others answer with their rows.
+      _ <- call tr $ Infrastructure.imagesGetH pid Nothing Nothing (Just "") (Just "") (Just "5M") (Just "1")
+      warm <- shellHtml tr $ Infrastructure.hostsGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "5M") Nothing
+      map (`T.isInfixOf` warm) ["vps-bare-01", "data-deferred-shell"] `shouldBe` [True, False]
 
       -- Host CPU charts normalise across logical cores and repeated samples; a host with no idle
       -- series (or no host metrics at all) gets the empty state, not a chart.

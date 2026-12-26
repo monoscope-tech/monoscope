@@ -447,8 +447,9 @@ defaultWindow = "5M"
 
 
 mkTimeWindow :: UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> TimeWindow
-mkTimeWindow now fromQuery toQuery sinceParam =
-  let sinceQuery = nonEmptyT sinceParam <|> (defaultWindow <$ guard (all (isNothing . nonEmptyT) [fromQuery, toQuery]))
+mkTimeWindow now fromParam toParam sinceParam =
+  let (fromQuery, toQuery) = (nonEmptyT fromParam, nonEmptyT toParam)
+      sinceQuery = nonEmptyT sinceParam <|> (defaultWindow <$ guard (all isNothing [fromQuery, toQuery]))
       (fromM, toM, currentRange) = parseTimeRangeWith now defaultWindow $ TimePicker sinceQuery fromQuery toQuery
       defaultFrom = maybe now (\(f, _, _) -> f) (parseSince now defaultWindow)
    in TimeWindow

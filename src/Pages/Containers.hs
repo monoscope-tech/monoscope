@@ -9,8 +9,9 @@
 -- happen here in Haskell over that result. That keeps the store doing exactly one short-window
 -- read per page view, which matters because wide aggregates over @otel_metrics@ are the query
 -- shape that has repeatedly OOM-killed TimeFusion.
-module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, mkWindow, windowed, infraSnapshot, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, utilizationClass, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
+module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, mkWindow, windowed, infraSnapshot, snapshotBody, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, utilizationClass, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
 
+import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as S
@@ -22,7 +23,7 @@ import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
 import Lucid
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.Containers (ContainerRow (..), Runtime (..), Scope (..), containersInWindowCached, cpuPctOfLimit, freshnessWindow, memPctOfLimit, runtimeOf)
+import Models.Telemetry.Containers (ContainerRow (..), ContainerSnapshotKey, Runtime (..), Scope (..), containersInWindowCached, cpuPctOfLimit, freshnessWindow, memPctOfLimit, runtimeOf)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), RefreshingDeferred (..), callout_, detailSection_, emDash_, emptyState_, entityDrawer_, entityHeader_, factGrid_, infrastructureNavTabs_, metaChip_, pivotLinks_, tableSkeleton_, withDeferredBody)
 import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, headerHint_, inventoryTable, withAttrs, withColHeaderExtra)
@@ -103,7 +104,20 @@ mkWindow fromParam toParam sinceParam = (\now -> TimePicker.mkTimeWindow now fro
 infraSnapshot :: Projects.ProjectId -> TimePicker.TimeWindow -> ATAuthCtx (V.Vector ContainerRow)
 infraSnapshot pid window = do
   appCtx <- Reader.ask @AuthContext
-  containersInWindowCached appCtx.infrastructureCache (pid, window.fromQuery, window.toQuery, window.sinceQuery) (TimePicker.cacheTtl window) pid window.fromTime window.toTime
+  containersInWindowCached appCtx.infrastructureCache (snapshotKey pid window) (TimePicker.cacheTtl window) pid window.fromTime window.toTime
+
+
+snapshotKey :: Projects.ProjectId -> TimePicker.TimeWindow -> ContainerSnapshotKey
+snapshotKey pid window = (pid, window.fromQuery, window.toQuery, window.sinceQuery)
+
+
+-- | 'withDeferredBody' over the snapshot, except that a view opened while another view's snapshot is
+-- still cached answers at once: switching tabs then never shows a skeleton.
+snapshotBody :: Projects.ProjectId -> TimePicker.TimeWindow -> Maybe Text -> Text -> Text -> Html () -> (V.Vector ContainerRow -> a) -> ATAuthCtx (Deferred a)
+snapshotBody pid window deferredM containerId url skeleton render = do
+  appCtx <- Reader.ask @AuthContext
+  cached <- liftIO $ Cache.lookup appCtx.infrastructureCache $ snapshotKey pid window
+  withDeferredBody (deferredM <|> "1" <$ cached) containerId url skeleton $ render <$> infraSnapshot pid window
 
 
 infrastructureBW :: Projects.ProjectId -> Text -> TimePicker.TimeWindow -> BWConfig -> BWConfig
@@ -131,8 +145,7 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
   window <- mkWindow fromParam toParam sinceParam
   let filters = ContainerFilters runtimeM namespaceM nodeM imageM clusterM
       deferredUrl = windowed window ((urls.traces pid).infrastructureContainersGetH runtimeM namespaceM nodeM imageM clusterM) (Just "1")
-  body <- withDeferredBody deferredM "containersContainer" deferredUrl (tableSkeleton_ 10) do
-    allRows <- infraSnapshot pid window
+  body <- snapshotBody pid window deferredM "containersContainer" deferredUrl (tableSkeleton_ 10) \allRows ->
     let
       -- Busiest first: during an incident the container burning CPU is the one you came for.
       rows = sortOn (Down . (.cpuCores)) $ V.toList $ applyFilters filters allRows
@@ -142,8 +155,8 @@ containersGetH pid runtimeM namespaceM nodeM imageM clusterM fromParam toParam s
       place r = [("Pod", r.podName), ("Namespace", r.namespace), ("Node / host", r.nodeName), ("Cluster", r.cluster)] :: [(Text, Maybe Text)]
       values = Map.fromListWith (<>) [((r.containerName, label), one v) | r <- rows, (label, v) <- place r]
       distinct r = [(label, v) | (label, Just v) <- place r, maybe False ((> 1) . S.size) $ Map.lookup (r.containerName, label) values]
-    let table = inventoryTable "containers" deferredUrl
-    pure
+      table = inventoryTable "containers" deferredUrl
+     in
       table
         { columns = containerColumns allRows
         , rows = V.fromList [ContainerVM pid window r (distinct r) | r <- rows]
