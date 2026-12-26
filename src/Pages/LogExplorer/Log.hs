@@ -1449,8 +1449,8 @@ apiLogsPage page = do
     filtersLabel_ :: [Attribute] -> Html () -> Html ()
     filtersLabel_ attrs trailing = label_ (mergedAttrs $ [class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
       faSprite_ "side-chevron-left-in-box" "regular" "w-4 h-4 group-has-[.toggle-filters:checked]/pg:rotate-180 text-iconNeutral"
-      span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:block"] "Show"
-      span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:hidden"] "Hide"
+      span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block"] "Show"
+      span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden"] "Hide"
       "filters"
       trailing
 
@@ -1543,7 +1543,7 @@ apiLogsPage page = do
       sidebar_
         FacetsConfig
           { elemId = "facets-container"
-          , extraClass = "will-change-[width] h-full overflow-y-scroll max-md:shrink max-md:max-h-[55vh] max-md:border-b max-md:border-strokeWeak group-has-[.toggle-filters:checked]/pg:max-w-0 group-has-[.toggle-filters:checked]/pg:overflow-hidden max-md:group-has-[.toggle-filters:checked]/pg:max-h-0 max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:max-h-0 max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:overflow-hidden"
+          , extraClass = "will-change-[width] h-full overflow-y-scroll max-md:shrink max-md:max-h-[55vh] max-md:border-b max-md:border-strokeWeak group-has-[.toggle-filters:checked]/pg:max-w-0 group-has-[.toggle-filters:checked]/pg:overflow-hidden max-md:group-has-[.toggle-filters:checked]/pg:max-h-0"
           , clear = Just [[__|on click repeat for cb in <input[data-field]:checked/> in closest .facet-rail call cb.click() end|]]
           , content = facetGroups <$> page.facetSummary
           , layout = Plain
@@ -1562,15 +1562,12 @@ apiLogsPage page = do
     -- copies would also give the screen reader two aria-live regions for one count.
     -- It overlays the widget's header row; a panel too narrow to clear the centred title stacks it instead.
     rowCountHeader = div_ [class_ "max-md:hidden flex gap-2 py-1 text-sm z-10 w-max bg-bgBase -mb-6 @max-[640px]:mb-0 group-has-[#viz-patterns:checked]/pg:mb-0"] do
-      filtersLabel_ []
-        $ uiToggle_
+      filtersLabel_ [] do
+        uiToggle_
           [ class_ "toggle-filters sr-only"
           , id_ "toggle-filters"
           , [__|
-              init immediately
-                if window.innerWidth < 768 set my.checked to true
-                else set my.checked to (localStorage.getItem('toggle-filter-checked') is 'true')
-                end
+              init
                 wait 300ms
                 js document.getElementById('filterElement')?.refreshLayout?.() end
               on change
@@ -1579,6 +1576,8 @@ apiLogsPage page = do
                 js document.getElementById('filterElement')?.refreshLayout?.() end
             |]
           ]
+        -- A plain script, so the panel is already hidden when the page first paints.
+        script_ "document.getElementById('toggle-filters').checked=innerWidth<768||localStorage.getItem('toggle-filter-checked')==='true'"
       span_ [class_ "text-strokeWeak", Aria.hidden_ "true"] "|"
       rowCountDisplay_ "" countText suffixText
 
