@@ -1619,13 +1619,15 @@ isByosPlan :: Text -> Bool
 isByosPlan = (== "bring your own storage") . T.toLower
 
 
--- | Projects whose plan advertises 30 days of retention and whose telemetry sits in our bucket.
+-- | Projects whose logs and traces are kept for 30 days (metrics for 13 months) in our bucket.
 -- Plans are listed rather than excluded, so an unlimited, self-hosted or unrecognised plan keeps its data.
+-- The public demo and our own past3 project are opted in by id.
 thirtyDayRetentionProjects :: DB es => Eff es [ProjectId]
 thirtyDayRetentionProjects =
   EHasql.interp
     [HI.sql|SELECT p.id FROM projects.projects p
-           WHERE lower(p.payment_plan) IN ('free', 'onboarding', 'graduatedpricing', 'bring nothing') AND p.s3_bucket IS NULL
+           WHERE (lower(p.payment_plan) IN ('free', 'onboarding', 'graduatedpricing', 'bring nothing')
+                  OR p.id IN (#{demoProjectId}, '87576849-4941-49d3-a15d-680fef88a1a8')) AND p.s3_bucket IS NULL
              AND EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id)|]
 
 

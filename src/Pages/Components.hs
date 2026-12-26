@@ -423,7 +423,7 @@ freePricing pid isCurrent =
         "Free forever"
         (priceDisplay_ [] "0" "/per month")
         (pricingButton_ isCurrent "bg-fillStrong text-textInverse-strong" [type_ "button"] "Start free")
-        ["10K events per day", "1 user: project owner only", "Opentelemetry Logs, Traces and Metrics", "Last 30 days data retention"]
+        ["10K events per day", "1 user: project owner only", "Opentelemetry Logs, Traces and Metrics", "30 days of logs and traces, 13 months of metrics"]
         "What's included:"
 
 
@@ -439,7 +439,7 @@ popularPricing pid lemonUrl isCurrent freeTierEnabled trialEligible useStripe =
           "This plan can be adjusted"
           (priceDisplay_ [term "hx-live:text" "(v => v <= 2e7 ? 29 : 29 + (v - 2e7) / 1e6)(+q('#price_range').value)"] "29" "/per month")
           (pricingCta_ pid "GraduatedPricing" "btn-primary" lemonUrl isCurrent trialEligible useStripe)
-          ["Fully managed cloud service", "Predictable usage-based pricing", "Intelligent incident alerts", "Query your data in english", "30 days data retention included"]
+          ["Fully managed cloud service", "Predictable usage-based pricing", "Intelligent incident alerts", "Query your data in english", "30 days of logs and traces, 13 months of metrics"]
           (span_ [] $ when freeTierEnabled $ "Everything in " >> span_ [class_ "text-textBrand"] "free" >> " plus...")
 
 
