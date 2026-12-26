@@ -48,7 +48,7 @@ spec = around withTestResources do
     it "maps OpenInference, OpenLLMetry and Vercel AI SDK spans onto the GenAI conventions and prices inference" \tr -> do
       pid <- createTestProject tr "GenAI dialects"
       apiKey <- createTestAPIKey tr pid "genai"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       let emitIn trId n name attrs = ingestSpanLinked tr apiKey trId ("a" <> show n) Nothing name attrs (addUTCTime (fromIntegral n) now)
           emit = emitIn "6e1f"
       emit (1 :: Int) "openinference llm" [("openinference.span.kind", "LLM"), ("llm.model_name", "gpt-4o"), ("llm.token_count.prompt", "1000"), ("llm.token_count.completion", "100"), ("llm.input_messages.0.message.role", "user"), ("llm.input_messages.0.message.content", "Why is checkout slow?"), ("session.id", "conv-1")]
@@ -122,7 +122,7 @@ spec = around withTestResources do
     it "keeps each trace-less Claude Code session its own conversation, and leaves look-alike app logs alone" \tr -> do
       pid <- createTestProject tr "Claude Code"
       apiKey <- createTestAPIKey tr pid "claude-code"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       let event n session promptId attrs = ingestLogRecord tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) ("claude_code." <> fromMaybe "" (lookup "event.name" attrs)) ([("session.id", session), ("prompt.id", promptId)] <> attrs) (addUTCTime n now)
       event 1 "sess-a" "p1" [("event.name", "user_prompt"), ("prompt", "Fix the failing build")]
       event 2 "sess-a" "p1" [("event.name", "api_request"), ("model", "claude-sonnet-4-5"), ("input_tokens", "10"), ("cache_read_tokens", "5000"), ("output_tokens", "20"), ("cost_usd", "0.0021")]
@@ -144,7 +144,7 @@ spec = around withTestResources do
     it "lists a trace spread over hours as one conversation, on both read paths" \tr -> do
       pid <- createTestProject tr "LLM hours"
       apiKey <- createTestAPIKey tr pid "hours"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let emit n ago name attrs = ingestSpanLinked tr apiKey "8c4e" ("c" <> show n) Nothing name attrs (addUTCTime (negate ago) now)
           chat n ago = emit n ago "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-h"), ("gen_ai.usage.input_tokens", "10")]
@@ -160,7 +160,7 @@ spec = around withTestResources do
     it "prices Pi's durable sessions from pi-otel: one conversation per routine run, input counted with its cache" \tr -> do
       pid <- createTestProject tr "Pi"
       apiKey <- createTestAPIKey tr pid "pi"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       let piSpan n name attrs = ingestSpanLinked tr apiKey "5a1e" ("p" <> show n) Nothing name ([("gen_ai.system", "pi"), ("gen_ai.conversation.id", "routine-run")] <> attrs) (addUTCTime (fromIntegral n) now)
           chat n = piSpan n "chat claude-sonnet-4-5" [("gen_ai.operation.name", "chat"), ("gen_ai.provider.name", "anthropic"), ("gen_ai.request.model", "claude-sonnet-4-5"), ("gen_ai.usage.input_tokens", "10"), ("gen_ai.usage.output_tokens", "5"), ("gen_ai.usage.cache_read_input_tokens", "1000"), ("gen_ai.usage.cache_write_input_tokens", "50"), ("pi.cost.usd", "0.0123")]
       piSpan (0 :: Int) "invoke_agent pi" [("gen_ai.operation.name", "invoke_agent"), ("gen_ai.agent.name", "pi")]
@@ -176,7 +176,7 @@ spec = around withTestResources do
     it "scores conversations from evaluation events and people, on the list, the step and the Scores tab" \tr -> do
       pid <- createTestProject tr "LLM scores"
       apiKey <- createTestAPIKey tr pid "scores"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let ago n = addUTCTime (negate n) now
           (from, to) = around' now
@@ -222,7 +222,7 @@ spec = around withTestResources do
     it "compares an experiment with the previous run of its dataset, regressions first" \tr -> do
       pid <- createTestProject tr "LLM experiments"
       apiKey <- createTestAPIKey tr pid "experiments"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let run trId root dataset at passRate cases = do
             ingestSpanLinked tr apiKey trId root Nothing "evaluate {name}" [("gen_ai.operation.name", "experiment"), ("name", "run " <> trId), ("task_name", "answer"), ("dataset_name", dataset), ("n_cases", show @Text (length cases)), ("assertion_pass_rate", passRate)] at
@@ -260,7 +260,7 @@ spec = around withTestResources do
       pid <- createTestProject tr "LLM datasets"
       other <- createTestProject tr "LLM datasets, another project"
       apiKey <- createTestAPIKey tr pid "datasets"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
           said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
@@ -301,7 +301,7 @@ spec = around withTestResources do
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
       pid <- createTestProject tr "LLM prompts"
       apiKey <- createTestAPIKey tr pid "prompts"
-      now <- getCurrentTime
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
           save template note = call tr $ LLMLibrary.promptPostH pid $ LLMLibrary.PromptForm "support" template note
