@@ -1,4 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE StrictData #-}
 
 module BackgroundJobs (notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
@@ -1039,9 +1038,7 @@ reportProjectUsage authCtx pid =
                         -- Only the shared events item needs restating; a dimension with an
                         -- item of its own is already priced for it.
                         Right (Projects.LemonSqueezyEventsItem _) -> Projects.lemonSqueezyEventsEquivalent kind qty
-                        Right (Projects.LemonSqueezyMeter _) -> qty
-                        Right (Projects.StripeMeter _ _) -> qty
-                        Left _ -> qty
+                        Right (Projects.LemonSqueezyMeter _); Right (Projects.StripeMeter _ _); Left _ -> qty
           Log.logInfo "Usage to report" $ AE.object ["project_id" AE..= pid.toText, "events" AE..= totals.events, "event_bytes" AE..= totals.eventBytes, "metrics" AE..= totals.metrics, "metric_bytes" AE..= totals.metricBytes, "replays" AE..= totals.replays, "ai_input_tokens" AE..= totals.aiInputTokens, "ai_output_tokens" AE..= totals.aiOutputTokens, "ai_cost_microusd" AE..= totals.aiCostMicrousd, "chunks" AE..= length chunks]
           Projects.recordUsageWindow pid wStart nowU totals chunks
 
@@ -1118,8 +1115,7 @@ reportProjectUsage authCtx pid =
               for_ (nonEmpty $ map (.id) pending) \ids ->
                 whenLeftM_ (tryAny $ Projects.markUsageSubmissionFailed Projects.Failed ids "NoBillingProvider: paid plan has no usable billing provider") \e ->
                   Log.logAttention "NoBillingProvider mark failed — backlog stuck" ("project_id", pid.toText, "chunks", length ids, "error", toText (displayException e))
-            Projects.StripeProvider -> submitPending
-            Projects.LemonSqueezyProvider -> submitPending
+            Projects.StripeProvider; Projects.LemonSqueezyProvider -> submitPending
 
 
 -- | Daily scheduler tick: books tomorrow, then seeds the day's app-wide and per-project jobs.
@@ -1680,8 +1676,7 @@ checkFreeTierUsageNotifications pids now = forM_ pids \pid -> tryStep "free-tier
     let notice = case freeTierUsageStatus limit (seen, kept) of
           FreeTierExceeded{} -> Just Projects.NoticeExceeded
           FreeTierSampled{} -> Just Projects.NoticeSampling
-          FreeTierOk -> Nothing
-          NotFreeTier -> Nothing
+          FreeTierOk; NotFreeTier -> Nothing
     whenJust notice \n -> whenM (Projects.claimFreeTierNotice pid n) do
       (sev, eventName, bodyMsg) :: (SeverityLevel, Text, Text) <- case n of
         Projects.NoticeExceeded ->
@@ -2261,8 +2256,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
           let alertType = case sub.errorState of
                 AESEscalating -> EscalatingErrors
                 AESRegressed -> RegressedErrors
-                AESNew -> NewRuntimeError
-                AESOngoing -> NewRuntimeError
+                AESNew; AESOngoing -> NewRuntimeError
               baseUrl = projectUrl ctx pid
               errorsUrl = issuePageUrl ctx pid sub.issueId
               occText = (show sub.occurrences1h <> "/hr") <$ guard (sub.occurrences1h > 0)
@@ -2338,8 +2332,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                       Incidents.AlreadyRecorded{} -> Tx.condemn $> Right NotificationSkipped
                       -- An alert is always the start of an episode, so arriving
                       -- without one open means this claim raced another worker.
-                      Incidents.NoOpenEpisode -> conflict
-                      Incidents.Rejected _ -> conflict
+                      Incidents.NoOpenEpisode; Incidents.Rejected _ -> conflict
           decision <- either (throwIO . IncidentCommitError) pure committed
           case decision of
             NotificationSkipped -> pass
@@ -3295,13 +3288,11 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
             result <- Incidents.recordIncidentEventTx update
             let conflict = Tx.condemn $> Left result
             case result of
-              Incidents.Recorded{} -> pure $ Right $ Just (alertUrl, flapping)
-              Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping)
+              Incidents.Recorded{}; Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping)
               -- A recovery with no open episode has nothing left to close; any
               -- other change arriving without one is out of order.
               Incidents.NoOpenEpisode | isRecovery -> pure $ Right $ Just (alertUrl, False)
-              Incidents.NoOpenEpisode -> conflict
-              Incidents.Rejected _ -> conflict
+              Incidents.NoOpenEpisode; Incidents.Rejected _ -> conflict
       case committed of
         Left result -> throwIO $ IncidentCommitError result
         Right Nothing -> pure False
@@ -3431,9 +3422,7 @@ jobsWorkerConfig logger appCtx tp projectTools =
       LogJobFailed job err FailPermanent _
         | Just failure <- CE.fromException @GitSyncJobFailure err ->
             void $ runBackground logger appCtx tp $ Log.logAttention "Repository sync retries exhausted" (job.jobId, job.jobAttempts, show @Text failure)
-      LogPoll -> pass
-      LogDeletionPoll _ -> pass
-      LogWebUIRequest -> pass
+      LogPoll; LogDeletionPoll _; LogWebUIRequest -> pass
       LogText t | "concurrency control" `T.isInfixOf` t -> pass
       logEvent -> runLogT "OddJobs" logger LogAttention $ LogLegacy.logInfo "Background jobs ping." (show @Text logLevel, show @Text logEvent)
 
@@ -3949,10 +3938,10 @@ groupAnomaliesByEndpointHash = map (\grp -> (getEndpointHash (head grp), grp)) .
   where
     getEndpointHash a = case a.anomalyType of
       ApiChanges.ATEndpoint -> a.targetHash
-      ApiChanges.ATUnknown -> T.take 8 a.targetHash
-      ApiChanges.ATField -> T.take 8 a.targetHash
-      ApiChanges.ATShape -> T.take 8 a.targetHash
-      ApiChanges.ATFormat -> T.take 8 a.targetHash
+      ApiChanges.ATUnknown
+      ApiChanges.ATField
+      ApiChanges.ATShape
+      ApiChanges.ATFormat
       ApiChanges.ATRuntimeException -> T.take 8 a.targetHash
 
 
@@ -5283,8 +5272,7 @@ runSlackIncidentDeliveries = do
           Just _ | Just retryAt <- retryAtM, retryAt > now -> pure $ Incidents.DeliveryRetry retryAt "ratelimited"
           Just sd | sd.teamId == delivery.teamId -> do
             let (operation, parent) = case delivery.operation of
-                  Incidents.PostRoot -> (Notify.SlackPost, Nothing)
-                  Incidents.PostStandalone -> (Notify.SlackPost, Nothing)
+                  Incidents.PostRoot; Incidents.PostStandalone -> (Notify.SlackPost, Nothing)
                   Incidents.PostReply ts -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
                   Incidents.PostAnalysis ts _ -> (Notify.SlackPost, Just $ Incidents.slackTimestampText ts)
                   Incidents.UpdateRoot ts -> (Notify.SlackUpdate $ Incidents.slackTimestampText ts, Nothing)

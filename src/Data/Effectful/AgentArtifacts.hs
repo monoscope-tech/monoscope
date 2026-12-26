@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.AgentArtifacts (AgentArtifacts (..), Asset (..), ArtifactFailure (..), FixedIssue (..), fixBranchPrefix, fixBranch, fixMarkerPrefix, fixMarker, ownsBody, appendedBody, publicationTitle, severityLabel, plain, clean, RetainedFix, retainedFix, MediaBytes, verifiedBytes, PublicationArchive, archiveBytes, configuredBucket, assetFile, assetMime, retainFixMedia, readFixMedia, packageFixMedia, benchmarkSummary, publicationDescription, runAgentArtifactsReal, runAgentArtifactsTest) where
 
 import Conduit (runConduit, (.|))

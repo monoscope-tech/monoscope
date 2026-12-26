@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- |
 -- Module      : Pkg.AI
 -- Description : Unified AI/LLM system for natural language to KQL query generation
@@ -1310,8 +1308,7 @@ buildSystemPrompt config now =
                   , "Append one \"## " <> localNow "%H:%M" <> "\" section with what this run observed. When nothing changed, append a single line saying so rather than repeating earlier sections."
                   ]
                     <> ["Use highlight_on_home for findings the team should see today. Choose issue for a regression, improvement for a measured gain and insight otherwise." | HighlightOnHome `elem` initialLocalOperations config]
-            InteractiveReadOnly -> []
-            DurableRun{} -> []
+            InteractiveReadOnly; DurableRun{} -> []
       copilotSection = flip foldMap (pageContext config) \page ->
         let root = "/p/" <> config.projectId.toText
          in unlines
@@ -1385,8 +1382,7 @@ runAgenticChatWithHistory suppliedConfig requestedInput model apiKey = do
        in case context.source of
             Issues.ScheduledRun -> pure (requestedInput, context.instructions)
             Issues.FixRun{} -> throwIO AgentStopped
-            Issues.TriggeredRun{} -> retained
-            (Issues.InteractiveRun{}; Issues.ConversationRun{}) -> retained
+            Issues.TriggeredRun{}; Issues.InteractiveRun{}; Issues.ConversationRun{} -> retained
     InteractiveReadOnly -> pure (requestedInput, Nothing)
   let config = initialConfig{customContext = instructions <> initialConfig.customContext}
       -- A run that may act on a routine owner's authority, with no one asking, reads only its stored task: any role

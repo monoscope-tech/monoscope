@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Models.Projects.Projects (
   OnboardingStep (..),
   -- Users

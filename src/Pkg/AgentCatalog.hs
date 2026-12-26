@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pkg.AgentCatalog (
   Tool (..),
   SlackRead (..),
@@ -152,9 +150,7 @@ minimumPermission :: AgentPolicy -> ProjectMembers.Permissions
 minimumPermission = \case
   ReadOnly permission -> permission
   ConversationWrite -> ProjectMembers.PView
-  ProjectMemoryWrite -> ProjectMembers.PEdit
-  ProjectWrite -> ProjectMembers.PEdit
-  ExternalPublication -> ProjectMembers.PEdit
+  ProjectMemoryWrite; ProjectWrite; ExternalPublication -> ProjectMembers.PEdit
   Administration{} -> ProjectMembers.PAdmin
 
 

@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, RelatedFix (..), relatedFixes, deferRelated, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), MissingSignal (..), QuietWindow (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, previousAttempts, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
@@ -142,8 +140,7 @@ advance setup progress (Observe check) = do
     Collecting -> do
       expect Agent.Base setup.base
       when (check.status == Agent.Failed) $ case check.regression of
-        Just Agent.InjectedTest{} -> pass
-        Just Agent.RetainedTest{} -> pass
+        Just Agent.InjectedTest{}; Just Agent.RetainedTest{} -> pass
         (Nothing; Just Agent.ScriptCheck{}) -> Left TestArtifactRequired
       pure $ if check.status == Agent.Failed then Reproduced (Reproduction check) else Collecting
     Checking repro@(Reproduction frozen) candidate verification -> do

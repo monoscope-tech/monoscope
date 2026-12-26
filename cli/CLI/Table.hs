@@ -183,13 +183,8 @@ parseSeverity :: Text -> Maybe Severity
 parseSeverity (map toUpper . toString . T.strip -> s) = case s of
   "TRACE" -> Just SevTrace
   "DEBUG" -> Just SevDebug
-  "INFO" -> Just SevInfo
-  "INFORMATION" -> Just SevInfo
-  "WARN" -> Just SevWarn
-  "WARNING" -> Just SevWarn
-  "ERROR" -> Just SevError
-  "ERR" -> Just SevError
-  "FATAL" -> Just SevFatal
-  "CRITICAL" -> Just SevFatal
-  "CRIT" -> Just SevFatal
+  "INFO"; "INFORMATION" -> Just SevInfo
+  "WARN"; "WARNING" -> Just SevWarn
+  "ERROR"; "ERR" -> Just SevError
+  "FATAL"; "CRITICAL"; "CRIT" -> Just SevFatal
   _ -> Nothing

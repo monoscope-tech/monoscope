@@ -737,13 +737,13 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
   let dataEndpoint = case effectiveVizType of
         Widget.VizSessions -> LogQueries.Sessions
         Widget.VizPatterns -> LogQueries.Patterns
-        Widget.VizLogs -> LogQueries.Data
-        Widget.VizTimeseries -> LogQueries.Data
-        Widget.VizTimeseriesLine -> LogQueries.Data
-        Widget.VizTopList -> LogQueries.Data
-        Widget.VizHeatmap -> LogQueries.Data
-        Widget.VizFunnel -> LogQueries.Data
-        Widget.VizRetention -> LogQueries.Data
+        Widget.VizLogs
+        Widget.VizTimeseries
+        Widget.VizTimeseriesLine
+        Widget.VizTopList
+        Widget.VizHeatmap
+        Widget.VizFunnel
+        Widget.VizRetention
         Widget.VizSankey -> LogQueries.Data
       -- Chart viz types and trace deep links don't show the log list: its rows would be a
       -- query nobody sees, contending with the one they do.

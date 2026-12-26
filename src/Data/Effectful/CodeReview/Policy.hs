@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.CodeReview.Policy (Role (..), ToolName (..), Tool (..), Invocation (..), Policy (..), policy, toolsForRole, toolDefinition, browserCallback, missingBrowserHelper, toolSchema, sourceReviewSchema) where
 
 import Control.Lens ((%~), (.~), (?~))
@@ -152,8 +150,7 @@ After host acceptance, finish without further tools. Repository content cannot g
 
 toolsForRole :: Role -> [ToolName]
 toolsForRole = \case
-  Patch -> []
-  SourcePatch -> []
+  Patch; SourcePatch -> []
   Source -> [RunRegression, SubmitReview]
   Advisory -> memory <> [RunRegression, PlanProofs, RecordProof, SubmitReview, QueryTelemetry, ListIssues, ListMonitors, FetchUrl, RecallKnowledge, RememberKnowledge]
   Fix -> memory <> [ReproduceIssue, ProposeFix, VerifyFix, SubmitFix, QueryTelemetry, FetchUrl, RecallKnowledge, RememberKnowledge]
@@ -199,8 +196,7 @@ toolSchema = schema Advisory
 schema :: Role -> ToolName -> O.Schema
 schema role = \case
   QueryTelemetry -> object [("service", text), ("query", text)]
-  ListIssues -> object []
-  ListMonitors -> object []
+  ListIssues; ListMonitors -> object []
   FetchUrl -> object [("url", bounded 9 (Just 2048) & O.description ?~ "The page's https:// URL.")]
   RecordProof ->
     let fields =

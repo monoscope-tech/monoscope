@@ -168,9 +168,7 @@ gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
     -- A metric dimension, so a handful of labels rather than one per rejection.
     rejectionReason :: Git.WebhookRejection -> Text
     rejectionReason = \case
-      Git.SignatureMissing -> "missing"
-      Git.WebhookIdMissing -> "missing"
-      Git.TimestampMissing -> "missing"
+      Git.SignatureMissing; Git.WebhookIdMissing; Git.TimestampMissing -> "missing"
       Git.MalformedSecret -> "malformed_secret"
       Git.SignatureMismatch -> "invalid"
 
@@ -252,8 +250,7 @@ instance Outcome GitSyncRemoval where
   outcomeBody = toHtml
   outcomeRedirect = \case
     ChooseRepository pid -> Just $ urls.repositoriesGet pid Nothing Nothing
-    Disconnected _ -> Nothing
-    Kept _ -> Nothing
+    Disconnected _; Kept _ -> Nothing
 
 
 gitSyncSettingsDeleteH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done GitSyncRemoval))
@@ -845,8 +842,7 @@ data SelectRejection = NoRepositorySelected | RepositoryListFailed Text | Reposi
 instance Refusal SelectRejection where
   refusalMessage = \case
     NoRepositorySelected -> "Select at least one repository"
-    RepositoryListFailed _ -> "Could not connect repositories"
-    RepositoryUnavailable _ -> "Could not connect repositories"
+    RepositoryListFailed _; RepositoryUnavailable _ -> "Could not connect repositories"
   refusalDetail = \case
     NoRepositorySelected -> Nothing
     RepositoryListFailed err -> Just err

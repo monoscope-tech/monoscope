@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.GitPublication.Native (publish, validToken) where
 
 import Conduit (runConduit, (.|))

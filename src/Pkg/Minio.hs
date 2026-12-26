@@ -13,11 +13,9 @@ import Relude
 isTransientError :: Minio.MinioErr -> Bool
 isTransientError = \case
   MErrHTTP (HttpExceptionRequest _ c) -> case c of StatusCodeException r _ -> statusCode (responseStatus r) >= 500; ConnectionFailure _ -> True; ConnectionClosed -> True; _ -> False
-  MErrHTTP _ -> False
-  MErrIO _ -> False
+  MErrHTTP _; MErrIO _ -> False
   MErrService (ServiceErr code _) -> code `elem` ["InternalError", "RequestTimeout", "ServiceUnavailable", "SlowDown", "Throttling"]
-  MErrService _ -> False
-  MErrValidation _ -> False
+  MErrService _; MErrValidation _ -> False
 
 
 -- | Reuse the application transport while keeping credentials, endpoint,

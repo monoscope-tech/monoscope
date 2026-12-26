@@ -1162,8 +1162,7 @@ data EventStep = Older | Newer | Recommended
 adjacentHashEvent :: DB es => Projects.ProjectId -> Text -> EventStep -> UTCTime -> Eff es (Maybe (Text, UTCTime))
 adjacentHashEvent pid hashKey step from = case step of
   Recommended -> nearest lo hi
-  Older -> viaBuckets
-  Newer -> viaBuckets
+  Older; Newer -> viaBuckets
   where
     -- With no other event in the window the plain lookup read the whole day raw (57 s on
     -- shipbubble). Look beside @from@ first; failing that, ask which 30-minute buckets hold the
@@ -2965,10 +2964,8 @@ classifyFrontendSpan :: T.Text -> Maybe (T.Text, T.Text)
 classifyFrontendSpan = \case
   "documentLoad" -> Just ("page load", "badge-info")
   "documentFetch" -> Just ("document", "badge-info")
-  "resourceFetch" -> Just ("resource", "badge-neutral")
-  "resource" -> Just ("resource", "badge-neutral")
-  "navigation" -> Just ("navigation", "badge-info")
-  "route.change" -> Just ("navigation", "badge-info")
+  "resourceFetch"; "resource" -> Just ("resource", "badge-neutral")
+  "navigation"; "route.change" -> Just ("navigation", "badge-info")
   "click" -> Just ("click", "badge-action")
   "submit" -> Just ("submit", "badge-action")
   "keydown" -> Just ("keydown", "badge-action")

@@ -82,8 +82,7 @@ data EventKind = EKLog | EKSpan
 validateKind :: Text -> Either Text EventKind
 validateKind = \case
   "log" -> Right EKLog
-  "span" -> Right EKSpan
-  "trace" -> Right EKSpan
+  "span"; "trace" -> Right EKSpan
   t -> Left $ "--kind must be one of: log, trace, span; got '" <> t <> "'"
 
 

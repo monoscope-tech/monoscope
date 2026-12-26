@@ -401,9 +401,7 @@ scopeUserSql postgres pid sql = do
     isSemicolon = \case SqlOther ';' -> True; _ -> False
     dropTrailingSemicolon ts = case dropWhile blank (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
     unlexable a b = case (a, b) of
-      (SqlName ["e"] _, SqlLit _) -> True
-      (SqlName ["u"] _, SqlOther '&') -> True
-      (SqlOther '$', _) -> True
+      (SqlName ["e"] _, SqlLit _); (SqlName ["u"] _, SqlOther '&'); (SqlOther '$', _) -> True
       _ -> False
     bare = \case SqlName [k] raw | T.all (/= '"') raw -> Just k; _ -> Nothing
     -- A quoted word, or any word straight after AS, is a name: as a keyword, the alias in

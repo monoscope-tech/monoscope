@@ -145,11 +145,8 @@ refuse e =
       NoSuchTail -> (Servant.err404, "No such live tail.")
       TailExpired -> (Servant.err404, "This live tail has expired. Start a new one.")
     registerStatus = \case
-      LT.TooManySubscriptionsForUser _ -> Servant.err409
-      LT.TooManySubscriptionsForProject _ -> Servant.err409
-      LT.NotAFilter -> Servant.err400
-      LT.BadQuery _ -> Servant.err400
-      LT.QueryTooLong _ -> Servant.err400
+      LT.TooManySubscriptionsForUser _; LT.TooManySubscriptionsForProject _ -> Servant.err409
+      LT.NotAFilter; LT.BadQuery _; LT.QueryTooLong _ -> Servant.err400
 
 
 -- | Push the lease out.

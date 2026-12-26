@@ -1,4 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
 
 module Pages.ImpactReviewsSpec (spec) where
 
@@ -6006,8 +6005,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
               stored <- Memory.writePage reviewPid write.edit.pageId write.edit.version Nothing write.edit.document $ Memory.Agent write.attemptId
               when (invocation == 1) $ liftIO $ MVar.putMVar committed () >> MVar.takeMVar release
               pure $ first show $ AE.toJSON <$> stored
-            Catalog.PublishPullRequestComment{} -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
-            Catalog.EnrichIssue{} -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
+            Catalog.PublishPullRequestComment{};
+              Catalog.EnrichIssue{} -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
           executeWrite = runTestBg frozenTime tr $ AI.executeNativeOperation runContext operation perform
       late <- withAsync executeWrite \worker -> do
         Timeout.timeout (10 * 1000000) (MVar.takeMVar committed) `shouldReturn` Just ()
@@ -6366,8 +6365,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             (\receipt -> liftIO $ runQueryEffect tr (Usage.recordUsage testPid (Usage.Fix fid) receipt) `shouldReturn` True)
             (\receipt -> liftIO $ runQueryEffect tr (Usage.recordAllocation testPid (Usage.Fix fid) receipt) `shouldReturn` True)
       case (mode, outcome) of
-        ("", Right Agent.Admitted{}) -> pass
-        ("--reject", Right Agent.Rejected{}) -> pass
+        ("", Right Agent.Admitted{}); ("--reject", Right Agent.Rejected{}) -> pass
         _ -> outcome `shouldSatisfy` isLeft
     totals <- runQueryEffect tr $ Usage.usageTotals Usage.Fixes testPid
     fmap (\total -> (total.usage.calls, total.usage.costNanousd, total.usage.unreportedAttempts)) (find ((== Just fid) . (.runId)) totals) `shouldBe` Just (6, 252000, 0)

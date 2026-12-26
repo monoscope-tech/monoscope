@@ -246,8 +246,7 @@ applySummarizeByClauseToQC sqlCfg (Just (SummarizeByClause items)) qc =
   where
     isBinFunc = \case
       ByBinFunc _ -> True
-      BySubject _ -> False
-      ByScalarFunc _ -> False
+      BySubject _; ByScalarFunc _ -> False
 
 
 -- | Display a sort field for SQL generation, resolving aggregation aliases to

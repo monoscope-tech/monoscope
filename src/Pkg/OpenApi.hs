@@ -175,18 +175,14 @@ jsonType = \case
 -- [Just "uuid",Just "date",Just "md5",Nothing]
 openApiFormat :: Text -> Maybe Text
 openApiFormat f = case T.dropAround (`elem` ("{}" :: String)) f of
-  "text" -> Nothing
-  "bool" -> Nothing
-  "null" -> Nothing
+  "text"; "bool"; "null" -> Nothing
   "integer" -> Just "int64"
   "float" -> Just "double"
   "url" -> Just "uri"
   "base64" -> Just "byte"
-  "YYYY-MM-DD" -> Just "date"
-  "YYYYMMDD" -> Just "date"
+  "YYYY-MM-DD"; "YYYYMMDD" -> Just "date"
   "HH:MM:SS" -> Just "time"
-  "YYYY-MM-DDThh:mm:ss.sTZD" -> Just "date-time"
-  "YYYY-MM-DD HH:MM:SS" -> Just "date-time"
+  "YYYY-MM-DDThh:mm:ss.sTZD"; "YYYY-MM-DD HH:MM:SS" -> Just "date-time"
   other -> Just other
 
 

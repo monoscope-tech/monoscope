@@ -1168,8 +1168,7 @@ syncSlackConnect token staff pid title create emails resend
 -- | Invited or already in the channel: nothing left to send.
 inviteSettled :: InviteStatus -> Bool
 inviteSettled = \case
-  Invited _ -> True
-  AlreadyMember -> True
+  Invited _; AlreadyMember -> True
   InviteFailed _ -> False
 
 

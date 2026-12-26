@@ -1461,9 +1461,7 @@ metricRequestHasOverflow req =
       Just (PM.Metric'Histogram histogram) -> any histogramOverflow (histogram ^. PMF.dataPoints)
       Just (PM.Metric'ExponentialHistogram histogram) -> any exponentialHistogramOverflow (histogram ^. PMF.dataPoints)
       Just (PM.Metric'Summary summary) -> any (tooLarge . (^. PMF.count)) (summary ^. PMF.dataPoints)
-      Just (PM.Metric'Gauge _) -> False
-      Just (PM.Metric'Sum _) -> False
-      Nothing -> False
+      Just (PM.Metric'Gauge _); Just (PM.Metric'Sum _); Nothing -> False
     histogramOverflow point = tooLarge (point ^. PMF.count) || any tooLarge (point ^. PMF.bucketCounts)
     exponentialHistogramOverflow point =
       tooLarge (point ^. PMF.count)

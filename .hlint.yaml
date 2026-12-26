@@ -35,6 +35,7 @@
   - "-XMultiWayIf"
   - "-XMultilineStrings"
   - "-XNoImplicitPrelude"
+  - "-XOrPatterns"
   - "-XOverloadedLabels"
   - "-XOverloadedLists"
   - "-XOverloadedRecordDot"

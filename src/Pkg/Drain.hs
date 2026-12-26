@@ -397,8 +397,7 @@ stripMetadataBlobs t = foldl' stripOne t metaPrefixes
         let remaining = dropJsonValue $ T.drop (T.length prefix) match
          in stripOne (unwords $ filter (not . T.null) [T.stripEnd before, T.stripStart remaining]) prefix
     dropJsonValue txt = case T.uncons txt of
-      Just ('{', _) -> scanBraces 0 txt
-      Just ('[', _) -> scanBraces 0 txt
+      Just ('{', _); Just ('[', _) -> scanBraces 0 txt
       _ -> T.dropWhile (not . isSpace) txt
     scanBraces depth txt = case T.uncons txt of
       Nothing -> ""
@@ -484,8 +483,7 @@ buildDrainBatch tokenize logId sampleContent initial items now =
             else
               let (tree', change, group') = updateTreeWithLogM False tree (V.length tokens) (V.head tokens) tokens lid (sampleContent item) now
                   (members', evicted') = case change of
-                    NewGroup -> (members, evicted)
-                    MatchedGroup -> (members, evicted)
+                    NewGroup; MatchedGroup -> (members, evicted)
                     EvictedGroup old ->
                       (Map.delete old.groupId members, withMembers (Map.findWithDefault Seq.empty old.groupId members) (logGroupResult old) : evicted)
                   next = if T.null lid then members' else Map.insertWith (flip (<>)) group'.groupId (one lid) members'

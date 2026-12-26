@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | LLM & agent observability: conversations, model calls, tools, tokens and cost, read
 -- from GenAI spans that 'Pkg.GenAI' normalised at ingest (docs/llm-observability.md).
 module Pages.LLM (

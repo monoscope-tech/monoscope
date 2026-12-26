@@ -260,8 +260,7 @@ scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" 
       Passed -> SuccessBadge
       Failed -> ErrorBadge
       Errored -> WarningBadge
-      Measured _ -> NeutralBadge
-      Labelled _ -> NeutralBadge
+      Measured _; Labelled _ -> NeutralBadge
 
 
 digest_ :: Digest -> Html ()
@@ -661,8 +660,7 @@ changePill_ = \case
   Regressed -> tonePill_ ErrorBadge "Regressed"
   Improved -> tonePill_ SuccessBadge "Improved"
   StillFailing -> tonePill_ NeutralBadge "Still failing"
-  Unchanged -> pass
-  NotCompared -> pass
+  Unchanged; NotCompared -> pass
 
 
 -- | With the dataset column, or without it on the dataset's own page.

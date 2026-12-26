@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Settings (
   billingUrl,
   -- Audit log
@@ -375,8 +373,7 @@ instance Outcome ApiMut where
   outcomeBody = toHtml
   outcomeToast =
     Just . \case
-      ApiPost{} -> "Created API Key successfully"
-      ApiPostCopy _ -> "Created API Key successfully"
+      ApiPost{}; ApiPostCopy _ -> "Created API Key successfully"
       ApiKeyToggled ActivateApiKey _ _ -> "Activated API Key Successfully"
       ApiKeyToggled RevokeApiKey _ _ -> "Revoked API Key Successfully"
       ApiKeyToggled RestrictToIngest _ _ -> "Restricted the API key to ingest"

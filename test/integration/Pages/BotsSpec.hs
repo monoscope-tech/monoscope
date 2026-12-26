@@ -1,4 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
 
 module Pages.BotsSpec (spec) where
 
@@ -1387,8 +1386,8 @@ spec = around withTestResources do
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
             ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           transport secondPage = withHTTPResponses \opts url -> case url of
-            "https://slack.com/api/conversations.members" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
-            "https://slack.com/api/agents.sessions.setStatus" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
+            "https://slack.com/api/conversations.members";
+              "https://slack.com/api/agents.sessions.setStatus" -> pure $ Just "{\"ok\":true,\"members\":[\"U0123ABCDEF\"]}"
             "https://slack.com/api/chat.postMessage" -> pure $ Just "{\"ok\":true,\"ts\":\"1735689610.000001\",\"members\":[\"U0123ABCDEF\"]}"
             "https://slack.com/api/conversations.replies" -> do
               opts ^. Wreq.param "latest" `shouldBe` ["1735689603.000001"]
@@ -1542,8 +1541,7 @@ spec = around withTestResources do
           stop user ts = event ts & key "event_id" . _String .~ ("stop-" <> user <> ts) & key "event" .~ AE.object ["type" AE..= ("agent_session_stopped" :: Text), "channel" AE..= ("CSTOP" :: Text), "thread_ts" AE..= ("1735689600.000001" :: Text), "user" AE..= (user :: Text), "event_ts" AE..= (ts :: Text)]
           transport = withHTTPResponses \_ endpoint -> do
             reject <- case endpoint of
-              "https://slack.com/api/chat.stopStream" -> readIORef rejectRefresh
-              "https://slack.com/api/chat.update" -> readIORef rejectRefresh
+              "https://slack.com/api/chat.stopStream"; "https://slack.com/api/chat.update" -> readIORef rejectRefresh
               "https://slack.com/api/agents.sessions.setStatus" -> do
                 attempt <- atomicModifyIORef' sessionCalls (\n -> (n + 1, n))
                 if attempt == 0 then pure False else readIORef rejectReset

@@ -84,7 +84,6 @@ ghc-options:
   - -Wno-unused-top-binds
   # Wants `data X` for `pattern X` in import/export lists, which hlint (ghc-lib-parser 9.12) cannot parse.
   - -Wno-pattern-namespace-specifier
-  - -Wno-error=incomplete-record-selectors
   - -Wno-ambiguous-fields
   # - -plugin-package hiedb-plugin -fplugin Plugin.HieDb
   # - "-prof"
@@ -105,6 +104,7 @@ default-extensions:
   - MultilineStrings
   - MultiWayIf
   - NoImplicitPrelude
+  - OrPatterns
   - OverloadedLabels
   - OverloadedLists
   - OverloadedRecordDot

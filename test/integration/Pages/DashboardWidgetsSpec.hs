@@ -277,9 +277,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     Done rejected <- call tr $ Dashboards.dashboardYamlPutH testPid dashId $ Dashboards.YamlForm "widgets: ["
     rejected `shouldSatisfy` \case
       Dashboards.YamlRejected (GitSync.YamlUnparseable _) -> True
-      Dashboards.YamlRejected (GitSync.DashboardInvalid _) -> False
-      Dashboards.YamlSaved{} -> False
-      Dashboards.YamlReadOnly -> False
+      Dashboards.YamlRejected (GitSync.DashboardInvalid _); Dashboards.YamlSaved{}; Dashboards.YamlReadOnly -> False
     write $ Dashboards.dashboardWidgetPutH testPid dashId Nothing (Just "second-tab") (widgetOf Widget.WTStat "Added To Second")
     write $ Dashboards.dashboardDuplicateWidgetPostH testPid dashId "second-widget" Nothing
     write $ Dashboards.dashboardWidgetReorderPatchH testPid dashId (Just "first-tab") (reorder [("first-widget", (6, 4, 6, 2))])

@@ -413,11 +413,7 @@ alertBulkActionH pid action form = do
     -- Spelled out so a new action has to state which tab the user lands on.
     tabAfter = case action of
       BADeactivate -> TabInactive
-      BAReactivate -> TabActive
-      BAMute -> TabActive
-      BAUnmute -> TabActive
-      BAResolve -> TabActive
-      BADelete -> TabActive
+      BAReactivate; BAMute; BAUnmute; BAResolve; BADelete -> TabActive
 
 
 unifiedMonitorsGetH

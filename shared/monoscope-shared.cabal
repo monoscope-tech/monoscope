@@ -25,7 +25,6 @@ common warnings
     -Wno-all-missed-specialisations
     -Wno-ambiguous-fields
     -Wno-error=deprecations
-    -Wno-error=incomplete-record-selectors
     -Wno-error=unused-packages
     -Wno-implicit-prelude
     -Wno-missed-specialisations
@@ -58,6 +57,7 @@ common warnings
     MultilineStrings
     MultiWayIf
     NoImplicitPrelude
+    OrPatterns
     OverloadedLabels
     OverloadedRecordDot
     OverloadedStrings

@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Issues (
   issueListGetH,
   issueSignalsGetH,
@@ -329,8 +327,7 @@ assignError pid assigneeM err = do
 -- [Right Nothing,Right Nothing,Left NotAMember,Left (MalformedAssignee "bob")]
 parseAssignee :: [ProjectMembers.ProjectMemberVM] -> Maybe Text -> Either AssigneeRejection (Maybe Projects.UserId)
 parseAssignee members = \case
-  Nothing -> Right Nothing
-  Just "" -> Right Nothing
+  Nothing; Just "" -> Right Nothing
   Just t -> case UUIDId <$> UUID.fromText t of
     Nothing -> Left $ MalformedAssignee t
     Just uid -> bool (Left NotAMember) (Right $ Just uid) (any ((== uid) . (.userId)) members)
@@ -462,14 +459,14 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
       patternM <- case Issues.issuePayload issue of
         Just (Issues.LogPatternP d) -> LogPatterns.getLogPatternByHash pid d.sourceField d.patternHash
         Just (Issues.LogPatternRateChangeP d) -> LogPatterns.getLogPatternByHash pid d.sourceField d.patternHash
-        Just (Issues.RuntimeExceptionP _) -> pure Nothing
-        Just (Issues.ApiChangeP _) -> pure Nothing
-        Just (Issues.QueryAlertP _) -> pure Nothing
-        Just (Issues.PerformanceP _) -> pure Nothing
-        Just (Issues.FrontendP _) -> pure Nothing
-        Just (Issues.UptimeP _) -> pure Nothing
-        Just (Issues.CronP _) -> pure Nothing
-        Just (Issues.FeedbackP _) -> pure Nothing
+        Just (Issues.RuntimeExceptionP _)
+        Just (Issues.ApiChangeP _)
+        Just (Issues.QueryAlertP _)
+        Just (Issues.PerformanceP _)
+        Just (Issues.FrontendP _)
+        Just (Issues.UptimeP _)
+        Just (Issues.CronP _)
+        Just (Issues.FeedbackP _)
         Nothing -> pure Nothing
       stateEvent <- enriching "latest_state_event" $ Issues.selectLatestStateEvent issue.id
       errorM <- bool (pure Nothing) (ErrorPatterns.getErrorPatternLByHash pid issue.targetHash now) (issue.issueType == Issues.RuntimeException)
@@ -513,13 +510,10 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
                 let near = Telemetry.getEndpointTraceId pid d.endpointMethod d.endpointPath isFirst
                     created = zonedTimeToUTC issue.createdAt
                 if isFirst then near created else near now >>= maybe (near created) (pure . Just)
-            Just (Issues.QueryAlertP _) -> pure Nothing
-            Just (Issues.LogPatternP _) -> pure Nothing
-            Just (Issues.LogPatternRateChangeP _) -> pure Nothing
+            Just (Issues.QueryAlertP _); Just (Issues.LogPatternP _); Just (Issues.LogPatternRateChangeP _) -> pure Nothing
             Just (Issues.PerformanceP d) -> pure $ Just (d.traceId, d.observedAt)
             Just (Issues.FrontendP d) -> pure $ (,d.observedAt) <$> d.traceId
-            Just (Issues.UptimeP _) -> pure Nothing
-            Just (Issues.CronP _) -> pure Nothing
+            Just (Issues.UptimeP _); Just (Issues.CronP _) -> pure Nothing
             Just (Issues.FeedbackP d) -> pure $ (,d.observedAt) <$> d.traceId
             Nothing -> pure Nothing
       mTraceRef <- maybe defaultTraceRef (\ev -> pure $ Just (ev.traceId, ev.at)) eventM
@@ -533,8 +527,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
             Just (Issues.FeedbackP d) -> d.observedAt
             Just (Issues.UptimeP d) -> d.downSince
             Just (Issues.CronP d) -> d.expectedBy
-            Just (Issues.ApiChangeP _) -> zonedTimeToUTC issue.createdAt
-            Nothing -> zonedTimeToUTC issue.createdAt
+            Just (Issues.ApiChangeP _); Nothing -> zonedTimeToUTC issue.createdAt
           selectedAt = maybe recordedAt snd mTraceRef
           defaultSinceRange
             | ageH < 1 = "1H" :: Text
@@ -1138,8 +1131,7 @@ issueHeader_ v@IssueView{..} = header_ [class_ "max-md:px-3 px-4 max-md:pt-4 pt-
           Just (Issues.RuntimeExceptionP d) -> do
             whenJust (errM >>= (.base.errorData.runtime)) $ metadataChip_ "code"
             whenJust ((\m p -> m <> " " <> p) <$> d.requestMethod <*> d.requestPath) $ span_ [class_ "text-xs font-mono text-textWeak break-all"] . toHtml
-          Just (Issues.QueryAlertP _) -> pass
-          Just (Issues.ApiChangeP _) -> pass
+          Just (Issues.QueryAlertP _); Just (Issues.ApiChangeP _) -> pass
           Just (Issues.CronP d) -> metadataChip_ "clock" $ bool "Failed run" "Missed check-in" (d.failure == Issues.CFMissed)
           Just (Issues.FeedbackP d) -> metadataChip_ "comment" $ fromMaybe "Anonymous" (d.userName <|> d.contactEmail)
           Just (Issues.UptimeP d) -> metadataChip_ "clock" $ "Down since " <> agoText now d.downSince
@@ -1214,8 +1206,7 @@ issueAggregate_ v@IssueView{..} = do
       a_ [href_ $ issueDetailUrl pid issue.id, class_ "text-textBrand hover:underline"] "Jump to latest occurrence"
   case Issues.issuePayload issue of
     Nothing -> unparsablePayload_
-    Just (Issues.LogPatternP _) -> issueVolumeChart_ "Pattern Volume"
-    Just (Issues.LogPatternRateChangeP _) -> issueVolumeChart_ "Pattern Volume"
+    Just (Issues.LogPatternP _); Just (Issues.LogPatternRateChangeP _) -> issueVolumeChart_ "Pattern Volume"
     Just (Issues.PerformanceP d) ->
       contextCard_ "Impact in the sample trace" $ div_ [class_ "p-4 flex items-start gap-8"] $ figures_ [("Duration", show @Text (round d.durationImpactMs :: Int) <> " ms"), ("Queries", show d.repeatCount), ("Database", fromMaybe "\x2014" d.dbSystem)]
     Just (Issues.FeedbackP d) ->
@@ -2048,8 +2039,7 @@ resolveErrorPostH pid errUuid inNextRelease = act do
           Incidents.ErrorResolutionConflict conflict -> do
             Log.logAttention "Error resolution could not commit incident updates" (pid, err.id, show @Text conflict)
             pure $ Left IncidentChanged
-          Incidents.ErrorResolved -> resolved
-          Incidents.ErrorAlreadyResolved -> resolved
+          Incidents.ErrorResolved; Incidents.ErrorAlreadyResolved -> resolved
 
 
 -- | Resolve an error pattern and close its incident episode, notifying as the user.
@@ -2698,8 +2688,7 @@ issueRowAttrs (IssueVM _ issue) = class_ "group/row hover:bg-fillWeaker" : sty
     sty = case issue.base.severity of
       Issues.Critical -> [style_ "box-shadow: inset 3px 0 0 var(--color-fillError-strong)"]
       Issues.Warning -> [style_ "box-shadow: inset 3px 0 0 var(--color-fillWarning-strong)"]
-      Issues.Info -> []
-      Issues.Low -> []
+      Issues.Info; Issues.Low -> []
 
 
 apiChangeData :: Issues.Issue -> Maybe Issues.APIChangeData
@@ -2741,8 +2730,7 @@ anomalyStatusIndicator issue
   | otherwise = case issue.severity of
       Issues.Critical -> Just ("octagon-exclamation", "text-iconError", "Critical")
       Issues.Warning -> Just ("triangle-alert", "text-iconWarning", "Warning")
-      Issues.Info -> Nothing
-      Issues.Low -> Nothing
+      Issues.Info; Issues.Low -> Nothing
 
 
 statusIcon_ :: Text -> Issues.Issue -> Html ()
@@ -2898,16 +2886,14 @@ severityTone :: Issues.IssueSeverity -> Maybe BadgeColor
 severityTone = \case
   Issues.Critical -> Just ErrorBadge
   Issues.Warning -> Just WarningBadge
-  Issues.Info -> Nothing
-  Issues.Low -> Nothing
+  Issues.Info; Issues.Low -> Nothing
 
 
 issueStateBadge_ :: Maybe Issues.IssueEvent -> Html ()
 issueStateBadge_ = \case
   Just Issues.IERegressed -> tonePill_ ErrorBadge "REGRESSED"
   Just Issues.IEEscalated -> tonePill_ ErrorBadge "ESCALATED"
-  Just Issues.IEResolved -> tonePill_ SuccessBadge "RESOLVED"
-  Just Issues.IEAutoResolved -> tonePill_ SuccessBadge "RESOLVED"
+  Just Issues.IEResolved; Just Issues.IEAutoResolved -> tonePill_ SuccessBadge "RESOLVED"
   Just Issues.IEReopened -> tonePill_ WarningBadge "REOPENED"
   Just Issues.IEAckExpired -> tonePill_ WarningBadge "ACK EXPIRED"
   _ -> pass
