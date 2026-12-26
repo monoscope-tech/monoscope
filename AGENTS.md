@@ -11,7 +11,7 @@ This file provides guidance to coding agents working in this repository.
 
 ## Project Overview
 
-Monoscope is an open-source observability platform (Haskell, GHC 9.12.2) that ingests logs, traces, and metrics via OpenTelemetry and stores them in S3-compatible storage via TimeFusion (custom time-series DB backed by PostgreSQL/TimescaleDB). Frontend is server-side rendered HTML (Lucid + HTMX) with TypeScript web components (Vite).
+Monoscope is an open-source observability platform (Haskell, GHC 9.14.2) that ingests logs, traces, and metrics via OpenTelemetry and stores them in S3-compatible storage via TimeFusion (custom time-series DB backed by PostgreSQL/TimescaleDB). Frontend is server-side rendered HTML (Lucid + HTMX) with TypeScript web components (Vite).
 
 ### Storage: telemetry lives in TimeFusion only
 

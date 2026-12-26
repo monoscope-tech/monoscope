@@ -82,7 +82,8 @@ ghc-options:
   - -Wno-missing-kind-signatures
   - -Wno-type-defaults
   - -Wno-unused-top-binds
-  - -Wno-unused-imports
+  # Wants `data X` for `pattern X` in import/export lists, which hlint (ghc-lib-parser 9.12) cannot parse.
+  - -Wno-pattern-namespace-specifier
   - -Wno-error=incomplete-record-selectors
   - -Wno-ambiguous-fields
   # - -plugin-package hiedb-plugin -fplugin Plugin.HieDb
@@ -166,7 +167,6 @@ tests:
       - monoscope-shared
       - monoscope-cli
       - monoscope-proto
-      - hs-opentelemetry-instrumentation-auto
       - doctest >= 0.20
       - async
       - directory
@@ -206,7 +206,6 @@ tests:
       # CLI.Harness drives the real CLI parser and captures its stdout.
       - optparse-applicative
       - silently
-      - hs-opentelemetry-instrumentation-auto
       - hs-opentelemetry-instrumentation-hasql
       - hs-opentelemetry-instrumentation-wai
       # HasqlGuardSpec captures the DB spans the pool emits.
@@ -243,12 +242,10 @@ tests:
       - hasql-interpolate
       - hasql-pool
       - hasql-transaction
-      - pg-entity
       - postgresql-simple
       - effectful
       - servant
       - servant-server
-      - servant-htmx
       - resource-pool
       - generic-lens
       - odd-jobs
@@ -282,13 +279,11 @@ tests:
       - base16-bytestring
       - directory
       - filepath
-      - pg-transact
       - openapi3
       - monad-time-effectful
       - ki
       - ki-effectful
       - effectful-core
-      - effectful-postgresql
       - process
       - typed-process
       - unix
@@ -319,7 +314,6 @@ tests:
       - monoscope
       - monoscope-shared
       - base # System.ServerSpec imports Control.Concurrent/Exception directly (not via relude)
-      - hs-opentelemetry-instrumentation-auto
       - hspec
       - langchain-hs
       - relude >= 1.2.0.0
@@ -337,9 +331,6 @@ tests:
       - neat-interpolation
       - aeson-qq
       - extra
-      - effectful-core
-      - log-effectful
-      - log-base
       - vector
       - time
       - hasql
@@ -348,7 +339,6 @@ tests:
       # System.ServerSpec drives hashedAssetMiddleware with a bare Request
       - wai
       - http-types
-      - http-api-data
   # test-dev: lib + integration tests as ONE GHCi target (Jade's cabal test-dev trick).
   # Use via `make live-test-dev`. Library deps come from hpack-includes/lib-deps.yaml
   # (shared with `library`); integration-only extras listed inline. Not run by `make test` / CI.
@@ -396,9 +386,10 @@ benchmarks:
       - -threaded
       - -rtsopts
       - -with-rtsopts=-N
+    build-tools:
+      - hspec-discover:hspec-discover
     dependencies:
       - monoscope
-      - hs-opentelemetry-instrumentation-auto
       - hspec
       - relude >= 1.2.0.0
       - time

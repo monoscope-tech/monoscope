@@ -106,7 +106,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files qualified as Posix
 import System.Posix.Signals qualified as Signal
 import System.Process.Typed (createPipe, getPid, getStdin, getStdout, nullStream, proc, readProcessStdout, readProcessStdout_, setEnv, setStderr, setStdin, setStdout, setWorkingDir, stopProcess, waitExitCode, withProcessTerm)
-import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..), atAuthToBase)
+import System.Types (ATBackgroundCtx, ATBaseCtx, Done (..))
 import UnliftIO.Async (cancel, concurrently, waitCatch, withAsync)
 import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (IOException, bracket, bracket_, finally, throwIO, tryAny)

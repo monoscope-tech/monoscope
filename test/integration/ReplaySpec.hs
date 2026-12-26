@@ -32,7 +32,6 @@ import Pages.Replay (RawJson (..), ReplayManifest (..), ReplayPayload (..), Repl
 import Pkg.Metrics (wireTypeErrorsRef)
 import Pkg.Minio qualified as Storage
 import Pkg.TestUtils
-import System.Config (AuthContext (..))
 import System.Mem (performGC)
 import System.Timeout (timeout)
 

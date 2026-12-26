@@ -111,7 +111,7 @@ RUN entry="$(node -p "require('./static/public/assets/web-components/dist/manife
 # release.sh writes back only from builds containing master, so a stale base never regresses it.
 ARG CACHE_WRITE_BACK=false
 RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/.cabal/store \
-    --mount=type=cache,id=monoscope-production-dist-v3,target=/cache \
+    --mount=type=cache,id=monoscope-production-dist-v4,target=/cache \
     flock /cache/lock sh -c '[ ! -d /cache/dist ] || { rm -rf /build/dist-newstyle && cp -a /cache/dist /build/dist-newstyle; }' && \
     (command -v hpack >/dev/null && hpack || echo "hpack not installed, using committed monoscope.cabal") && \
     find /build/dist-newstyle -name 'BodyWrapper.*' -delete && \
@@ -142,7 +142,7 @@ COPY shared ./shared
 COPY cli ./cli
 COPY scripts/cli-bin.sh scripts/package-cli.sh scripts/check-cli-linkage.sh ./scripts/
 RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/.cabal/store \
-    --mount=type=cache,id=monoscope-impact-cli-dist-v1,target=/build/dist-newstyle,sharing=locked \
+    --mount=type=cache,id=monoscope-impact-cli-dist-v2,target=/build/dist-newstyle,sharing=locked \
     sed '/^packages:/s/ \./ /; /^[[:space:]]*proto\/$/d' cabal.project > cabal.project.cli && \
     cabal build --project-file=cabal.project.cli monoscope-cli:exe:monoscope -j --semaphore --ghc-options="-O2 -split-sections -optl-Wl,--gc-sections +RTS -A128m -n4m -V0 -RTS" && \
     scripts/package-cli.sh "$(scripts/cli-bin.sh --project-file=cabal.project.cli --ghc-options="-O2 -split-sections -optl-Wl,--gc-sections +RTS -A128m -n4m -V0 -RTS")" /build/monoscope

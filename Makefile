@@ -1,5 +1,5 @@
 # Single source of truth for GHC version: cabal.project's `with-compiler: ghc-X.Y.Z`.
-# Dockerfile.deps and .github/workflows/cli-release.yml must be kept in sync manually.
+# Dockerfile.haskell, Dockerfile.deps and ci/compose.yml must be kept in sync manually.
 GHC_VERSION := $(shell awk '/^with-compiler:[[:space:]]*ghc-/ {sub(/^ghc-/, "", $$2); print $$2}' cabal.project)
 GHC := ghc-$(GHC_VERSION)
 ARCH := $(shell uname -m | sed 's/arm64/aarch64/' | tr '[:upper:]' '[:lower:]')
@@ -136,7 +136,7 @@ live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log
 
 live-test-reload:
-	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
 
 live-test-reload-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
@@ -175,14 +175,14 @@ live-test-dev: build-chart-cli $(IMPACT_WORKER_DEPS) timefusion-start
 	@trap 'exit 130' INT TERM; while :; do \
 	  $(REAP_GHCI); \
 	  USE_EXTERNAL_DB=true LOG_LEVEL=attention TIMEFUSION_PG_TEST_URL=$(TIMEFUSION_PG_TEST_URL) \
-	  ghcid --command 'cabal repl monoscope:test:test-dev -fdevtest --no-semaphore --ghc-options="-j$(NCPUS) -O0" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
+	  ghcid --command 'cabal repl monoscope:test:test-dev -fdevtest --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
 		--test ':! $(REAP_GHCI)' --test ':cmd Prelude.fmap (":main " Prelude.++) (Prelude.readFile ".test-args")' --reload=.test-args $(RELOAD_ENV) --warnings 2>&1; \
 	  $(GHCID_RESTART); \
 	done | tee -a build-test-dev.log
 
 hot-reload:
 	livereload -f reload.trigger static/public/ & \
-	ghcid --command 'cabal repl --no-semaphore' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl --no-semaphore --ghc-options=-Wno-error=unused-imports' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
 
 watch:
 	# https://github.com/MercuryTechnologies/ghciwatch/issues/143
@@ -295,7 +295,7 @@ live-test-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
 
 live-reload-doctests:
-	ghcid --command 'cabal repl lib:monoscope --no-semaphore --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
+	ghcid --command 'cabal repl lib:monoscope --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
 
 # One pinned fourmolu for laptops and the fourmolu workflow: a different version
 # reformats nearly every file, so the bot rewrote signed-off trees and the

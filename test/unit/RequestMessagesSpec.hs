@@ -3,7 +3,6 @@ module RequestMessagesSpec (spec) where
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ
 import ProcessMessage qualified as RequestMessages
-import Relude
 import Test.Hspec
 
 

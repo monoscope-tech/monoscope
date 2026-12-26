@@ -25,7 +25,7 @@ import PyF (fmt)
 import Relude
 import Relude.Extra.Foldable1 (minimumOn1)
 import Text.Megaparsec (parse)
-import Utils (formatUTC, nonEmptyT)
+import Utils (formatUTC)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 
 

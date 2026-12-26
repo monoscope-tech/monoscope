@@ -99,7 +99,6 @@ library
     , directory
     , effectful
     , effectful-core
-    , extra
     , filepath
     , granite                       >=0.7 && <0.8
     , hs-opentelemetry-api
@@ -148,7 +147,6 @@ test-suite cli-tests
   ghc-options:    -threaded -O0
   build-depends:
     , aeson
-    , aeson-qq
     , base
     , brick
     , bytestring

@@ -156,7 +156,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import Network.HTTP.Types.URI qualified as URI
-import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriAuthority, uriPort, uriRegName, uriScheme)
+import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriPort, uriRegName)
 import Numeric (showFFloat, showHex)
 import Pkg.CLIFormat (parseSummaryEl)
 import Pkg.DeriveUtils (embedIconEntries)

@@ -207,10 +207,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: dist-newstyle
-          key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
-            ${{ runner.os }}-container-cabal-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
 
       - &download-frontend
         name: Download frontend artifacts
@@ -249,7 +249,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: dist-newstyle
-          key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
 
       # package.yaml already passes -fwrite-ide-info; the build emits .hie files
       # alongside .o files in dist-newstyle, which weeder walks.
