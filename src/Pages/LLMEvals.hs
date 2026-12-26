@@ -7,19 +7,21 @@ module Pages.LLMEvals (
   Score (..),
   Evaluation (..),
   Giver (..),
-  ScoreSummary (..),
+  Results (..),
   Experiment (..),
   Case (..),
   Change (..),
-  failureLabel,
+  flagLabel,
+  flagTone,
   selectEvaluations,
   evaluationsOf,
   summarise,
+  digest,
+  digest_,
   scorePill_,
   dash_,
   number_,
-  scoreColumns,
-  scoreCard_,
+  evalCard_,
   selectExperiments,
   withTotals,
   runCap,
@@ -60,7 +62,7 @@ import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.LLMTypes (Evaluation (..), Giver (..), Score (..), Verdict (..))
+import Models.Telemetry.LLMTypes (Evaluation (..), Giver (..), Rule (..), Score (..), Verdict (..))
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), callout_, localTimeFmt_, tonePill_)
@@ -68,6 +70,7 @@ import Pages.Containers (mkWindowOr, pctText, windowed)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
+import Pkg.Decisions (SignalKind (..))
 import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
@@ -102,12 +105,6 @@ verdictOf err label value
     word = T.toLower . T.strip <$> label
 
 
-isMember :: Evaluation -> Bool
-isMember e = case e.giver of
-  Member _ -> True
-  (Evaluator; Judge) -> False
-
-
 eventName, humanSource, judgeSource :: Text
 eventName = "gen_ai.evaluation.result"
 humanSource = "human"
@@ -131,8 +128,8 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       , ("user.id",) . AE.String <$> member
       ]
     (source, member) = case e.giver of
-      Evaluator -> (Nothing, Nothing)
-      Judge -> (Just judgeSource, Nothing)
+      (Evaluator; BuiltIn _) -> (Nothing, Nothing)
+      Model _ -> (Just judgeSource, Nothing)
       Member uid -> (Just humanSource, Just uid)
     (label, value) = case e.score.verdict of
       Passed -> (Just "pass", Just 1)
@@ -185,11 +182,11 @@ selectEvaluations pid from to scope =
       ( e.score.name
       , e.giver
       , case e.giver of
-          Evaluator -> Left (e.at, e.traceId, e.parentId, e.conversation, e.target)
-          (Judge; Member _) -> Right (e.conversation <|> Just e.traceId)
+          (Evaluator; BuiltIn _) -> Left (e.at, e.traceId, e.parentId, e.conversation, e.target)
+          (Model _; Member _) -> Right (e.conversation <|> Just e.traceId)
       )
     evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user) =
-      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Judge else maybe Evaluator Member (user <* guard (source == Just humanSource))}
+      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Model KindJudge else maybe Evaluator Member (user <* guard (source == Just humanSource))}
 
 
 -- | A 'selectEvaluations' row, positionally as its query selects it.
@@ -206,15 +203,14 @@ evaluationsOf conversations evals = M.fromListWith (<>) [(key, [e]) | e <- rever
     byTrace = M.fromList [(t, key) | (key, traces) <- conversations, t <- traces]
 
 
--- | One evaluator's scores for one target over a window.
-data ScoreSummary = ScoreSummary {name :: Text, target :: Maybe Text, human :: Bool, scores :: NonEmpty Evaluation}
+-- | One eval's results for one target, newest first; every member's ratings are one eval.
+data Results = Results {name :: Text, target :: Maybe Text, giver :: Giver, results :: NonEmpty Evaluation}
 
 
-summarise :: [Evaluation] -> [ScoreSummary]
-summarise evals =
-  sortOn
-    (Down . length . (.scores))
-    [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (<>) [((e.score.name, e.target, isMember e), one e) | e <- reverse evals]]
+summarise :: [Evaluation] -> [Results]
+summarise evals = [Results{..} | ((giver, name, target), results) <- M.toList $ M.fromListWith (<>) [((anyone e.giver, e.score.name, e.target), one e) | e <- reverse evals]]
+  where
+    anyone = \case Member _ -> Member ""; g -> g
 
 
 -- | A set of verdicts at a glance: a pass rate, else an average, else its most common labels.
@@ -251,9 +247,20 @@ verdictText = \case
   Errored -> "error"
 
 
--- | A failed score as a conversation's flag.
-failureLabel :: Evaluation -> Text
-failureLabel e = if isMember e then "Rated bad" else e.score.name <> " failed"
+-- | A failed result as its conversation's flag. An eval that names a problem is the flag; one that names a requirement failed it.
+flagLabel :: Giver -> Text -> Text
+flagLabel giver name = case giver of
+  (BuiltIn _; Model KindSignal) -> name
+  (Model KindJudge; Evaluator) -> name <> " failed"
+  Member _ -> "Rated bad"
+
+
+flagTone :: Giver -> BadgeColor
+flagTone = \case
+  BuiltIn (ToolError; ModelError) -> ErrorBadge
+  BuiltIn (Truncated; Filtered; Looping; ContextPressure) -> WarningBadge
+  Model KindSignal -> WarningBadge
+  Model KindJudge; Evaluator; Member _ -> ErrorBadge
 
 
 -- | A score as name and result; the reason is a hover away. People rate good or bad, not pass or fail.
@@ -261,7 +268,7 @@ scorePill_ :: Score -> Html ()
 scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" r | r <- toList s.reason]) $ tonePill_ tone label
   where
     label
-      | s.name == humanScore, s.verdict `elem` [Passed, Failed] = if s.verdict == Passed then "Good" else "Bad"
+      | s.name == humanScore, s.verdict `elem` [Passed, Failed] = if s.verdict == Passed then "Rated good" else "Rated bad"
       | otherwise = truncateText 40 s.name <> " · " <> verdictText s.verdict
     tone = case s.verdict of
       Passed -> SuccessBadge
@@ -274,8 +281,7 @@ digest_ :: Digest -> Html ()
 digest_ = \case
   PassRate r -> div_ [class_ "flex items-center gap-2"] do
     div_ [class_ "h-1.5 flex-1 overflow-hidden rounded-full bg-fillWeak"] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> pctText r] ""
-    strong_ [class_ "w-10 text-right font-medium tabular-nums text-textStrong"] $ toHtml $ pctText r
-    span_ [class_ "sr-only"] "passed"
+    span_ [class_ "w-[4.5rem] whitespace-nowrap text-right text-textWeak"] $ strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml $ pctText r) >> " pass"
   Average x -> span_ [class_ "text-textWeak"] $ "avg " >> strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml $ formatScore x)
   Labels ls -> div_ [class_ "flex flex-wrap gap-1"] do
     forM_ (take 3 ls) \(l, n) -> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs text-textWeak"] $ toHtml (truncateText 24 l) >> " " >> span_ [class_ "tabular-nums text-textStrong"] (show n)
@@ -289,27 +295,6 @@ dash_ = span_ [class_ "text-textWeak"] "—"
 
 number_ :: Text -> Html ()
 number_ = span_ [class_ "tabular-nums text-textWeak"] . toHtml
-
-
-scoreColumns :: [Column ScoreSummary]
-scoreColumns =
-  [ col
-      "Score"
-      ( \s -> div_ [class_ "flex min-w-0 flex-col"] do
-          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml s.name) >> when s.human (span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] "People")
-          whenJust s.target $ span_ [class_ "truncate text-xs text-textWeak"] . toHtml
-      )
-      & fillCol
-  , col "Result" (digest_ . digest . verdicts) & withAttrs [class_ "min-w-56"]
-  , col "Failed" (count_ "text-textError" . length . filter (== Failed) . verdicts) & withAttrs [class_ "w-20 text-right"]
-  , col "Errors" (count_ "text-textWarning" . length . filter (== Errored) . verdicts) & withAttrs [class_ "w-20 text-right max-md:hidden"]
-  , col "Scored" (count_ "text-textWeak" . length . (.scores)) & withAttrs [class_ "w-20 text-right"]
-  , col "Last scored" (\s -> localTimeFmt_ "MMM dd, HH:mm" $ F1.maximum $ fmap (.at) s.scores) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
-  ]
-  where
-    verdicts s = map (.score.verdict) $ toList s.scores
-    count_ :: Text -> Int -> Html ()
-    count_ tone n = span_ [class_ $ "tabular-nums " <> bool tone "text-textWeak" (n == 0)] $ toHtml $ prettyPrintCount n
 
 
 -- * Rating a conversation
@@ -367,21 +352,33 @@ ownRating_ scoreM = div_ [id_ "own-rating", role_ "status", class_ "empty:hidden
 scoreRow_ :: Text -> Score -> Html ()
 scoreRow_ by s = div_ [class_ "flex flex-col gap-1"] do
   div_ [class_ "flex flex-wrap items-center justify-between gap-2"] $ scorePill_ s{reason = Nothing} >> span_ [class_ "text-xs text-textWeak"] (toHtml by)
-  whenJust s.reason $ p_ [class_ "text-xs text-textWeak whitespace-pre-wrap break-words line-clamp-6"] . toHtml
+  whenJust s.reason why_
 
 
--- | A conversation's scores, and the form that adds yours.
-scoreCard_ :: Projects.ProjectId -> Text -> Text -> Maybe Text -> [Evaluation] -> Html ()
-scoreCard_ pid viewer trId conversation evals = do
+why_ :: Text -> Html ()
+why_ = p_ [class_ "text-xs text-textWeak whitespace-pre-wrap break-words line-clamp-6"] . toHtml
+
+
+-- | Every eval's result for a conversation, what flagged it first and why, and the form that adds your rating.
+-- Of the built-in evals only the @flags@ are given: a rule that found nothing goes without saying.
+evalCard_ :: Projects.ProjectId -> Text -> Text -> Maybe Text -> [Evaluation] -> [Evaluation] -> Html ()
+evalCard_ pid viewer trId conversation flags evals = do
   let (mine, others) = partition ((== Member viewer) . (.giver)) evals
-  -- A long conversation is scored every turn: one line per evaluator, with why it last failed.
-  forM_ (summarise others) \s -> case s.scores of
-    e :| [] -> scoreRow_ (if s.human then "Teammate" else fromMaybe "Evaluator" e.target) e.score
-    es -> div_ [class_ "flex flex-col gap-1"] do
-      div_ [class_ "flex flex-wrap items-center justify-between gap-2"] do
-        span_ [class_ "min-w-0 truncate text-xs font-medium text-textStrong"] $ toHtml s.name >> span_ [class_ "font-normal text-textWeak"] (toHtml $ " × " <> show @Text (length es))
-        div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList es
-      whenJust (find ((== Failed) . (.score.verdict)) es >>= (.score.reason)) $ p_ [class_ "text-xs text-textWeak line-clamp-3 break-words"] . toHtml . ("Failed: " <>)
+      builtIn e = case e.giver of BuiltIn _ -> True; (Model _; Evaluator; Member _) -> False
+      failure s = find ((== Failed) . (.score.verdict)) s.results
+      (flagged, unflagged) = partition (isJust . failure) $ summarise $ filter builtIn flags <> others
+      -- A long conversation is checked every turn: one line per evaluator.
+      (repeated, single) = partition ((> 1) . length . (.results)) unflagged
+      tally s = div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList s.results
+      times s = span_ [class_ "font-normal text-textWeak"] $ toHtml $ " × " <> show @Text (length s.results)
+  when (null flags) $ p_ [class_ "text-xs text-textWeak"] "Nothing flagged"
+  forM_ flagged \s -> div_ [class_ "flex flex-col gap-1"] do
+    div_ [class_ "flex flex-wrap items-center justify-between gap-2 text-xs"] do
+      span_ [class_ "min-w-0"] $ tonePill_ (flagTone s.giver) (flagLabel s.giver s.name) >> when (length s.results > 1) (times s)
+      if length s.results > 1 then tally s else whenJust s.target $ span_ [class_ "text-textWeak"] . toHtml
+    whenJust (failure s >>= (.score.reason)) why_
+  forM_ repeated \s -> div_ [class_ "flex flex-wrap items-center justify-between gap-2"] $ span_ [class_ "min-w-0 truncate text-xs font-medium text-textStrong"] (toHtml s.name >> times s) >> tally s
+  unless (null single) $ div_ [class_ "flex flex-wrap gap-1.5"] $ forM_ single $ scorePill_ . (.score) . head . (.results)
   ownRating_ $ (.score) <$> viaNonEmpty head mine
   form_ [class_ "flex flex-col gap-2", hxPost_ (urls.traces pid).llmConversationRatePost, hxTarget_ "#own-rating", hxSwap_ "outerHTML"] do
     input_ [type_ "hidden", name_ "trace", value_ trId]

@@ -83,7 +83,7 @@ spec = around withTestResources do
       -- Both conv-1 traces are one conversation; the lone OpenLLMetry call is only a call.
       let (from, to) = around' now
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
-      map (\c -> (c.key, c.llmCalls, c.toolCalls, c.title, c.signals)) (toList table.rows) `shouldBe` [("conv-1", 2, 1, Just "Why is checkout slow?", [LLM.Detected LLM.Truncated])]
+      map (\c -> (c.key, c.llmCalls, c.toolCalls, c.title, map flag c.flags)) (toList table.rows) `shouldBe` [("conv-1", 2, 1, Just "Why is checkout slow?", [("Truncated", Just "A reply stopped at the output token limit.")])]
       -- "LLM calls" is the Explorer over the promoted gen_ai.operation.name column.
       let llmCalls aiOnly = def{Log.query = Just $ "attributes.gen_ai.operation.name " <> bool "== null" "!= null" aiOnly, Log.from = from, Log.to = to}
       forM_ ([(True, 5), (False, 0)] :: [(Bool, Int)]) \(aiOnly, n) -> call tr (Log.logExplorerDataH pid (llmCalls aiOnly)) >>= (`shouldBe` n) . V.length . (.logsData)
@@ -108,9 +108,9 @@ spec = around withTestResources do
       (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Judged 90% likely" `T.isInfixOf` html
       -- The verdict reaches the conversation page too.
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.SignalsBody signals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       -- Plain-language signals list their verdicts; every built-in rule is listed beside them.
-      [(s'.name, s'.matched, s'.judged, isNothing s'.custom) | s' <- toList signals.rows] `shouldSatisfy` \rs -> take 1 rs == [("Slow checkout", 1, 1, False)] && map (\(n, _, _, _) -> n) (drop 1 rs) == map LLM.signalLabel universe
+      sort [(e.name, e.flagged, length e.results, isJust e.described) | e <- toList evals.rows] `shouldBe` sort (("Slow checkout", 1, 1, True) : [(LLM.ruleLabel r, fromEnum (r == LLM.Truncated), 1, False) | r <- universe])
       -- Rows open the full span view in the drawer: a partial response is a lone hidden tab panel.
       T.isInfixOf "partial" (renderT table) `shouldBe` False
       -- A trace that only ran a workflow is a conversation, so its trace page links to it.
@@ -195,26 +195,29 @@ spec = around withTestResources do
       chat "5" "conv-silent" 1100 []
       chat "6" "conv-running" 60 $ exchange "Refund order 15" "One moment"
       Right created <- call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
-      created `shouldBe` LLM.SignalCreated pid Decisions.KindJudge
+      created `shouldBe` LLM.SignalCreated pid
       replicateM_ 2 run
-      LLM.LLMPage _ (PageCtx _ (DeferredBody scoresBody)) <- view "scores"
+      LLM.LLMPage _ (PageCtx _ (DeferredBody scoresBody)) <- view "evals"
       -- Judged once; the running and message-less conversations are not scored, and a coin flip is not a failure.
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
-      renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "5 conversations checked", "New judge"]
+      renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "Is not true", "New eval"]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
       -- Only the failure is flagged: a passing verdict is not a matched signal.
-      [(c.key, c.signals) | c <- toList convs.rows, not (null c.signals)] `shouldBe` [("conv-bad", [LLM.FailedScore "Request resolved failed" (Just "5% likely to meet the requirement, judged by a decision model")])]
-      renderT <$> call tr (LLM.conversationGetH pid "conv-bad" from to Nothing) >>= (`shouldContainAll` ["Request resolved · fail", "5% likely to meet the requirement"])
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.SignalsBody signals))) <- view "signals"
-      map (.name) (toList signals.rows) `shouldBe` map LLM.signalLabel universe
+      [(c.key, map flag c.flags) | c <- toList convs.rows, not (null c.flags)] `shouldBe` [("conv-bad", [("Request resolved failed", Just "5% likely to meet the requirement, judged by a decision model")])]
+      renderT <$> call tr (LLM.conversationGetH pid "conv-bad" from to Nothing) >>= (`shouldContainAll` ["Request resolved failed", "5% likely to meet the requirement"])
+      -- evals_rowOpensWhatItFlagged: a flagged eval's row opens its conversations, whichever way it is worded.
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- view "signals"
+      [(e.name, e.flagged) | e <- take 1 $ toList evals.rows] `shouldBe` [("Request resolved", 1)]
+      [e.url | e <- take 1 $ toList evals.rows] `shouldSatisfy` all ("signal=Request%20resolved%20failed" `T.isInfixOf`)
+      sort (map (.name) (toList evals.rows)) `shouldBe` sort ("Request resolved" : map LLM.ruleLabel universe)
       -- Another project cannot delete it; deleting stops the judging and keeps the scores given.
       [sid] <- map (\(Only i) -> i) <$> dbQuery tr [sql| SELECT id FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
       call tr (LLM.llmSignalDeleteH other sid) `shouldReturn` Left LLM.SignalGone
-      call tr (LLM.llmSignalDeleteH pid sid) `shouldReturn` Right (LLM.SignalDeleted pid Decisions.KindJudge)
+      call tr (LLM.llmSignalDeleteH pid sid) `shouldReturn` Right (LLM.SignalDeleted pid)
       call tr (LLM.llmSignalDeleteH pid sid) `shouldReturn` Left LLM.SignalGone
       setTestTime tr.trTestClock (addUTCTime 1200 now)
       runTestBg (addUTCTime 1200 now) tr $ deciding judgeOf $ LLM.evaluateSignals pid
-      LLM.LLMPage _ (PageCtx _ (DeferredBody after)) <- view "scores"
+      LLM.LLMPage _ (PageCtx _ (DeferredBody after)) <- view "evals"
       length (results after) `shouldBe` 4
 
     it "judges survive a full span fetch, a delete mid-run, a re-created judge and an idle project" \tr -> do
@@ -228,7 +231,7 @@ spec = around withTestResources do
           deleteJudge = dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
           judgeAt at p before = runTestBg at tr $ deciding (\d -> answeringAll p d <$ before) $ LLM.evaluateSignals pid
           verdicts = do
-            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "scores") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "evals") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
             pure $ results body
       -- judge_fullFetchKeepsNewestConversation: the spans of an older, busy conversation filled the fetch.
       ingestSpanReq tr
@@ -240,7 +243,7 @@ spec = around withTestResources do
       verdicts `shouldReturn` [(Just "conv-late", Evals.Failed)]
       -- judge_scoreAfterThePastRange: a range that ended before the verdict was given still flags the conversation.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody past))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing from (Just $ toText $ iso8601Show $ addUTCTime (-600) now) Nothing (Just "1") Nothing
-      [c.key | c <- toList past.rows, LLM.FailedScore{} <- c.signals] `shouldBe` ["conv-late"]
+      [c.key | c <- toList past.rows, e <- c.flags, e.giver == Evals.Model Decisions.KindJudge] `shouldBe` ["conv-late"]
       -- judge_recreatedVerdictReplacesOld: rewording a judge is a delete and a create under the same name.
       deleteJudge >> newJudge
       judgeAt (addUTCTime 60 now) 0.95 pass
@@ -314,19 +317,32 @@ spec = around withTestResources do
       hashOf errorLog `shouldBe` hashOf (errorLog :: Telemetry.OtelLogsAndSpans){Telemetry.name = Nothing}
       -- A failed score flags its conversation, and filters like any signal.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody failing))) <- page "conversations" (Just "grounded failed")
-      map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded failed" (Just "Cites a missing order")])]
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody scores))) <- page "scores" Nothing
-      sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]
+      map (\c -> (c.key, map flag c.flags)) (toList failing.rows) `shouldBe` [("conv-bad", [("grounded failed", Just "Cites a missing order")])]
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody scores))) <- page "scores" Nothing
+      sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ s'.results) | s' <- toList scores.rows, s'.giver == Evals.Evaluator] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]
       renderT scores `shouldContainAll` ["50%", "avg", "0.87"]
+      -- evals_passingEvaluatorOpensItsResults: with nothing flagged, its row opened an empty list of conversations.
+      [(r.name, "log_explorer" `T.isInfixOf` r.url) | r <- toList scores.rows, r.name `elem` ["batch", "grounded"]] `shouldMatchList` [("batch", True), ("grounded", False)]
+      -- evals_flaggedCountsConversations: two failed traces of one conversation are one flagged conversation.
+      chat "a3" "b3" "conv-two" >> chat "a4" "b4" "conv-two"
+      forM_ ([(0xa3, "No source"), (0xa4, "Wrong source")] :: [(Word8, Text)]) \(t, why) -> evaluate t "" "citations" [("gen_ai.evaluation.score.label", "fail"), ("gen_ai.evaluation.explanation", why)]
+      -- evals_unsettledIsNotAPass: a coin flip is stored as no match, and read as a pass.
+      _ <- dbExec tr [sql| WITH s AS (INSERT INTO apis.llm_signals (project_id, name, description) VALUES (?, 'User frustration', 'The user gives up.') RETURNING id)
+        INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason) SELECT id, v.k, false, v.r FROM s, (VALUES ('conv-good', 'Judged 55% likely by a decision model'), ('conv-bad', 'Judged 4% likely by a decision model')) v(k, r) |] (Only pid)
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody more))) <- page "evals" Nothing
+      [(r.name, r.flagged, sort $ map (show @Text . (.score.verdict)) r.results) | r <- toList more.rows, r.name `elem` ["citations", "User frustration"]]
+        `shouldMatchList` [("citations", 1, ["Failed", "Failed"]), ("User frustration", 0, ["Labelled \"unsure\"", "Passed"])]
       -- The step an evaluator judged shows its scores beside it.
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["grounded · pass", "relevance · 0.87", "Good", "Bad"])
       -- Rating again replaces your earlier rating.
       forM_ (["good", "bad"] :: [Text]) \rating -> do
         setTestTime tr.trTestClock (addUTCTime (if rating == "good" then 1 else 2) now)
         call tr (Evals.conversationRatePostH pid (Evals.RatingForm rating (Just "Wrong refund amount") (T.replicate 30 "0" <> "a1") (Just "conv-good"))) >>= (`shouldSatisfy` isRight)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody rated))) <- page "scores" Nothing
-      [(s'.human, map (.score.verdict) $ toList s'.scores) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(True, [Evals.Failed])]
-      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody rated))) <- page "evals" Nothing
+      [(s'.flagged, map (.score.verdict) s'.results) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(1, [Evals.Failed])]
+      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= \html -> do
+        html `shouldContainAll` ["Rated bad", "Wrong refund amount", "You"]
+        html `shouldSatisfy` not . T.isInfixOf "Nothing flagged"
       -- A rating given while viewing a past window is still there on reload.
       setTestTime tr.trTestClock (addUTCTime 3 now)
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from (Just $ toText $ iso8601Show now) Nothing) >>= (`shouldContainAll` ["Rated bad"])
@@ -492,8 +508,12 @@ said :: Text -> Text -> Text
 said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
 
 
+flag :: Evals.Evaluation -> (Text, Maybe Text)
+flag e = (Evals.flagLabel e.giver e.score.name, e.score.reason)
+
+
 results :: LLM.LLMBody -> [(Maybe Text, Evals.Verdict)]
-results = \case LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
+results = \case LLM.EvalsBody t -> [(e.conversation, e.score.verdict) | r <- toList t.rows, e <- r.results, e.score.name `notElem` map LLM.ruleLabel universe]; _ -> []
 
 
 around' :: UTCTime -> (Maybe Text, Maybe Text)

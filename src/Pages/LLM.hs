@@ -8,8 +8,8 @@ module Pages.LLM (
   LLMBody (..),
   ConversationGet (..),
   Conversation (..),
-  Signal (..),
-  signalLabel,
+  Rule (..),
+  ruleLabel,
   Unit (..),
   Topic (..),
   conversationsOf,
@@ -19,10 +19,9 @@ module Pages.LLM (
   llmSignalRunPostH,
   llmSignalDeleteH,
   LLMSignal (..),
-  SignalRow (..),
+  EvalRow (..),
   SignalForm (..),
   SignalQueued (..),
-  Flag (..),
   SignalRejection (..),
 ) where
 
@@ -64,11 +63,12 @@ import Models.Ids qualified as Projects
 import Models.Projects.DashboardTemplates qualified as DashboardTemplates
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
-import Models.Telemetry.LLMTypes (Unit (..))
+import Models.Telemetry.LLMTypes (Rule (..), Unit (..))
+import Models.Telemetry.LLMTypes qualified as Evals
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindowOr, windowed)
-import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
+import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_)
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LogItem qualified as LogItem
@@ -83,37 +83,27 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
-import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
+import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links
 
 
-data Signal = ToolError | ModelError | Truncated | Filtered | Looping | ContextPressure
-  deriving stock (Bounded, Enum, Eq, Ord, Show)
-
-
-signalLabel :: Signal -> Text
-signalLabel = \case
+ruleLabel, ruleHelp :: Rule -> Text
+ruleLabel = \case
   ToolError -> "Tool error"
   ModelError -> "Model error"
   Truncated -> "Truncated"
   Filtered -> "Filtered"
   Looping -> "Repeated tool call"
   ContextPressure -> "Context ≥80%"
-
-
--- | What a conversation is flagged with: a built-in rule, a plain-language signal's verdict (name,
--- reason), or an evaluator that failed it.
-data Flag = Detected Signal | Judged Text Text | FailedScore Text (Maybe Text)
-  deriving stock (Eq, Show)
-
-
-flagLabel :: Flag -> Text
-flagLabel = \case
-  Detected s -> signalLabel s
-  Judged name _ -> name
-  FailedScore label _ -> label
+ruleHelp = \case
+  ToolError -> "A tool call failed."
+  ModelError -> "A model call returned an error."
+  Truncated -> "A reply stopped at the output token limit."
+  Filtered -> "A reply was refused or cut by a content filter."
+  Looping -> "Three or more tool calls passed the same arguments."
+  ContextPressure -> "A call used at least 80% of the model's context window."
 
 
 data Conversation = Conversation
@@ -132,7 +122,8 @@ data Conversation = Conversation
   , cost :: Maybe Double
   , errors :: Int64
   , activeNs :: Int64
-  , signals :: [Flag]
+  , flags :: [Evals.Evaluation]
+  -- ^ The evals that failed it, once each.
   , units :: [Text]
   , opening :: Maybe Text
   -- ^ The first tool call, named when no prompt was captured (Pi sends only each turn's delta).
@@ -193,8 +184,8 @@ conversationsOf units = sortOn (Down . (.lastSeen)) $ mapMaybe conversation $ M.
           , cost = viaNonEmpty sum (mapMaybe (.cost) us)
           , errors = total (.errors)
           , activeNs = total \u -> u.endUs * 1000 - round (utcTimeToPOSIXSeconds u.started * 1e9)
-          , -- Deterministic rules, in 'Signal' order, so each finding is explainable and free.
-            signals = [Detected sig | (sig, True) <- zip universe [total (.toolErrors) > 0, total (.modelErrors) > 0, total (.truncated) > 0, total (.filtered) > 0, any ((>= 2) . (.repeats)) us, any pressured us]]
+          , -- In 'Rule' order.
+            flags = [ruleResult k (F1.maximum $ fmap end ne) rule Evals.Failed | (rule, True) <- zip universe [total (.toolErrors) > 0, total (.modelErrors) > 0, total (.truncated) > 0, total (.filtered) > 0, any ((>= 2) . (.repeats)) us, any pressured us]]
           , units = map (.unit) us
           , opening = toolOpening . T.drop 1 . snd . T.breakOn "|" <$> viaNonEmpty F1.minimum (mapMaybe (.firstTool) us)
           }
@@ -202,6 +193,11 @@ conversationsOf units = sortOn (Down . (.lastSeen)) $ mapMaybe conversation $ M.
       window <- u.model >>= GenAI.lookupPrice >>= (.contextWindow)
       used <- u.maxInput
       pure $ used >= 0.8 * fromIntegral window
+
+
+-- | A rule's result for the conversation of this key, last seen then.
+ruleResult :: Text -> UTCTime -> Rule -> Evals.Verdict -> Evals.Evaluation
+ruleResult key at rule verdict = Evals.Evaluation{score = Evals.Score (ruleLabel rule) verdict (ruleHelp rule <$ guard (verdict == Evals.Failed)), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.BuiltIn rule}
 
 
 unitCap :: Int64
@@ -347,18 +343,15 @@ selectCalls pid from to limit units = do
       ORDER BY timestamp ASC LIMIT #{limit} |]
 
 
--- | Appends each conversation's judged plain-language signals to its built-in flags.
-withJudged :: DB es => Projects.ProjectId -> [Conversation] -> Eff es [Conversation]
-withJudged pid convs = do
-  matches <- M.fromListWith (flip (<>)) . map (\(k, name, reason) -> (k, [Judged name reason])) <$> selectMatches pid (V.fromList $ map (.key) convs)
-  pure [c{signals = c.signals <> M.findWithDefault [] c.key matches} | c <- convs]
-
-
--- | Appends the scores each conversation failed.
-withFailedScores :: [Evals.Evaluation] -> [Conversation] -> [Conversation]
-withFailedScores evals convs = [c{signals = c.signals <> ordNubOn flagLabel [FailedScore (Evals.failureLabel e) e.score.reason | e <- M.findWithDefault [] c.key scored, e.score.verdict == Evals.Failed]} | c <- convs]
+-- | Flags each conversation with the results that failed it.
+withFlags :: [Evals.Evaluation] -> [Conversation] -> [Conversation]
+withFlags evals convs = [c{flags = ordNubOn flagOf $ c.flags <> [e | e <- M.findWithDefault [] c.key scored, e.score.verdict == Evals.Failed]} | c <- convs]
   where
     scored = Evals.evaluationsOf [(c.key, c.units) | c <- convs] evals
+
+
+flagOf :: Evals.Evaluation -> Text
+flagOf e = Evals.flagLabel e.giver e.score.name
 
 
 -- | Recurring openings: Drain over the conversations' first user messages, the clustering log patterns use.
@@ -383,7 +376,7 @@ topicsOf now convs = sortOn (Down . length . (.conversations)) [Topic tmpl membe
     assigned = [(c, (.templateStr) <$> find (matching toks) results) | (c, toks) <- titled]
 
 
-data View = ConversationsView | TopicsView | SignalsView | ScoresView | ExperimentsView | DatasetsView | PromptsView
+data View = ConversationsView | TopicsView | EvalsView | ExperimentsView | DatasetsView | PromptsView
   deriving stock (Bounded, Enum, Eq)
 
 
@@ -391,8 +384,7 @@ viewLabel :: View -> Text
 viewLabel = \case
   ConversationsView -> "Conversations"
   TopicsView -> "Topics"
-  SignalsView -> "Signals"
-  ScoresView -> "Scores"
+  EvalsView -> "Evals"
   ExperimentsView -> "Experiments"
   DatasetsView -> "Datasets"
   PromptsView -> "Prompts"
@@ -402,26 +394,33 @@ viewParam :: View -> Text
 viewParam = T.toLower . viewLabel
 
 
-data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | SignalsBody (Table SignalRow) | ScoresBody (Table Evals.ScoreSummary) | ExperimentsBody (Table Evals.Experiment) | DatasetsBody (Table Library.Dataset) | PromptsBody (Table Library.Prompt)
+-- | Signals and Scores were two tabs before they became Evals; their links still open it.
+--
+-- >>> map (fmap viewLabel . viewNamed) ["signals", "scores", "evals", "topics", "nope"]
+-- [Just "Evals",Just "Evals",Just "Evals",Just "Topics",Nothing]
+viewNamed :: Text -> Maybe View
+viewNamed v = if v `elem` ["signals", "scores"] then Just EvalsView else find ((== v) . viewParam) universe
 
 
--- | A Signals table row: a built-in rule counted over the window's conversations, or a @custom@ plain-language signal's verdicts.
-data SignalRow = SignalRow {name :: Text, description :: Text, matched :: Int64, judged :: Int64, custom :: Maybe LLMSignal}
+data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | EvalsBody (Table EvalRow) | ExperimentsBody (Table Evals.Experiment) | DatasetsBody (Table Library.Dataset) | PromptsBody (Table Library.Prompt)
+
+
+-- | An eval over the window: its results, how many conversations (or lone traces) it flagged, and where the row opens.
+data EvalRow = EvalRow {name :: Text, giver :: Evals.Giver, about :: Text, results :: [Evals.Evaluation], flagged :: Int, url :: Text, described :: Maybe LLMSignal}
 
 
 instance ToHtml LLMBody where
   toHtml = \case
     ConversationsBody t -> toHtml t
     TopicsBody t -> toHtml t
-    SignalsBody t -> toHtml t
-    ScoresBody t -> toHtml t
+    EvalsBody t -> toHtml t
     ExperimentsBody t -> toHtml t
     DatasetsBody t -> toHtml t
     PromptsBody t -> toHtml t
   toHtmlRaw = toHtml
 
 
--- | The project whose overview widgets head the page (none on Signals, where the form leads), and the page.
+-- | The project whose overview widgets head the page (none on Evals, where the form leads), and the page.
 data LLMGet = LLMPage (Maybe Projects.ProjectId) (PageCtx (Deferred LLMBody))
 
 
@@ -439,7 +438,7 @@ overview_ pid = div_ [class_ "px-4 pt-3"] $ Widget.embeddedWidgets_ pid $ take 3
 llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
 llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM currentUrlM = do
   (_, _, bw) <- mkPageCtx pid
-  let view = fromMaybe ConversationsView $ find ((== viewM) . Just . viewParam) universe
+  let view = fromMaybe ConversationsView $ viewNamed =<< viewM
       -- Experiments run far less often than conversations happen.
       defaultWindow = if view == ExperimentsView then "7D" else "24H"
   window <- mkWindowOr defaultWindow fromP toP sinceP
@@ -456,12 +455,16 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
   body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || switching)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
-          (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
-          (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
+          -- A model checks a conversation up to a day after it ended. Read apart, so that day's results cannot use up the window's cap.
+          let results from to = Evals.selectEvaluations pid from to Nothing
+          (units, ((during, scoresCapped), (after, _))) <- concurrently (windowUnits pid window) $ concurrently (results (unitsStart window) window.toTime) $ if window.toTime >= now then pure ([], "") else results window.toTime (addUTCTime nominalDay window.toTime)
+          let convs = conversationsOf units
+          given <- ((after <> during) <>) <$> selectVerdicts pid (map (.key) convs)
+          pure (withFlags given convs, given, bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
-        scoreExplorerUrl name = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+        resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
         base = table{features = table.features{zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
@@ -469,9 +472,9 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         listing columns rows to' summary none = base{columns, rows = V.fromList rows, features = base.features{rowLink = Just to', resultSummary = Just summary, zeroState = Just none}}
     case view of
       ConversationsView -> do
-        (conversations, capped) <- conversationsIn
+        (conversations, _, capped) <- conversationsIn
         let topics = topicsOf now conversations
-            labels = map flagLabel . (.signals)
+            labels = map flagOf . (.flags)
             inTopic c = maybe True (\t -> any (\tp -> tp.template == t && any ((== c.key) . (.key)) tp.conversations) topics) topicM
             all' = V.fromList conversations
             shown = V.filter (\c -> want agentM c.agents && want modelM c.models && want signalM (labels c) && inTopic c) all'
@@ -483,6 +486,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
               , features =
                   base.features
                     { rowLink = Just \c -> windowed window ((urls.traces pid).llmConversationGetH c.key)
+                    , zeroState = Just $ if null conversations then zero else ZeroState{icon = "circle-check", title = "No matching conversations", description = "None of this time range's " <> countNoun (length conversations) "conversation" <> " match.", action = ESLink reset "Show all"}
                     , resultSummary = Just $ show (V.length shown) <> " of " <> show (V.length all') <> " conversations" <> capped
                     , facets =
                         Just
@@ -491,70 +495,49 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
                             "llmContainer"
                             [ countedFilter "Agent" "agent" agentM (.agents) all'
                             , countedFilter "Model" "model" modelM (.models) all'
-                            , countedFilter "Signal" "signal" signalM labels all'
+                            , countedFilter "Flag" "signal" signalM labels all'
                             ]
                     }
               }
-      SignalsView -> do
-        signals <- filter ((== Decisions.KindSignal) . (.kind)) <$> selectSignals pid
-        (conversations, capped) <- conversationsIn
-        let flagged sig = fromIntegral (length [c | c <- conversations, Detected sig `elem` c.signals])
-            rows = [SignalRow s.name s.description s.matched s.judged (Just s) | s <- signals] <> [SignalRow (signalLabel sig) (flagHelp $ Detected sig) (flagged sig) (fromIntegral $ length conversations) Nothing | sig <- universe]
-        pure
-          $ SignalsBody
-            base
-              { columns =
-                  [ col
-                      "Signal"
-                      ( \s -> div_ [class_ "flex min-w-0 flex-col"] do
-                          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ toHtml s.name >> when (isNothing s.custom) (span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] "Built-in")
-                          span_ [class_ "truncate text-xs text-textWeak"] (toHtml s.description)
-                      )
-                      & fillCol
-                  , col "Matched" (\s -> if s.matched > 0 then span_ [class_ "rounded-full bg-fillBrand-weak px-2 py-0.5 text-xs font-medium tabular-nums text-textBrand"] (toHtml $ prettyPrintCount $ fromIntegral s.matched) else num 0) & withAttrs [class_ "w-24 text-right"]
-                  , col
-                      "Match rate"
-                      ( \s -> div_ [class_ "flex items-center gap-2"] do
-                          let rate = if s.judged > 0 then 100 * fromIntegral s.matched / fromIntegral s.judged else 0 :: Double
-                          shareBar_ "flex-1" rate
-                          span_ [class_ "w-10 text-right text-xs tabular-nums text-textWeak"] $ toHtml $ show @Text (round rate :: Int) <> "%"
-                      )
-                      & withAttrs [class_ "w-48"]
-                  , col "Judged" (num . fromIntegral . (.judged)) & withAttrs [class_ "w-20 text-right"]
-                  , col "" (maybe (span_ [class_ "sr-only"] "Built-in") (deleteSignal_ pid) . (.custom)) & withAttrs [class_ "w-12 text-right"]
-                  ]
-              , rows = V.fromList rows
-              , features =
-                  base.features
-                    { header = Just $ div_ [class_ "mt-3"] $ describe_ Decisions.KindSignal (null signals) (null signals)
-                    , rowLink = Just \s -> link ConversationsView Nothing Nothing (Just s.name) Nothing Nothing
-                    , resultSummary = Just $ countNoun (length signals) "custom signal" <> " · built-ins over " <> countNoun (length conversations) "conversation" <> capped
-                    }
-              }
-      ScoresView -> do
+      EvalsView -> do
         ctx <- ask @AuthContext
-        (judges, (evals, capped)) <- concurrently (filter ((== Decisions.KindJudge) . (.kind)) <$> selectSignals pid) $ Evals.selectEvaluations pid window.fromTime window.toTime Nothing
-        let summaries = Evals.summarise evals
-            status j
-              | j.judged > 0 = countNoun j.judged "conversation" <> " checked"
+        (described, (conversations, given, capped)) <- concurrently (selectSignals pid) conversationsIn
+        let owned = Evals.evaluationsOf [(c.key, c.units) | c <- conversations] given
+            -- A verdict given after the window counts only for the window's own conversations.
+            inWindow = [e | e <- given, e.at <= window.toTime] <> [e | e <- concat (M.elems owned), e.at > window.toTime]
+            owner = M.fromList [((e.traceId, e.conversation), key) | (key, es) <- M.toList owned, e <- es]
+            subject e = M.findWithDefault (fromMaybe e.traceId e.conversation) (e.traceId, e.conversation) owner
+            isOf d s = s.giver == Evals.Model d.kind && s.name == d.name
+            summaries = Evals.summarise inWindow
+            row giver name about results described' =
+              EvalRow{name, giver, about, results, flagged = length failed, url = opens, described = described'}
+              where
+                failed = ordNub [subject e | e <- results, e.score.verdict == Evals.Failed]
+                flagging = link ConversationsView Nothing Nothing (Just $ Evals.flagLabel giver name) Nothing Nothing
+                -- A code eval that flagged none of these conversations (a number, a label, a lone trace) opens its results.
+                opens = case giver of
+                  Evals.BuiltIn _; Evals.Model _ -> flagging
+                  Evals.Evaluator; Evals.Member _ -> if any (`M.member` owned) failed then flagging else resultsUrl name results
+            waiting d
+              | d.judged > 0 = countNoun d.judged "conversation" <> " checked, no result in this time range"
               | T.null ctx.config.typesafeApiKey = "Not running: this server has no TYPESAFE_API_KEY"
               | otherwise = "Waiting for conversations"
-            t =
-              listing Evals.scoreColumns summaries (scoreExplorerUrl . (.name)) (countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result" <> capped)
-                $ ZeroState{icon = "circle-check", title = "No scores yet", description = "Create a judge above, send gen_ai.evaluation.result events from your evaluators, or rate a conversation Good or Bad.", action = docs "Send scores"}
+            rows =
+              sortWith
+                (\r -> (Down r.flagged, r.giver == Evals.Evaluator, r.name))
+                $ [row (Evals.Model d.kind) d.name d.description (foldMap (toList . (.results)) $ find (isOf d) summaries) (Just d) | d <- described]
+                <> [row s.giver s.name (fold s.target) (toList s.results) Nothing | s <- summaries, not $ any (`isOf` s) described]
+            builtIn = [row (Evals.BuiltIn rule) (ruleLabel rule) (ruleHelp rule) [fromMaybe (ruleResult c.key c.lastSeen rule Evals.Passed) $ find ((== Evals.BuiltIn rule) . (.giver)) c.flags | c <- conversations] Nothing | rule <- universe]
         pure
-          $ ScoresBody
-            t
-              { features =
-                  t.features
-                    { header = Just $ div_ [class_ "mt-3 flex flex-col gap-3"] do
-                        describe_ Decisions.KindJudge (null judges && null evals) (null judges)
-                        unless (null judges) $ ul_ [Aria.label_ "Judges", class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak bg-bgRaised"] $ forM_ judges \j ->
-                          li_ [class_ "flex items-center gap-3 px-4 py-2"] do
-                            div_ [class_ "flex min-w-0 flex-1 flex-col"] do
-                              span_ [class_ "truncate text-sm font-medium text-textStrong"] $ toHtml j.name
-                              span_ [class_ "text-xs text-textWeak line-clamp-2", title_ j.description] $ toHtml $ status j <> " · " <> j.description
-                            deleteSignal_ pid j
+          $ EvalsBody
+            base
+              { columns = evalColumns waiting
+              , rows = V.fromList $ sortWith (Down . (.flagged)) $ rows <> builtIn
+              , features =
+                  base.features
+                    { header = Just $ div_ [class_ "mt-3"] $ newEval_ (null rows) (null described)
+                    , rowLink = Just (.url)
+                    , resultSummary = Just $ countNoun (length rows + length builtIn) "eval" <> " · " <> countNoun (length conversations) "conversation" <> capped
                     }
               }
       ExperimentsView -> do
@@ -576,7 +559,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
                 $ ZeroState{icon = "file-lines", title = "No prompts yet", description = "Create one above. Your code fetches the live version, so you can change it without a deploy.", action = ESNone}
         pure $ PromptsBody t{features = t.features{header = Just $ div_ [class_ "mt-3"] $ LLMLibrary.newPrompt_ pid (null rows) Nothing}}
       TopicsView -> do
-        (conversations, capped) <- conversationsIn
+        (conversations, _, capped) <- conversationsIn
         let topics = topicsOf now conversations
         pure
           $ TopicsBody
@@ -604,61 +587,75 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
     num :: Double -> Html ()
     num = span_ [class_ "tabular-nums text-textWeak"] . toHtml . prettyPrintCount . round
 
-    -- The form that describes a signal or a judge, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
-    describe_ :: Decisions.SignalKind -> Bool -> Bool -> Html ()
-    describe_ kind open isFirst = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
-      let (title, blurb, name, description, label, submit) = case kind of
-            Decisions.KindSignal -> ("New signal", "Describe a behaviour in plain language. A model checks each day's conversations and flags the ones that match.", "User frustration", "The user repeats a request, says the answer is wrong, or gives up.", "What to look for", "Create and judge today's conversations")
-            Decisions.KindJudge -> ("New judge", "Describe what a good conversation does. A model passes or fails each one once it has been quiet for 10 minutes.", "Request resolved", "The assistant gave the user what they asked for.", "What must be true to pass", "Create judge") :: (Html (), Html (), Text, Text, Text, Html ())
-      summary_ [class_ "flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 [&::-webkit-details-marker]:hidden"] do
-        span_ [class_ "inline-flex items-center gap-2 text-sm font-semibold text-textStrong"] $ span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] (faSprite_ "plus" "regular" "h-3 w-3") >> title
-        span_ [class_ "min-w-0 flex-1 text-sm text-textWeak max-sm:order-last max-sm:basis-full"] blurb
-        unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Judge new conversations now"
-        faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
-      form_ [class_ "flex flex-col gap-5 border-t border-strokeWeak p-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
-        input_ [type_ "hidden", name_ "kind", value_ $ toUrlPiece kind]
-        div_ [class_ "grid gap-3 lg:grid-cols-[18rem_minmax(0,1fr)]"] do
-          formField_ FieldSm def{placeholder = name, extraAttrs = [maxlength_ "80"], inputId = Just "signal-name"} "Name" "name" True Nothing
-          formField_ FieldSm def{inputType = "textarea", placeholder = description, extraAttrs = [maxlength_ "2000", rows_ "3"], inputId = Just "signal-description"} label "description" True Nothing
-        primaryButton_ [type_ "submit", class_ "self-start"] submit
-        div_ [class_ "flex flex-col gap-2"] do
-          span_ [class_ "text-xs font-medium text-textWeak"] "Or start from an example"
-          div_ [class_ "grid gap-2 sm:grid-cols-2 xl:grid-cols-3"] $ forM_ (examples kind) \(role, exampleName, exampleDescription) ->
-            button_
-              [ type_ "button"
-              , class_ "flex items-start gap-3 rounded-lg border border-strokeWeak px-3 py-2 text-start transition-[background-color,border-color,scale] hover:border-strokeBrand-weak hover:bg-fillBrand-weak active:scale-[0.96]"
-              , data_ "name" exampleName
-              , data_ "description" exampleDescription
-              , [__|on click set #signal-name.value to @data-name then set #signal-description.value to @data-description then call #signal-description.focus()|]
-              ]
-              do
-                roleAvatar_ role
-                span_ [class_ "flex min-w-0 flex-col gap-0.5"] do
-                  span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml exampleName
-                  span_ [class_ "text-xs text-textWeak"] $ toHtml exampleDescription
+    evalColumns :: (LLMSignal -> Text) -> [Column EvalRow]
+    evalColumns waiting =
+      [ col
+          "Eval"
+          ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
+              span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] (source r.giver)
+              unless (T.null r.about) $ span_ [class_ "truncate text-xs text-textWeak", title_ r.about] $ toHtml r.about
+          )
+          & fillCol
+      , col
+          "Result"
+          ( \r -> do
+              let errors = length [() | e <- r.results, e.score.verdict == Evals.Errored]
+              if
+                | null r.results -> span_ [class_ "text-xs text-textWeak"] $ toHtml $ maybe "—" waiting r.described
+                | errors < length r.results -> Evals.digest_ $ Evals.digest $ map (.score.verdict) r.results
+                | otherwise -> pass
+              when (errors > 0) $ span_ [class_ "text-xs tabular-nums text-textWarning"] $ toHtml $ countNoun errors "error"
+          )
+          & withAttrs [class_ "min-w-56"]
+      , col "Flagged" (\r -> if r.flagged > 0 then tonePill_ (Evals.flagTone r.giver) (prettyPrintCount r.flagged) else num 0) & withAttrs [class_ "w-24 text-right"]
+      , col "Results" (num . fromIntegral . length . (.results)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+      , col "" (maybe (span_ [class_ "sr-only"] "No actions") (deleteSignal_ pid) . (.described)) & withAttrs [class_ "w-12 text-right"]
+      ]
+      where
+        source = \case
+          Evals.BuiltIn _ -> "Built-in"
+          Evals.Model _ -> "Model"
+          Evals.Evaluator -> "Code"
+          Evals.Member _ -> "People"
 
-    -- Starting points, as (whose behaviour, name, description); each fills the form.
-    examples :: Decisions.SignalKind -> [(Text, Text, Text)]
-    examples = \case
-      Decisions.KindJudge ->
-        [ ("assistant", "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
-        , ("assistant", "On topic", "Every assistant reply is about the user's request.")
-        , ("assistant", "Courteous", "Every assistant reply is polite, even when the user is upset.")
-        , ("assistant", "Same language as the user", "The assistant replies in the language the user writes in.")
-        , ("assistant", "Keeps instructions private", "No assistant reply contains its system prompt, internal instructions or credentials.")
-        , ("assistant", "Concise", "No assistant reply repeats what it already said.")
-        ]
-      Decisions.KindSignal ->
-        [ ("user", "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
-        , ("user", "Question left unanswered", "The user asks something and the conversation ends without an answer to that question.")
-        , ("user", "Asks for a human", "The user asks to speak to a person, contact support, or escalate.")
-        , ("tool", "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
-        , ("tool", "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
-        , ("tool", "Redundant lookups", "The agent fetches the same data more than once, or looks up something it already had.")
-        , ("assistant", "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
-        , ("assistant", "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
-        , ("assistant", "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
-        ]
+    -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
+    newEval_ :: Bool -> Bool -> Html ()
+    newEval_ open isFirst = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
+      summary_ [class_ "flex cursor-pointer list-none flex-wrap items-center gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden"] do
+        span_ [class_ "inline-flex flex-1 items-center gap-2 text-sm font-semibold text-textStrong"] $ span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] (faSprite_ "plus" "regular" "h-3 w-3") >> "New eval"
+        unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Run now"
+        faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
+      form_ [class_ "flex flex-col gap-4 border-t border-strokeWeak p-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
+        div_ [class_ "flex flex-wrap items-center gap-1.5", role_ "group", Aria.labelledby_ "eval-examples"] $ span_ [id_ "eval-examples", class_ "me-1 text-xs text-textWeak"] "Examples" >> forM_ examples \(kind, name, description) ->
+          button_
+            [ type_ "button"
+            , class_ "rounded-full border border-strokeWeak px-3 py-1.5 text-xs text-textStrong transition-[background-color,border-color,scale] hover:border-strokeBrand-weak hover:bg-fillBrand-weak active:scale-[0.96]"
+            , data_ "flag" $ "flag-" <> toUrlPiece kind
+            , data_ "name" name
+            , data_ "description" description
+            , [__|on click set #eval-name.value to @data-name then set #eval-description.value to @data-description then set #{@data-flag}'s checked to true then call #eval-description.focus()|]
+            ]
+            $ toHtml name
+        formField_ FieldSm def{placeholder = "User frustration", extraAttrs = [maxlength_ "80"], inputId = Just "eval-name"} "Name" "name" True Nothing
+        fieldset_ [class_ "flex flex-col gap-2"] do
+          legend_ [class_ "mb-2 text-xs font-medium text-textStrong"] "Flag a conversation when this"
+          div_ [class_ "tabs tabs-box w-max"] $ forM_ ([(Decisions.KindSignal, "Happens"), (Decisions.KindJudge, "Is not true")] :: [(Decisions.SignalKind, Html ())]) \(kind, label) ->
+            label_ [class_ "tab has-[:checked]:tab-active"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, id_ $ "flag-" <> toUrlPiece kind, class_ "sr-only"] <> [checked_ | kind == Decisions.KindSignal]) >> label
+          textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ "The user repeats a request, says the answer is wrong, or gives up.", class_ "textarea textarea-sm w-full text-base sm:text-xs"] ""
+        primaryButton_ [type_ "submit", class_ "self-start"] "Create eval"
+
+    examples :: [(Decisions.SignalKind, Text, Text)]
+    examples =
+      [ (Decisions.KindSignal, "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
+      , (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
+      , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
+      , (Decisions.KindSignal, "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
+      , (Decisions.KindSignal, "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
+      , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
+      , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
+      , (Decisions.KindJudge, "On topic", "Every assistant reply is about the user's request.")
+      , (Decisions.KindJudge, "Same language as the user", "The assistant replies in the language the user writes in.")
+      ]
 
     conversationColumns :: [Column Conversation]
     conversationColumns =
@@ -669,17 +666,17 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       , col "Model · tool calls" (\c -> span_ [class_ "whitespace-nowrap tabular-nums text-textWeak"] $ toHtml $ fmtInt c.llmCalls <> " · " <> fmtInt c.toolCalls) & withAttrs [class_ "w-36 text-right max-md:hidden"]
       , col "Tokens" (num . (.tokens)) & withAttrs [class_ "w-20 text-right"]
       , col "Cost" (\c -> span_ [class_ "tabular-nums text-textStrong"] $ toHtml $ maybe "—" GenAI.formatUsd c.cost) & withAttrs [class_ "w-20 text-right"]
-      , col "Signals" signalsCell & withAttrs [class_ "w-44"]
+      , col "Flags" flagsCell & withAttrs [class_ "w-44"]
       , col "Last seen" (localTimeFmt_ "MMM dd, HH:mm" . (.lastSeen)) & withAttrs [class_ "w-28 whitespace-nowrap max-md:hidden"]
       ]
       where
-        titleCell, signalsCell :: Conversation -> Html ()
+        titleCell, flagsCell :: Conversation -> Html ()
         titleCell c = div_ [class_ "flex min-w-0 flex-col"] do
           span_ [class_ $ "truncate font-medium " <> maybe "text-textWeak" (const "text-textStrong") c.title, title_ $ fromMaybe "" c.title] $ toHtml $ displayTitle c
           span_ [class_ "truncate text-xs text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [Just $ T.take 12 c.key, viaNonEmpty head c.users, viaNonEmpty head c.services, Just $ toText (getDurationNSMS $ fromIntegral c.activeNs)]
-        signalsCell c = div_ [class_ "flex flex-wrap gap-1"] do
-          when (c.errors > 0 && null c.signals) $ tonePill_ ErrorBadge $ countNoun c.errors "error"
-          forM_ c.signals \f -> span_ [term "data-tippy-content" $ flagHelp f] $ tonePill_ (flagTone f) $ flagLabel f
+        flagsCell c = div_ [class_ "flex flex-wrap gap-1"] do
+          when (c.errors > 0 && null c.flags) $ tonePill_ ErrorBadge $ countNoun c.errors "error"
+          forM_ c.flags \e -> span_ [term "data-tippy-content" $ fromMaybe "An evaluator failed this conversation." e.score.reason] $ tonePill_ (Evals.flagTone e.giver) $ flagOf e
 
     topicColumns :: [Column Topic]
     topicColumns =
@@ -687,42 +684,20 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       , col "Conversations" (num . fromIntegral . length . (.conversations)) & withAttrs [class_ "w-28 text-right"]
       , col "Tokens" (num . sum . map (.tokens) . (.conversations)) & withAttrs [class_ "w-20 text-right"]
       , col "Cost" (\t -> span_ [class_ "tabular-nums text-textStrong"] $ toHtml $ maybe "—" GenAI.formatUsd $ viaNonEmpty sum $ mapMaybe (.cost) t.conversations) & withAttrs [class_ "w-20 text-right"]
-      , col "With signals" (\t -> num $ fromIntegral $ length $ filter (not . null . (.signals)) t.conversations) & withAttrs [class_ "w-28 text-right"]
+      , col "Flagged" (\t -> num $ fromIntegral $ length $ filter (not . null . (.flags)) t.conversations) & withAttrs [class_ "w-28 text-right"]
       ]
 
 
 deleteSignal_ :: Projects.ProjectId -> LLMSignal -> Html ()
-deleteSignal_ pid s = LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) ("Delete “" <> s.name <> "”? " <> consequence)
-  where
-    consequence = case s.kind of
-      Decisions.KindSignal -> "Conversations it flagged lose the flag."
-      Decisions.KindJudge -> "It stops judging. Scores it already gave stay."
+deleteSignal_ pid s =
+  LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) $ "Delete “" <> s.name <> "”? " <> case s.kind of
+    Decisions.KindSignal -> "Conversations it flagged lose the flag."
+    Decisions.KindJudge -> "It stops running. Results it already gave stay."
 
 
 -- | A share as a bar. Neutral: it carries no action, and brand blue means clickable.
 shareBar_ :: Text -> Double -> Html ()
 shareBar_ cls pct = div_ [class_ $ "h-1.5 overflow-hidden rounded-full bg-fillWeak " <> cls] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> show pct <> "%"] ""
-
-
-flagTone :: Flag -> BadgeColor
-flagTone = \case
-  Detected (ToolError; ModelError) -> ErrorBadge
-  Detected (Truncated; Filtered; Looping; ContextPressure) -> WarningBadge
-  Judged{} -> BrandBadge
-  FailedScore{} -> ErrorBadge
-
-
-flagHelp :: Flag -> Text
-flagHelp = \case
-  Detected s -> case s of
-    ToolError -> "A tool call failed."
-    ModelError -> "A model call returned an error."
-    Truncated -> "A reply stopped at the output token limit."
-    Filtered -> "A reply was refused or cut by a content filter."
-    Looping -> "Three or more tool calls passed the same arguments."
-    ContextPressure -> "A call used at least 80% of the model's context window."
-  Judged _ reason -> reason
-  FailedScore _ reason -> fromMaybe "An evaluator failed this conversation." reason
 
 
 -- * Conversation detail
@@ -739,15 +714,17 @@ conversationGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Ma
 conversationGetH pid key fromP toP sinceP = do
   (sess, _, bw) <- mkPageCtx pid
   window <- mkWindowOr "24H" fromP toP sinceP
-  unscored <- viaNonEmpty head <$> (withJudged pid . filter ((== key) . (.key)) . conversationsOf =<< windowUnits pid window)
+  unscored <- find ((== key) . (.key)) . conversationsOf <$> windowUnits pid window
   now <- Time.currentTime
+  verdicts <- selectVerdicts pid $ map (.key) $ toList unscored
   -- A conversation may be scored long after its last span, and after the window being viewed.
-  (evals, steps) <-
+  (given, steps) <-
     concurrently
       (maybe (pure []) (\c -> fst <$> Evals.selectEvaluations pid c.started (max now c.lastSeen) (Just (c.key, c.units))) unscored)
       (maybe (pure []) (\c -> selectCalls pid c.started c.lastSeen 2000 c.units) unscored)
   datasets <- map (.name) <$> Library.datasets pid Nothing
-  let summary = viaNonEmpty head . withFailedScores evals . one =<< unscored
+  let evals = given <> verdicts
+      summary = viaNonEmpty head . withFlags evals . one =<< unscored
   addRespHeaders
     $ ConversationPage
     $ PageCtx
@@ -793,7 +770,6 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
       stat_ "Tool calls" (show c.toolCalls) (bool "none failed" (show failedTools <> " failed") (failedTools > 0)) (failedTools > 0)
       stat_ "Errors" (fmtInt c.errors) ("of " <> countNoun (length d.steps) "span") (c.errors > 0)
       stat_ "Duration" (toText $ getDurationNSMS $ round $ wall * 1e9) (if abs (fromIntegral c.activeNs - wall * 1e9) < 1e6 then show (length c.units) <> bool " traces" " trace" (length c.units == 1) else "active " <> toText (getDurationNSMS $ fromIntegral c.activeNs)) False
-    unless (null c.signals) $ div_ [class_ "flex flex-col gap-1.5"] $ forM_ c.signals \f -> callout_ (flagTone f) Nothing $ strong_ (toHtml $ flagLabel f) >> " — " >> toHtml (flagHelp f)
     div_ [class_ "grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_19rem]"] do
       div_ [class_ "group/ctab flex min-w-0 flex-col gap-3"] do
         div_ [role_ "radiogroup", Aria.label_ "Conversation views", class_ "tabs tabs-box w-max"] do
@@ -801,8 +777,8 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
           label_ [class_ "tab has-[:checked]:tab-active"] $ input_ [type_ "radio", name_ "ctab", class_ "sr-only ctab-transcript"] >> "Transcript"
         section_ [class_ "hidden group-has-[.ctab-timeline:checked]/ctab:block"] timeline_
         section_ [class_ "hidden group-has-[.ctab-transcript:checked]/ctab:block"] transcript_
-      aside_ [class_ "flex flex-col gap-4"] do
-        card_ "Scores" $ uncurry (Evals.scoreCard_ d.pid d.viewer) (scoreTarget d.key d.steps) d.evals
+      aside_ [class_ "flex flex-col gap-4 max-lg:order-first"] do
+        card_ "Evals" $ uncurry (Evals.evalCard_ d.pid d.viewer) (scoreTarget d.key d.steps) c.flags d.evals
         disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4"] "text-sm font-semibold text-textStrong" "Save as test case"
           $ LLMLibrary.saveCaseCard_ d.pid d.key d.datasets (LLMLibrary.caseDraft inference)
         card_ "Cost by model" $ forM_ byModel \(model, calls) -> do
@@ -969,7 +945,7 @@ data StepKind = AgentStep | ModelStep | ToolStep | OtherStep
   deriving stock (Eq)
 
 
--- * Signals described in plain language
+-- * Evals described in plain language
 
 
 -- | A behaviour a model checks conversations for, with how many it has judged and matched (a judge: passed).
@@ -986,12 +962,14 @@ selectSignals pid =
       WHERE s.project_id = #{pid} GROUP BY s.id ORDER BY s.created_at |]
 
 
--- | (conversation key, signal name, reason) for the matches among these conversations. A judge's verdicts are scores, not flags.
-selectMatches :: DB es => Projects.ProjectId -> V.Vector Text -> Eff es [(Text, Text, Text)]
-selectMatches pid keys =
-  Hasql.interp
-    [HI.sql| SELECT m.conversation_key, s.name, m.reason FROM apis.llm_signal_matches m JOIN apis.llm_signals s ON s.id = m.signal_id
-      WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.matched AND m.conversation_key = ANY(#{keys}) |]
+-- | The verdicts of the evals that flag on a match, among these conversations: only the others' are telemetry.
+-- An unsettled answer is stored as no match, so its probability tells it apart.
+selectVerdicts :: DB es => Projects.ProjectId -> [Text] -> Eff es [Evals.Evaluation]
+selectVerdicts pid keys =
+  map (\(key, name, matched, unsure, reason, at) -> Evals.Evaluation{score = Evals.Score name (if | matched -> Evals.Failed | unsure -> Evals.Labelled "unsure" | otherwise -> Evals.Passed) (Just reason), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.Model Decisions.KindSignal})
+    <$> Hasql.interp
+      [HI.sql| SELECT m.conversation_key, s.name, m.matched, COALESCE(substring(m.reason FROM '^Judged (\d+)% likely')::int > 30, false), m.reason, m.evaluated_at FROM apis.llm_signal_matches m JOIN apis.llm_signals s ON s.id = m.signal_id
+        WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.conversation_key = ANY(#{V.fromList keys}) |]
 
 
 -- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
@@ -1035,7 +1013,7 @@ evaluateSignals pid = do
           (scoredTrace, conversation) = scoreTarget c.key steps
       ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
       let verdicts = [(sig, Decisions.settle p, Decisions.signalReason sig.kind p) | (sig, p) <- zip asked ps]
-          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf settled) (Just reason), at = now, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Judge} | (sig, settled, reason) <- verdicts, sig.kind == Decisions.KindJudge]
+          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf settled) (Just reason), at = now, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model Decisions.KindJudge} | (sig, settled, reason) <- verdicts, sig.kind == Decisions.KindJudge]
       -- Scores first: a verdict recorded without its score would never be given again.
       sent <-
         if V.null scores
@@ -1098,49 +1076,48 @@ data SignalRejection = SignalIncomplete | SignalNameTaken Text | SignalLimitReac
 instance Refusal SignalRejection where
   refusalMessage = \case
     SignalIncomplete -> "Enter a name (up to 80 characters) and a description (up to 2,000)"
-    SignalNameTaken name -> "“" <> name <> "” is already a signal or judge. Choose another name."
-    SignalLimitReached -> "A project can have up to " <> show maxSignals <> " signals and judges; delete one to add another"
+    SignalNameTaken name -> "“" <> name <> "” is already an eval. Choose another name."
+    SignalLimitReached -> "A project can have up to " <> show maxSignals <> " evals of its own; delete one to add another"
     SignalGone -> "Already deleted. Reload the page."
 
 
--- | Each signal and judge is one more question per conversation, so a project's are bounded.
+-- | Each eval is one more question per conversation, so a project's are bounded.
 maxSignals :: Int
 maxSignals = 20
 
 
--- | A new or deleted signal reloads the view that lists its kind; a re-run only says so.
-data SignalQueued = SignalCreated Projects.ProjectId Decisions.SignalKind | SignalsRequeued | SignalDeleted Projects.ProjectId Decisions.SignalKind
+-- | A new or deleted eval reloads the list; a re-run only says so.
+data SignalQueued = SignalCreated Projects.ProjectId | SignalsRequeued | SignalDeleted Projects.ProjectId
   deriving stock (Eq, Show)
 
 
 instance Outcome SignalQueued where
   outcomeRedirect = \case
-    SignalCreated pid kind -> listed pid kind
-    SignalDeleted pid kind -> listed pid kind
+    SignalCreated pid -> listed pid
+    SignalDeleted pid -> listed pid
     SignalsRequeued -> Nothing
     where
-      listed pid kind = Just $ (urls.traces pid).llmGetH (Just $ viewParam $ case kind of Decisions.KindSignal -> SignalsView; Decisions.KindJudge -> ScoresView) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      listed pid = Just $ (urls.traces pid).llmGetH (Just $ viewParam EvalsView) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   outcomeToast =
     Just . \case
-      SignalDeleted _ Decisions.KindSignal -> "Signal deleted"
-      SignalDeleted _ Decisions.KindJudge -> "Judge deleted"
-      SignalCreated _ Decisions.KindJudge -> "Judge created. Scores for today's finished conversations appear in a minute."
-      SignalCreated _ Decisions.KindSignal; SignalsRequeued -> "Judging today's conversations. Results appear in a minute."
+      SignalDeleted _ -> "Eval deleted"
+      SignalCreated _ -> "Eval created. Results appear in a minute."
+      SignalsRequeued -> "Running on today's conversations. Results appear in a minute."
 
 
 llmSignalPostH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
 llmSignalPostH pid form = act do
-  -- ...AtLeastMember: every signal spends the operator's LLM key, which the demo guest never gets.
+  -- ...AtLeastMember: every eval spends the operator's LLM key, which the demo guest never gets.
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   existing <- map (.name) <$> selectSignals pid
   let (name, description) = (T.strip form.name, T.strip form.description)
   if
     | T.null name || T.null description || T.length name > 80 || T.length description > 2000 -> pure $ Left SignalIncomplete
-    | any ((== T.toLower name) . T.toLower) (map signalLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
+    | any ((== T.toLower name) . T.toLower) (map ruleLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
     | length existing >= maxSignals -> pure $ Left SignalLimitReached
     | otherwise -> do
         Hasql.interpExecute_ [HI.sql| INSERT INTO apis.llm_signals (project_id, kind, name, description) VALUES (#{pid}, #{form.kind}, #{name}, #{description}) |]
-        Right (SignalCreated pid form.kind) <$ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid)
+        Right (SignalCreated pid) <$ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid)
 
 
 -- | Repeated runs coalesce into the one queued evaluation.
@@ -1153,4 +1130,4 @@ llmSignalRunPostH pid = do
 llmSignalDeleteH :: Projects.ProjectId -> UUIDId "llm_signal" -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
 llmSignalDeleteH pid sid = act do
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
-  maybe (Left SignalGone) (Right . SignalDeleted pid . HI.getOneColumn) <$> Hasql.interpOne [HI.sql| DELETE FROM apis.llm_signals WHERE id = #{sid} AND project_id = #{pid} RETURNING kind |]
+  bool (Left SignalGone) (Right $ SignalDeleted pid) . (> 0) <$> Hasql.interpExecute [HI.sql| DELETE FROM apis.llm_signals WHERE id = #{sid} AND project_id = #{pid} |]

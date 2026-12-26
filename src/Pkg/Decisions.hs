@@ -322,10 +322,9 @@ groupVerdict kind stage members
       (ErrorMessages, Challenge) -> (No, Nothing)
 
 
--- | A signal flags the conversations that show a behaviour; a judge passes the ones that meet a
--- requirement and fails the rest.
+-- | When a described eval flags a conversation: a signal when its description is true, a judge when it is not.
 data SignalKind = KindSignal | KindJudge
-  deriving stock (Eq, Generic, Read, Show)
+  deriving stock (Eq, Generic, Ord, Read, Show)
   deriving (FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData) via WrappedEnumSC 'Nothing "Kind" SignalKind
 
 
