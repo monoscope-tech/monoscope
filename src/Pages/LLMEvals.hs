@@ -118,8 +118,10 @@ failedQuery giver name = case giver of
   BuiltIn ToolError -> Just "attributes.gen_ai.operation.name == \"execute_tool\" and status_code == \"ERROR\""
   BuiltIn ModelError -> Just $ "attributes.gen_ai.operation.name in " <> oneOf GenAI.inferenceOps <> " and status_code == \"ERROR\""
   BuiltIn (Truncated; Filtered; Looping; ContextPressure) -> Nothing
-  Model _; Evaluator; Member _ -> Just $ "name == " <> encodeText eventName <> " and attributes.gen_ai.evaluation.name == " <> encodeText name <> " and attributes.gen_ai.evaluation.score.label in " <> oneOf (failWords <> map T.toTitle failWords)
+  Model _; Member _ -> result "== \"fail\"" -- the word 'evaluationEvent' writes
+  Evaluator -> result $ "in " <> oneOf (failWords <> map T.toTitle failWords)
   where
+    result label = Just $ "name == " <> encodeText eventName <> " and attributes.gen_ai.evaluation.name == " <> encodeText name <> " and attributes.gen_ai.evaluation.score.label " <> label
     oneOf xs = "(" <> T.intercalate ", " (map encodeText xs) <> ")"
 
 

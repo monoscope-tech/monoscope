@@ -466,7 +466,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
         evalStrip_ (giver, name, about) = div_ [class_ "mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] do
           div_ [class_ "flex min-w-0 flex-1 flex-col max-sm:basis-full"] do
-            span_ [class_ "text-sm font-semibold text-textStrong"] $ toHtml name
+            evalName_ giver name
             whenJust about $ span_ [class_ "text-xs text-textWeak line-clamp-2"] . toHtml
           whenJust (alertUrl giver name) \to' -> a_ [class_ "btn btn-sm", href_ to'] $ faSprite_ "bell" "regular" "h-3.5 w-3.5" >> "Create alert"
         -- The Explorer with this eval's failures and a monitor form that only needs saving.
@@ -605,7 +605,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       [ col
           "Eval"
           ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
-              span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] (source r.giver)
+              evalName_ r.giver r.name
               unless (T.null r.about) $ span_ [class_ "truncate text-xs text-textWeak", title_ r.about] $ toHtml r.about
           )
           & fillCol
@@ -624,12 +624,6 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       , col "Results" (num . fromIntegral . length . (.results)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
       , col "" (maybe (span_ [class_ "sr-only"] "No actions") (deleteSignal_ pid) . (.described)) & withAttrs [class_ "w-12 text-right"]
       ]
-      where
-        source = \case
-          Evals.BuiltIn _ -> "Built-in"
-          Evals.Model _ -> "Model"
-          Evals.Evaluator -> "Code"
-          Evals.Member _ -> "People"
 
     -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
     newEval_ :: Bool -> Bool -> Html ()
@@ -699,6 +693,16 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       , col "Cost" (\t -> span_ [class_ "tabular-nums text-textStrong"] $ toHtml $ maybe "—" GenAI.formatUsd $ viaNonEmpty sum $ mapMaybe (.cost) t.conversations) & withAttrs [class_ "w-20 text-right"]
       , col "Flagged" (\t -> num $ fromIntegral $ length $ filter (not . null . (.flags)) t.conversations) & withAttrs [class_ "w-28 text-right"]
       ]
+
+
+-- | An eval's name beside who answers it.
+evalName_ :: Evals.Giver -> Text -> Html ()
+evalName_ giver name =
+  span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml name) >> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] case giver of
+    Evals.BuiltIn _ -> "Built-in"
+    Evals.Model _ -> "Model"
+    Evals.Evaluator -> "Code"
+    Evals.Member _ -> "People"
 
 
 deleteSignal_ :: Projects.ProjectId -> LLMSignal -> Html ()

@@ -324,12 +324,12 @@ recoveryThresholdFields_ unitM alertRecoveryM warningRecoveryM = do
   formField_ FieldSm def{inputType = "number", dot = Just "bg-fillWarning-strong", suffix = unitM, placeholder = "Same as trigger", value = showVal warningRecoveryM, extraAttrs = [step_ "any"]} "Warning recovery" "warningRecoveryThreshold" False Nothing
 
 
-thresholdsSection_ :: Maybe Text -> Maybe Text -> Maybe Double -> Maybe Double -> Bool -> Maybe Double -> Maybe Double -> Html ()
-thresholdsSection_ unitM chartTargetIdM alertThresholdM warningThresholdM triggerLessThan alertRecoveryM warningRecoveryM = do
+thresholdsSection_ :: Bool -> Maybe Text -> Maybe Text -> Maybe Double -> Maybe Double -> Bool -> Maybe Double -> Maybe Double -> Html ()
+thresholdsSection_ isOpen unitM chartTargetIdM alertThresholdM warningThresholdM triggerLessThan alertRecoveryM warningRecoveryM = do
   let chartId = fromMaybe "visualization-widget" chartTargetIdM
       chartUpdateAttr = term "hx-on:input" [text|document.getElementById('${chartId}')?.applyThresholds?.({alert: parseFloat(alertThreshold.value), warning: parseFloat(warningThreshold.value)})|]
       showVal = maybe "" show
-  panel_ (Collapsible True) def{icon = Just "chart-line", sectionId = Just "thresholds"} "Thresholds" do
+  panel_ (Collapsible isOpen) def{icon = Just "chart-line", sectionId = Just "thresholds"} "Thresholds" do
     formField_ FieldSm def{value = fromMaybe "" unitM, placeholder = "e.g. s, bytes, requests/s"} "Measurement unit" "unit" False Nothing
     div_ [class_ "flex flex-row gap-2 py-2"] do
       formField_ FieldSm def{inputType = "number", dot = Just "bg-fillError-strong", suffix = unitM, value = showVal alertThresholdM, extraAttrs = [chartUpdateAttr]} "Alert threshold" "alertThreshold" True Nothing

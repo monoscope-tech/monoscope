@@ -1735,7 +1735,7 @@ instance ToHtml AlertForm where
                 conditionType = bool "threshold_exceeded" "has_matches" $ maybe (isJust titleM) anyResults alertM
             AlertUI.monitorScheduleSection_ project.paymentPlan (maybe defaultMins (.checkIntervalMins) alertM) (maybe defaultMins (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
 
-            AlertUI.thresholdsSection_ (alertM >>= (.alertConfig.unit)) Nothing (maybe (1 <$ titleM) (Just . (.alertThreshold)) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
+            AlertUI.thresholdsSection_ (conditionType == "threshold_exceeded") (alertM >>= (.alertConfig.unit)) Nothing (maybe (1 <$ titleM) (Just . (.alertThreshold)) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
 
             div_ [class_ "border-y border-strokeWeak py-3"] do
               p_ [class_ "text-sm font-medium text-textStrong"] "Scope"

@@ -123,7 +123,7 @@ An eval is a named question asked of every conversation. Whoever answers it, the
 | Source | Asked by | Results kept in |
 |---|---|---|
 | Built-in | a rule over the conversation's spans (table below) | nowhere: computed on read |
-| Model | a decision model, about a description the team wrote (`apis.llm_signals`) | `apis.llm_signal_matches`; "is not true" evals also as events |
+| Model | a decision model, about a description the team wrote (`apis.llm_signals`) | `gen_ai.evaluation.result` events, and `apis.llm_signal_matches` so nothing is checked twice |
 | Code | the customer's own evaluator | `gen_ai.evaluation.result` events |
 | People | Good or Bad on the conversation page | `gen_ai.evaluation.result` events |
 
@@ -141,10 +141,16 @@ request, every turn's messages and failed tools. 70% or more is yes, 30% or less
 is unsettled, which flags nothing. The model gives a probability, not an explanation, so that is the
 reason shown. A conversation is checked once.
 
-An "is not true" eval waits until the conversation has been quiet for 10 minutes, since one still
-running has not had its chance to meet the requirement, and skips one without a captured reply unless
-its last call failed. Its results are events dated when given, so monitors see them, and outlive the
-eval. The hourly run includes projects with one even when they are idle.
+Because it is checked once, a conversation waits until it has been quiet for 10 minutes. An "is not
+true" eval skips one without a captured reply unless its last call failed. Results are events dated
+when given, so monitors see them, and outlive the eval: `pass` or `fail`, whichever way the eval asks,
+with the way in `monoscope.eval.kind` (`signal`, or `judge` when absent). The hourly run includes
+projects with an eval even when they are idle. "Happens" evals sent no events before 2026-12-26, so
+their earlier results are read from Postgres (`selectVerdicts`).
+
+**Alerts.** Conversations filtered by a flag name the eval and offer "Create alert": the Explorer's
+monitor form with `Evals.failedQuery` as its query, already named and set to fire on any result.
+Rules that no query over single events can find (truncated, filtered, looping, context) offer none.
 
 Nothing sent as an event is stored outside the telemetry store, so it is queried and alerted on like
 any log: `name == "gen_ai.evaluation.result"`.
