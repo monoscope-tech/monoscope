@@ -400,22 +400,29 @@ dashboardViewPostH pid did form = act do
   let name = T.strip form.name
   if T.null name || T.length name > 100
     then pure $ Left InvalidViewName
-    else Right <$> savedViewH pid did form.params \_ dash -> Dashboards.setSavedView pid did name $ Just $ variableValues dash form.params
+    else Right <$> savedViewH pid did form.params (ChangeViews \dash -> Dashboards.setSavedView pid did name $ Just $ variableValues dash form.params)
 
 
 dashboardViewDeleteH :: Projects.ProjectId -> Dashboards.DashboardId -> Text -> [(Text, Maybe Text)] -> ATAuthCtx (RespHeaders SavedViews)
-dashboardViewDeleteH pid did name params = addRespHeaders =<< savedViewH pid did params \_ _ -> Dashboards.setSavedView pid did name Nothing
+dashboardViewDeleteH pid did name params = addRespHeaders =<< savedViewH pid did params (ChangeViews \_ -> Dashboards.setSavedView pid did name Nothing)
 
 
 dashboardViewsGetH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> ATAuthCtx (RespHeaders SavedViews)
-dashboardViewsGetH pid did params = addRespHeaders =<< savedViewH pid did params \vm _ -> pure $ Just vm.savedViews
+dashboardViewsGetH pid did params = addRespHeaders =<< savedViewH pid did params ListViews
 
 
-savedViewH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> (Dashboards.DashboardVM -> Dashboards.Dashboard -> ATAuthCtx (Maybe (V.Vector Dashboards.DashboardView))) -> ATAuthCtx SavedViews
-savedViewH pid did params change = do
-  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+-- | Listing is part of reading the page; changing views is shared state, so only an editor member writes it.
+data ViewsAccess = ListViews | ChangeViews (Dashboards.Dashboard -> ATAuthCtx (Maybe (V.Vector Dashboards.DashboardView)))
+
+
+savedViewH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> ViewsAccess -> ATAuthCtx SavedViews
+savedViewH pid did params access = do
+  let (authorize, viewsAfter) = case access of
+        ListViews -> (void $ Projects.sessionAndProject pid, \vm _ -> pure $ Just vm.savedViews)
+        ChangeViews change -> (void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid, const change)
+  authorize
   (vm, dash) <- getDashAndVM pid did Nothing
-  savedViews <- change vm dash `whenNothingM` throwError err404{errBody = "Dashboard with ID not found. ID:" <> encodeUtf8 did.toText}
+  savedViews <- viewsAfter vm dash `whenNothingM` throwError err404{errBody = "Dashboard with ID not found. ID:" <> encodeUtf8 did.toText}
   pure $ SavedViews pid did dash vm{Dashboards.savedViews = savedViews} params
 
 
