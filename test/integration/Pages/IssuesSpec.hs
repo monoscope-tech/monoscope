@@ -11,6 +11,7 @@ import Data.UUID qualified as DataUUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Effectful.Reader.Static qualified as Reader
 import Hasql.Interpolate qualified as HI
 import Lucid (toHtml)
 import Models.Apis.ApiChanges qualified as ApiChanges
@@ -19,20 +20,26 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
 import Pages.Issues qualified as IssuesPage
+import Pages.Projects qualified as ProjectsPage
 import Pages.Telemetry qualified as Trace
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.TimePicker (TimePicker (..))
+import Pkg.Git qualified as Git
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.TestUtils
+import Pkg.Tickets qualified as Tickets
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.API (ResponseHeader (..), lookupResponseHeader)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
+import System.Types (ATBackgroundCtx)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
 
@@ -98,6 +105,98 @@ spec = around withTestResources $ describe "Issues" do
     dbExec tr [sql| UPDATE apis.anomalies SET field_evidence='null'::jsonb WHERE project_id=? |] (Only testPid)
     unavailable <- detail tr i2.id
     goldenHtml "issue-api-change-evidence" do toHtml current; toHtml legacy; toHtml unavailable
+
+  it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
+    [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
+    linearUp <- newIORef True
+    issuesPermission <- newIORef ("read" :: Text)
+    githubVisibility <- newIORef ("private" :: Text)
+    let secret = "lin_api_fixture" :: Text
+        prUrl = "https://github.com/acme/shop/pull/7" :: Text
+        linearUrl = "https://linear.app/acme/issue/ENG-1" :: Text
+        -- One reply holding every field the Linear calls read, so each parses its own.
+        linearReply up
+          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}}}|]
+          | otherwise = [aesonQQ|{"errors": [{"message": "Authentication required", "extensions": {"code": "AUTHENTICATION_ERROR"}}]}|]
+        reply url
+          | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearUp
+          | "/access_tokens" `T.isSuffixOf` url = pure [aesonQQ|{"token": "fixture-token", "expires_at": "2030-01-01T00:00:00Z"}|]
+          | "/app/installations/" `T.isInfixOf` url = readIORef issuesPermission <&> \level -> [aesonQQ|{"events": [], "permissions": {"issues": #{level}}}|]
+          | "/issues" `T.isSuffixOf` url = pure [aesonQQ|{"number": 42, "html_url": "https://github.com/acme/shop/issues/42"}|]
+          | "/comments" `T.isSuffixOf` url = pure [aesonQQ|{"id": 9}|]
+          | otherwise = readIORef githubVisibility <&> \visibility -> [aesonQQ|{"full_name": "acme/shop", "visibility": #{visibility}, "permissions": {"push": true}}|]
+        sending :: ATBackgroundCtx r -> IO ([(Text, Text)], r)
+        sending action = first (map (second $ decodeUtf8 . toStrict)) <$> runTestBgRecordingHTTP frozenTime tr (withHTTPResponses (\_ url -> Just . AE.encode <$> reply (toText url)) action)
+        file iid = fmap (.url) <$> Tickets.fileTicket testPid iid Nothing
+        fixed iid = sending $ BackgroundJobs.processBackgroundJob tr.trATCtx $ BackgroundJobs.FileFixTicket testPid iid "Draft fix PR #7" prUrl
+        linked iid = dbOne tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' |] (Only iid) :: IO Int
+        feed iid = renderT <$> call tr (IssuesPage.issueActivityGetH testPid iid Nothing Nothing)
+
+    -- Without a tracker nothing is sent, by hand or by a published fix.
+    (void <$> call tr (IssuesPage.ticketPostH testPid a)) `shouldReturn` Left Tickets.NoTracker
+    fst <$> fixed a `shouldReturn` []
+    feed a >>= (`shouldSatisfy` T.isInfixOf "Connect Linear or GitHub Issues")
+
+    -- Linear: a key it refuses is not saved; a good one is stored sealed.
+    writeIORef linearUp False
+    snd <$> sending (void <$> Tickets.connectLinear testPid (Tickets.LinearForm secret "eng")) `shouldReturn` Left (Tickets.ProviderFailed Tickets.Linear "Authentication required")
+    isJust <$> runQueryEffect tr (Tickets.getTracker testPid) `shouldReturn` False
+    writeIORef linearUp True
+    (connected, _) <- sending $ Tickets.connectLinear testPid $ Tickets.LinearForm (secret <> " ") "eng"
+    map snd connected `shouldSatisfy` all (T.isInfixOf "\"ENG\"")
+    dbOne tr [sql| SELECT linear_key LIKE '%lin_api%' FROM projects.issue_trackers WHERE project_id = ? |] (Only testPid) `shouldReturn` False
+    feed a >>= (`shouldSatisfy` T.isInfixOf "Create ticket in Engineering")
+
+    -- A refused create leaves the issue free to try again, and a second click opens nothing.
+    writeIORef linearUp False
+    snd <$> sending (file a) `shouldReturn` Left (Tickets.ProviderFailed Tickets.Linear "Authentication required")
+    writeIORef linearUp True
+    (opened, first') <- sending $ file a
+    first' `shouldBe` Right linearUrl
+    map snd opened `shouldSatisfy` all (T.isInfixOf $ "/issues/" <> a.toText)
+    sending (file a) `shouldReturn` ([], Right linearUrl)
+    linked a `shouldReturn` 1
+    feed a >>= (`shouldNotSatisfy` T.isInfixOf "Create ticket in")
+
+    -- A published fix attaches to that ticket, and opens one for an issue that has none.
+    (attached, _) <- fixed a
+    map (T.isInfixOf "attachmentCreate" . snd) attached `shouldBe` [True]
+    (created, _) <- fixed b
+    map (\(_, body) -> (T.isInfixOf "issueCreate" body, T.isInfixOf prUrl body)) created `shouldBe` [(True, True), (False, True)]
+    linked b `shouldReturn` 1
+
+    -- A claim another worker holds is refused, until it is old enough that the worker must have died.
+    let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (?, gen_random_uuid(), ?) |] (iid, addUTCTime (negate age) frozenTime)
+    claim c 30
+    sending (file c) `shouldReturn` ([], Left Tickets.FilingInProgress)
+    dbExec tr [sql| DELETE FROM apis.issue_tickets WHERE issue_id = ? |] (Only c)
+    claim c 300
+    snd <$> sending (file c) `shouldReturn` Right linearUrl
+
+    -- GitHub Issues: refused while the repository is public, then a ticket that names the fix.
+    void $ call tr $ ProjectsPage.trackerDisconnectH testPid
+    credential <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "acme" Nothing (Just "ghp_fixture")
+    repository <- dbOne tr [sql| INSERT INTO projects.repositories (project_id, host, owner, repo, credential_id) SELECT project_id, host, 'acme', 'shop', id FROM projects.git_credentials WHERE project_id = ? AND account = 'acme' RETURNING id |] (Only testPid)
+    let connect = snd <$> sending (void <$> Tickets.connectGitHub testPid (Tickets.GitHubForm repository))
+    writeIORef githubVisibility "public"
+    connect `shouldReturn` Left Tickets.PublicRepository
+    writeIORef githubVisibility "private"
+    connect `shouldReturn` Right ()
+    (_, githubTicket) <- sending $ file d
+    githubTicket `shouldBe` Right "https://github.com/acme/shop/issues/42"
+    (commented, _) <- fixed d
+    [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies
+    -- movedTracker_commentedOnAnotherReposIssue: the same number in a different repository is a different issue.
+    fst <$> fixed a `shouldReturn` []
+    dbExec tr [sql| UPDATE apis.issue_tickets SET opened_in = gen_random_uuid() WHERE issue_id = ? |] (Only d)
+    fst <$> fixed d `shouldReturn` []
+
+    -- A GitHub App installation must have been granted issue writes.
+    app <- githubApp tr
+    dbExec tr [sql| UPDATE projects.git_credentials SET installation_id = 42, access_token = NULL WHERE id = ? |] (Only ((.id) <$> credential))
+    for_ ([("read", Left Tickets.IssuesPermissionMissing), ("write", Right ())] :: [(Text, Either Tickets.TicketError ())]) \(granted, expected) -> do
+      writeIORef issuesPermission granted
+      snd <$> sending (Reader.local (\ctx -> ctx{Config.config = app}) $ void <$> Tickets.connectGitHub testPid (Tickets.GitHubForm repository)) `shouldReturn` expected
 
   it "detail renders each issue type from its typed view" \tr -> do
     let errorIssue :: Text -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Issues.IssueId
@@ -420,9 +519,10 @@ spec = around withTestResources $ describe "Issues" do
       , void $ IssuesPage.saveViewPostH pid (IssuesPage.SaveViewForm "Mine" "q")
       , void $ IssuesPage.deleteViewPostH pid vid
       , void $ IssuesPage.commentPostH pid iid (IssuesPage.CommentForm "viewer note")
+      , void $ IssuesPage.ticketPostH pid iid
       , void $ IssuesPage.linkPostH pid iid (IssuesPage.LinkForm "https://github.com/acme/shop/issues/1" Nothing)
       ]
-      `shouldReturn` replicate 9 403
+      `shouldReturn` replicate 10 403
     -- Unassigned, the viewer's resolve is refused by the assignee rule.
     void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
     snapshot `shouldReturn` before
