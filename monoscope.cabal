@@ -412,6 +412,10 @@ extra-source-files:
     static/public/dashboards/rum.yaml
     static/public/dashboards/timefusion.yaml
     static/public/dashboards/uptime.yaml
+    static/i18n/en.yaml
+    static/i18n/es.yaml
+    static/public/assets/svgs/fa-sprites/regular.svg
+    static/public/assets/svgs/fa-sprites/solid.svg
     static/model_prices.json
     src/Pkg/ActivationEmails.json
     src/Data/Effectful/CodeReview/proof.sh

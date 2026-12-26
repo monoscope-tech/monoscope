@@ -4,6 +4,8 @@
 ARG DEPS_IMAGE
 ARG RUNTIME_IMAGE=debian:12-slim
 FROM ${DEPS_IMAGE} AS dependencies
+# The last master build's dist-newstyle: release.sh passes the signed one as this build context. Empty means a cold build.
+FROM scratch AS compile-cache
 FROM dependencies AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -112,17 +114,13 @@ RUN entry="$(node -p "require('./static/public/assets/web-components/dist/manife
 # BodyWrapper holds the viteAssetFile splice that embeds the entry path; its cached
 # object can survive with a stale entry (2026-09-08 incident), so evict it and let the
 # splice re-read the manifest this build just wrote. One module recompile is noise here.
-# The dist cache is locked only to copy it in and back out, never across compilation: a
-# BuildKit `sharing=locked` mount made concurrent sessions' builds queue for up to 47 minutes.
-# Copies keep the /build/dist-newstyle path and mtimes, so cabal's incremental state holds;
-# a concurrent build's write-back can lose the other's progress, which only costs a recompile.
-# release.sh writes back only from builds containing master, so a stale base never regresses it.
-ARG CACHE_WRITE_BACK=false
+# DashboardTemplates embeds a directory, and GHC tracks only the files it held when last compiled, not new ones.
+# Copying the compile cache keeps the /build/dist-newstyle path and mtimes, so cabal's incremental state holds.
 RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/.cabal/store \
-    --mount=type=cache,id=monoscope-production-dist-v4,target=/cache \
-    flock /cache/lock sh -c '[ ! -d /cache/dist ] || { rm -rf /build/dist-newstyle && cp -a /cache/dist /build/dist-newstyle; }' && \
+    --mount=type=bind,from=compile-cache,target=/compile-cache \
+    mkdir -p /build/dist-newstyle && cp -a /compile-cache/. /build/dist-newstyle/ && \
     (command -v hpack >/dev/null && hpack || echo "hpack not installed, using committed monoscope.cabal") && \
-    find /build/dist-newstyle -name 'BodyWrapper.*' -delete && \
+    find /build/dist-newstyle \( -name 'BodyWrapper.*' -o -name 'DashboardTemplates.*' \) -delete && \
     find /build/dist-newstyle -path '*/monoscope-0.1.0.0/*/Proto' -type d -exec rm -rf {} + && \
     { cabal build exe:monoscope-server -f-devtest -j --semaphore --ghc-options="+RTS -A128m -n4m -V0 -RTS" || \
       (cabal update && cabal build exe:monoscope-server -f-devtest -j --semaphore --ghc-options="+RTS -A128m -n4m -V0 -RTS"); } && \
@@ -136,9 +134,10 @@ RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/
         echo "manifest entry: $entry" >&2; \
         echo "binary embeds:" >&2; \
         grep -aoE '/public/assets/web-components/dist/[^"]{1,80}\.js' /build/dist/monoscope-server | sort -u >&2; \
-        exit 1; }; } && \
-    { [ "$CACHE_WRITE_BACK" != true ] || flock /cache/lock sh -c 'rm -rf /cache/dist.tmp && cp -a /build/dist-newstyle /cache/dist.tmp && rm -rf /cache/dist && mv /cache/dist.tmp /cache/dist'; } && \
-    rm -rf /build/dist-newstyle
+        exit 1; }; }
+
+FROM scratch AS compile-cache-out
+COPY --from=builder /build/dist-newstyle /
 
 # Native CLI objects use their own cache, separate from the profiled server.
 # Strip the root package (`.`) from cabal.project so root monoscope.cabal edits

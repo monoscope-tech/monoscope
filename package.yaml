@@ -28,6 +28,8 @@ extra-source-files:
   - static/public/assets/web-components/dist/manifest.json
   # Dashboard templates are spliced by TH the same way.
   - static/public/dashboards/*.yaml
+  - static/i18n/*.yaml
+  - static/public/assets/svgs/fa-sprites/*.svg
   - static/model_prices.json
   - src/Pkg/ActivationEmails.json
   # The frozen proof check is spliced into Data.Effectful.CodeReview.Explanation.
