@@ -915,6 +915,16 @@ needsConsolidation :: Memory.Page -> Bool
 needsConsolidation page = T.length (Memory.memoryText page.document.body) > 5500 || (page.version >= 8 && page.version `mod` 5 == 0)
 
 
+-- | Guide revisions one review wrote through the wiki tool, as its routine run; the host's creation of the page is
+-- version 1. Concurrent reviews' edits are not this one's (counting them read as a guide that never settles).
+--
+-- >>> let mk v r = (\t b p -> Memory.Page (UUIDId UUID.nil) v (Memory.Document t b) (Memory.Run $ UUIDId r) (UTCTime (fromGregorian 2026 1 1) 0) p) <$> Memory.mkMemoryText "Guide" <*> Memory.mkMemoryText "body" <*> Memory.mkPagePath "proof-guides/acme/shop"
+-- >>> guideEditsBy (UUIDId UUID.nil) <$> sequence [mk 1 UUID.nil, mk 2 UUID.nil, mk 3 (UUID.fromWords 0 0 0 1), mk 4 UUID.nil]
+-- Right 2
+guideEditsBy :: UUIDId "ai_routine_run" -> [Memory.Page] -> Int
+guideEditsBy runId = length . filter (\v -> v.version > 1 && v.author == Memory.Run runId)
+
+
 -- | Shared repository-memory prompt block for both PR reviews and issue-fix sessions: the proof guide,
 -- consolidation prompt when due, reusable wiki scripts under @scripts/@, and recent passing PR scripts.
 --
@@ -1809,9 +1819,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       for_ (universe @ClaimStatus) \status -> when (tally status > 0) $ Metrics.count Metrics.reviewClaims (tally status) [("status", OA.toAttribute $ T.toLower $ show @Text status), ("project_id", OA.toAttribute run.projectId.toText)]
       recipe <- Reviews.proofRecipe run
       -- How fast proofs began and what the review reused or taught, so the proof guide and cross-PR reuse are measured.
-      -- Reviews edit the guide through the wiki tool as their routine run (the host's creation of it is version 1).
       (firstRecording, reused) <- Reviews.proofSpeed run
-      guideEdits <- whenRight 0 (repositoryPage run.projectId ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> length . filter (\v -> v.updatedAt >= run.createdAt && v.version > 1 && case v.author of (Memory.Agent _; Memory.Run _) -> True; (Memory.Member _; Memory.Conversation _) -> False) <$> Memory.pageHistory run.projectId page
+      guideEdits <- whenRight 0 (repositoryPage run.projectId ("proof-guides/" <> run.owner <> "/" <> run.repo)) \(_, page) -> guideEditsBy context.id <$> Memory.pageHistory run.projectId page
       let carried = length $ filter (any ("@" `T.isInfixOf`) . (.proofKeys)) claims
           project = ("project_id", OA.toAttribute run.projectId.toText)
       for_ firstRecording \seconds -> Metrics.recordMs Metrics.reviewFirstRecordingHist seconds [project]
