@@ -394,10 +394,10 @@ spec = describe "Monitoring" do
       mapM_ (linksTo widgetUrl) recovered
       -- Project-level channel toggles gate delivery.
       void $ call tr $ ProjectPages.updateNotificationsChannel testPid $ ProjectPages.NotifListForm ["email", "discord", "pagerduty"] [] ["alerts@example.com"] [] Nothing
-      -- Past the flap window, so the re-alert fans out like a fresh one.
+      -- Past the flap window, so the re-alert fans out like a fresh one; email, already mailed today, gets it in the digest.
       advanceMinutes tr 60
       putWidget savedWidget{Widget.alertThreshold = Just 1, Widget.unit = Just "events"}
-      check `shouldReturn` ["discord:C_MONITOR", "email:alerts@example.com", "pagerduty:widget-monitor-test:PDTrigger"]
+      check `shouldReturn` ["discord:C_MONITOR", "pagerduty:widget-monitor-test:PDTrigger"]
       void $ call tr $ ProjectPages.updateNotificationsChannel testPid $ ProjectPages.NotifListForm ["email", "slack", "discord", "phone", "pagerduty"] ["+15550001111"] ["alerts@example.com"] [] Nothing
 
       -- A copied widget gets its own monitor with fresh state, titled and linked for its dashboard.
@@ -783,7 +783,20 @@ spec = describe "Monitoring" do
       -- Re-alerting within the hour of a recovery is a flap: neither it nor its recovery emails anyone.
       evalMonitorValueWithNotifs (addUTCTime 120 t0) tr free 150 `shouldReturn` []
       evalMonitorValueWithNotifs (addUTCTime 180 t0) tr free 50 `shouldReturn` []
-      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3800 t0) tr free 150 >>= (`shouldMatchList` [ownerEmail, "nonowner@example.com"])
+      -- monitorRefires_mailedEveryTime: one monitor firing three times in a day sent each recipient six mails (2026-12-26).
+      -- Its first firing in 24 hours is mailed; a later one is listed in the digest, even with error alerts off.
+      dbExec tr [sql|UPDATE projects.projects SET error_alerts = FALSE WHERE id = ?|] (Only testPid)
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3800 t0) tr free 150 `shouldReturn` []
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3860 t0) tr free 50 `shouldReturn` []
+      title <- (.alertConfig.title) <$> fetchMonitor tr free
+      (digest, ()) <- captureNotifs tr $ Jobs.runNotificationDigest (addUTCTime 3900 t0)
+      [(email.receiver, T.count ("Fired again: " <> title) email.htmlBody) | EmailNotification email <- digest] `shouldMatchList` [(ownerEmail, 1), ("nonowner@example.com", 1)]
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (25 * 3600) t0) tr free 150 >>= (`shouldMatchList` [ownerEmail, "nonowner@example.com"])
+      -- A monitor with its own team is mailed each time: the digest goes to the project's recipients, not the team's.
+      Just ops <- runQueryEffect tr $ ProjectMembers.createTeam testPid Nothing ProjectMembers.TeamDetails{name = "Refire", description = "", handle = "refire-team", members = [], notifyEmails = ["ops@example.com"], slackChannels = [], discordChannels = [], phoneNumbers = [], pagerdutyServices = [], disabledChannels = []}
+      dbExec tr [sql|UPDATE monitors.query_monitors SET teams = ARRAY[?]::uuid[] WHERE id = ?|] (ops, free)
+      void $ evalMonitorValueWithNotifs (addUTCTime (25 * 3600 + 60) t0) tr free 50
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (27 * 3600) t0) tr free 150 `shouldReturn` ["ops@example.com"]
 
       -- The email embeds a bounded snapshot of actual readings with a gap, not a rewritten scalar query.
       let earlier = addUTCTime (-300) t0
