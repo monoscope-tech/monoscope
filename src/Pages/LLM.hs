@@ -68,7 +68,7 @@ import Models.Telemetry.LLMTypes qualified as Evals
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindowOr, windowed)
-import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
+import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_)
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LogItem qualified as LogItem
