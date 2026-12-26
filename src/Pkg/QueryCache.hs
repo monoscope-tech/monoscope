@@ -9,6 +9,7 @@ module Pkg.QueryCache (
   newQueryFlights,
   coalesceQuery,
   withSharedCache,
+  sharedCached,
   sharedCacheKey,
   cachedRawQuery,
   lookupRawCache,
@@ -640,8 +641,7 @@ cleanupExpiredCache = do
 -- publish. @rawKey@ is hashed, so callers pass a readable @show@n key. Expired rows are pruned
 -- on write, which is rare enough (one per cold key per TTL) to need no cleanup job.
 withSharedCache :: (AE.FromJSON a, AE.ToJSON a, DB es) => Text -> Int64 -> Eff es a -> Eff es a
-withSharedCache rawKey ttl compute =
-  Hasql.interpOne [HI.sql|SELECT payload FROM rum_panel_cache WHERE cache_key = #{key} AND expires_at > now()|] >>= maybe publish (pure . unAesonText . HI.getOneColumn)
+withSharedCache rawKey ttl compute = sharedCached rawKey >>= maybe publish pure
   where
     key = sharedCacheKey rawKey
     publish = do
@@ -652,6 +652,11 @@ withSharedCache rawKey ttl compute =
           ON CONFLICT (cache_key) DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at|]
       Hasql.interpExecute_ [HI.sql|DELETE FROM rum_panel_cache WHERE expires_at < now() - interval '12 hours'|]
       pure fresh
+
+
+-- | What 'withSharedCache' holds for this key now, without computing it.
+sharedCached :: (AE.FromJSON a, DB es) => Text -> Eff es (Maybe a)
+sharedCached rawKey = fmap (unAesonText . HI.getOneColumn) <$> Hasql.interpOne [HI.sql|SELECT payload FROM rum_panel_cache WHERE cache_key = #{sharedCacheKey rawKey} AND expires_at > now()|]
 
 
 -- | The shared cache table is fleet-wide with no project column, so the key is a full SHA-256:

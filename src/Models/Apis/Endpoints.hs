@@ -9,6 +9,8 @@ module Models.Apis.Endpoints (
   bulkInsertEndpoints,
   bulkInsertHosts,
   dependenciesAndEventsCount,
+  hostTraffic,
+  HostTelRow,
   StatsMode (..),
   Direction (..),
   EndpointSort (..),
@@ -431,7 +433,7 @@ data HostTelRow = HostTelRow
   , firstSeen :: Maybe ZonedTime
   }
   deriving stock (Generic)
-  deriving anyclass (HI.DecodeRow)
+  deriving anyclass (AE.FromJSON, AE.ToJSON, HI.DecodeRow)
 
 
 -- | Whether to pay for the telemetry-store aggregate. The host list itself comes from
@@ -444,45 +446,49 @@ data StatsMode = ShellOnly | WithStats
 -- | Spans are attributed to a host using the same coalesce that ProcessMessage
 -- applies at ingest to set @apis.endpoints.host@ (see 'src/ProcessMessage.hs:223'),
 -- so each row tallies only its own traffic.
-dependenciesAndEventsCount :: (DB es, Labeled "timefusion" Hasql :> es, Time :> es) => StatsMode -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
-dependenciesAndEventsCount statsMode pid q = do
+hostTraffic :: (Labeled "timefusion" Hasql :> es, Time :> es) => Projects.ProjectId -> Since -> Period -> Maybe Text -> Eff es [HostTelRow]
+hostTraffic pid since period service = do
   now <- Time.currentTime
-  let windowStartSql = tsLit $ addUTCTime ((case q.since of Since24h -> -1; Since14d -> -14) * 86400) now
-      (start, numBuckets, width) = periodWindow q.period now
+  let windowStartSql = tsLit $ addUTCTime ((case since of Since24h -> -1; Since14d -> -14) * 86400) now
+      (start, _, width) = periodWindow period now
       startEpoch = epochSecs start
+  Hasql.withHasqlTimefusion
+    $ Hasql.interp
+      -- Host reads one flat column: every ingest path normalises the legacy semconv
+      -- host attributes (net.host.name, http.host, net.peer.name) onto server.address.
+      -- The COALESCE over JSON paths this replaced forced the wide @attributes@ blob to
+      -- be materialised for every span in the window (107s vs 21s on a busy project).
+      -- Spans written before that normalisation have no server.address and fall out as
+      -- the empty string (dropped below); they age out of the window on their own.
+      [HI.sql|
+      WITH filtered AS (
+        SELECT COALESCE(s.attributes___server___address, '') AS host,
+               (s.kind = 'client') AS outgoing,
+               s.resource___service___name AS service,
+               floor((extract(epoch from s.timestamp) - #{startEpoch}) / #{width})::bigint AS bucket_idx,
+               s.timestamp AS ts
+        FROM otel_logs_and_spans s
+        WHERE s.project_id = #{pid}::text
+          AND s.timestamp > ^{windowStartSql}
+          AND s.attributes___http___request___method IS NOT NULL
+          AND (#{service}::text IS NULL OR s.resource___service___name = #{service})
+      )
+      SELECT host, outgoing, service, bucket_idx, COUNT(*)::bigint AS cnt, MAX(ts) AS last_seen, MIN(ts) AS first_seen
+      FROM filtered GROUP BY host, outgoing, service, bucket_idx|]
+
+
+-- | The project's hosts with their traffic; without it ('Nothing') the counts are empty and the order is by name.
+dependenciesAndEventsCount :: (DB es, Time :> es) => Maybe [HostTelRow] -> Projects.ProjectId -> HostQuery -> Eff es [HostEvents]
+dependenciesAndEventsCount traffic pid q = do
+  now <- Time.currentTime
+  let (_, numBuckets, _) = periodWindow q.period now
   hosts :: [(Text, Bool)] <-
     Hasql.interp
       [HI.sql|
         SELECT host, outgoing FROM apis.hosts
         WHERE project_id = #{pid} AND host != '' ^{directionClauseSql q.direction}
           AND ^{rawSql $ bool "archived_at IS NULL" "archived_at IS NOT NULL" q.archived}|]
-  tels :: [HostTelRow] <- case statsMode of
-    ShellOnly -> pure []
-    WithStats ->
-      Hasql.withHasqlTimefusion
-        $ Hasql.interp
-          -- Host reads one flat column: every ingest path normalises the legacy semconv
-          -- host attributes (net.host.name, http.host, net.peer.name) onto server.address.
-          -- The COALESCE over JSON paths this replaced forced the wide @attributes@ blob to
-          -- be materialised for every span in the window (107s vs 21s on a busy project).
-          -- Spans written before that normalisation have no server.address and fall out as
-          -- the empty string (dropped below); they age out of the window on their own.
-          [HI.sql|
-          WITH filtered AS (
-            SELECT COALESCE(s.attributes___server___address, '') AS host,
-                   (s.kind = 'client') AS outgoing,
-                   s.resource___service___name AS service,
-                   floor((extract(epoch from s.timestamp) - #{startEpoch}) / #{width})::bigint AS bucket_idx,
-                   s.timestamp AS ts
-            FROM otel_logs_and_spans s
-            WHERE s.project_id = #{pid}::text
-              AND s.timestamp > ^{windowStartSql}
-              AND s.attributes___http___request___method IS NOT NULL
-              AND (#{q.service}::text IS NULL OR s.resource___service___name = #{q.service})
-          )
-          SELECT host, outgoing, service, bucket_idx, COUNT(*)::bigint AS cnt, MAX(ts) AS last_seen, MIN(ts) AS first_seen
-          FROM filtered GROUP BY host, outgoing, service, bucket_idx|]
-  let telMap = Map.fromListWith (<>) [((r.host, r.outgoing), [r]) | r <- tels, r.host /= ""]
+  let telMap = Map.fromListWith (<>) [((r.host, r.outgoing), [r]) | r <- fold traffic, r.host /= ""]
       mk (h, o) =
         let rs = fromMaybe [] $ Map.lookup (h, o) telMap
          in HostEvents
@@ -494,15 +500,15 @@ dependenciesAndEventsCount statsMode pid q = do
               , activityBuckets = denseBuckets numBuckets [(r.bucketIdx, r.cnt) | r <- rs]
               , services = V.fromList $ filter (/= h) $ ordNub $ mapMaybe (.service) rs
               }
-      rows = filter (\events -> isNothing q.service || statsMode == ShellOnly || events.eventCount > 0) $ map mk hosts
+      rows = filter (\events -> isNothing q.service || isNothing traffic || events.eventCount > 0) $ map mk hosts
       -- Shell rows carry no counts, so the traffic sorts would be arbitrary; order by
       -- host instead to keep the placeholder stable until the stats swap arrives.
-      ordered = case (statsMode, q.sort) of
-        (ShellOnly, _) -> sortOn (.host) rows
-        (WithStats, SortFirstSeen) -> sortOn (fmap zonedTimeToUTC . (.first_seen)) rows
-        (WithStats, SortLastSeen) -> sortOn (Down . fmap zonedTimeToUTC . (.last_seen)) rows
-        (WithStats, SortName) -> sortOn (.host) rows
-        (WithStats, SortEvents) -> sortOn (Down . (.eventCount)) rows
+      ordered = case (traffic, q.sort) of
+        (Nothing, _) -> sortOn (.host) rows
+        (Just _, SortFirstSeen) -> sortOn (fmap zonedTimeToUTC . (.first_seen)) rows
+        (Just _, SortLastSeen) -> sortOn (Down . fmap zonedTimeToUTC . (.last_seen)) rows
+        (Just _, SortName) -> sortOn (.host) rows
+        (Just _, SortEvents) -> sortOn (Down . (.eventCount)) rows
   pure $ take 200 $ drop q.skip ordered
 
 

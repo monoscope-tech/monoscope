@@ -349,6 +349,10 @@ spec = around withTestResources do
     let perHost t = sort [(vm.events.host, vm.events.eventCount) | vm <- V.toList t.rows]
     (perHost shell, shell.config.deferredUrl) `shouldBe` ([("172.31.29.11", 0), ("api.test.com", 0)], Just ("/p/" <> pid.toText <> "/api_catalog?sort=-events&period=24h&filter=Incoming&stats=true"))
     (perHost stats, stats.config.deferredUrl) `shouldBe` ([("172.31.29.11", 100), ("api.test.com", 100)], Nothing)
+    -- Once counted, every tab answers finished: a second shell flashed placeholders on each switch.
+    again <- hostsTable (Just "Incoming") Nothing Nothing
+    (perHost again, again.config.deferredUrl) `shouldBe` (perHost stats, Nothing)
+    (.config.deferredUrl) <$> hostsTable (Just "Outgoing") Nothing Nothing `shouldReturn` Nothing
     listed Nothing `shouldReturn` both
     listed (Just "") `shouldReturn` both
     listed (Just "172.31.29.11") `shouldReturn` take 1 both
@@ -369,6 +373,8 @@ spec = around withTestResources do
         directions = (,) <$> hostNames "Incoming" Nothing <*> hostNames "Outgoing" Nothing
     bulk ApiCatalog.BAArchive (Just "Incoming") ["172.31.29.11"] `shouldReturn` Right (ApiCatalog.CatalogBulkDone ApiCatalog.BAArchive 1 1)
     (,) <$> hostNames "Incoming" Nothing <*> hostNames "Incoming" (Just "Archived") `shouldReturn` (["api.test.com"], ["172.31.29.11"])
+    -- The refresh after archiving read a cached list, so the archived host came back for five minutes.
+    map (.events.host) . V.toList . (.rows) <$> hostsTable (Just "Incoming") Nothing (Just "true") `shouldReturn` ["api.test.com"]
     bulk ApiCatalog.BAArchive (Just "Incoming") ["172.31.29.11"] `shouldReturn` Left (ApiCatalog.NothingChanged ApiCatalog.BAArchive 1)
     void $ bulk ApiCatalog.BAUnarchive (Just "Incoming") ["172.31.29.11"]
     (,) <$> hostNames "Incoming" Nothing <*> hostNames "Incoming" (Just "Archived") `shouldReturn` (["172.31.29.11", "api.test.com"], [])
@@ -412,7 +418,9 @@ spec = around withTestResources do
     traffic beta (Just "catalog-scope-beta") 0
     (endpointRowsQ, endpointTotal) <- runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortName, page = 0, perPage = 1, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     (map (.urlPath) (V.toList endpointRowsQ), endpointTotal) `shouldBe` (["/alpha"], 1)
-    hostRows <- runTestBg frozenTime tr $ Endpoints.dependenciesAndEventsCount Endpoints.WithStats pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
+    hostRows <- runTestBg frozenTime tr do
+      counted <- Endpoints.hostTraffic pid Endpoints.Since24h Endpoints.Window24h (Just "catalog-scope-alpha")
+      Endpoints.dependenciesAndEventsCount (Just counted) pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     map (.host) hostRows `shouldBe` ["scope-alpha.example"]
 
     -- "Alphabetical" was a silent no-op falling through to traffic order; /zebra has 9x the traffic.
