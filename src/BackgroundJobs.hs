@@ -1742,6 +1742,7 @@ data ErrorSubscriptionDue = ErrorSubscriptionDue
   , createdAt :: UTCTime
   , lastNotifiedAt :: Maybe UTCTime
   , baselinePerHour :: Maybe Double
+  , subscribed :: Bool
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
@@ -2145,10 +2146,11 @@ runNotificationDigest _scheduledTime = do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
               label reason
                 | reason == newEndpointReason = "New endpoint: "
+                | reason == errorReminderReason = "Still firing: "
                 | reason == newLogPatternReason = "" -- the issue's title says so
                 | otherwise = "[" <> reason <> "] "
-              entries = [label reason <> title | (_, reason, title) <- rows]
-              subj = "[" <> project.title <> "] " <> countNoun (length rows) "notification" <> " today"
+              entries = ordNub [label reason <> title | (_, reason, title) <- rows]
+              subj = "[" <> project.title <> "] " <> countNoun (length entries) "notification" <> " today"
               url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
               rendered = ET.renderEmail subj $ ET.digestEmail project.title url (hostPath ctx.config.hostUrl $ urls.projects.integrationGet pid) entries
           recipients <- projectAlertEmails pid
@@ -2172,6 +2174,11 @@ newEndpointReason = "new_endpoint"
 -- | The digest reason of a newly seen log pattern.
 newLogPatternReason :: Text
 newLogPatternReason = "log_pattern"
+
+
+-- | The digest reason of an error still firing since its first alert.
+errorReminderReason :: Text
+errorReminderReason = "error_reminder"
 
 
 -- | Eligibility clauses:
@@ -2201,7 +2208,7 @@ selectDueErrorNotifications pid mHashes now =
             SELECT e.id, e.error_data, e.state, i.id AS issue_id, i.title,
                    e.discord_message_id, e.occurrences_1h,
                    e.created_at, e.last_notified_at, e.baseline_error_rate_mean,
-                   i.acknowledged_until, i.archived_at
+                   e.subscribed, i.acknowledged_until, i.archived_at
             FROM apis.error_patterns e
             JOIN LATERAL (
               SELECT issue.* FROM apis.issues issue
@@ -2249,7 +2256,7 @@ selectDueErrorNotifications pid mHashes now =
           )
           SELECT c.id, c.error_data, c.state, c.issue_id, c.title,
                  c.discord_message_id, c.occurrences_1h,
-                 c.created_at, c.last_notified_at, c.baseline_error_rate_mean
+                 c.created_at, c.last_notified_at, c.baseline_error_rate_mean, c.subscribed
           FROM candidates c
           WHERE c.archived_at IS NULL
             AND (c.acknowledged_until IS NULL OR c.acknowledged_until <= #{now}::timestamptz)
@@ -2279,6 +2286,8 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
               occText = (show sub.occurrences1h <> "/hr") <$ guard (sub.occurrences1h > 0)
               ongoingFor = humanDuration now sub.createdAt <$ guard (isJust sub.lastNotifiedAt && sub.errorState /= AESRegressed)
               source = Incidents.ErrorIncident sub.errorId
+              -- A reminder nobody asked for: chat hears it, email lists it in the daily digest.
+              digestMail = isJust sub.lastNotifiedAt && not sub.subscribed && sub.errorState `elem` [AESNew, AESOngoing]
           (chart, alert) <- runtimeErrorAlert ctx pid now sub.issueId.toText sub.issueTitle alertType sub.errorData sub.createdAt occText ongoingFor
           committed <- Hasql.transaction TxS.ReadCommitted TxS.Write do
             let execute sql' = HI.getRowsAffected <$> Tx.statement () (HI.interp True sql')
@@ -2361,13 +2370,15 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                     NewRuntimeError -> ET.runtimeErrorsEmail
                     ErrorSpike -> ET.errorSpikesEmail
                   (subj, html) = mkEmail project.title baseUrl errorsUrl [sub.errorData] chart occText ongoingFor
+              when (digestMail && ProjectMembers.isChannelEnabled ProjectMembers.Email team)
+                $ enqueueDigest pid (Just sub.errorId) (Just sub.issueId) errorReminderReason sub.issueTitle
               refs <-
                 fanOutToTeam
                   team
                   Fanout
                     { slack = QueuedSlack
                     , threads = Just ThreadRefs{slackTs = Nothing, discordMsgId = sub.discordMessageId}
-                    , email = Just FanoutEmail{recipients = teamEmails team, subject = subj, body = ET.renderEmail subj html}
+                    , email = FanoutEmail{recipients = teamEmails team, subject = subj, body = ET.renderEmail subj html} <$ guard (not digestMail)
                     }
                   alert
                   pid
@@ -2418,7 +2429,7 @@ enqueueDigest
   :: Projects.ProjectId
   -> Maybe ErrorPatterns.ErrorPatternId
   -> Maybe Issues.IssueId
-  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint'
+  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint' | 'error_reminder'
   -> Text -- title (used for the digest body)
   -> ATBackgroundCtx ()
 enqueueDigest pid errorPatternId issueId reason title =
