@@ -3947,6 +3947,40 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [("Column exists", gap), (title, "Not rechecked in this review.")]
     replay `shouldReturn` Nothing
 
+  -- Talstack #840: "Targeted regression test could not initialize" (initdb missing in our VM) came back on
+  -- "prove it" as a differing claim that led the comment. A blocked claim reports our VM, not the pull request.
+  it "blockedEnvironmentClaim_isNeverReseededAsAClaimOnRetry" \tr -> do
+    setup tr
+    dbExec tr "UPDATE projects.code_mappings SET service = NULL WHERE project_id = ?" (Only testPid)
+    cfg <- githubApp tr
+    void $ deliver tr $ payload "converted_to_draft" revision "2025-01-01T00:00:00Z"
+    [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
+    reseeded <- newIORef True
+    let blocked = "Targeted regression test could not initialize"
+        behaviour = "Empty rows have no navigation"
+        base = T.replicate 40 "d"
+        draft claim = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([claim] :: [Impact.Claim])]
+        media side sha = Proof.ProofMedia{side, revision = sha, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
+        verify retry = interpose @Agent.CodeReview \env -> \case
+          Agent.ReviewRepository _ request _ _ _ _ _ _ hooks check -> localSeqUnliftIO env \unlift -> do
+            when retry $ writeIORef reseeded (blocked `T.isInfixOf` request.prompt)
+            answer <-
+              if retry
+                then do
+                  Right key <- unlift $ hooks.save (Agent.ProofScript behaviour "node proof.mjs" Nothing Nothing Nothing Nothing Nothing) Agent.PullRequest (media Agent.Base base :| [media Agent.Head revision])
+                  unlift $ hooks.progress $ Agent.Recorded (behaviour :| []) key
+                  pure $ draft $ Impact.Claim (Just False) behaviour Impact.Matches "Incomplete rows render without navigation." [key]
+                else pure $ draft $ Impact.Claim (Just False) blocked Impact.Blocked "initdb is not installed in the proof VM." []
+            (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
+          operation -> pure $ refuse operation
+        run offset retry = void $ runTestBgRecordingHTTP (addUTCTime offset frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
+    run 0 False
+    runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` []
+    runQueryEffect tr $ Reviews.retryRun testPid review.id
+    run 60 True
+    readIORef reseeded `shouldReturn` False
+    dbOne tr "SELECT string_agg(c->>'title', ', ') FROM projects.pr_review_runs, jsonb_array_elements(result->'claims') c WHERE id = ?" (Only review.id) `shouldReturn` behaviour
+
   for_ [("descendant", T.replicate 40 "c"), ("squash", revision)] \(label, deployed) -> it ("mergedProof_replaysOnlyAfterMappedProductionTrafficOnAVerifiedRevision " <> label) \tr -> do
     pid <- createTestProject tr "Recheck"
     setupProject tr pid
@@ -4868,7 +4902,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     void $ runQueryEffect tr $ Reviews.receiveEvent Nothing pushed
     pushedId <- dbOne tr "SELECT id FROM projects.pr_review_runs WHERE thread_id = ? AND revision = ?" (middle.threadId, pushed.revision)
     Just nextHead <- runQueryEffect tr $ Reviews.getRun pushedId
+    dbExec tr "UPDATE projects.pr_review_runs SET result = jsonb_set(coalesce(result, '{}'), '{claims}', ?) WHERE id IN (SELECT run_id FROM projects.pr_review_proofs WHERE script IS NOT NULL) AND thread_id = ? AND id <> ?" (Aeson @[Impact.Claim] [Impact.Claim (Just False) "Test could not initialize" Impact.Blocked "initdb is missing." [], Impact.Claim (Just False) "Serves the receipt" Impact.Unverified "Not seeded." []], middle.threadId, pushedId)
     Just prior <- runQueryEffect tr $ Reviews.priorReview nextHead
+    map (.title) <$> AE.fromJSON @[Impact.Claim] prior.claims `shouldBe` AE.Success ["Serves the receipt"]
     jsonText prior.scripts `shouldSatisfy` T.isInfixOf "Serves the receipt"
     jsonText prior.scripts `shouldNotSatisfy` T.isInfixOf "post-merge setup"
 
