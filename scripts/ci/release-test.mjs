@@ -373,6 +373,19 @@ test('image builds reuse the compile cache only when master\'s image workflow si
   assert.equal(builds().filter(args => args.includes('compile-cache-out')).length, 2, 'only GitHub publishes the cache');
 });
 
+test('a pull request\'s image check builds the server and worker stages and publishes nothing', () => {
+  release(['check'], true, { GITHUB_ACTIONS: 'true', TEST_PLATFORM: 'Linux', COSIGN_KEY: join(root, 'absent.key') });
+  const [build, ...rest] = builds(), option = name => build[build.indexOf(name) + 1];
+  assert.equal(rest.length, 0);
+  assert.equal(option('--target'), 'impact-worker');
+  assert.equal(option('--output'), 'type=cacheonly');
+  assert.ok(!build.includes('--push') && !build.includes('-t'), build.join(' '));
+  assert.ok(!calls().some(args => args.includes('create')), 'no tag moves');
+  release(['check'], false, { FAIL_BUILD: '1' });
+  const workflow = read('.github/workflows/image-check.yml');
+  assert.ok(!/secrets\.|: write/.test(workflow), 'pull request code gets no secret and no write access');
+});
+
 test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {
   const tree = git('rev-parse', 'HEAD^{tree}'), candidate = `sha256:${'e'.repeat(64)}`;
   const keyless = (signer, signedTree = tree, ref) => [[`keyless:${signer}`, `io.monoscope.source-tree=${signedTree}`, ...claims(ref)]];

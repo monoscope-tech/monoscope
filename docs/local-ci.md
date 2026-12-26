@@ -193,8 +193,8 @@ detached process from that checkout. Preserve active watchers and other worktree
 
 ## Production images and deployment
 
-Pull requests build no image. Master's Deploy workflow builds it on a GitHub runner, in parallel with the
-tests, unless this tree already has a signed one. Each build starts from the last one's compiled modules
+A pull request builds the image only when it changes how images are built (`image-check.yml`), and
+publishes nothing. Master's Deploy workflow builds it on a GitHub runner, in parallel with the tests, unless this tree already has a signed one. Each build starts from the last one's compiled modules
 (`monoscope-compile-cache:latest`), but only when that workflow signed them: any `GH_TOKEN` holder can push the tag,
 and the server links what is in it. Without a signed cache it compiles everything.
 

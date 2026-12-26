@@ -172,6 +172,11 @@ resolve() { # sha tree
 # This build's dist-newstyle for the next one. A cache is executable input, and any GH_TOKEN holder can write
 # the tag, so builds take only a digest that master's image workflow (or the Mac's key) signed.
 COMPILE_CACHE=$IMAGE-compile-cache
+compile_cache() { # that digest, or nothing: compile everything
+  local digest
+  if digest=$(registry_digest "$COMPILE_CACHE:latest" 2>/dev/null) && verify "$COMPILE_CACHE" "$digest"; then echo "$COMPILE_CACHE@$digest"
+  else echo "release: no signed compile cache; compiling everything" >&2; fi
+}
 publish_compile_cache() { # the image build's own flags; its layers are reused, so this only exports
   local cache
   git archive "$sha" | docker buildx build "$@" --target compile-cache-out \
@@ -209,10 +214,8 @@ build() {
     fi
     metadata=$(mktemp -t monoscope-image.XXXXXX)
     trap 'rm -f "$metadata"' EXIT
-    if cache=$(registry_digest "$COMPILE_CACHE:latest" 2>/dev/null) && verify "$COMPILE_CACHE" "$cache"; then
-      set -- "$@" --build-context "compile-cache=docker-image://$COMPILE_CACHE@$cache"
-    else echo "release: no signed compile cache; compiling everything" >&2; fi
-    set -- "$@" --platform linux/amd64 -f Dockerfile --build-arg "DEPS_IMAGE=$deps" --metadata-file "$metadata" --provenance=false
+    cache=$(compile_cache)
+    set -- "$@" ${cache:+--build-context "compile-cache=docker-image://$cache"} --platform linux/amd64 -f Dockerfile --build-arg "DEPS_IMAGE=$deps" --metadata-file "$metadata" --provenance=false
     git archive "$sha" | docker buildx build "$@" --build-arg "RUNTIME_IMAGE=$runtime" \
       --build-arg "GIT_HASH=$sha" --build-arg "GIT_COMMIT_DATE=$(git show -s --format=%cI HEAD)" \
       --label "org.opencontainers.image.revision=$sha" \
@@ -228,6 +231,15 @@ build() {
     trap - EXIT
   fi
   result
+}
+
+# Builds every stage a deploy ships (the worker image contains the server) and publishes nothing.
+check() {
+  local deps cache
+  deps=$(deps_image)
+  cache=$(compile_cache)
+  git archive HEAD | docker buildx build ${cache:+--build-context "compile-cache=docker-image://$cache"} --platform linux/amd64 -f Dockerfile \
+    --build-arg "DEPS_IMAGE=$deps" --target impact-worker --output type=cacheonly -
 }
 
 # What the proof worker runs: the server's code and the worker's own layers. The frontend, static
@@ -275,6 +287,7 @@ worker() {
 
 case "${1:-}" in
   build) shift; build "$@" ;;
+  check) check ;;
   worker) worker "$2" ;;
   deps-image) deps=$(deps_image); output image "$deps"; echo "$deps" ;;
   deps-current) deps_current ;;
@@ -290,5 +303,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | check | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
 esac
