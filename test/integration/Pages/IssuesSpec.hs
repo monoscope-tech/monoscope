@@ -138,14 +138,16 @@ spec = around withTestResources $ describe "Issues" do
           runTestBg frozenTime tr $ BackgroundJobs.recordDeployments runAt
           PageCtx _ page <- call tr $ IssuesPage.issueSignalsGetH pid Nothing
           pure (page, [(d.version, V.toList d.services, V.toList d.issueIds) | d <- page.found.deployments])
-    for_ ["pay", "cart"] \service -> report service "v1" 100 >> report service sha 50
+    for_ ["pay", "cart"] \service -> report service "v1" 200 >> report service sha 50
+    -- Components sharing one service name, all first seen in the same scan.
+    report "infra" "13.1.0" 100 >> report "infra" "3.7.0" 50
     for_ ["b1", "b2", "b3", "b4", "b5", "b6"] \build -> report "mobile" build 40
     let failing h service mins = seedIssue tr (issueSeed Issues.RuntimeException h){pid, service = Just service, at = ago mins}
     linked <- failing "dep-after" "pay" 38
     failing "dep-before" "pay" 70 >> void (failing "dep-other" "ads" 38)
     flushTelemetry tr
     -- The first version of a service is where recording began, not a deployment.
-    snd <$> deployedBy (ago 60) `shouldReturn` []
+    snd <$> deployedBy (ago 150) `shouldReturn` []
     (page, shipped) <- deployedBy frozenTime
     shipped `shouldBe` [(sha, ["cart", "pay"], [linked])]
     renderT page `shouldContainAll` ["Deployed aaaaaaa<", "cart, pay · production", "New within an hour", "12.0 min after aaaaaaa deployed", "1 deployment"]

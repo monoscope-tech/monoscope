@@ -1296,13 +1296,14 @@ selectSignals pid scope since limit = do
   deployments <-
     Hasql.interp
       [HI.sql|
+      -- An earlier version within one scan (2 hours) may be another component running beside this one.
       WITH deployed AS (
         SELECT d.version, d.environment, array_agg(d.service ORDER BY d.service) AS services, min(d.first_seen_at) AS at
         FROM apis.deployments d
         WHERE d.project_id = #{pid} AND d.first_seen_at >= #{since}
           AND (#{scope.service}::text IS NULL OR d.service = #{scope.service})
           AND (#{scope.environment}::text IS NULL OR d.environment = #{scope.environment})
-          AND EXISTS (SELECT 1 FROM apis.deployments b WHERE (b.project_id, b.service, b.environment) = (d.project_id, d.service, d.environment) AND b.first_seen_at < d.first_seen_at)
+          AND EXISTS (SELECT 1 FROM apis.deployments b WHERE (b.project_id, b.service, b.environment) = (d.project_id, d.service, d.environment) AND b.first_seen_at <= d.first_seen_at - interval '2 hours')
         GROUP BY 1, 2
       )
       SELECT d.version, d.environment, d.services, d.at, COALESCE(array_agg(i.id ORDER BY i.seq_num) FILTER (WHERE i.id IS NOT NULL), '{}'), COALESCE(array_agg(i.seq_num::bigint ORDER BY i.seq_num) FILTER (WHERE i.id IS NOT NULL), '{}')
