@@ -152,14 +152,12 @@ for (const theme of ['light', 'dark']) test(`storage preserves a saved connectio
 
 test('notification settings remain clean until the user changes a value', async ({ page }) => {
   await page.goto(`${project}/settings/integrations`);
-  await expect.poll(() => page.locator('#emails_input').evaluate(element => Boolean((element as any)._tagifyInstance))).toBe(true);
-  await page.waitForLoadState('networkidle');
+  await expect(page.locator('#notifsForm .tagify__tag').first()).toBeVisible();
   await expect(page.locator('#integrations-save-status')).not.toHaveText('Unsaved changes');
   await page.locator('#include-user-identity-in-alerts').click();
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
   await page.reload();
-  await expect.poll(() => page.locator('#emails_input').evaluate(element => Boolean((element as any)._tagifyInstance))).toBe(true);
-  await page.waitForLoadState('networkidle');
+  await expect(page.locator('#notifsForm .tagify__tag').first()).toBeVisible();
   await page.locator('#notifsForm .tagify__tag__removeBtn').first().click();
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
 });
