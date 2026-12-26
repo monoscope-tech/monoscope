@@ -65,6 +65,7 @@ import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
+import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
 import Utils (countNoun, drawerRowAttrs_, faSprite_, formatUTC, getDurationNSMS, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, truncateText)
@@ -190,7 +191,8 @@ data ScoreSummary = ScoreSummary {name :: Text, target :: Maybe Text, human :: B
 
 summarise :: [Evaluation] -> [ScoreSummary]
 summarise evals =
-  sortOn (Down . length . (.scores))
+  sortOn
+    (Down . length . (.scores))
     [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (flip (<>)) [((e.score.name, e.target, isJust e.rater), one e) | e <- evals]]
 
 
@@ -205,7 +207,7 @@ digest :: [Verdict] -> Digest
 digest vs
   | not (null judged) = PassRate $ mean [bool 0 1 (v == Passed) | v <- judged]
   | not (null measured) = Average $ mean measured
-  | not (null labelled) = Labels $ sortOn (Down . snd) $ M.toList $ M.fromListWith (+) $ map (,1) labelled
+  | not (null labelled) = Labels $ sortWith (Down . snd) $ M.toList $ M.fromListWith (+) $ map (,1) labelled
   | otherwise = NoResult
   where
     judged = filter (`elem` [Passed, Failed]) vs
@@ -284,8 +286,8 @@ scoreColumns =
       )
       & fillCol
   , col "Result" (digest_ . digest . verdicts) & withAttrs [class_ "min-w-56"]
-  , col "Failed" (\s -> count_ "text-textError" $ length $ filter (== Failed) $ verdicts s) & withAttrs [class_ "w-20 text-right"]
-  , col "Errors" (\s -> count_ "text-textWarning" $ length $ filter (== Errored) $ verdicts s) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+  , col "Failed" (count_ "text-textError" . length . filter (== Failed) . verdicts) & withAttrs [class_ "w-20 text-right"]
+  , col "Errors" (count_ "text-textWarning" . length . filter (== Errored) . verdicts) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Scored" (count_ "text-textWeak" . length . (.scores)) & withAttrs [class_ "w-20 text-right"]
   , col "Last scored" (\s -> localTimeFmt_ "MMM dd, HH:mm" $ F1.maximum $ fmap (.at) s.scores) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
@@ -540,7 +542,7 @@ experimentGetH pid key baselineP fromP toP sinceP = do
         Just k -> find ((== k) . (.spanId)) others
         Nothing -> run >>= \x -> find ((< x.started) . (.started)) others
   cases <- maybe (pure []) (selectCases pid) run
-  baseline <- traverse (\r -> (r,) <$> selectCases pid r) chosen
+  baseline <- traverse (traverseToSnd (selectCases pid)) chosen
   addRespHeaders
     $ ExperimentPage
     $ PageCtx
@@ -598,7 +600,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
         }
   where
     baselineCases = M.fromList [(c.name, c) | c <- maybe [] snd d.baseline]
-    compared = sortOn fst [(changeOf before c, (c, before)) | c <- d.cases, let before = M.lookup c.name baselineCases]
+    compared = sortWith fst [(changeOf before c, (c, before)) | c <- d.cases, let before = M.lookup c.name baselineCases]
     byEvaluator cs = M.fromListWith (flip (<>)) [(s.name, [s.verdict]) | c <- cs, s <- c.scores]
     evaluators = [(name, digest vs, digest <$> M.lookup name (byEvaluator $ maybe [] snd d.baseline)) | (name, vs) <- M.toList $ byEvaluator d.cases]
     resultText = \case
@@ -617,7 +619,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
     caseColumns =
       [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change) & withAttrs [class_ "w-48"]
       , col "Input" (\(_, (c, _)) -> text_ c.input) & withAttrs [class_ "min-w-48"]
-      , col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (\e -> span_ [class_ "text-textError"] $ toHtml $ truncateText 200 e) c.failed) & withAttrs [class_ "min-w-48"]
+      , col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (span_ [class_ "text-textError"] . toHtml . truncateText 200) c.failed) & withAttrs [class_ "min-w-48"]
       , col "Expected" (\(_, (c, _)) -> maybe dash_ text_ c.expected) & withAttrs [class_ "min-w-48 max-lg:hidden"]
       , col "Scores" (\(_, (c, before)) -> div_ [class_ "flex flex-wrap gap-1"] $ forM_ c.scores \s -> scorePill_ s >> whenJust (movedFrom s =<< before) (span_ [class_ "text-xs tabular-nums text-textWeak"] . toHtml)) & withAttrs [class_ "min-w-48"]
       , col "Time" (\(_, (c, _)) -> span_ [class_ "tabular-nums text-textWeak"] $ toHtml $ getDurationNSMS $ fromIntegral c.duration) & withAttrs [class_ "w-20 text-right max-md:hidden"]
