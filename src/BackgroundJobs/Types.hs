@@ -92,6 +92,7 @@ data BgJobs
   | CompressReplaySessions
   | MergeReplaySession Projects.ProjectId UUID.UUID
   | ExpireReplayData
+  | ExpireTelemetry
   | ExpireShareEvents
   | LogPatternPeriodicProcessing UTCTime Projects.ProjectId
   | LogPatternHourlyProcessing UTCTime Projects.ProjectId

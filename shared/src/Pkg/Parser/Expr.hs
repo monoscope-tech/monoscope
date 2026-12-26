@@ -743,9 +743,9 @@ setOtelColumns :: [(T.Text, T.Text)] -> IO ()
 setOtelColumns = seedColumns flattenedOtelColumnsRef flattenedOtelAttributesBuiltin bareOtelColumnsRef bareOtelColumnsBuiltin
 
 
--- | 'setOtelColumns' for @otel_metrics@.
+-- | 'setOtelColumns' for @otel_metrics@, less its unused legacy @id@.
 setMetricsColumns :: [(T.Text, T.Text)] -> IO ()
-setMetricsColumns = seedColumns flattenedMetricsColumnsRef flattenedMetricsAttributesBuiltin bareMetricsColumnsRef bareMetricsColumnsBuiltin
+setMetricsColumns = seedColumns flattenedMetricsColumnsRef flattenedMetricsAttributesBuiltin bareMetricsColumnsRef bareMetricsColumnsBuiltin . filter ((/= "id") . fst)
 
 
 seedColumns :: IORef (Set T.Text) -> Set T.Text -> IORef (Set T.Text) -> Set T.Text -> [(T.Text, T.Text)] -> IO ()
@@ -840,7 +840,6 @@ bareMetricsColumnsBuiltin =
     [ "timestamp"
     , "start_timestamp"
     , "ingested_at"
-    , "id"
     , "series_id"
     , "metric_name"
     , "metric_description"
