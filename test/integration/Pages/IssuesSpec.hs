@@ -177,6 +177,11 @@ spec = around withTestResources $ describe "Issues" do
         file iid = fmap (.url) <$> Tickets.fileTicket testPid iid Nothing
         fixed iid = sending $ BackgroundJobs.processBackgroundJob tr.trATCtx $ BackgroundJobs.FileFixTicket testPid iid "Draft fix PR #7" prUrl
         linked iid = dbOne tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' |] (Only iid) :: IO Int
+        -- Runs the updates queued so far, oldest first, and returns what each one sent.
+        updates = do
+          queued <- dbQuery @_ @(Int, Aeson BackgroundJobs.BgJobs, Bool) tr [sql| DELETE FROM background_jobs WHERE payload->>'tag' = 'UpdateTicket' RETURNING id, payload, run_at > ? |] (Only $ addUTCTime 300 frozenTime)
+          forM (sortOn (\(key, _, _) -> key) queued) \(_, Aeson job, waits) -> (waits,) . map snd . fst <$> sending (BackgroundJobs.processBackgroundJob tr.trATCtx job)
+        log' iid event = runQueryEffect tr $ Issues.logIssueActivity testPid iid event Nothing Nothing
         feed iid = renderT <$> call tr (IssuesPage.issueActivityGetH testPid iid Nothing Nothing)
 
     -- Without a tracker nothing is sent, by hand or by a published fix.
@@ -212,6 +217,21 @@ spec = around withTestResources $ describe "Issues" do
     map (\(_, body) -> (T.isInfixOf "issueCreate" body, T.isInfixOf prUrl body)) created `shouldBe` [(True, True), (False, True)]
     linked b `shouldReturn` 1
 
+    -- The ticket hears where its issue stands. Opening it, a comment and a fix say nothing, and an
+    -- automatic change waits, then is dropped if another has replaced it.
+    void updates
+    void $ call tr $ IssuesPage.commentPostH testPid a (IssuesPage.CommentForm "looking")
+    void $ call tr $ IssuesPage.resolveIssueGetH testPid a
+    resolved <- updates
+    map fst resolved `shouldSatisfy` all not
+    concatMap snd resolved `shouldSatisfy` \sent -> length sent == 1 && all (\body -> all (`T.isInfixOf` body) ["commentCreate", "lin-1", "**Resolved** in Monoscope by"]) sent
+    log' a Issues.IERegressed >> log' a Issues.IEAutoResolved
+    updates >>= \case
+      [(True, []), (True, [body])] -> body `shouldSatisfy` T.isInfixOf "**Resolved** in Monoscope automatically"
+      other -> expectationFailure $ show other
+    log' c Issues.IEAutoResolved
+    updates `shouldReturn` []
+
     -- A claim another worker holds is refused, until it is old enough that the worker must have died.
     let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (?, gen_random_uuid(), ?) |] (iid, addUTCTime (negate age) frozenTime)
     claim c 30
@@ -233,6 +253,8 @@ spec = around withTestResources $ describe "Issues" do
     githubTicket `shouldBe` Right "https://github.com/acme/shop/issues/42"
     (commented, _) <- fixed d
     [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies
+    log' d Issues.IEArchived
+    updates >>= \sent -> filter (T.isInfixOf "**Archived** in Monoscope") (concatMap snd sent) `shouldSatisfy` ((== 1) . length)
     -- movedTracker_commentedOnAnotherReposIssue: the same number in a different repository is a different issue.
     fst <$> fixed a `shouldReturn` []
     dbExec tr [sql| UPDATE apis.issue_tickets SET opened_in = gen_random_uuid() WHERE issue_id = ? |] (Only d)

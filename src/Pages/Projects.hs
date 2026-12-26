@@ -754,7 +754,7 @@ renderDiscordIntegration pid =
 renderTracker :: Projects.ProjectId -> Maybe Tickets.Tracker -> [GitSync.Repository] -> Html ()
 renderTracker pid trackerM repositories = div_ [class_ "pt-6 space-y-2", id_ "tracker-integration"] do
   sectionLabel_ "Tickets"
-  p_ [class_ "text-xs text-textWeak"] "Create a ticket from any issue. When Monoscope opens a fix pull request, it also creates the issue's ticket and links the two."
+  p_ [class_ "text-xs text-textWeak"] "Create a ticket from any issue. When Monoscope opens a fix pull request, it also creates the issue's ticket and links the two. Tickets get a comment when their issue is resolved, reopened or archived."
   case trackerM of
     Just tracker -> div_ [class_ "flex items-center gap-2 rounded-xl border border-strokeWeak p-3"] do
       span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ Tickets.providerLabel (Tickets.trackerProvider tracker) <> ": " <> tracker.label

@@ -1,5 +1,5 @@
 -- | Tickets in a project's own tracker, a Linear team or a GitHub repository, opened for Monoscope issues.
-module Pkg.Tickets (Tracker (..), Target (..), Provider (..), Ticket (..), TicketError (..), LinearForm (..), GitHubForm (..), connectLinear, connectGitHub, disconnectTracker, getTracker, trackerProvider, providerLabel, issueTicket, fileTicket, fileFixTicket) where
+module Pkg.Tickets (Tracker (..), Target (..), Provider (..), Ticket (..), TicketError (..), LinearForm (..), GitHubForm (..), connectLinear, connectGitHub, disconnectTracker, getTracker, trackerProvider, providerLabel, issueTicket, fileTicket, fileFixTicket, updateTicket) where
 
 import Control.Lens ((.~), (?~), (^.), (^?))
 import Control.Monad.Trans.Except (throwE)
@@ -12,6 +12,7 @@ import Data.Effectful.Wreq qualified as W
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.UUID qualified as UUID
+import Data.Vector qualified as V
 import Effectful
 import Effectful.Exception (throwIO)
 import Effectful.Log (Log)
@@ -20,6 +21,7 @@ import Effectful.Reader.Static (Reader, ask)
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.GitSync qualified as GitSync
@@ -215,23 +217,83 @@ fileFixTicket pid iid title url =
     fix = FixLink{title, url}
     failed err = Log.logAttention "Fix pull request was not recorded on its ticket" (pid, iid, show @Text err) >> throwIO err
     attachFix filed =
-      getTracker pid >>= \case
+      ticketTarget pid ticket >>= \case
         Nothing -> pure $ Right ()
-        -- The tracker changed since the ticket was opened: the fix stays recorded on the Monoscope issue alone.
-        Just tracker | targetId tracker.target /= ticket.openedIn -> pure $ Right ()
-        Just tracker -> case (tracker.target, filed) of
+        Just target -> case (target, filed) of
           -- Linear keys attachments by URL, so a repeat updates the same one.
           (LinearTeam{sealedKey}, _) -> runExceptT do
             apiKey <- ExceptT $ openKey sealedKey
             ExceptT $ linear apiKey "mutation($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }" ["input" AE..= AE.object ["issueId" AE..= ticket.externalId, "title" AE..= title, "url" AE..= url]] $ const pass
           -- A ticket opened just now already names the pull request in its body.
           (GitHubRepository{}, Opened _) -> pure $ Right ()
-          (GitHubRepository rid, Existing _) -> runExceptT do
-            (conn, ref) <- ExceptT $ openRepository pid rid
-            number <- hoistEither $ maybeToRight (ProviderFailed Github "Unreadable issue number") $ readMaybe $ toString ticket.externalId
-            void $ ExceptT $ first (ProviderFailed Github) <$> Git.publishPullRequestComment conn ref number Nothing (fixLine fix)
+          (GitHubRepository{}, Existing _) -> commentOnTicket pid ticket target $ fixLine fix
       where
         ticket = filedTicket filed
+
+
+-- | Where the ticket can still be written to: nowhere once the project's tracker has changed, which
+-- leaves later changes recorded on the Monoscope issue alone.
+ticketTarget :: DB es => Projects.ProjectId -> Ticket -> Eff es (Maybe Target)
+ticketTarget pid ticket = mfilter ((== ticket.openedIn) . targetId) . fmap (.target) <$> getTracker pid
+
+
+commentOnTicket :: (IOE :> es, Ticketing es) => Projects.ProjectId -> Ticket -> Target -> Text -> Eff es (Either TicketError ())
+commentOnTicket pid ticket target body = runExceptT case target of
+  LinearTeam{sealedKey} -> do
+    apiKey <- ExceptT $ openKey sealedKey
+    ExceptT $ linear apiKey "mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }" ["input" AE..= AE.object ["issueId" AE..= ticket.externalId, "body" AE..= body]] $ const pass
+  GitHubRepository rid -> do
+    (conn, ref) <- ExceptT $ openRepository pid rid
+    number <- hoistEither $ maybeToRight (ProviderFailed Github "Unreadable issue number") $ readMaybe $ toString ticket.externalId
+    void $ ExceptT $ first (ProviderFailed Github) <$> Git.publishPullRequestComment conn ref number Nothing body
+
+
+-- | Post a logged status change on the issue's ticket, unless a later one has replaced it. A failure
+-- is thrown so the job retries.
+updateTicket :: (IOE :> es, Ticketing es) => Int64 -> Eff es ()
+updateTicket activity = do
+  changeM <-
+    Hasql.interpOne
+      [HI.sql| SELECT i.project_id, a.event, ^{Incidents.displayName "u"}, t.opened_in, t.external_id, t.url
+               FROM apis.issue_activity_log a
+               JOIN apis.issues i ON i.id = a.issue_id
+               JOIN apis.issue_tickets t ON t.issue_id = a.issue_id AND t.url IS NOT NULL
+               LEFT JOIN users.users u ON u.id = a.created_by
+               WHERE a.id = #{activity} AND NOT EXISTS (
+                 SELECT 1 FROM apis.issue_activity_log later
+                 WHERE later.issue_id = a.issue_id AND later.id > a.id AND later.event = ANY(#{V.fromList statusEvents})) |]
+  for_ changeM \(pid, event, actor, openedIn, externalId, url) -> for_ (statusLine actor event) \line -> do
+    let ticket = Ticket{openedIn, externalId, url}
+    ticketTarget pid ticket >>= traverse_ \target ->
+      commentOnTicket pid ticket target line
+        >>= either (\err -> Log.logAttention "Issue update was not posted on its ticket" (pid, activity, show @Text err) >> throwIO err) pure
+  where
+    statusEvents = [e | e <- [minBound .. maxBound :: Issues.IssueEvent], isJust $ statusLine Nothing e]
+
+
+-- | What a ticket hears about an issue: where it stands, not who is looking at it.
+--
+-- >>> :set -XOverloadedStrings
+-- >>> map (statusLine (Just "Ada")) [Issues.IEResolved, Issues.IEAutoResolved, Issues.IEAssigned]
+-- [Just "**Resolved** in Monoscope by Ada",Just "**Resolved** in Monoscope automatically",Nothing]
+-- >>> statusLine Nothing Issues.IEReopened
+-- Just "**Reopened** in Monoscope"
+statusLine :: Maybe Text -> Issues.IssueEvent -> Maybe Text
+statusLine actor = \case
+  Issues.IEResolved -> byActor "Resolved"
+  Issues.IEAutoResolved -> Just "**Resolved** in Monoscope automatically"
+  Issues.IEReopened -> byActor "Reopened"
+  Issues.IERegressed -> Just "**Regressed**: Monoscope saw this again after it was resolved"
+  Issues.IEEscalated -> Just "**Escalating**: this is happening more often, so Monoscope took it out of the archive"
+  Issues.IEArchived -> byActor "Archived"
+  Issues.IEUnarchived -> byActor "Moved back to the inbox"
+  Issues.IEMerged -> byActor "Merged into another issue"
+  Issues.IEUnmerged -> byActor "Unmerged from another issue"
+  Issues.IESpam -> byActor "Marked as spam"
+  Issues.IENotSpam -> byActor "Marked as not spam"
+  (Issues.IECreated; Issues.IEAcknowledged; Issues.IEUnacknowledged; Issues.IEAckExpired; Issues.IEAssigned; Issues.IEUnassigned; Issues.IECommented; Issues.IEViewed; Issues.IELinked) -> Nothing
+  where
+    byActor what = Just $ "**" <> what <> "** in Monoscope" <> foldMap (" by " <>) actor
 
 
 openTicket :: (IOE :> es, Ticketing es) => Projects.ProjectId -> Issues.IssueId -> Maybe Projects.UserId -> Maybe FixLink -> Eff es (Either TicketError Filed)

@@ -14,6 +14,7 @@ module Models.Apis.Incidents (
   IncidentUpdate (..),
   RecordResult (..),
   RecordConflict (..),
+  displayName,
   recordIncidentEvent,
   recordIncidentEventTx,
   IncidentEventContext (..),
