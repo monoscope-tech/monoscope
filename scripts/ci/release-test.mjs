@@ -786,3 +786,20 @@ test('a busy worker never restarts at the drain deadline', () => {
   writeFileSync(join(repo, 'flock'), '#!/bin/bash\necho "lock $4 $3"\n', {mode: 0o755});
   assert.match(restart().stdout, /lock 7 60\nlock 8 5520\nrestarted/);
 });
+
+// Thirteen merges restarted the worker on 2026-12-26, and their drains turned new reviews away for 6.5 of 10.5 hours.
+test('a new worker build waits out an hour, then for a quiet moment, and drains a busy worker only after two', () => {
+  const follow = fileURLToPath(new URL('worker-follow.sh', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'worker-due-'));
+  const due = (minutes, busy) => {
+    for (const [name, body] of Object.entries({
+      docker: `case "$3" in *StartedAt*) echo started;; *) echo ${dir};; esac`,
+      date: `[[ $1 == -d ]] && echo 0 || echo ${minutes * 60}`,
+      flock: `exit ${busy ? 1 : 0}`,
+    })) writeFileSync(join(dir, name), `#!/bin/bash\n${body}\n`, {mode: 0o755});
+    writeFileSync(join(dir, 'monoscope-active.lock'), '');
+    return spawnSync('bash', [follow, 'due'], {env: {PATH: `${dir}:${process.env.PATH}`}, encoding: 'utf8'}).status === 0;
+  };
+  assert.deepEqual([[59, false], [61, true], [61, false], [119, true], [121, true]].map(([m, b]) => due(m, b)), [false, false, true, false, true]);
+  rmSync(dir, {recursive: true});
+});

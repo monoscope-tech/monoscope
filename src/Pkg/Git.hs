@@ -1573,7 +1573,7 @@ verifyWebhook h (Just secret) req = case h of
 
 
 -- | Why a delivery was not accepted as coming from the repository's host.
-data WebhookRejection = SignatureMissing | WebhookIdMissing | TimestampMissing | MalformedSecret | SignatureMismatch
+data WebhookRejection = SignatureMissing | WebhookIdMissing | TimestampMissing | MalformedSecret | SecretNotConfigured | SignatureMismatch
   deriving stock (Eq, Show)
 
 
@@ -1583,6 +1583,7 @@ webhookRejectionMessage = \case
   WebhookIdMissing -> "webhook-id required but not provided"
   TimestampMissing -> "webhook-timestamp required but not provided"
   MalformedSecret -> "webhook secret is not valid base64"
+  SecretNotConfigured -> "GitHub App webhook secret is not configured"
   SignatureMismatch -> "invalid signature"
 
 

@@ -163,7 +163,9 @@ const processInitQueue = () => {
   if (initQueue.length > 0) {
     const item = initQueue.shift()!;
     if (item.el) visibilityObserver.unobserve(item.el);
-    item.fn(); // 1 chart per frame
+    // 1 chart per frame. One that throws must not stop the queue: it outlives boosted navigation, so
+    // every chart on every later page stayed blank until a reload.
+    try { item.fn(); } catch (e) { logFailure('chart failed to start:', e); }
   }
   if (initQueue.length > 0) {
     requestAnimationFrame(processInitQueue);
@@ -326,7 +328,7 @@ const readChartStyles = () => {
     successColor: get('--color-fillSuccess-strong'),
     strokeStrong: get('--color-strokeStrong'),
     brandColor: get('--color-fillBrand-strong'),
-    // Shading for a subject's own interval on a wider chart (applyHighlightBand).
+    // Shading for a subject's own interval on a wider chart (highlightBand).
     // The weak brand fill is already the token for "this region, not a value",
     // and carries its own alpha in both themes.
     highlightBandColor: get('--color-fillBrand-weak'),
@@ -670,9 +672,9 @@ export const updateChartConfiguration = (widgetData: WidGetData, opt: any, data:
     }
   }
 
-  // Release markers ride in the option itself: a data response replaces the whole option (notMerge).
+  // The highlight band and release markers ride in the option itself: a data response replaces the whole option (notMerge).
   const marks = (widgetData.markers ?? []).map(m => ({ xAxis: new Date(m.at).getTime(), name: m.label })).filter(d => Number.isFinite(d.xAxis));
-  opt.series = (opt.series ?? []).filter((s: any) => s.id !== '__markers');
+  opt.series = [...(opt.series ?? []).filter((s: any) => s.id !== '__markers' && s.id !== '__highlight'), ...highlightBand(widgetData)];
   if (marks.length) {
     const markLine = { silent: true, symbol: 'none', lineStyle: { color: getChartStyles().strokeStrong, type: 'dotted', width: 1 }, label: { formatter: '{b}', position: 'insideEndTop', fontSize: 10 }, data: marks };
     opt.series.push({ id: '__markers', type: 'line', data: [], silent: true, animation: false, markLine });
@@ -1129,11 +1131,11 @@ type WidGetData = {
  * than on series[0] so it survives a data refresh replacing the real series, and it
  * is non-interactive so it never steals a tooltip from the data.
  */
-const applyHighlightBand = (chart: any, { highlightFrom, highlightTo, timeFrom, timeTo }: WidGetData) => {
-  if (!highlightFrom || !highlightTo) return;
+const highlightBand = ({ highlightFrom, highlightTo, timeFrom, timeTo }: WidGetData): object[] => {
+  if (!highlightFrom || !highlightTo) return [];
   const from = new Date(highlightFrom).getTime();
   const to = new Date(highlightTo).getTime();
-  if (!Number.isFinite(from) || !Number.isFinite(to)) return;
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
 
   // Most spans are milliseconds inside a window of minutes, where a band drawn to
   // scale is narrower than a pixel — an overlay nobody can see is the same as no
@@ -1162,10 +1164,7 @@ const applyHighlightBand = (chart: any, { highlightFrom, highlightTo, timeFrom, 
           data: [[{ xAxis: from }, { xAxis: to }]],
         },
       };
-  chart.setOption(
-    { series: [{ id: '__highlight', type: 'line', data: [], silent: true, animation: false, ...mark }] },
-    { replaceMerge: [] },
-  );
+  return [{ id: '__highlight', type: 'line', data: [], silent: true, animation: false, ...mark }];
 };
 
 type Exemplar = { trace_id: string; timestamp: string; value: number; metric_name: string; url: string };
@@ -1402,7 +1401,6 @@ export const chartWidget = (raw: WidGetData) => {
     drawSized(chart, chartEl, updateChartConfiguration(widgetData, opt, opt.dataset.source), widgetData.unit, notMerge || builtFromData);
     drawnResponse.delete(chart);
     chartRefreshState.set(chart, { url: chartDataUrl(widgetData), hasData: (opt.dataset.source?.length ?? 0) > 1, failures: 0, retryAt: 0 });
-    applyHighlightBand(chart, widgetData);
   };
   render();
   (chartEl as any).applyThresholds = (thresholds: Record<string, number>) => applyThresholds(chart, thresholds, widgetData.unit ?? '');

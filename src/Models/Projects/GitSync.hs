@@ -258,8 +258,9 @@ removeRepository pid rid = do
       Hasql.executeTx [HI.sql| DELETE FROM projects.repositories WHERE project_id = #{pid} AND id = #{rid} |]
 
 
-enableRepositoryDashboardSync :: DB es => ProjectId -> RepositoryId -> GitHubCredentialId -> Text -> Text -> Maybe Text -> Eff es (Maybe GitHubSync)
-enableRepositoryDashboardSync pid rid cid branch prefix secret =
+-- | A token connection gets its own webhook secret; App deliveries are verified with the configured one.
+enableRepositoryDashboardSync :: DB es => ProjectId -> RepositoryId -> GitHubCredentialId -> Text -> Text -> Eff es (Maybe GitHubSync)
+enableRepositoryDashboardSync pid rid cid branch prefix =
   Hasql.interp
     [HI.sql| WITH connected AS (
                UPDATE projects.repositories r SET credential_id = c.id
@@ -269,7 +270,7 @@ enableRepositoryDashboardSync pid rid cid branch prefix secret =
                RETURNING r.*
              )
              INSERT INTO projects.git_sync (project_id, host, api_base, owner, repo, branch, installation_id, access_token, webhook_secret, path_prefix)
-             SELECT r.project_id, r.host, r.api_base, r.owner, r.repo, #{branch}, c.installation_id, c.access_token, #{secret}, #{prefix}
+             SELECT r.project_id, r.host, r.api_base, r.owner, r.repo, #{branch}, c.installation_id, c.access_token, CASE WHEN c.installation_id IS NULL THEN gen_random_uuid()::text END, #{prefix}
              FROM connected r JOIN projects.git_credentials c ON c.id = r.credential_id
              ON CONFLICT (project_id, host, api_base, owner, repo) DO NOTHING
              RETURNING ^{columnsAs @GitHubSync "git_sync"} |]

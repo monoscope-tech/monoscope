@@ -519,7 +519,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
           unless (any (\sync -> (sync.host, sync.apiBase, sync.owner, sync.repo) == (repository.host, repository.apiBase, repository.owner, repository.repo)) syncs) do
             let folders = ordNub [fromMaybe "" (T.stripSuffix ("/" <> directory) path) | entry <- tree, not entry.isBlob, let path = T.dropWhileEnd (== '/') entry.path, directory <- ["dashboards", "monitors"], path == directory || ("/" <> directory) `T.isSuffixOf` path]
             when (length folders <= 1 && repository.host == Git.GitHub && isNothing repository.apiBase) do
-              sync <- lift $ GitSync.enableRepositoryDashboardSync pid rid cid metadata.defaultBranch (fromMaybe "" $ listToMaybe folders) (guarded (not . T.null) ctx.config.githubAppWebhookSecret)
+              sync <- lift $ GitSync.enableRepositoryDashboardSync pid rid cid metadata.defaultBranch (fromMaybe "" $ listToMaybe folders)
               lift $ for_ sync \connection -> enqueueAt ctx now [GitSyncRepository pid connection.id]
         let suggestions = GitSync.AnalysisSuggestions names matches metadata.defaultBranch
         lift $ Hasql.interpExecute_ [HI.sql| INSERT INTO projects.repository_analysis (repository_id, suggestions) VALUES (#{rid}, #{suggestions}) ON CONFLICT (repository_id) DO UPDATE SET suggestions = EXCLUDED.suggestions, analyzed_at = now(), error = NULL |]
