@@ -303,7 +303,7 @@ test("an LLM tab stays on screen until the next one is ready", async ({ page }) 
     (window as any).__shells = 0;
     new MutationObserver(() => { (window as any).__shells += document.querySelectorAll("#llmContainer[data-deferred-shell]").length; }).observe(document.body, { subtree: true, childList: true, attributes: true });
   });
-  for (const view of ["topics", "evals", "conversations"]) {
+  for (const view of ["datasets", "evals", "conversations"]) {
     await page.locator(`#main-navbar a[href*="/llm?view=${view}"]`).click();
     await expect(page.locator(`#main-navbar a[href*="/llm?view=${view}"]`)).toHaveAttribute("aria-current", "page");
     await expect(page.locator("#llmContainer:not([data-deferred-shell])")).toBeVisible();

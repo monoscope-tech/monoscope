@@ -17,6 +17,7 @@ module Pages.LLMEvals (
   evaluationsOf,
   failedQuery,
   summarise,
+  Digest (..),
   digest,
   digest_,
   scorePill_,
@@ -61,6 +62,7 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.LLMTypes (Evaluation (..), Giver (..), Rule (..), Score (..), Verdict (..))
@@ -569,7 +571,8 @@ failures c = [Nothing | isJust c.failed] <> [Just s.name | s <- c.scores, s.verd
 passes c = [Nothing | isNothing c.failed] <> [Just s.name | s <- c.scores, s.verdict == Passed]
 
 
-data ExperimentDetail = ExperimentDetail {pid :: Projects.ProjectId, window :: TimePicker.TimeWindow, run :: Maybe Experiment, cases :: [Case], baseline :: Maybe (Experiment, [Case]), others :: [Experiment]}
+data ExperimentDetail = ExperimentDetail {pid :: Projects.ProjectId, window :: TimePicker.TimeWindow, run :: Maybe Experiment, cases :: [Case], baseline :: Maybe (Experiment, [Case]), others :: [Experiment], origins :: Map Text Text}
+-- ^ @origins@: the conversation each saved case came from, by the case's name.
 
 
 newtype ExperimentGet = ExperimentPage (PageCtx ExperimentDetail)
@@ -587,9 +590,10 @@ experimentGetH pid key baselineP fromP toP sinceP = do
       chosen = case nonEmptyT baselineP of
         Just k -> find ((== k) . (.spanId)) others
         Nothing -> found >>= \x -> find ((< x.started) . (.started)) others
-  ((run, cases), baseline) <-
+      originsOf name = Library.datasetByName pid name >>= maybe (pure []) (Library.datasetCases (Just 0) . (.id)) <&> \cs -> M.fromList [(c.name, k) | c <- cs, Just k <- [c.conversation]]
+  ((origins, (run, cases)), baseline) <-
     concurrently
-      (concurrently (listToMaybe <$> withTotals pid runs (toList found)) $ maybe (pure []) (selectCases pid) found)
+      (concurrently (maybe (pure mempty) originsOf $ found >>= (.dataset)) $ concurrently (listToMaybe <$> withTotals pid runs (toList found)) $ maybe (pure []) (selectCases pid) found)
       (traverse (traverseToSnd (selectCases pid)) chosen)
   addRespHeaders
     $ ExperimentPage
@@ -600,7 +604,7 @@ experimentGetH pid key baselineP fromP toP sinceP = do
         , pageTitleSuffix = Just $ maybe "Experiment" (truncateText 60 . (.name)) run
         , menuItem = Just "LLM & Agents"
         }
-      ExperimentDetail{pid, window, run, cases, baseline, others}
+      ExperimentDetail{pid, window, run, cases, baseline, others, origins}
 
 
 instance ToHtml ExperimentDetail where
@@ -615,7 +619,9 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
     header_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
       div_ [class_ "flex min-w-0 flex-col gap-1"] do
         h1_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml run.name
-        p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [("dataset " <>) <$> run.dataset, Just $ bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case", Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
+        p_ [class_ "text-sm text-textWeak"] do
+          whenJust run.dataset \name -> "Run of " >> a_ [class_ "text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmDatasetGetH name] (toHtml name) >> " · "
+          toHtml $ T.intercalate " · " $ catMaybes [Just $ bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case", Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
       div_ [class_ "flex flex-wrap items-end gap-2"] do
         unless (null d.others) $ form_ [class_ "flex items-center gap-2", method_ "get"] do
           forM_ (TimePicker.rangePairs $ TimePicker.TimePicker d.window.sinceQuery d.window.fromQuery d.window.toQuery) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
@@ -667,7 +673,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
 
     caseColumns :: [Column (Change, (Case, Maybe Case))]
     caseColumns =
-      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change) & withAttrs [class_ "w-48"]
+      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change >> whenJust (M.lookup c.name d.origins) \k -> a_ [class_ "text-xs text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmConversationGetH k Nothing Nothing (Just "30D"), term "hx-on:click" "event.stopPropagation()"] "Original conversation") & withAttrs [class_ "w-48"]
       , col "Input" (\(_, (c, _)) -> text_ c.input) & withAttrs [class_ "min-w-48"]
       , col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (span_ [class_ "text-textError"] . toHtml . truncateText 200) c.failed) & withAttrs [class_ "min-w-48"]
       , col "Expected" (\(_, (c, _)) -> maybe dash_ text_ c.expected) & withAttrs [class_ "min-w-48 max-lg:hidden"]

@@ -390,6 +390,17 @@ viewLabel = \case
   PromptsView -> "Prompts"
 
 
+-- | The tab a view sits under. Topics are conversations grouped; experiments are runs of datasets.
+--
+-- >>> map (viewLabel . tabOf) universe
+-- ["Conversations","Conversations","Evals","Datasets","Datasets","Prompts"]
+tabOf :: View -> View
+tabOf = \case
+  TopicsView -> ConversationsView
+  ExperimentsView -> DatasetsView
+  v@(ConversationsView; EvalsView; DatasetsView; PromptsView) -> v
+
+
 viewParam :: View -> Text
 viewParam = T.toLower . viewLabel
 
@@ -402,7 +413,7 @@ viewNamed :: Text -> Maybe View
 viewNamed v = if v `elem` ["signals", "scores"] then Just EvalsView else find ((== v) . viewParam) universe
 
 
-data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | EvalsBody (Table EvalRow) | ExperimentsBody (Table Evals.Experiment) | DatasetsBody (Table Library.Dataset) | PromptsBody (Table Library.Prompt)
+data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | EvalsBody (Table EvalRow) | ExperimentsBody (Table Evals.Experiment) | DatasetsBody (Table LLMLibrary.DatasetRow) | PromptsBody (Table Library.Prompt)
 
 
 -- | An eval over the window: its results, how many conversations (or lone traces) it flagged, and where the row opens.
@@ -472,12 +483,16 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       want m xs = maybe True (`elem` xs) m
       -- An unset picker stays unset, so each tab opens on its own default window.
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
-      -- Datasets and prompts are kept, not observed: no time range applies, and their short lists arrive with the page.
+      -- Datasets and prompts are kept, not observed: no time range applies.
       kept = view `elem` [DatasetsView, PromptsView]
+      -- The ways to see one tab's data.
+      siblings = filter ((== tabOf view) . tabOf) universe
+      switch_ :: Html ()
+      switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 w-fit"] $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(bool (toHtml $ viewLabel v) "All" $ v == ConversationsView, tabLink v, v == view) | v <- siblings]
       path = T.takeWhile (/= '?')
       -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
-  body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || switching)) "llmContainer" url (tableSkeleton_ 8) do
+  body <- withDeferredBody (deferredM <|> "1" <$ guard (view == PromptsView || switching)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
           -- A model checks a conversation up to a day after it ended. Read apart, so that day's results cannot use up the window's cap.
           let results from to = Evals.selectEvaluations pid from to Nothing
@@ -488,17 +503,21 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         reset = windowed window ((urls.traces pid).llmGetH (Just $ viewParam view) Nothing Nothing Nothing Nothing Nothing perPageM searchM) Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
-        evalStrip_ (giver, name, about) = div_ [class_ "mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] do
+        -- What the list is narrowed to, and what can be done with it.
+        strip_ :: Html () -> Maybe Text -> Html () -> Html ()
+        strip_ title about action = div_ [class_ "mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] do
           div_ [class_ "flex min-w-0 flex-1 flex-col max-sm:basis-full"] do
-            evalName_ giver name
+            title
             whenJust about $ span_ [class_ "text-xs text-textWeak line-clamp-2"] . toHtml
-          whenJust (alertUrl giver name) \to' -> a_ [class_ "btn btn-sm", href_ to'] $ faSprite_ "bell" "regular" "h-3.5 w-3.5" >> "Create alert"
+          action
+        evalStrip_ (giver, name, about) = strip_ (evalName_ giver name) about $ whenJust (alertUrl giver name) \to' -> a_ [class_ "btn btn-sm", href_ to'] $ faSprite_ "bell" "regular" "h-3.5 w-3.5" >> "Create alert"
+        topicStrip_ topic = strip_ (span_ [class_ "font-medium text-textStrong break-words"] $ toHtml @Text topic) (Just "Conversations opened with this request.") $ a_ [class_ "btn btn-sm", href_ $ link TopicsView Nothing Nothing Nothing Nothing Nothing] "All topics"
         -- The Explorer with this eval's failures and a monitor form that only needs saving.
         alertUrl giver name = Evals.failedQuery giver name <&> \q -> (urls.logExplorer pid).logExplorerGet (Just q) Nothing (Just "24H") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing <> "&alert_title=" <> toUriStr (Evals.flagLabel giver name) <> "#create-alert-toggle"
         resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
-        base = table{features = table.features{zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
+        base = table{features = table.features{header = table.features.header <> Just switch_, zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
         listing :: [Column a] -> [a] -> (a -> Text) -> Text -> ZeroState -> Table a
         listing columns rows to' summary none = base{columns, rows = V.fromList rows, features = base.features{rowLink = Just to', resultSummary = Just summary, zeroState = Just none}}
     case view of
@@ -524,7 +543,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , features =
                   base.features
                     { rowLink = Just \c -> windowed window ((urls.traces pid).llmConversationGetH c.key)
-                    , header = base.features.header <> (evalStrip_ <$> filtered)
+                    , header = base.features.header <> (topicStrip_ <$> topicM) <> (evalStrip_ <$> filtered)
                     , zeroState = Just $ if null conversations then zero else ZeroState{icon = "circle-check", title = "No matching conversations", description = "None of this time range's " <> countNoun (length conversations) "conversation" <> " match.", action = ESLink reset "Show all"}
                     , resultSummary = Just $ show (V.length shown) <> " of " <> show (V.length all') <> " conversations" <> capped
                     , facets =
@@ -588,11 +607,12 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
           $ listing (Evals.experimentColumns True) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
           $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "An experiment is one run of a dataset through your agent. Open a dataset for the code to run it, then compare runs here to see what got better or worse.", action = docs "Run an experiment"}
       DatasetsView -> do
-        rows <- Library.datasets pid Nothing
+        rows <- LLMLibrary.selectDatasetRows pid
         pure
           $ DatasetsBody
+          $ paged (pure . (.name))
           $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset")
-          $ ZeroState{icon = "database", title = "No datasets yet", description = "Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
+          $ ZeroState{icon = "database", title = "No datasets yet", description = "A dataset is a set of test cases to run your agent against. Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
       PromptsView -> do
         rows <- Library.prompts pid Nothing
         let t =
@@ -617,9 +637,11 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       bw
         { pageTitle = "LLM & Agents"
         , menuItem = Just "LLM & Agents"
-        , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == view) | v <- universe] <> [("LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery, False)]
+        , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
-            a_ [class_ "btn btn-sm", href_ $ urls.llmDashboardRedirect pid []] $ faSprite_ "dashboard" "regular" "h-3.5 w-3.5" >> "Dashboard"
+            let jump_ icon label to' = a_ [class_ "btn btn-sm", href_ to', Aria.label_ label] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
+            jump_ "list-tree" "LLM calls" $ llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery
+            jump_ "dashboard" "Dashboard" $ urls.llmDashboardRedirect pid []
             unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
       body

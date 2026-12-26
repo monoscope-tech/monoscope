@@ -405,9 +405,18 @@ spec = around withTestResources do
       ((.name) . fst <$> detail.baseline, map (.name) detail.others) `shouldBe` (Just "run e1", ["run e1"])
       [(c.name, Evals.changeOf (find ((== c.name) . (.name)) $ maybe [] snd detail.baseline) c) | c <- detail.cases] `shouldBe` [("steady", Evals.Unchanged), ("breaks", Evals.Regressed), ("fixed", Evals.Improved), ("crashes", Evals.NotCompared)]
       let html = renderT detail
-      html `shouldContainAll` ["run e2", "dataset refunds", "Regressed", "Improved", "recall · 0.9", "was 0.5", "67%", "unchanged", "Crashed cases", "was 0", "context length exceeded"]
+      html `shouldContainAll` ["run e2", "/llm/datasets/refunds", "Regressed", "Improved", "recall · 0.9", "was 0.5", "67%", "unchanged", "Crashed cases", "was 0", "context length exceeded"]
       -- The regression leads the table.
       T.length (fst $ T.breakOn ">breaks<" html) `shouldSatisfy` (< T.length (fst $ T.breakOn ">steady<" html))
+      -- A dataset the code owns is listed from its runs, and opens; one nobody saved or ran does not exist.
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody datasets))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
+      [(d.name, isJust d.saved, map (.name) d.runs) | d <- toList datasets.rows] `shouldBe` [("refunds", False, ["run e2", "run e1"]), ("other", False, ["run e3"])]
+      renderT datasets `shouldContainAll` ["+17 pts", "67%"]
+      renderT <$> call tr (LLMLibrary.datasetGetH pid "refunds") >>= (`shouldContainAll` ["Known from its runs", "run e1", "run e2"])
+      (call tr (LLMLibrary.datasetGetH pid "nobody") >>= evaluateWHNF . T.length . renderT) `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
+      -- A case saved from a conversation leads back to it from every run.
+      call tr (LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm "refunds" "breaks" Nothing (Just "conv-9")) >>= (`shouldSatisfy` isRight)
+      renderT <$> open (pad "c2") Nothing >>= (`shouldContainAll` ["Original conversation", "/llm/conversations/conv-9"])
       -- "Nothing" turns the comparison off; an unknown run says so instead of failing.
       isNothing . (.baseline) <$> open (pad "c2") (Just "none") `shouldReturn` True
       renderT <$> open "missing" Nothing >>= (`shouldContainAll` ["not in the selected time range"])
@@ -440,8 +449,8 @@ spec = around withTestResources do
       call tr (LLMLibrary.datasetExportGetH pid "refunds") `shouldReturn` exported
       AE.toJSON exported ^.. key "cases" . values . key "expected_output" . _String `shouldBe` ["It ships Monday.", "It ships Monday."]
       toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing Nothing Nothing
-      map (\(d :: Library.Dataset) -> (d.name, d.cases)) (toList listed.rows) `shouldBe` [("refunds", 2)]
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      [(d.name, (.cases) <$> d.saved, length d.runs) | d <- toList listed.rows] `shouldBe` [("refunds", Just 2, 0)]
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
       map (.name) detail.runs `shouldBe` ["run of refunds"]
