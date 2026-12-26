@@ -266,7 +266,7 @@ page_ = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5 p-4"]
 heading_ :: Text -> Text -> Html () -> Html ()
 heading_ title sub actions = header_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
   div_ [class_ "flex min-w-0 flex-col gap-1"] do
-    h1_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml title
+    h2_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml title
     p_ [class_ "text-sm text-textWeak"] $ toHtml sub
   div_ [class_ "flex flex-wrap items-center gap-2"] actions
 
@@ -304,7 +304,7 @@ datasetDetail_ d = page_ do
       , "    run.set_attribute(\"assertion_pass_rate\", passed / len(cases))"
       ]
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
-    h2_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
+    h3_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
       Table
         { columns = Evals.experimentColumns False
@@ -313,7 +313,7 @@ datasetDetail_ d = page_ do
         , config = def{renderAsTable = True}
         }
   when (isJust d.saved) $ section_ [class_ "flex flex-col gap-2"] do
-    h2_ [class_ "text-sm font-semibold text-textStrong"] "Cases"
+    h3_ [class_ "text-sm font-semibold text-textStrong"] "Cases"
     toHtml Table{columns = caseColumns, rows = V.fromList d.cases, features = def{rowAttrs = Just $ const [class_ "group/row align-top"]}, config = def{renderAsTable = True}}
   where
     caseColumns =
@@ -465,7 +465,7 @@ promptDetail_ d = page_ do
   newPrompt_ d.pid False $ (d.prompt.name,) . (.template) <$> viaNonEmpty head d.versions
   div_ [class_ "flex flex-col gap-3"] $ forM_ d.versions \v -> article_ [class_ "flex flex-col gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] do
     div_ [class_ "flex flex-wrap items-center gap-x-3 gap-y-1"] do
-      h2_ [class_ "text-sm font-semibold text-textStrong"] $ "Version " >> show v.version
+      h3_ [class_ "text-sm font-semibold text-textStrong"] $ "Version " >> show v.version
       when (v.version == d.prompt.live) $ tonePill_ SuccessBadge "Live"
       whenJust v.note $ span_ [class_ "min-w-0 text-sm text-textStrong break-words"] . toHtml
       span_ [class_ "text-xs text-textWeak"] $ whenJust v.author (\a -> toHtml a >> " · ") >> localTimeFmt_ "MMM dd, HH:mm" v.createdAt

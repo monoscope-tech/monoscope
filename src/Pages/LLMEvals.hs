@@ -647,7 +647,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
   Just run -> do
     header_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
       div_ [class_ "flex min-w-0 flex-col gap-1"] do
-        h1_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml run.name
+        h2_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml run.name
         p_ [class_ "text-sm text-textWeak"] do
           whenJust run.dataset \name -> "Run of " >> a_ [class_ "text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmDatasetGetH name] (toHtml name) >> " · "
           toHtml $ T.intercalate " · " $ catMaybes [Just $ bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case", Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
@@ -702,13 +702,15 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
 
     caseColumns :: [Column (Change, (Case, Maybe Case))]
     caseColumns =
-      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change >> whenJust (M.lookup c.name d.origins) \url -> a_ [class_ "text-xs text-textBrand hover:underline", href_ url, term "hx-on:click" "event.stopPropagation()"] "Original conversation") & withAttrs [class_ "w-48"]
-      , col "Input" (\(_, (c, _)) -> text_ c.input) & withAttrs [class_ "min-w-48"]
-      , col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (span_ [class_ "text-textError"] . toHtml . truncateText 200) c.failed) & withAttrs [class_ "min-w-48"]
-      , col "Expected" (\(_, (c, _)) -> maybe dash_ text_ c.expected) & withAttrs [class_ "min-w-48 max-lg:hidden"]
-      , col "Scores" (\(_, (c, before)) -> div_ [class_ "flex flex-wrap gap-1"] $ forM_ c.scores \s -> scorePill_ s >> whenJust (movedFrom s =<< before) (span_ [class_ "text-xs tabular-nums text-textWeak"] . toHtml)) & withAttrs [class_ "min-w-48"]
-      , col "Time" (\(_, (c, _)) -> span_ [class_ "tabular-nums text-textWeak"] $ toHtml $ getDurationNSMS $ fromIntegral c.duration) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change >> whenJust (M.lookup c.name d.origins) \url -> a_ [class_ "w-fit py-1 text-xs text-textBrand hover:underline", href_ url, term "hx-on:click" "event.stopPropagation()"] "Original conversation") & withAttrs [class_ "w-48"]
       ]
+        -- A case saved here is named after its input, so the column would only repeat the names.
+        <> [col "Input" (\(_, (c, _)) -> text_ c.input) & withAttrs [class_ "min-w-48"] | any (\c -> c.input /= c.name) d.cases]
+        <> [ col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (span_ [class_ "text-textError"] . toHtml . truncateText 200) c.failed) & withAttrs [class_ "min-w-48"]
+           , col "Expected" (\(_, (c, _)) -> maybe dash_ text_ c.expected) & withAttrs [class_ "min-w-48 max-lg:hidden"]
+           , col "Scores" (\(_, (c, before)) -> div_ [class_ "flex flex-wrap gap-1"] $ forM_ c.scores \s -> scorePill_ s >> whenJust (movedFrom s =<< before) (span_ [class_ "text-xs tabular-nums text-textWeak"] . toHtml)) & withAttrs [class_ "min-w-48"]
+           , col "Time" (\(_, (c, _)) -> span_ [class_ "tabular-nums text-textWeak"] $ toHtml $ getDurationNSMS $ fromIntegral c.duration) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+           ]
     text_ = span_ [class_ "line-clamp-3 whitespace-pre-wrap break-words text-xs text-textStrong"] . toHtml . truncateText 600
     movedFrom s before = find ((== s.name) . (.name)) before.scores >>= \old -> ("was " <> verdictText old.verdict) <$ guard (old.verdict /= s.verdict)
 
@@ -721,7 +723,6 @@ changePill_ = \case
   Unchanged; NotCompared -> pass
 
 
--- | With the dataset column, or without it on the dataset's own page.
 -- | Why a run's pass rate is not the whole story.
 runBadge_ :: Experiment -> Html ()
 runBadge_ r
@@ -729,6 +730,7 @@ runBadge_ r
   | otherwise = when r.failed $ tonePill_ ErrorBadge "Error"
 
 
+-- | With the dataset column, or without it on the dataset's own page.
 experimentColumns :: Bool -> [Column Experiment]
 experimentColumns withDataset =
   [ col
