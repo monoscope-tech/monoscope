@@ -27,9 +27,11 @@
 </span>
 <div role="tablist" class="tabs tabs-box tabs-outline flex-nowrap items-center tabs-xs md:tabs-sm" aria-label="Issue type" hx-preload="mouseover delay:80ms">
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h" class="tab h-auto! whitespace-nowrap tab-active font-semibold text-textStrong" role="tab" aria-selected="true" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">All</a>
+<a href="/p/<uuid>/issues/signals" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Signals</a>
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=runtime_exception" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Errors</a>
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=query_alert" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Alerts</a>
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=log_pattern&amp;type[]=log_pattern_rate_change" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Log patterns</a>
+<a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=performance" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Improvements</a>
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=api_change" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">API changes</a>
 <a href="/p/<uuid>/issues?filter=Inbox&amp;sort=-users_count&amp;period=24h&amp;type[]=feedback" class="tab h-auto! whitespace-nowrap" role="tab" aria-selected="false" data-hx-boost="true" data-hx-target="#main-content" data-hx-select="#main-content" hx-select-oob="#main-sidenav:outerMorph,#main-navbar:outerMorph" data-hx-swap="outerMorph scroll:top" data-preserve-page-context _="on click set my.preloadState to &#39;DONE&#39;">Feedback</a>
 </div>
@@ -162,6 +164,16 @@
 <span>Most users</span>
 </button>
 <div class="dropdown dropdown-start bg-bgRaised p-1 text-sm normal-case border border-strokeWeak z-50 w-72 rounded-md shadow-lg mt-1" id="sortDropdown" popover="auto" style="position-try:flip-block; position-anchor:--anchor-sortDropdown">
+<a class="flex flex-row px-3 py-2 hover:bg-fillBrand-weak rounded-md cursor-pointer " data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;sort=-attention" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true" data-hx-indicator="#sortLoader">
+<div class="flex flex-col items-center justify-center px-1">
+<div class="w-4 h-4">
+</div>
+</div>
+<div class="grow">
+<span class="block text-sm font-medium">Needs attention</span>
+<span class="block text-xs text-textWeak">Firing now, then active in the last day, then by severity and users</span>
+</div>
+</a>
 <a class="flex flex-row px-3 py-2 hover:bg-fillBrand-weak rounded-md cursor-pointer " data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;sort=-created_at" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true" data-hx-indicator="#sortLoader">
 <div class="flex flex-col items-center justify-center px-1">
 <div class="w-4 h-4">
