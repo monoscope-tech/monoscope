@@ -287,9 +287,7 @@ containersInWindowCached
   => Cache ContainerSnapshotKey (V.Vector ContainerRow)
   -> ContainerSnapshotKey
   -> TimeSpec
-  -- ^ How long this snapshot may be reused; see 'Pkg.Components.TimePicker.cacheTtl'. The
-  -- pivot takes under a second over five minutes but a full minute over a day, so a single
-  -- fixed expiry either serves stale hosts or expires before the page it filled has rendered.
+  -- ^ How long this snapshot may be reused; see 'Pkg.Components.TimePicker.cacheTtl'.
   -> Projects.ProjectId
   -> UTCTime
   -> UTCTime

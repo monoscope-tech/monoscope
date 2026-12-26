@@ -72,6 +72,15 @@ document.addEventListener('click', (e) => {
   visit(url);
 });
 
+// `deferred` asks for a view without its skeleton; it says how to answer, not where the reader is.
+document.addEventListener('htmx:before:history:update', (e) => {
+  const { history } = (e as CustomEvent).detail;
+  const url = new URL(history.path, location.href);
+  if (!url.searchParams.has('deferred')) return;
+  url.searchParams.delete('deferred');
+  history.path = url.pathname + url.search + url.hash;
+});
+
 (window as any).htmx?.registerExtension('page-navigation', {
   // Marks only the browser sets, which a morph would strip: the one hyperscript finds what to clean up
   // by, and the user's choice of table columns.
