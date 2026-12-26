@@ -2113,7 +2113,7 @@ expireLapsedAcks = do
 
 -- | Mail each project's queued notifications as one digest, at most one a day. The job runs hourly,
 -- so a project's first digest goes out within the hour and later ones a day apart. New endpoints and
--- issue alerts are each held back while their own project toggle is off.
+-- issue alerts are each held back while their own project toggle is off; monitors have no toggle.
 runNotificationDigest :: UTCTime -> ATBackgroundCtx ()
 runNotificationDigest _scheduledTime = do
   ctx <- ask @Config.AuthContext
@@ -2138,7 +2138,7 @@ runNotificationDigest _scheduledTime = do
               SELECT id, reason, title
               FROM apis.notification_digest_queue
               WHERE project_id = #{pid} AND sent_at IS NULL
-                AND CASE WHEN reason = #{newEndpointReason} THEN #{project.endpointAlerts} ELSE #{project.errorAlerts} END
+                AND CASE WHEN reason = #{newEndpointReason} THEN #{project.endpointAlerts} WHEN reason = #{monitorRefireReason} THEN TRUE ELSE #{project.errorAlerts} END
               ORDER BY created_at ASC
               LIMIT 500
             |]
@@ -2147,6 +2147,7 @@ runNotificationDigest _scheduledTime = do
               label reason
                 | reason == newEndpointReason = "New endpoint: "
                 | reason == errorReminderReason = "Still firing: "
+                | reason == monitorRefireReason = "Fired again: "
                 | reason == newLogPatternReason = "" -- the issue's title says so
                 | otherwise = "[" <> reason <> "] "
               entries = ordNub [label reason <> title | (_, reason, title) <- rows]
@@ -2179,6 +2180,11 @@ newLogPatternReason = "log_pattern"
 -- | The digest reason of an error still firing since its first alert.
 errorReminderReason :: Text
 errorReminderReason = "error_reminder"
+
+
+-- | The digest reason of a monitor firing again within a day of its last mailed firing.
+monitorRefireReason :: Text
+monitorRefireReason = "monitor_refire"
 
 
 -- | Eligibility clauses:
@@ -2429,7 +2435,7 @@ enqueueDigest
   :: Projects.ProjectId
   -> Maybe ErrorPatterns.ErrorPatternId
   -> Maybe Issues.IssueId
-  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint' | 'error_reminder'
+  -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint' | 'error_reminder' | 'monitor_refire'
   -> Text -- title (used for the digest body)
   -> ATBackgroundCtx ()
 enqueueDigest pid errorPatternId issueId reason title =
@@ -3299,6 +3305,13 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
                 [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.incident_episodes
                   WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
                     AND phase <> 'active' AND closed_at > #{onset}::timestamptz - INTERVAL '1 hour')|]
+            -- A monitor is mailed for one episode in 24 hours. Only the mailed episode counts, so a monitor
+            -- that fires every few hours is still mailed daily.
+            refired <-
+              Hasql.oneTx @Bool
+                [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.incident_episodes
+                  WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
+                    AND started_at < #{onset} AND mailed_at > #{onset}::timestamptz - INTERVAL '24 hours')|]
             -- One long-lived issue per monitor, written on a transition only:
             -- the write bumps occurrence_count, so every tick would inflate it.
             persistedId <-
@@ -3317,19 +3330,31 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
                 update = Incidents.IncidentUpdate{projectId = monitor.projectId, source, observedAt, change, delivery, issueId, rootPayload, replyPayload, destinations}
             result <- Incidents.recordIncidentEventTx update
             let conflict = Tx.condemn $> Left result
+                -- The digest reaches the project's recipients, so a chosen team is still mailed.
+                digestMail = refired && all (.is_everyone) targetTeams
+            when (delivery == Incidents.PublishIncident && not (isRecovery || flapping || digestMail))
+              $ Tx.statement ()
+              $ HI.interp
+                True
+                [HI.sql|UPDATE apis.incident_episodes SET mailed_at = #{observedAt}
+                  WHERE project_id = #{monitor.projectId} AND source_kind = 'monitor' AND source_id = #{monitor.id}
+                    AND phase = 'active' AND mailed_at IS NULL|]
             case result of
-              Incidents.Recorded{}; Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping)
+              Incidents.Recorded{}; Incidents.AlreadyRecorded{} -> pure $ Right $ Just (alertUrl, flapping, digestMail)
               -- A recovery with no open episode has nothing left to close; any
               -- other change arriving without one is out of order.
-              Incidents.NoOpenEpisode | isRecovery -> pure $ Right $ Just (alertUrl, False)
+              Incidents.NoOpenEpisode | isRecovery -> pure $ Right $ Just (alertUrl, False, False)
               Incidents.NoOpenEpisode; Incidents.Rejected _ -> conflict
       case committed of
         Left result -> throwIO $ IncidentCommitError result
         Right Nothing -> pure False
-        Right (Just (alertUrl, flapping)) -> do
+        Right (Just (alertUrl, flapping, digestMail)) -> do
           let alert = if isRecovery then MonitorsRecoveryAlert monitor.alertConfig.title alertUrl else MonitorsAlert monitor.alertConfig.title alertUrl chartUrlM
               (subj, html) = if isRecovery then ET.monitorRecoveryEmail p.title monitor.alertConfig.title alertUrl else ET.monitorAlertEmail p.title monitor.alertConfig.title alertUrl value threshold (display thresholdDir) chartUrlM
-          when (delivery == Incidents.PublishIncident && not flapping) $ alertTargets monitor.projectId (Just (subj, html)) targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
+          when (delivery == Incidents.PublishIncident && not flapping) do
+            when (digestMail && not isRecovery && any (ProjectMembers.isChannelEnabled ProjectMembers.Email) targetTeams)
+              $ enqueueDigest monitor.projectId Nothing Nothing monitorRefireReason monitor.alertConfig.title
+            alertTargets monitor.projectId ((subj, html) <$ guard (not digestMail)) targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
           tryStep "slack-incident-delivery" runSlackIncidentDeliveries
           pure True
 
