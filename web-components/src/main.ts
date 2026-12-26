@@ -6,6 +6,7 @@
 // itself on the hx-ext marker attribute the call sites already carry.
 import { copyParams, getDashboardConstants, parseSince, SCOPE_PARAMS, SINCE_UNITS, TIME_PARAMS } from './time-range-utils';
 import { asShown, logFailure } from './fetch-failures';
+import './page-navigation';
 
 const htmx4 = (window as any).htmx;
 
@@ -407,7 +408,9 @@ function preservePageContext(target: EventTarget | null) {
     copyParams(source, next.searchParams);
   }
   copyParams(source, next.searchParams, SCOPE_PARAMS);
-  link.href = next.toString();
+  // Written only on a change, and as a path: an absolute href no longer matches the server's in a morph.
+  const href = next.pathname + next.search + next.hash;
+  if (next.href !== link.href) link.setAttribute('href', href);
 }
 
 for (const type of ['pointerover', 'focusin', 'pointerdown'] as const) {

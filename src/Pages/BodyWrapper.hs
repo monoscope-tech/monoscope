@@ -364,18 +364,6 @@ bodyWrapper bcfg child = do
       link_ [rel_ "preload", href_ (assetUrl "/public/assets/css/tailwind.min.css"), term "as" "style"]
       link_ [rel_ "preload", href_ "/public/assets/fonts/InterVariable-Latin.woff2", term "as" "font", type_ "font/woff2", term "crossorigin" "anonymous"]
 
-      -- View Transitions API (Chrome 111+, graceful fallback for others)
-      meta_ [name_ "view-transition", content_ "same-origin"]
-      style_
-        """
-        @supports (view-transition-name: root) {
-          ::view-transition-old(root) { animation: vt-fade-out 150ms ease-out; }
-          ::view-transition-new(root) { animation: vt-fade-in 150ms ease-in; }
-        }
-        @keyframes vt-fade-out { from { opacity: 1; } to { opacity: 0; } }
-        @keyframes vt-fade-in { from { opacity: 0; } to { opacity: 1; } }
-        """
-
       let css href = link_ [rel_ "stylesheet", type_ "text/css", href_ href]
           -- Toasts and the session replayer are post-interaction UI.
           deferredCss href =
@@ -519,7 +507,7 @@ bodyWrapper bcfg child = do
           end
     |]
 
-    body_ [class_ "h-full w-full bg-bgBase text-textStrong group/pg", term "data-theme" initialTheme, term "hx-preload:inherited" "mouseover"] do
+    body_ [class_ "h-full w-full bg-bgBase text-textStrong group/pg", term "data-theme" initialTheme, term "hx-preload:inherited" "mouseover delay:80ms"] do
       -- Skip to main content link for keyboard users (accessibility)
       a_ [class_ "sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-[100000] focus:bg-bgRaised focus:px-4 focus:py-2 focus:rounded-lg focus:text-textBrand focus:shadow-lg focus:ring-2 focus:ring-strokeFocus", href_ "#main-content"] "Skip to main content"
       -- HTMX progress bar for long operations
@@ -945,17 +933,19 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                     , class_ $ "main-nav-link relative group-has-[#sidenav-toggle:checked]/pg:px-4 gap-3 py-2 flex no-wrap shrink-0 justify-center group-has-[#sidenav-toggle:checked]/pg:justify-start items-center rounded-lg overflow-x-hidden overflow-y-hidden hover:bg-fillWeak hover:text-textStrong transition-colors duration-100" <> activeCls
                     ]
                       <> [term "aria-current" "page" | isActive]
-                      <> if hasFlyout then [] else tippyRight_ mTitle <> navTabAttrs
+                      <> (if hasFlyout then [] else tippyRight_ mTitle)
+                      <> navTabAttrs
                   )
                   do
                     faSprite_ fIcon "regular" "nav-icon w-4 h-4 shrink-0"
                     span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block whitespace-nowrap truncate"] $ toHtml mTitle
                     when hasFlyout $ span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block ml-auto text-textWeak"] $ faSprite_ "chevron-right" "regular" "w-3 h-3"
                 -- Shown only once placed: a morph after clicking a link resets the inline position while the
-                -- pointer is still over the item, which used to flash the flyout at the viewport's corner.
+                -- pointer is still over the item, which used to flash the flyout at the viewport's corner. Only a
+                -- placed flyout transitions, or losing its place would fade it out from that corner.
                 when hasFlyout
                   $ div_
-                    ( [class_ $ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:data-placed:visible group-hover/flyout:data-placed:opacity-100 [&:focus-within]:data-placed:visible [&:focus-within]:data-placed:opacity-100 max-h-[70vh] flex flex-col fixed top-0 left-0 z-50 bg-bgOverlay border border-strokeWeak rounded-xl shadow-lg transition-[opacity,visibility] duration-100 before:content-[''] before:absolute before:-left-2 before:inset-y-0 before:w-2 " <> bool "min-w-48" "picker-card w-68" isSearchable]
+                    ( [class_ $ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:data-placed:visible group-hover/flyout:data-placed:opacity-100 [&:focus-within]:data-placed:visible [&:focus-within]:data-placed:opacity-100 max-h-[70vh] flex flex-col fixed top-0 left-0 z-50 bg-bgOverlay border border-strokeWeak rounded-xl shadow-lg data-placed:transition-[opacity,visibility] data-placed:duration-100 before:content-[''] before:absolute before:-left-2 before:inset-y-0 before:w-2 " <> bool "min-w-48" "picker-card w-68" isSearchable]
                         <> [Components.listboxNavAttr_ | isSearchable]
                     )
                   $ if
@@ -1397,7 +1387,7 @@ loginBanner = do
 settingsWrapper :: Projects.ProjectId -> Text -> Html () -> Html ()
 settingsWrapper pid current pageHtml =
   section_ [class_ "flex max-md:flex-col h-full w-full"] do
-    nav_ [id_ "settings-nav", class_ "md:w-52 shrink-0 md:h-full max-md:px-3 max-md:py-2.5 p-4 md:pt-8 max-md:border-b max-md:border-b-strokeWeak md:border-r md:border-r-strokeWeak max-md:overflow-x-auto max-md:scrollbar-hide", term "hx-preload:inherited" "mouseover"] do
+    nav_ [id_ "settings-nav", class_ "md:w-52 shrink-0 md:h-full max-md:px-3 max-md:py-2.5 p-4 md:pt-8 max-md:border-b max-md:border-b-strokeWeak md:border-r md:border-r-strokeWeak max-md:overflow-x-auto max-md:scrollbar-hide", term "hx-preload:inherited" "mouseover delay:80ms"] do
       h1_ [class_ "text-lg pl-3 font-semibold text-textStrong max-md:hidden"] "Settings"
       ul_ [class_ "flex max-md:flex-row max-md:flex-nowrap md:flex-col md:mt-4 gap-0.5 w-full [&_.settings-nav-link]:hover:bg-fillWeak [&_.settings-nav-link]:text-textWeak [&_.settings-nav-link.active]:bg-fillBrand-weak [&_.settings-nav-link.active]:text-textBrand [&_.settings-nav-link.active]:hover:bg-fillBrand-weak"] do
         li_ [class_ "md:hidden shrink-0"]

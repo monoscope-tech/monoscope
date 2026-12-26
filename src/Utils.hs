@@ -1595,7 +1595,8 @@ navTabAttrs =
   , hxTarget_ "#main-content"
   , hxSelect_ "#main-content"
   , term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"
-  , hxSwap_ "outerMorph"
+  , -- #main-content outlives the page in it, so a new page would open at the last one's offset.
+    hxSwap_ "outerMorph scroll:top"
   , -- Rewritten just before navigation so the destination inherits the current time and
     -- telemetry scope from the URL, including scope changes made after this link rendered.
     data_ "preserve-page-context" ""
@@ -1638,7 +1639,7 @@ data TabStrip = NavLinks | ViewTabs
 -- | The one link-based tab strip: each tab is (label, href, active) and navigates with
 -- 'navTabAttrs'. @extra@ adds nav classes such as a size modifier.
 navTabStrip_ :: Monad m => TabStrip -> Text -> Text -> [(HtmlT m (), Text, Bool)] -> HtmlT m ()
-navTabStrip_ kind label extra tabs = container [class_ $ "tabs tabs-box tabs-outline flex-nowrap items-center " <> extra, Aria.label_ label, term "hx-preload" "mouseover"] $ forM_ tabs \(name, href, active) ->
+navTabStrip_ kind label extra tabs = container [class_ $ "tabs tabs-box tabs-outline flex-nowrap items-center " <> extra, Aria.label_ label, term "hx-preload" "mouseover delay:80ms"] $ forM_ tabs \(name, href, active) ->
   a_ ([href_ href, class_ $ "tab h-auto! whitespace-nowrap" <> bool "" " tab-active font-semibold text-textStrong" active] <> mark active <> navTabAttrs) name
   where
     (container, mark) = case kind of

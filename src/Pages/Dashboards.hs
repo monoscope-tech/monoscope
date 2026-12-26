@@ -2866,7 +2866,7 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
     ( [ role_ "tablist"
       , class_ "tabs tabs-box tabs-outline flex-nowrap overflow-x-auto scrollbar-none min-w-0 max-md:[mask-image:linear-gradient(to_right,black_85%,transparent)]"
       , id_ "dashboard-tabs-container"
-      , term "hx-preload:inherited" "mouseover"
+      , term "hx-preload:inherited" "mouseover delay:80ms"
       ]
         <> extraAttrs
     )

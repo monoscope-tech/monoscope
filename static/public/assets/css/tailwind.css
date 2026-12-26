@@ -256,11 +256,6 @@
     to { opacity: 1; transform: translateY(0); }
   }
 
-  @keyframes tableRowIn {
-    from { opacity: 0.7; }
-    to { opacity: 1; }
-  }
-
   @keyframes modalIn {
     from { opacity: 0; transform: scale(0.95); }
     to { opacity: 1; transform: scale(1); }
@@ -269,14 +264,6 @@
 
 /* Animation and component styles */
 @layer custom {
-  /* Gentle row reveal: keep content visible and cap the stagger at 60ms. */
-  .stagger-fade > * { animation: tableRowIn 140ms var(--ease-out-expo) backwards; }
-  .stagger-fade > *:nth-child(2) { animation-delay: 15ms; }
-  .stagger-fade > *:nth-child(3) { animation-delay: 30ms; }
-  .stagger-fade > *:nth-child(4) { animation-delay: 45ms; }
-  .stagger-fade > *:nth-child(n+5) { animation-delay: 60ms; }
-  .stagger-fade > *:focus-visible { opacity: 1 !important; animation: none; }
-
   /* Button press feedback - applies to all DaisyUI buttons for tactile feel */
   .btn { transition: transform 75ms ease-out; }
   .btn:active:not(:disabled) { transform: scale(0.98); }
@@ -329,7 +316,6 @@
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
     }
-    .stagger-fade > * { animation: none; opacity: 1; }
   }
 
   /* Disable transitions during theme switch */
@@ -509,34 +495,6 @@
     transform: rotate(180deg);
   }
 
-  /* HTMX transition smoothing for less jarring content swaps */
-  .htmx-swapping {
-    opacity: 0.7;
-    transition: opacity 100ms ease-out;
-  }
-  .htmx-settling > * {
-    animation: fadeSlideIn 120ms var(--ease-out-expo) forwards;
-  }
-  /* Dashboard tabs already arrive with their final GridStack geometry. Moving
-     the swapped grid during hydration makes a stable layout look unstable. */
-  #dashboard-tabs-content.htmx-settling > * {
-    animation: none;
-  }
-  /* A table's deferred stats fill-in (and event refreshes) self-swap the same
-     container the rows already live in; replaying the entry animation makes a
-     filled-in number read as a reload. First paint still animates — it arrives
-     via the page-level swap, not this container. */
-  .table-refresh.htmx-settling > * {
-    animation: none;
-  }
-  /* Opt-in class for containers that want smoother HTMX transitions */
-  .htmx-fade-target {
-    transition: opacity 150ms ease-out;
-  }
-  .htmx-fade-target.htmx-swapping {
-    opacity: 0.5;
-  }
-
   /* Tab indicator slide animation */
   .tabs-box, .tabs-outline {
     position: relative;
@@ -597,35 +555,9 @@
     transition: background-color 150ms ease-out, border-color 150ms ease-out, box-shadow 150ms ease-out;
   }
 
-  /* Smooth skeleton to content transition */
-  .skeleton-to-content {
-    transition: opacity 200ms ease-out;
-  }
-  .skeleton-to-content.loaded {
-    opacity: 1;
-  }
-
   /* Alert/notification entrance */
   .alert {
     animation: fadeSlideIn 200ms var(--ease-out-expo);
-  }
-
-  /* Empty state gentle entrance animation */
-  section:has(.emptyState), .empty-state {
-    animation: emptyStateIn 400ms var(--ease-out-expo);
-  }
-  @keyframes emptyStateIn {
-    from { opacity: 0; transform: translateY(16px) scale(0.98); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
-  }
-
-  /* Empty state icon float animation for delight */
-  .empty-state svg, .empty-state-filtered svg {
-    animation: gentleFloat 3s ease-in-out infinite;
-  }
-  @keyframes gentleFloat {
-    0%, 100% { transform: translateY(0); }
-    50% { transform: translateY(-6px); }
   }
 
   /* Table row interactions */
