@@ -516,7 +516,7 @@ renderTable tbl =
         (Just url, _) -> pollSelfAttrs_ cid url "load"
         (Nothing, Just (evt, url)) -> pollSelfAttrs_ cid url $ evt <> " from:body"
         (Nothing, Nothing) -> []
-   in maybe paddedContent (\cid -> div_ ([class_ "w-full table-refresh", id_ cid] <> refreshAttrs cid) paddedContent) tbl.config.containerId
+   in maybe paddedContent (\cid -> div_ ([class_ "w-full", id_ cid] <> refreshAttrs cid) paddedContent) tbl.config.containerId
   where
     renderRows :: Html ()
     renderRows
@@ -686,12 +686,12 @@ renderTable tbl =
 -- so htmx-swapped pages stay markup-identical to page 1.
 renderBody :: [Attribute] -> Table a -> Html ()
 renderBody extra tbl
-  | not tbl.config.renderAsTable = div_ [class_ "stagger-fade"] $ V.mapM_ (renderListRow tbl) tbl.rows
+  | not tbl.config.renderAsTable = div_ $ V.mapM_ (renderListRow tbl) tbl.rows
   | Just groupOf <- tbl.features.rowGroup =
       if V.null tbl.rows then body pass else groupedRows groupOf
   | otherwise = body $ V.mapM_ (renderTableRow tbl) tbl.rows
   where
-    body = tbody_ (extra <> [class_ "stagger-fade"])
+    body = tbody_ extra
     columnCount = length tbl.columns + bool 0 1 (isJust tbl.features.rowId)
     groups groupOf = sortWith (fst . head) $ NE.groupAllWith (\(idx, row) -> maybeToRight idx $ groupOf row) $ zip [0 :: Int ..] (V.toList tbl.rows)
     groupedRows groupOf = iforM_ (groups groupOf) $ \idx ((_, row) :| siblings) ->

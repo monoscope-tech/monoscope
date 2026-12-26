@@ -172,9 +172,57 @@ test('browser back from RUM dashboard to Home never opens an empty details drawe
   await page.goto(project + '/', { waitUntil: 'networkidle' });
   await expect(page.locator('#ai-dock-open')).toBeAttached();
   await page.locator(`a[href*="${project}/rum"]`).first().click();
+  await expect(page).toHaveURL(/\/dashboards\//);
   await page.waitForLoadState('networkidle');
   await page.goBack();
   await page.waitForLoadState('networkidle');
   await expect(page.locator('#details-open')).not.toBeChecked();
   await expect(page.locator('#global-data-drawer')).not.toBeChecked();
+});
+
+// Regression: links with a flyout lost their htmx attributes, so ten sections reloaded the whole
+// document, and the flyout then faded out from the viewport's top-left corner.
+test('every sidebar section swaps in place, without a reload or a stray flyout', async ({ page }) => {
+  await page.goto(project + '/');
+  await page.evaluate(() => {
+    const w = window as any;
+    w.sameDocument = true;
+    w.strayFlyout = '';
+    const watch = () => {
+      for (const el of document.querySelectorAll<HTMLElement>('.nav-flyout:not([data-placed])'))
+        if (getComputedStyle(el).visibility === 'visible') w.strayFlyout ||= el.innerText.slice(0, 40);
+      requestAnimationFrame(watch);
+    };
+    watch();
+  });
+  const sections = page.locator('#main-sidenav a.main-nav-link[href^="/p/"]');
+  expect(await sections.count()).toBeGreaterThan(8);
+  for (const name of await sections.evaluateAll((as) => as.map((a) => a.getAttribute('aria-label')!))) {
+    const swapped = page.evaluate(() => new Promise<string>((done) => document.addEventListener('htmx:after:swap', (e: any) => e.detail.ctx.request.headers['HX-Boosted'] && done(location.pathname))));
+    await page.locator(`#main-sidenav a.main-nav-link[aria-label="${name}"]`).click();
+    expect(await swapped, name).toContain(project);
+  }
+  expect(await page.evaluate(() => [(window as any).sameDocument, (window as any).strayFlyout])).toEqual([true, '']);
+});
+
+test('navigation opens a page at its top; Back returns to the previous one where it was left', async ({ page }) => {
+  await page.goto(project + '/api_catalog');
+  await expect(page.locator('#ai-dock-open')).toBeAttached();
+  const scrollTop = () => page.evaluate(() => document.getElementById('main-content')!.scrollTop);
+  await page.evaluate(() => {
+    for (const id of ['main-sidenav', 'ai-dock']) (document.getElementById(id) as any).survives = true;
+    // A filter synced into the URL replaces the entry's state, which htmx needs to restore it.
+    history.replaceState({}, '', location.pathname + '?since=1H');
+  });
+  await page.addStyleTag({ content: '#main-content::after { content: ""; display: block; height: 3000px }' });
+  await page.evaluate(() => { document.getElementById('main-content')!.scrollTop = 250; });
+  await page.locator('#main-sidenav a.main-nav-link[aria-label="Dashboards"]').click();
+  await expect(page.locator('#pageTitleText')).toHaveText('Dashboards');
+  expect(await scrollTop()).toBe(0);
+  await page.goBack();
+  await expect(page.locator('#pageTitleText')).toHaveText('API Catalog');
+  await expect(page).toHaveURL(/api_catalog\?since=1H$/);
+  await expect.poll(scrollTop).toBe(250);
+  await expect(page.locator('#main-sidenav a[aria-current="page"]')).toHaveAttribute('aria-label', 'API Catalog');
+  expect(await page.evaluate(() => ['main-sidenav', 'ai-dock'].map((id) => (document.getElementById(id) as any).survives))).toEqual([true, true]);
 });
