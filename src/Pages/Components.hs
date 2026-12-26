@@ -155,8 +155,9 @@ explorerTabs =
 
 -- | Infrastructure is one inventory with sibling views. Keeping this list shared by the
 -- page tabs and sidebar flyout prevents Containers drifting back into Explorer.
+-- A tab asks for the finished view, so the current one stays on screen instead of a skeleton.
 infrastructureNavTabs_ :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Html ()
-infrastructureNavTabs_ pid active fromM toM sinceM = navTabStrip_ NavLinks "Infrastructure views" "" [(toHtml label, link pid (nonEmptyT fromM) (nonEmptyT toM) (nonEmptyT sinceM), label == active) | (label, link) <- infrastructureTabs]
+infrastructureNavTabs_ pid active fromM toM sinceM = div_ [class_ "contents", term "hx-vals:inherited" "{\"deferred\":\"1\"}"] $ navTabStrip_ NavLinks "Infrastructure views" "" [(toHtml label, link pid (nonEmptyT fromM) (nonEmptyT toM) (nonEmptyT sinceM), label == active) | (label, link) <- infrastructureTabs]
 
 
 -- | Each view's link, taking @from@, @to@ and @since@.
