@@ -114,8 +114,9 @@ parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
   Just s -> toRange (parseSince now s <|> parseSince now fallbackSince)
   Nothing -> case (parseT tp.from, parseT tp.to) of
     (Nothing, Nothing) -> toRange (parseSince now fallbackSince)
-    (Nothing, Just t) -> let f = maybe t (\(a, b, _) -> addUTCTime (diffUTCTime a b) t) (parseSince now fallbackSince) in (Just f, Just t, Just (formatUTC f, formatUTC t))
-    (f, t) -> (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
+    (from, t) ->
+      let f = from <|> liftA2 (\(a, b, _) -> addUTCTime (diffUTCTime a b)) (parseSince now fallbackSince) t
+       in (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
   where
     parseT = (>>= iso8601ParseM @Maybe @UTCTime . toString)
     toRange = maybe (Nothing, Nothing, Nothing) \(f, t, lbl) -> (Just f, Just t, Just lbl)
