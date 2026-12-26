@@ -1200,7 +1200,9 @@ spec = do
         bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
           publish "first"
           control "fail"
-          outcome <- timeout 20_000_000 (run producer 1)
+          -- A replay that polled nothing never attempted the delivery this checks (CI, 272621731).
+          let attempt = timeout 20_000_000 (run producer 1)
+          outcome <- attempt >>= \result -> if result == Just (Right 0) then attempt else pure result
           committed `shouldReturn` [K.PartitionOffsetInvalid]
           outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
           control "allow"
