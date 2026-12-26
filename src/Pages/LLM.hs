@@ -58,7 +58,7 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
-import Lucid.Htmx (hxConfirm_, hxDelete_, hxPost_, hxSwap_, hxTarget_, hxVals_)
+import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_, hxVals_)
 import Lucid.Hyperscript (__)
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Ids qualified as Projects
