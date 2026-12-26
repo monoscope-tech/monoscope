@@ -490,7 +490,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       switch_ :: Html ()
       switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 flex items-center justify-between gap-2"] do
         div_ $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(if | v == ConversationsView -> "All" | v == TopicsView -> "By topic" | otherwise -> toHtml $ viewLabel v, tabLink v, v == view) | v <- siblings]
-        when (tabOf view == ConversationsView) $ div_ [class_ "flex gap-2 md:hidden"] jumps_
+        div_ [class_ "flex gap-2 md:hidden"] jumps_
       -- In the page header, where phones need the room for the tabs and get them here instead.
       jumps_ :: Html ()
       jumps_ = forM_ ([("list-tree", "LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery), ("dashboard", "Dashboard", urls.llmDashboardRedirect pid [])] :: [(Text, Text, Text)]) \(icon, label, to') ->
@@ -517,7 +517,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
             whenJust about $ span_ [class_ "text-xs text-textWeak line-clamp-2"] . toHtml
           action
         evalStrip_ (giver, name, about) = strip_ (evalName_ giver name) about $ whenJust (alertUrl giver name) \to' -> a_ [class_ "btn btn-sm", href_ to'] $ faSprite_ "bell" "regular" "h-3.5 w-3.5" >> "Create alert"
-        topicStrip_ topic = strip_ (span_ [class_ "font-medium text-textStrong break-words"] $ toHtml @Text topic) (Just "Conversations opened with this request.") $ a_ [class_ "btn btn-sm", href_ $ link TopicsView Nothing Nothing Nothing Nothing Nothing] "All topics"
+        topicStrip_ topic = strip_ (span_ [class_ "font-medium text-textStrong break-words"] $ toHtml @Text topic) Nothing $ a_ [class_ "btn btn-sm", href_ $ link TopicsView Nothing Nothing Nothing Nothing Nothing] "All topics"
         -- The Explorer with this eval's failures and a monitor form that only needs saving.
         alertUrl giver name = Evals.failedQuery giver name <&> \q -> (urls.logExplorer pid).logExplorerGet (Just q) Nothing (Just "24H") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing <> "&alert_title=" <> toUriStr (Evals.flagLabel giver name) <> "#create-alert-toggle"
         resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
@@ -825,7 +825,7 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
   Just c -> do
     header_ [class_ "flex flex-col gap-1.5"] do
       div_ [class_ "flex flex-wrap items-start gap-3"] do
-        h1_ [class_ "min-w-0 flex-1 text-xl font-semibold text-textStrong text-pretty line-clamp-2 max-sm:basis-full", title_ $ fromMaybe "" c.title] $ toHtml $ displayTitle c
+        h2_ [class_ "min-w-0 flex-1 text-xl font-semibold text-textStrong text-pretty line-clamp-2 max-sm:basis-full", title_ $ fromMaybe "" c.title] $ toHtml $ displayTitle c
         div_ [class_ "flex flex-wrap items-center gap-2"] do
           askAi_ c
           whenJust (find (not . T.null . (.traceId)) d.steps) \s ->
@@ -894,7 +894,7 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
       span_ [class_ "text-xs tabular-nums text-textWeak"] $ toHtml sub
 
     card_ :: Text -> Html () -> Html ()
-    card_ title body = section_ [class_ "flex flex-col gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] $ h2_ [class_ "text-sm font-semibold text-textStrong"] (toHtml title) >> body
+    card_ title body = section_ [class_ "flex flex-col gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] $ h3_ [class_ "text-sm font-semibold text-textStrong"] (toHtml title) >> body
 
     -- \| Hands the conversation to the assistant dock, which reads the page it was asked from.
     askAi_ :: Conversation -> Html ()
