@@ -40,6 +40,7 @@ import System.Config (AuthContext (config), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBaseCtx)
 import Utils (constEqText, freshWebhookTimestamp, hostPath)
+import Web.Auth (standaloneSession)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
 import Web.Links (CookieProtectedRoutes (..), urls)
 import "base16-bytestring" Data.ByteString.Base16 qualified as Base16
@@ -77,7 +78,7 @@ linkDiscordGetH pidM' codeM guildIdM cookieM = do
       cookies = maybe [] parseCookies cookieM
   installer <- runMaybeT do
     guard $ or $ liftA2 constEqText pidM' (decodeUtf8 <$> L.lookup discordStateCookie cookies)
-    sess <- MaybeT . Projects.getPersistentSession =<< hoistMaybe (Projects.sessionIdFromCookies cookies)
+    sess <- MaybeT . standaloneSession envCfg =<< hoistMaybe (Projects.sessionIdFromCookies cookies)
     -- The demo guest's session id is public, so a scripted request could carry it.
     guard $ not $ Projects.isDemoGuest sess.user.getUser
     pid <- hoistMaybe pidM

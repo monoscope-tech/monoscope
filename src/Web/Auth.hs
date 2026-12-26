@@ -19,6 +19,8 @@ module Web.Auth (
   resolveApiPrincipal,
   APItoolkitAuthContext,
   authorizeUserAndPersist,
+  basicCredential,
+  standaloneSession,
   demoGuestSessionId,
   principalRefusal,
   targetsDemoProject,
@@ -112,7 +114,7 @@ import System.Config (AuthContext (..), EnvConfig (..), hostedKitKey)
 import System.Logging qualified as Logging
 import System.Tracing (NotInstrumented)
 import System.Types (ATAuthCtx, ATBaseCtx, ApiPrincipal (..), DB, RespHeaders, addRespHeaders)
-import Utils (constEqText, escapedQueryPartial, faSprite_, hostPath, nonEmptyT, safeRedirect, toUriStr)
+import Utils (constEqText, escapedQueryPartial, faSprite_, hmacSha256, hostPath, nonEmptyT, safeRedirect, toUriStr)
 import Web.ApiTypes (ApiError (..), refusal)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
 import Web.FormUrlEncoded (FromForm)
@@ -173,7 +175,7 @@ authHandler logger env =
       let headers = requestHeaders req
           cookies = maybe [] parseCookies (L.lookup hCookie headers)
           cookieSessId = Projects.sessionIdFromCookies cookies
-          cookieSession = join <$> traverse Projects.getPersistentSession cookieSessId
+          cookieSession = join <$> traverse (standaloneSession env.config) cookieSessId
           scope k = nonEmptyT $ decodeUtf8 <$> join (L.lookup k req.queryString)
           session sessIdM url = do
             requestID <- maybe (UUID.toText <$> genUUID) (pure . decodeUtf8) (L.lookup "X-Request-ID" headers)
@@ -198,11 +200,26 @@ authHandler logger env =
             sessId <-
               cookieSession >>= \case
                 Just ps | ps.user.getUser.email == CI.mk basicEmail -> pure ps.id
-                _ -> fst <$> authorizeUserAndPersist Nothing True "Basic" "Auth" "" basicEmail
+                _ -> fst <$> authorizeUserAndPersist Nothing (basicCredential env.config) "Basic" "Auth" "" basicEmail
             session (Just sessId) Nothing
           -- Browsers resend the credentials on every request, so a cookie alone never gets in:
           -- one minted under a rotated password, by an IdP, or the public demo guest's would.
           Nothing -> throwError basicAuthChallenge
+
+
+-- | A digest of the basic-auth credentials in force, on a deployment that has them. Sessions minted there
+-- carry it, so one minted under credentials since changed is recognized. Keyed, as passwords are guessable.
+basicCredential :: EnvConfig -> Maybe ByteString
+basicCredential config = guard config.basicAuthEnabled $> hmacSha256 (encodeUtf8 config.apiKeyEncryptionSecretKey) (encodeUtf8 $ config.basicAuthUsername <> ":" <> config.basicAuthPassword)
+
+
+-- | A session presented without the basic-auth credentials themselves, as a bearer or an MCP grant is: on
+-- a basic-auth deployment it counts only while the credentials it was minted under are in force.
+standaloneSession :: DB es => EnvConfig -> Projects.PersistentSessionId -> Eff es (Maybe Projects.PersistentSession)
+standaloneSession config sid = runMaybeT do
+  whenJust (basicCredential config) \digest ->
+    MaybeT $ EHasql.interpOne @(HI.OneColumn Bool) [HI.sql| SELECT TRUE FROM users.persistent_sessions WHERE id = #{sid} AND basic_credential = #{digest} |] <&> void
+  MaybeT $ Projects.getPersistentSession sid
 
 
 -- | An unsafe-method request from another site. @Sec-Fetch-Site@ decides when present; a browser
@@ -368,7 +385,8 @@ resolveApiPrincipal bearerToken pidM =
       (sessId, pid) <- MaybeT $ EHasql.interpOne [HI.sql| SELECT session_id, project_id FROM users.oauth_grants WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() AND project_id IS NOT NULL |]
       sessionPrincipal (Projects.PersistentSessionId sessId) pid
     sessionPrincipal sessId pid = do
-      sess <- MaybeT $ Projects.getPersistentSession sessId
+      cfg <- lift $ asks @AuthContext (.config)
+      sess <- MaybeT $ standaloneSession cfg sessId
       -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
       guard $ not $ Projects.isDemoGuest sess.user.getUser
       guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
@@ -755,7 +773,7 @@ authCallbackH codeM stateM redirectToM cookieM userAgentM countryM = do
     unless (verified == Just (AE.Bool True) || isNothing verified && envCfg.config.auth0TrustMissingEmailVerified)
       $ hoistEither (Left ("unverified email" :: Text))
     lift do
-      (sessId, signin) <- authorizeUserAndPersist (hostedKitKey envCfg.config) False (field "given_name") (field "family_name") (field "picture") (field "email")
+      (sessId, signin) <- authorizeUserAndPersist (hostedKitKey envCfg.config) Nothing (field "given_name") (field "family_name") (field "picture") (field "email")
       (sessId,) <$> case signin of
         Existing _ -> pure Nothing
         Created uid -> AdConversions.recordSignup uid $ catMaybes [(hCookie,) <$> cookieM, (hUserAgent,) <$> userAgentM, ("CF-IPCountry",) <$> countryM]
@@ -789,10 +807,10 @@ userIdForEmail sudo firstName lastName picture email =
 data Signin = Existing {userId :: Projects.UserId} | Created {userId :: Projects.UserId}
 
 
-authorizeUserAndPersist :: (DB es, HTTP :> es, Time :> es, UUIDEff :> es) => Maybe Text -> Bool -> Text -> Text -> Text -> Text -> Eff es (Projects.PersistentSessionId, Signin)
-authorizeUserAndPersist convertkitApiKeyM sudo firstName lastName picture email = do
-  signin <- userIdForEmail sudo firstName lastName picture email
-  persistentSessId <- Projects.newSession signin.userId
+authorizeUserAndPersist :: (DB es, HTTP :> es, Time :> es, UUIDEff :> es) => Maybe Text -> Maybe ByteString -> Text -> Text -> Text -> Text -> Eff es (Projects.PersistentSessionId, Signin)
+authorizeUserAndPersist convertkitApiKeyM credential firstName lastName picture email = do
+  signin <- userIdForEmail (isJust credential) firstName lastName picture email
+  persistentSessId <- Projects.newSession credential signin.userId
   _ <- whenJust convertkitApiKeyM \ckKey -> addConvertKitUser ckKey email firstName lastName
   pure (persistentSessId, signin)
 
@@ -956,7 +974,8 @@ deviceApproveH formM = do
     if form.confirm /= Just True
       then pure $ Just (userCode, requester)
       else do
-        persistentSessId <- lift $ Projects.newSession sess.user.id
+        credential <- lift $ asks @AuthContext $ basicCredential . (.config)
+        persistentSessId <- lift $ Projects.newSession credential sess.user.id
         let sessUuid = persistentSessId.getPersistentSessionId
         updated <-
           lift

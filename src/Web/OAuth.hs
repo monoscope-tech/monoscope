@@ -66,7 +66,7 @@ import Servant.Server (ServerError (..), err400, err401, err422)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
 import Utils (faSprite_, hmacSha256Hex, safeScrapeUrl)
-import Web.Auth (isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, stripBearer, tokenDigest)
+import Web.Auth (basicCredential, isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, standaloneSession, stripBearer, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
@@ -380,7 +380,7 @@ authorizePostH form = do
         let (projectId, relayUrl, relayKey) = case t of
               CloudProject pid -> (Just pid, Nothing, Nothing)
               Relay origin key -> (Nothing, Just origin, Just key)
-        sessId <- Projects.newSession sess.user.id
+        sessId <- Projects.newSession (basicCredential cfg) sess.user.id
         code <- newToken "msc_"
         grantId <- genUUID
         EHasql.interpExecute_
@@ -508,10 +508,14 @@ tokenH req = do
       code <- required "code" req.code
       verifier <- required "code_verifier" req.codeVerifier
       redirectUri <- required "redirect_uri" req.redirectUri
-      pure $ (code,) [HI.sql| code_hash = #{tokenDigest code} AND code_expires_at > now() AND redirect_uri = #{redirectUri} AND code_challenge = #{pkceChallenge verifier} |]
+      pure (code, [HI.sql| code_hash = #{tokenDigest code} AND code_expires_at > now() AND redirect_uri = #{redirectUri} AND code_challenge = #{pkceChallenge verifier} |])
     "refresh_token" -> do
       old <- required "refresh_token" req.refreshToken
-      pure $ (old,) [HI.sql| refresh_hash = #{tokenDigest old} AND session_id IN (SELECT id FROM users.persistent_sessions WHERE updated_at > now() - make_interval(days => #{Projects.sessionMaxAgeDays}::int)) |]
+      pure
+        ( old
+        , [HI.sql| refresh_hash = #{tokenDigest old} AND session_id IN (SELECT id FROM users.persistent_sessions WHERE updated_at > now() - make_interval(days => #{Projects.sessionMaxAgeDays}::int)
+                               AND (#{basicCredential cfg}::bytea IS NULL OR basic_credential = #{basicCredential cfg})) |]
+        )
     _ -> throwError $ refuse UnsupportedGrantType
   salt <- newToken ""
   let (access, refresh) = successors spent salt
@@ -598,7 +602,7 @@ mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe
     -- The grant's session must still resolve (idle limit, active member), as for a cloud grant.
     grantOf t = db $ runMaybeT do
       (sessId, origin, sealed) <- MaybeT $ EHasql.interpOne @(UUID.UUID, Text, Text) [HI.sql| SELECT session_id, relay_url, relay_key FROM users.oauth_grants WHERE access_hash = #{tokenDigest t} AND access_expires_at > now() AND relay_url IS NOT NULL |]
-      _ <- MaybeT $ Projects.getPersistentSession $ Projects.PersistentSessionId sessId
+      _ <- MaybeT $ standaloneSession ctx.config $ Projects.PersistentSessionId sessId
       -- Unsealable only after the encryption secret changed: counted, then the client is challenged.
       key <- MaybeT $ either (const $ Nothing <$ outcome "unsealable") (pure . Just) $ decryptSecret (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) sealed
       pure (sessId, origin, key)
