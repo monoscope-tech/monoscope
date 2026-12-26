@@ -1,4 +1,4 @@
-module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetBinDensity, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
+module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetBinDensity, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, tableError_, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception.Safe qualified as Safe
@@ -2189,6 +2189,15 @@ monitorChartType query viz = vizChart $ vizFor (either (const Events) resultShap
 -- | A view's chart; a view the explorer draws as rows is counted over time instead.
 vizChart :: VizType -> WidgetType
 vizChart = fromMaybe WTTimeseries . mfilter (/= WTLogs) . vizWidget
+
+
+-- | A table whose query failed. It keeps the table's id, so Retry or the next refresh swaps the rows in.
+tableError_ :: Widget -> Text -> Html ()
+tableError_ widget err =
+  div_ [id_ $ maybeToMonoid widget.id, class_ "py-10", role_ "alert"]
+    $ emptyState_ def{size = ESCompact, icon = Just "triangle-exclamation", action = ESCustom retry} "Couldn't load this table" err
+  where
+    retry = button_ [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", [__|on click trigger 'table-sort' on the closest <[data-table-fetch]/>|]] "Retry"
 
 
 renderTableWithDataAndParams :: Widget -> V.Vector Text -> V.Vector (V.Vector Text) -> [(Text, Maybe Text)] -> Html ()

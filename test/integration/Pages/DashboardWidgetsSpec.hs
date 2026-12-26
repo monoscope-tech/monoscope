@@ -1081,6 +1081,9 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     traverse (fetch tableWidget) [Nothing, Just "-duration", Just ("-duration; DROP TABLE users" :: Text)] `shouldReturn` [numbers [1 .. 20], numbers [25, 24 .. 6], numbers [1 .. 20]]
     eager <- forM [[], [("table-sort", Just "-duration")] :: [(Text, Maybe Text)]] \ps -> call tr' $ Routes.widgetGetH testPid (Just $ Utils.encodeText tableWidget) Nothing Nothing Nothing Nothing ps
     goldenHtml "dashboard-table-sort" $ traverse_ (toHtmlRaw . fold . (.html)) eager
+    -- failedTableQuery_saysSo: the error was dropped, so a refused query read as an empty time range.
+    failed <- renderT <$> call tr' (Routes.widgetGetH testPid (Just $ Utils.encodeText tableWidget{Widget.sql = Just "SELECT nope FROM generate_series(1, 2) n"}) Nothing Nothing Nothing Nothing [])
+    map (`T.isInfixOf` failed) ["Couldn&#39;t load this table", "Column not found", "Nothing in this time range"] `shouldBe` [True, True, False]
     -- Every sortable column a template ships, both directions, past the default top twenty.
     templatesOnDisk <- DashboardModel.readDashboardsFromDisk "static/public/dashboards"
     let cols = [col | w <- foldMap DashboardModel.allWidgets templatesOnDisk, w.wType == Widget.WTTable, col <- fold w.columns, col.sortable == Just True]
