@@ -845,6 +845,14 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (_, PageCtx _ awaiting) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing []
     let html = renderT awaiting
     ("Choose Region" `T.isInfixOf` html, [a | sep <- [" _=\"", " onclick=\""], a <- T.takeWhile (/= '"') <$> drop 1 (T.splitOn sep html), "alert(1)" `T.isInfixOf` a]) `shouldBe` (True, [])
+    -- eagerRefetch_clearedPicker_asksAgain: an eager stat re-fetches /widget on every picker change, and /widget
+    -- could not tell an empty picker from a set one, so clearing it ran the query against "" and drew "no data".
+    _ <- testServant tr $ yaml "variables:\n  - {key: app, title: Application, type: values, options: [[web]]}\nwidgets:\n  - {type: stat, title: Sessions, query: 'resource.service.name == \"{{var-app}}\"'}\n"
+    (_, PageCtx _ picked) <- testServant tr $ Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing Nothing Nothing [("var-app", Just "web")]
+    let ownUrl = "/widget?widgetZ="
+    Just own <- Widget.decodeWidgetZ $ decodeUtf8 $ urlDecode True $ encodeUtf8 $ T.takeWhile (`notElem` ['&', '"']) $ T.drop (T.length ownUrl) $ snd $ T.breakOn ownUrl $ renderT picked
+    let asksFor app = T.isInfixOf "Choose Application" . renderT <$> call tr (Routes.widgetGetH testPid (Just own) Nothing (Just "1H") Nothing Nothing [("var-app", Just app)])
+    traverse asksFor ["", "web"] `shouldReturn` [True, False]
 
     posted <- call tr $ Widget.widgetPostH testPid Nothing Nothing Nothing (widgetOf Widget.WTStat "Png")
     stamped <- maybe (pure Nothing) (Widget.decodeWidgetZ . decodeUtf8 . urlDecode True . encodeUtf8 . T.takeWhile (/= '&') . snd . T.breakOnEnd "widgetZ=") posted.pngUrl

@@ -951,8 +951,9 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
   -- The page's query filters the widget's own, as the browser composes them for /chart_data:
   -- the explorer's top list has no query but the page's.
   let pageQuery = Utils.nonEmptyT $ join $ L.lookup "query" allParams
-      widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query])
-  addRespHeaders =<< Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
+      widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query]) & #awaitingInput .~ (Dashboards.stillAwaiting allParams =<< widget.pickers)
+  -- Still waiting on a picker: run nothing, as the page render would not ('Dashboards.markAwaiting').
+  addRespHeaders =<< if isJust widgetWithPid.awaitingInput then pure widgetWithPid else Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
 
 
 -- | Verify both the HMAC signature and that the project is still active: a signed link carries no
