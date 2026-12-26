@@ -373,6 +373,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
     RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
     FileFixTicket pid iid title url -> Tickets.fileFixTicket pid iid title url
+    UpdateTicket activity -> Tickets.updateTicket activity
     AnalyzeRepository pid rid -> analyzeRepository pid rid
     EvaluateLLMSignals pid -> LLM.evaluateSignals pid
     RepositorySyncTick scheduled -> unlessStale scheduled 300 do
