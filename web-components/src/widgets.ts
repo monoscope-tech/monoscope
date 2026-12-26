@@ -1008,7 +1008,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
       return;
     }
     // A rate of a summed latency or percentage ("88.3M/min" over p99s) means nothing: only counts get one.
-    if (subtitle) subtitle.textContent = rows_per_min == null || widgetData.summarizeBy !== 'sum' ? '' : `${window.formatNumber(rows_per_min)}/min`;
+    if (subtitle) subtitle.textContent = rows_per_min == null || widgetData.summarizeBy !== 'sum' ? '' : `${formatStatValue(rows_per_min, '')}/min`;
 
     // Representative scalar for the unit (rate/mean/…), not a blind sum of
     // per-bin values — see statScalar. from/to are ms, needed for rate. count<1
