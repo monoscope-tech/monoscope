@@ -18,6 +18,7 @@ module Models.Apis.LLMLibrary (
   setLiveVersion,
   deletePrompt,
   templateVariables,
+  templateSlots,
 ) where
 
 import Data.Char (isAlphaNum)
@@ -54,13 +55,13 @@ datasetByName :: DB es => Projects.ProjectId -> Text -> Eff es (Maybe Dataset)
 datasetByName pid name = find ((== name) . (.name)) <$> datasets pid
 
 
--- | Oldest first. Comparing two runs matches cases by name, so inputs that start alike are numbered apart.
+-- | Oldest first. Comparing two runs matches cases by name, so a name depends on its input alone: one
+-- that is not the whole input ends in the input's hash, and deleting a case renames no other.
 datasetCases :: DB es => UUIDId "llm_dataset" -> Eff es [DatasetCase]
 datasetCases did =
   Hasql.interp
-    [HI.sql| SELECT id, CASE WHEN n > 1 THEN title || ' (' || n || ')' ELSE title END, input, expected, conversation_key, created_at
-      FROM (SELECT *, row_number() OVER (PARTITION BY title ORDER BY created_at, id) n
-        FROM (SELECT *, left(regexp_replace(btrim(input), '\s+', ' ', 'g'), 60) title FROM apis.llm_dataset_cases WHERE dataset_id = #{did}) t) numbered
+    [HI.sql| SELECT id, CASE WHEN title = input THEN title ELSE title || ' (' || left(md5(input), 6) || ')' END, input, expected, conversation_key, created_at
+      FROM (SELECT *, left(regexp_replace(btrim(input), '\s+', ' ', 'g'), 60) title FROM apis.llm_dataset_cases WHERE dataset_id = #{did}) titled
       ORDER BY created_at, id |]
 
 
@@ -68,14 +69,18 @@ maxCases :: Int64
 maxCases = 1000
 
 
--- | Adds a case, creating the dataset on first use. The same input again corrects its expected answer.
-saveCase :: DB es => Projects.ProjectId -> Text -> Text -> Maybe Text -> Maybe Text -> Eff es ()
+-- | Adds a case, creating the dataset on first use. The same input again corrects its expected answer,
+-- even in a full dataset, which refuses a new input with False.
+saveCase :: DB es => Projects.ProjectId -> Text -> Text -> Maybe Text -> Maybe Text -> Eff es Bool
 saveCase pid dataset input expected conversation =
-  Hasql.interpExecute_
-    [HI.sql| WITH d AS (INSERT INTO apis.llm_datasets (project_id, name) VALUES (#{pid}, #{dataset})
-        ON CONFLICT (project_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id)
-      INSERT INTO apis.llm_dataset_cases (dataset_id, input, expected, conversation_key) SELECT id, #{input}, #{expected}, #{conversation} FROM d
-      ON CONFLICT (dataset_id, md5(input)) DO UPDATE SET expected = EXCLUDED.expected, conversation_key = COALESCE(EXCLUDED.conversation_key, llm_dataset_cases.conversation_key) |]
+  (> 0)
+    <$> Hasql.interpExecute
+      [HI.sql| WITH d AS (INSERT INTO apis.llm_datasets (project_id, name) VALUES (#{pid}, #{dataset})
+          ON CONFLICT (project_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id)
+        INSERT INTO apis.llm_dataset_cases (dataset_id, input, expected, conversation_key) SELECT id, #{input}, #{expected}, #{conversation} FROM d
+          WHERE (SELECT count(*) FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id) < #{maxCases}
+            OR EXISTS (SELECT 1 FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id AND md5(c.input) = md5(#{input}))
+        ON CONFLICT (dataset_id, md5(input)) DO UPDATE SET expected = EXCLUDED.expected, conversation_key = COALESCE(EXCLUDED.conversation_key, llm_dataset_cases.conversation_key) |]
 
 
 deleteCase :: DB es => Projects.ProjectId -> UUIDId "llm_dataset_case" -> Eff es Bool
@@ -116,22 +121,26 @@ promptVersions promptId =
       FROM apis.llm_prompt_versions v LEFT JOIN users.users u ON u.id = v.created_by WHERE v.prompt_id = #{promptId} ORDER BY v.version DESC |]
 
 
--- | Saves the next version and returns its number. Only a prompt's first version goes live by itself.
+-- | Saves the next version and returns its number. Only a prompt's first version goes live by
+-- itself. A prompt created again after 'deletePrompt' continues its numbering, so it starts with no usage.
 savePromptVersion :: DB es => Projects.ProjectId -> Maybe Projects.UserId -> Text -> Text -> Maybe Text -> Eff es Int32
 savePromptVersion pid author name template note =
   Hasql.interpScalar
     [HI.sql| WITH p AS (INSERT INTO apis.llm_prompts (project_id, name) VALUES (#{pid}, #{name})
-        ON CONFLICT (project_id, name) DO UPDATE SET latest_version = llm_prompts.latest_version + 1 RETURNING id, latest_version)
+        ON CONFLICT (project_id, name) DO UPDATE SET latest_version = llm_prompts.latest_version + 1,
+          live_version = CASE WHEN EXISTS (SELECT 1 FROM apis.llm_prompt_versions v WHERE v.prompt_id = llm_prompts.id) THEN llm_prompts.live_version ELSE llm_prompts.latest_version + 1 END
+        RETURNING id, latest_version)
       INSERT INTO apis.llm_prompt_versions (prompt_id, version, template, note, created_by) SELECT id, latest_version, #{template}, #{note}, #{author} FROM p RETURNING version |]
 
 
 setLiveVersion :: DB es => Projects.ProjectId -> Text -> Int32 -> Eff es Bool
 setLiveVersion pid name version =
-  (> 0) <$> Hasql.interpExecute [HI.sql| UPDATE apis.llm_prompts SET live_version = #{version} WHERE project_id = #{pid} AND name = #{name} AND #{version} BETWEEN 1 AND latest_version |]
+  (> 0) <$> Hasql.interpExecute [HI.sql| UPDATE apis.llm_prompts p SET live_version = #{version} WHERE project_id = #{pid} AND name = #{name} AND EXISTS (SELECT 1 FROM apis.llm_prompt_versions v WHERE v.prompt_id = p.id AND v.version = #{version}) |]
 
 
+-- | Removes every version, and so the prompt; its row stays behind as the version counter.
 deletePrompt :: DB es => Projects.ProjectId -> Text -> Eff es Bool
-deletePrompt pid name = (> 0) <$> Hasql.interpExecute [HI.sql| DELETE FROM apis.llm_prompts WHERE project_id = #{pid} AND name = #{name} |]
+deletePrompt pid name = (> 0) <$> Hasql.interpExecute [HI.sql| DELETE FROM apis.llm_prompt_versions v USING apis.llm_prompts p WHERE p.id = v.prompt_id AND p.project_id = #{pid} AND p.name = #{name} |]
 
 
 -- | The @{{variables}}@ a template expects, in order of first use.
@@ -139,4 +148,12 @@ deletePrompt pid name = (> 0) <$> Hasql.interpExecute [HI.sql| DELETE FROM apis.
 -- >>> templateVariables "Hi {{ name }}, about {{order_id}}: {{name}} {{}} {{ two words }} {{open"
 -- ["name","order_id"]
 templateVariables :: Text -> [Text]
-templateVariables t = ordNub [v | chunk <- drop 1 $ T.splitOn "{{" t, (inside, rest) <- [T.breakOn "}}" chunk], not (T.null rest), let v = T.strip inside, not (T.null v), T.all (\c -> isAlphaNum c || c `elem` ['_', '.', '-']) v]
+templateVariables = ordNub . map snd . templateSlots
+
+
+-- | Each place a variable goes, as the template spells it, and the variable's name.
+--
+-- >>> templateSlots "Hi {{ name }}: {{name}}"
+-- [("{{ name }}","name"),("{{name}}","name")]
+templateSlots :: Text -> [(Text, Text)]
+templateSlots t = ordNub [("{{" <> inside <> "}}", v) | chunk <- drop 1 $ T.splitOn "{{" t, (inside, rest) <- [T.breakOn "}}" chunk], not (T.null rest), let v = T.strip inside, not (T.null v), T.all (\c -> isAlphaNum c || c `elem` ['_', '.', '-']) v]

@@ -145,7 +145,7 @@ instance Outcome Saved where
 
 
 validName, validText :: Text -> Bool
-validName n = not (T.null n) && T.length n <= 80 && T.all (/= '/') n
+validName n = not (T.null n) && T.length n <= 80 && T.all (/= '/') n && n `notElem` [".", ".."] -- browsers resolve these away as path segments
 validText t = not (T.null t) && T.length t <= 100_000
 
 
@@ -153,12 +153,10 @@ datasetCasePostH :: Projects.ProjectId -> CaseForm -> ATAuthCtx (ActionResult Li
 datasetCasePostH pid form = act do
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   let (name, input, expected) = (T.strip form.dataset, T.strip form.input, nonEmptyT $ T.strip <$> form.expected)
-  existing <- Library.datasetByName pid name
   if
     | not (validName name) -> pure $ Left NameInvalid
     | not (all validText $ input : toList expected) -> pure $ Left TextInvalid
-    | maybe False ((>= Library.maxCases) . (.cases)) existing -> pure $ Left DatasetFull
-    | otherwise -> Right (CaseSaved name) <$ Library.saveCase pid name input expected (nonEmptyT form.conversation)
+    | otherwise -> bool (Left DatasetFull) (Right $ CaseSaved name) <$> Library.saveCase pid name input expected (nonEmptyT form.conversation)
 
 
 datasetCaseDeleteH :: Projects.ProjectId -> Text -> UUIDId "llm_dataset_case" -> ATAuthCtx (ActionResult LibraryRejection Saved)
@@ -197,7 +195,7 @@ datasetGetH pid name = do
   dataset <- maybe (throwError err404) pure =<< Library.datasetByName pid name
   window <- mkWindow Nothing Nothing (Just "30D")
   cases <- Library.datasetCases dataset.id
-  runs <- filter ((== Just name) . (.dataset)) <$> Evals.selectExperiments pid window.fromTime window.toTime
+  runs <- Evals.selectExperiments pid window.fromTime window.toTime (Just name)
   addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", dataset, cases, runs}
 
 
@@ -350,18 +348,20 @@ promptDeleteH pid name = act do
   bool (Left NotThere) (Right $ PromptDeleted pid) <$> Library.deletePrompt pid name
 
 
--- | How a prompt version did in production, from the calls that name it in @gen_ai.prompt.*@.
-data PromptUse = PromptUse {version :: Text, calls :: Int64, errors :: Int64, latency :: Double, cost :: Maybe Double, lastUsed :: UTCTime}
+-- | How a prompt version did in production, from the calls that name it in @gen_ai.prompt.*@. Latency and
+-- cost are averages over the calls that report one: a call sent as a log has no duration.
+data PromptUse = PromptUse {version :: Text, calls :: Int64, errors :: Int64, latency :: Maybe Double, cost :: Maybe Double, lastUsed :: UTCTime}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
+-- | By version, whether an SDK wrote it as 3 or v3.
 selectPromptUse :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Text -> Eff es [PromptUse]
 selectPromptUse pid from to name =
   Hasql.withHasqlTimefusion
     $ Hasql.interp
-      [HI.sql| SELECT COALESCE(attributes -> 'gen_ai' -> 'prompt' ->> 'version', ''), count(*)::bigint, sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::bigint,
-          avg(duration)::float8, sum(attributes___gen_ai___usage___cost)::float8, max(timestamp)
+      [HI.sql| SELECT COALESCE(regexp_replace(attributes -> 'gen_ai' -> 'prompt' ->> 'version', '^v', ''), ''), count(*)::bigint, sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::bigint,
+          avg(duration)::float8, avg(attributes___gen_ai___usage___cost)::float8, max(timestamp)
         FROM otel_logs_and_spans
         WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to}
           AND attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}) AND attributes -> 'gen_ai' -> 'prompt' ->> 'name' = #{name}
@@ -382,11 +382,8 @@ promptGetH pid name fromP toP sinceP = do
   prompt <- maybe (throwError err404) pure =<< Library.promptByName pid name
   window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("7D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
   versions <- Library.promptVersions prompt.id
-  uses <- M.fromList . map (\u -> (bareVersion u.version, u)) <$> selectPromptUse pid window.fromTime window.toTime name
+  uses <- M.fromList . map (\u -> (u.version, u)) <$> selectPromptUse pid window.fromTime window.toTime name
   addRespHeaders $ PromptPage $ PageCtx (libraryCtx pid "prompts" name bw){pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly} PromptDetail{pid, host = hostPath ctx.config.hostUrl "", window, prompt, versions, uses}
-  where
-    -- SDKs may write a version as v3.
-    bareVersion v = fromMaybe v $ T.stripPrefix "v" v
 
 
 instance ToHtml PromptDetail where
@@ -404,7 +401,7 @@ promptDetail_ d = page_ do
       [ "import os, httpx"
       , ""
       , "p = httpx.get(\"" <> d.host <> "api/v1/llm_prompts/" <> toUriStr d.prompt.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"}).raise_for_status().json()"
-      , "system = p[\"template\"]" <> foldMap (\v -> ".replace(\"{{" <> v <> "}}\", " <> T.map (\c -> if isAlphaNum c then c else '_') v <> ")") (maybe [] (Library.templateVariables . (.template)) live)
+      , "system = p[\"template\"]" <> foldMap (\(slot, v) -> ".replace(" <> quoted slot <> ", " <> T.map (\c -> if isAlphaNum c then c else '_') v <> ")") (maybe [] (Library.templateSlots . (.template)) live)
       , ""
       , "# On the model call's span, so each version's calls are counted here:"
       , "span.set_attributes({\"gen_ai.prompt.name\": p[\"name\"], \"gen_ai.prompt.version\": str(p[\"version\"])})"
@@ -424,8 +421,8 @@ promptDetail_ d = page_ do
       Nothing -> "No calls in this time range"
       Just u -> do
         a_ [class_ "text-textBrand hover:underline", href_ $ callsUrl u.version] $ toHtml $ countNoun u.calls "call"
-        stat_ (toText $ getDurationNSMS $ round u.latency) "average"
-        whenJust u.cost \c -> stat_ (GenAI.formatUsd $ c / fromIntegral (max 1 u.calls)) "per call"
+        whenJust u.latency \ns -> stat_ (toText $ getDurationNSMS $ round ns) "average"
+        whenJust u.cost \c -> stat_ (GenAI.formatUsd c) "per call"
         stat_ (show (round @Double @Int $ 100 * fromIntegral u.errors / fromIntegral (max 1 u.calls)) <> "%") "failed"
     disclosure_ [open_ "" | v.version `elem` [d.prompt.live, d.prompt.latest]] "text-xs text-textWeak" "Template"
       $ pre_ [class_ "mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fillWeaker p-3 text-xs text-textStrong"]
@@ -433,6 +430,6 @@ promptDetail_ d = page_ do
   where
     live = find ((== d.prompt.live) . (.version)) d.versions
     quoted = decodeUtf8 . AE.encode
-    callsUrl v = (urls.logExplorer d.pid).logExplorerGet (Just $ "attributes.gen_ai.prompt.name == " <> quoted d.prompt.name <> " and attributes.gen_ai.prompt.version == " <> quoted v) Nothing d.window.sinceQuery d.window.fromQuery d.window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+    callsUrl v = (urls.logExplorer d.pid).logExplorerGet (Just $ "attributes.gen_ai.prompt.name == " <> quoted d.prompt.name <> " and attributes.gen_ai.prompt.version in (" <> quoted v <> ", " <> quoted ("v" <> v) <> ")") Nothing d.window.sinceQuery d.window.fromQuery d.window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     stat_ :: Text -> Html () -> Html ()
     stat_ n what = span_ $ strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml n) >> " " >> what

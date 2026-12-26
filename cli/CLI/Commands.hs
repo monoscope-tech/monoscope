@@ -55,7 +55,7 @@ import Relude
 
 import CLI.Chart qualified as Chart
 import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
-import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
+import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, urlEncode, withAPIResult)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView (EventRow (..), LogFormat (..), eventRows, parseLogFormat, renderEventLine, renderLogfmt, renderWaterfall)
 import CLI.Resource qualified as CLIResource
@@ -85,7 +85,6 @@ import Effectful.Environment (Environment)
 import Effectful.Environment qualified as Env
 import Effectful.FileSystem (FileSystem)
 import Network.HTTP.Client qualified as HTTP
-import Network.HTTP.Types qualified as HT
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context.ThreadLocal qualified as OtelCtx
 import OpenTelemetry.Exporter.InMemory.Span (inMemoryListExporter)
@@ -1275,16 +1274,6 @@ uiPath pid target argM sinceM =
     qs extra = case extra <> foldMap (\v -> [("since", v)]) sinceM of
       [] -> ""
       ps -> "?" <> T.intercalate "&" [k <> "=" <> urlEncode v | (k, v) <- ps]
-
-
--- | Percent-encode everything outside the unreserved set. Deliberately
--- conservative — these strings end up in a URL handed to a browser, and KQL is
--- full of quotes, spaces and comparison operators.
---
--- >>> urlEncode "trace_id==\"a b\""
--- "trace_id%3D%3D%22a%20b%22"
-urlEncode :: Text -> Text
-urlEncode = decodeUtf8 . HT.urlEncode True . encodeUtf8
 
 
 data OpenOpts = OpenOpts

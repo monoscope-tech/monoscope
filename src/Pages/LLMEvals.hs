@@ -414,9 +414,9 @@ data Experiment = Experiment
   deriving stock (Show)
 
 
--- | The window's runs, newest first.
-selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Experiment]
-selectExperiments pid from to = Hasql.withHasqlTimefusion do
+-- | The window's runs, newest first; @only@ narrows them to one dataset, before the cap.
+selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe Text -> Eff es [Experiment]
+selectExperiments pid from to only = Hasql.withHasqlTimefusion do
   runs <-
     map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
       <$> Hasql.interp
@@ -424,7 +424,7 @@ selectExperiments pid from to = Hasql.withHasqlTimefusion do
           COALESCE(attributes ->> 'name', name, 'experiment'), attributes ->> 'task_name', attributes ->> 'dataset_name',
           attributes ->> 'n_cases', attributes ->> 'assertion_pass_rate'
         FROM otel_logs_and_spans
-        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment'
+        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment' ^{inDataset}
         ORDER BY timestamp DESC LIMIT #{runCap} |]
   totals <- case nonEmpty runs of
     Nothing -> pure []
@@ -441,6 +441,8 @@ selectExperiments pid from to = Hasql.withHasqlTimefusion do
       crashes = M.fromListWith (+) [((trId, parent), n) | (trId, parent, _, n) <- totals]
       runsIn = M.fromListWith (+) [(r.traceId, 1 :: Int) | r <- runs]
   pure [r{cost = guard (M.lookup r.traceId runsIn == Just 1) *> M.lookup r.traceId costs, crashed = M.findWithDefault 0 (r.traceId, r.spanId) crashes} | r <- runs]
+  where
+    inDataset = foldMap (\d -> [HI.sql| AND attributes ->> 'dataset_name' = #{d} |]) only
 
 
 data Case = Case
@@ -559,7 +561,7 @@ experimentGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Mayb
 experimentGetH pid key baselineP fromP toP sinceP = do
   (_, _, bw) <- mkPageCtx pid
   window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("30D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
-  runs <- selectExperiments pid window.fromTime window.toTime
+  runs <- selectExperiments pid window.fromTime window.toTime Nothing
   let run = find ((== key) . (.spanId)) runs
       others = [r | r <- runs, Just x <- [run], r.dataset == x.dataset, isJust x.dataset || r.task == x.task, r.spanId /= x.spanId]
       chosen = case nonEmptyT baselineP of

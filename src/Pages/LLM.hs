@@ -630,7 +630,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
                     }
               }
       ExperimentsView -> do
-        runs <- Evals.selectExperiments pid window.fromTime window.toTime
+        runs <- Evals.selectExperiments pid window.fromTime window.toTime Nothing
         pure
           $ ExperimentsBody
             base

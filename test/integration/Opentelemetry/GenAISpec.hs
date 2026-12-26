@@ -270,11 +270,11 @@ spec = around withTestResources do
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Save as test case", "Where is order 12?", "Order 12 was lost.</textarea>"])
       forM_ ([("Where is order 12?", "wrong"), ("Where is order 12?", "It ships Monday."), ("Where  is order 12?", "It ships Monday.")] :: [(Text, Text)]) \(input, expected) ->
         save " refunds " input expected >>= (`shouldBe` Right ()) . void
-      forM_ ([(("", "q"), LLMLibrary.NameInvalid), (("a/b", "q"), LLMLibrary.NameInvalid), (("refunds", " "), LLMLibrary.TextInvalid)] :: [((Text, Text), LLMLibrary.LibraryRejection)]) \((dataset, input), rejection) ->
+      forM_ ([(("", "q"), LLMLibrary.NameInvalid), (("a/b", "q"), LLMLibrary.NameInvalid), (("..", "q"), LLMLibrary.NameInvalid), (("refunds", " "), LLMLibrary.TextInvalid)] :: [((Text, Text), LLMLibrary.LibraryRejection)]) \((dataset, input), rejection) ->
         save dataset input "" >>= (`shouldBe` Just rejection) . leftToMaybe
       -- Saving the same input again corrected its answer; inputs that start alike get names of their own.
       let source = Just $ one ("conversation", "conv-1")
-          expectedCases = [ApiT.ExportCase "Where is order 12?" "Where is order 12?" (Just "It ships Monday.") source, ApiT.ExportCase "Where is order 12? (2)" "Where  is order 12?" (Just "It ships Monday.") source]
+          expectedCases = [ApiT.ExportCase "Where is order 12?" "Where is order 12?" (Just "It ships Monday.") source, ApiT.ExportCase "Where is order 12? (0fe372)" "Where  is order 12?" (Just "It ships Monday.") source]
       exported <- toBaseServantResponse tr $ Api.apiDatasetGet pid "refunds"
       exported `shouldBe` ApiT.DatasetExport "refunds" expectedCases
       call tr (LLMLibrary.datasetExportGetH pid "refunds") `shouldReturn` exported
@@ -282,11 +282,19 @@ spec = around withTestResources do
       toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\(d :: Library.Dataset) -> (d.name, d.cases)) (toList listed.rows) `shouldBe` [("refunds", 2)]
+      forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
+      map (.name) detail.runs `shouldBe` ["run of refunds"]
       renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds"]
+      -- saveCase_fullDataset_stillCorrectsAnAnswer: a full dataset refused every save, corrections included.
+      runQueryEffect tr $ forM_ ([3 .. Library.maxCases] :: [Int64]) \n -> void $ Library.saveCase pid "refunds" ("filler " <> show n) Nothing Nothing
+      save "refunds" "One too many" "" >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
+      save "refunds" "Where is order 12?" "It ships Tuesday." >>= (`shouldSatisfy` isRight)
       caseId <- maybe (fail "no case") (pure . (.id)) $ viaNonEmpty head detail.cases
       call tr (LLMLibrary.datasetCaseDeleteH other "refunds" caseId) >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
       call tr (LLMLibrary.datasetCaseDeleteH pid "refunds" caseId) >>= (`shouldSatisfy` isRight)
+      -- deleteCase_keepsOtherNames: runs are compared by case name, so a twin must not inherit the deleted one's.
+      map (.name) . take 1 . (.cases) <$> toBaseServantResponse tr (Api.apiDatasetGet pid "refunds") >>= (`shouldBe` ["Where is order 12? (0fe372)"])
       call tr (LLMLibrary.datasetDeleteH pid "refunds") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
 
@@ -301,23 +309,31 @@ spec = around withTestResources do
           fetch v = (\p -> (p.version, p.live, p.template, p.variables)) <$> toBaseServantResponse tr (Api.apiPromptGet pid "support" v)
           prompted n attrs = ingestSpanLinked tr apiKey "f1" ("c" <> show @Text (n :: Int)) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.usage.cost", "0.5")] <> attrs) now
       save "Help customers of {{company}}." Nothing >>= (`shouldSatisfy` isRight)
-      save "Help {{company}}, briefly." (Just "Shorter") >>= (`shouldSatisfy` isRight)
+      save "Help {{ company }}, briefly." (Just "Shorter") >>= (`shouldSatisfy` isRight)
       -- A new version waits until someone makes it live.
       fetch Nothing `shouldReturn` (1, True, "Help customers of {{company}}.", ["company"])
-      fetch (Just 2) `shouldReturn` (2, False, "Help {{company}}, briefly.", ["company"])
+      fetch (Just 2) `shouldReturn` (2, False, "Help {{ company }}, briefly.", ["company"])
       live 3 >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
       live 2 >>= (`shouldSatisfy` isRight)
-      fetch Nothing `shouldReturn` (2, True, "Help {{company}}, briefly.", ["company"])
+      fetch Nothing `shouldReturn` (2, True, "Help {{ company }}, briefly.", ["company"])
       prompted 1 [("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "1")]
       prompted 2 [("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "2")]
-      -- Langfuse's SDK names the prompt its own way.
-      prompted 3 [("langfuse.observation.prompt.name", "support"), ("langfuse.observation.prompt.version", "2")]
+      -- promptUse_langfuseGeneration_isCounted: Langfuse's SDK names the prompt, and the operation, its own way.
+      ingestSpanLinked tr apiKey "f1" "c3" Nothing "answer" [("langfuse.observation.type", "generation"), ("langfuse.observation.model.name", "gpt-4o"), ("gen_ai.usage.cost", "0.5"), ("langfuse.observation.prompt.name", "support"), ("langfuse.observation.prompt.version", "2")] now
       prompted 4 [("gen_ai.prompt.name", "another"), ("gen_ai.prompt.version", "2")]
+      -- promptUse_unpricedLogCall_v1: "v1" is version 1, and a call logged without a duration or cost still counts.
+      ingestLogRecord tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "v1")] now
+      ingestLogRecord tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "3")] now
       page@(LLMLibrary.PromptPage (PageCtx _ detail)) <- call tr $ LLMLibrary.promptGetH pid "support" from to Nothing
-      fmap (\u -> (u.calls, u.cost)) detail.uses `shouldBe` fromList [("1", (1, Just 0.5)), ("2", (2, Just 1))]
-      renderT page `shouldContainAll` ["Shorter", "Live", "Make live", "$0.5", "gen_ai.prompt.version"]
+      fmap (\u -> (u.calls, u.cost, isJust u.latency)) detail.uses `shouldBe` fromList [("1", (2, Just 0.5, True)), ("2", (2, Just 0.5, True)), ("3", (1, Nothing, False))]
+      -- The code to copy fills a variable written with spaces.
+      renderT page `shouldContainAll` ["Shorter", "Live", "Make live", "$0.5", "gen_ai.prompt.version", "{{ company }}&quot;, company)"]
       call tr (LLMLibrary.promptDeleteH pid "support") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiPromptsList pid) >>= (`shouldBe` 0) . length
+      -- Created again, it continues the numbering, so the deleted versions' calls are not counted as its own.
+      live 1 >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
+      save "Start over." Nothing >>= (`shouldSatisfy` isRight)
+      fetch Nothing `shouldReturn` (3, True, "Start over.", [])
 
     it "bills the assistant from the provider's reported usage, not an estimate" \tr -> do
       let provider = interpose @ELLM.LLM \_ -> \case

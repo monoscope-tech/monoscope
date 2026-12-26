@@ -256,6 +256,7 @@ normalizeGenAI kvs
         <|> (text "llm.request.type" >>= (`lookup` [("chat", "chat"), ("completion", "text_completion"), ("embedding", "embeddings"), ("rerank", "rerank")]))
         <|> (text "traceloop.span.kind" >>= (`lookup` [("workflow", "invoke_workflow"), ("agent", "invoke_agent"), ("tool", "execute_tool"), ("task", "task")]))
         <|> (text "ai.operationId" >>= vercelOp)
+        <|> (text "langfuse.observation.type" >>= (`lookup` [("generation", "chat"), ("embedding", "embeddings")]))
         <|> (ccEvent >>= (`lookup` [("api_request", "chat"), ("api_error", "chat"), ("tool_result", "execute_tool"), ("user_prompt", "user_prompt")]))
         -- Raw keys, not the derived counts: those are guarded on this very operation.
         <|> ("chat" <$ guard (isJust model && isJust (firstOf inputTokenKeys)))

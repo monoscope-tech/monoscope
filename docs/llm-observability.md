@@ -29,7 +29,7 @@ guard keeps the non-AI hot path to one scan.
 
 | Canonical | Accepted sources (first wins) |
 |---|---|
-| `gen_ai.operation.name` | `openinference.span.kind`, `traceloop.span.kind` + `llm.request.type`, Vercel `ai.operationId` |
+| `gen_ai.operation.name` | `openinference.span.kind`, `traceloop.span.kind` + `llm.request.type`, Vercel `ai.operationId`, `langfuse.observation.type` (`generation`, `embedding`) |
 | `gen_ai.provider.name` | `gen_ai.system`, `llm.provider`, `llm.system`, `ai.model.provider` |
 | `gen_ai.request.model` / `response.model` | `llm.model_name`, `llm.request.model_name`, `ai.model.id`, `ai.response.model`, Claude Code `model` |
 | `gen_ai.usage.input_tokens` | `gen_ai.usage.prompt_tokens`, `llm.token_count.prompt`, `ai.usage.promptTokens`/`inputTokens`, `input_tokens` |
