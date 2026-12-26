@@ -4,14 +4,21 @@
 const w = window as any;
 
 const dashboardGrids = new Map<HTMLElement, () => void>();
-const retireRemovedGrids = () => {
-  for (const el of dashboardGrids.keys()) {
-    if (el.isConnected) continue;
-    for (const gridEl of [el, ...el.querySelectorAll<HTMLElement>('.grid-stack')].reverse()) {
-      const dispose = dashboardGrids.get(gridEl);
-      dashboardGrids.delete(gridEl);
-      dispose?.();
-    }
+const retireGrid = (el: HTMLElement) => {
+  for (const gridEl of [el, ...el.querySelectorAll<HTMLElement>('.grid-stack')].reverse()) {
+    const dispose = dashboardGrids.get(gridEl);
+    dashboardGrids.delete(gridEl);
+    dispose?.();
+  }
+};
+const retireRemovedGrids = () => [...dashboardGrids.keys()].filter((el) => !el.isConnected).forEach(retireGrid);
+
+// Before the swap, not after: a morph moves a tile whose id both pages use into the new grid, and
+// the old one, while it lives, writes the tile's old position back.
+const retireLeavingGrids = (event: Event) => {
+  for (const { target, fragment, swapSpec } of (event as CustomEvent).detail?.tasks ?? []) {
+    if (!(target instanceof Element) || !/^(inner|outer)/.test(swapSpec?.style ?? '')) continue;
+    [...dashboardGrids.keys()].filter((el) => el.id && target.contains(el) && !fragment.querySelector(`#${CSS.escape(el.id)}`)).forEach(retireGrid);
   }
 };
 
@@ -263,6 +270,7 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
     w.initializeGrids = initializeGrids;
     if (!w.__dashboardSwapHooked) {
       w.__dashboardSwapHooked = true;
+      document.addEventListener('htmx:before:swap', retireLeavingGrids);
       ['htmx:after:swap', 'htmx:after:settle'].forEach(name => {
         document.addEventListener(name, (event: Event) => {
           retireRemovedGrids();
