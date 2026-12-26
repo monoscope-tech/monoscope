@@ -23,7 +23,7 @@ import Data.Map qualified as Map
 import Data.Pool (withResource)
 import Data.ProtoLens (defMessage, encodeMessage)
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
@@ -642,9 +642,9 @@ spec = do
       send "deadbeef11223344deadbeef11223344" "span33334444" "has-user" [("user.id", "usr-merge")] frozenTime
       send "deadbeef11223344deadbeef11223344" "span55556666" "has-neither" [] frozenTime
       find (\(n, _, _) -> n == "has-neither") <$> sessionAndUser "deadbeef11223344deadbeef11223344" `shouldReturn` Just ("has-neither", Just "sess-merge", Just "usr-merge")
-      -- The sweep's window is relative to the DB's NOW(): spans aged 5 min on that clock land
-      -- in its lagged 2–17 min window, which only rows the ingest cache missed reach.
-      base <- dbOne tr [sql| SELECT now() |] ()
+      -- Spans aged 5 min land in the sweep's lagged 2–17 min window, which only rows the ingest cache missed reach.
+      -- Its clock is a day of its own: another shard's server sweeps the shared TimeFusion on the real one, and got here first.
+      let base = addUTCTime (-3 * nominalDay) frozenTime
       send "cafebabe11223344cafebabe11223344" "spaneeee1111" "early-span" [] (addUTCTime (-300) base)
       send "cafebabe11223344cafebabe11223344" "spanffff2222" "late-span" [("session.id", "sess-backfill"), ("user.id", "usr-backfill")] (addUTCTime (-300) base)
       find (\(n, _, _) -> n == "early-span") <$> sessionAndUser "cafebabe11223344cafebabe11223344" `shouldReturn` Just ("early-span", Nothing, Nothing)
