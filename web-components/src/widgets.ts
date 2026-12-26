@@ -847,6 +847,7 @@ const BACKGROUND_FAILURE_THRESHOLD = 3;
 const BACKOFF_BASE_MS = 15_000;
 const BACKOFF_MAX_MS = 600_000;
 const chartRequests = new WeakMap<object, AbortController>();
+const BUSY_DELAY_MS = 250;
 const PARTIAL_DRAW_DELAY_MS = 300;
 
 // Every response snapshot uses the same scale, dimensions and series mapping.
@@ -908,6 +909,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   const { chartId } = widgetData;
   const url = chartDataUrl(widgetData);
   let state = chartRefreshState.get(chart);
+  const drawn = !!state;
   if (!state || state.url !== url) {
     state = { url, hasData: false, failures: 0, retryAt: 0 };
     chartRefreshState.set(chart, state);
@@ -943,14 +945,26 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     showChartError(chartId, message, action);
     if (!state.hasData) setStatValue(widgetData, null);
   };
+  let busy = false;
+  let busyTimer: ReturnType<typeof setTimeout> | undefined;
+  const labelBusy = () => {
+    if (busy && subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
+  };
+  const showBusy = () => {
+    if (isStale()) return;
+    busy = true;
+    labelBusy();
+    setChartLoading(chartId, true, isStale);
+  };
   // Batch DOM updates before fetch. The stat value rendered by the server (or the previous
   // fetch) stays up until the response replaces it; blanking it read as the tile breaking.
   if (showLoader) {
     hideChartError(chartId);
-    if (subtitle) subtitle.textContent = 'Loading…';
     $(chartId)?.removeAttribute('data-chart-partial');
     $(chartId)?.setAttribute('aria-busy', 'true');
-    setChartLoading(chartId, true, isStale);
+    // A quick answer replaces a drawn chart directly: a spinner and label for a few frames read as a flicker.
+    if (drawn) busyTimer = setTimeout(showBusy, BUSY_DELAY_MS);
+    else showBusy();
   }
 
   // The first partial draws at once; later ones only when the final answer is slow. Each is
@@ -959,9 +973,11 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   try {
     const drawPartial = (data: ChartDataResponse) => {
       if (isStale()) return;
-      if (subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
-      if (chartRows(data).length) chart.hideLoading();
-      hideNoDataOverlay(chartId);
+      labelBusy();
+      if (chartRows(data).length) {
+        chart.hideLoading();
+        hideNoDataOverlay(chartId);
+      }
       applyChartResponse(chart, opt, widgetData, data);
       // Keep incomplete totals out of stat tiles. The loading state distinguishes
       // a partial chart from an empty or complete result.
@@ -1026,6 +1042,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     if (e instanceof ChartSessionError) reportFailure(e.message, async () => window.location.reload());
     else reportFailure(e instanceof ChartQueryError ? e.message : "Couldn't load this chart. Retry to fetch it again.");
   } finally {
+    clearTimeout(busyTimer);
     lifetimeSignal.removeEventListener('abort', abort);
     if (chartRequests.get(chart) === request) chartRequests.delete(chart);
     if (!isStale()) {

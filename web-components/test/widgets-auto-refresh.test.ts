@@ -121,6 +121,37 @@ describe('Log Explorer chart auto-refresh', () => {
 
   // Query Latency Percentiles headlined a sum of p99s and "88.3M/min"; zero error rows read as "—".
   test.each([
+    { answer: 40, busy: false },
+    { answer: 500, busy: true },
+  ])('a drawn chart asked again shows it is busy only when the answer is slow ($answer ms)', async ({ answer, busy }) => {
+    const instance = chart();
+    (window as any).echarts = { getInstanceByDom: () => null, init: () => instance, graphic, color };
+    document.body.innerHTML = '<span id="askSubtitle"></span><i id="ask_loader" class="hidden"></i><div id="ask" data-chart-widget></div>';
+    let wait = 0;
+    globalThis.fetch = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, wait));
+      return new Response(JSON.stringify({ ...chartData, rows_per_min: 7 }), { headers: { 'Content-Type': 'application/json' } });
+    }) as any;
+    chartWidget(widget('ask'));
+    (globalThis as any).triggerIntersection();
+    const subtitle = document.getElementById('askSubtitle')!, loader = document.getElementById('ask_loader')!;
+    await vi.waitFor(() => expect(subtitle.textContent).toBe('7/min'));
+    await frame();
+    wait = answer;
+    const seen = new Set<string>();
+    const note = () => seen.add(`${subtitle.textContent} ${loader.classList.contains('hidden')}`);
+    const observer = new MutationObserver(note);
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    window.dispatchEvent(new CustomEvent('update-query'));
+    await new Promise((r) => setTimeout(r, answer + 150));
+    note();
+    observer.disconnect();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect([...seen].some((state) => state !== '7/min true')).toBe(busy);
+    expect(`${subtitle.textContent} ${loader.classList.contains('hidden')}`).toBe('7/min true');
+  });
+
+  test.each([
     { extra: { unit: 'ns', summarizeBy: 'max' }, dataset: [[0, 5]], subtitle: '' },
     { extra: { unit: 'errors', seriesIntent: 'error' }, dataset: [], value: '0 errors' },
   ])('$extra: no rate on a non-additive series; no error rows reads as zero', async ({ extra, dataset, subtitle, value }) => {
@@ -256,7 +287,7 @@ describe('Log Explorer chart auto-refresh', () => {
       stats: { count: 2, sum: 1200000, max: 1000000, max_group_sum: 1200000 } };
     send('partial', data);
     await vi.waitFor(() => expect(rendered.at(-1).max).toBe(chartType === 'bar' ? 1200000 : 1000000));
-    expect(document.getElementById('volumeSubtitle')!.textContent).toBe('Loading partial results…');
+    await vi.waitFor(() => expect(document.getElementById('volumeSubtitle')!.textContent).toBe('Loading partial results…'));
     expect(document.getElementById('volume')!.getAttribute('aria-busy')).toBe('true');
     // EOF must leave visible evidence explicitly incomplete, never success.
     bodies.at(-1)!.close();
@@ -509,9 +540,7 @@ describe('Log Explorer chart auto-refresh', () => {
     // TimePicker.hs emits an unadorned update-query event after its form submits.
     window.dispatchEvent(new CustomEvent('update-query'));
     await vi.waitFor(() => expect(responses).toHaveLength(1));
-    await frame();
-
-    expect(document.querySelector('#volume_loader')?.classList.contains('hidden')).toBe(false);
+    await vi.waitFor(() => expect(document.querySelector('#volume_loader')?.classList.contains('hidden')).toBe(false));
 
     responses.splice(0).forEach((resolve) => resolve(chartData));
     await frame();
