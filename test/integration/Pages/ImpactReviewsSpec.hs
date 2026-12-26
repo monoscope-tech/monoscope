@@ -5489,6 +5489,11 @@ spec = around withTestResources $ describe "Production impact reviews" do
                     saved `shouldSatisfy` isRight
                     write `shouldReturn` saved
                     unlift (knowledge $ Agent.ProjectMemory $ Memory.Read page) `shouldReturn` saved
+                    -- reviewWikiConflict_isGuidance: an edit of a stale version came back as a tool error, which pi-otel
+                    -- traced as a failed tool and Monoscope filed as a critical issue (2026-12-22). It is the agent's to resolve.
+                    later <- either (fail . toString) pure $ Memory.mkMemoryText "A later note on the same page."
+                    unlift (knowledge $ Agent.ProjectMemory $ Memory.Write $ Memory.Edit page 0 (Memory.Document title later) Nothing)
+                      `shouldReturn` Right (AE.object ["conflict" AE..= Memory.writeErrorGuidance Memory.StaleRevision])
                     -- Open issues and monitors come back as lists, scoped to the review's mapped services.
                     for_ [Agent.OpenIssues, Agent.ServiceMonitors] \signal -> unlift (knowledge signal) >>= (`shouldSatisfy` \case Right (AE.Array _) -> True; _ -> False)
                   let response = directory </> "result.json"

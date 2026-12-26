@@ -15,7 +15,7 @@ import Data.Char (isDigit, isHexDigit)
 import Data.Default (def)
 import Data.Effectful.AgentArtifacts (clean, plain)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
-import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), CheckRuntime (..), Medians, Outcome (..), Start (..), hostSlots)
+import Data.Effectful.AgentWorkspace qualified as Workspace (CacheReport (..), CheckRuntime (..), Medians, Outcome (..), Start (..), VmShape (..), hostSlots)
 import Data.Effectful.CodeReview qualified as Agent
 import Data.Effectful.CodeReview.Artifacts (sha256)
 import Data.Effectful.CodeReview.Checkout qualified as Checkout (Fetch (..))
@@ -824,11 +824,12 @@ prepareFixWorkspace pid fid =
 
 
 -- | A check that ran out of memory moves its repository's checks to 12 GiB from the next run; a run
--- keeps one size, since its receipts are compared with each other.
-enlargeAfterOutOfMemory :: (DB es, Log.Log :> es) => Projects.ProjectId -> Text -> Text -> Agent.CheckReceipt -> Eff es ()
-enlargeAfterOutOfMemory pid owner repo receipt = when (receipt.status == Agent.OutOfMemory) do
-  Reviews.enlargeChecks pid owner repo
-  Log.logAttention "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
+-- keeps one size, since its receipts are compared with each other. That move is the designed recovery;
+-- a run already at 12 GiB has nowhere to move, so a human must look.
+enlargeAfterOutOfMemory :: (DB es, Log.Log :> es) => Workspace.VmShape -> Projects.ProjectId -> Text -> Text -> Agent.CheckReceipt -> Eff es ()
+enlargeAfterOutOfMemory shape pid owner repo receipt = when (receipt.status == Agent.OutOfMemory) case shape of
+  Workspace.Large -> Log.logAttention "Check VM ran out of memory at 12 GiB, the largest size" (pid, owner, repo, receipt.memoryMiB)
+  Workspace.Standard -> Reviews.enlargeChecks pid owner repo >> Log.logInfo "Check VM ran out of memory; the repository's checks move to 12 GiB" (pid, owner, repo, receipt.memoryMiB)
 
 
 confident :: Map Text Double -> Text -> Bool
@@ -1380,7 +1381,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   ( \receipt -> do
                       unless (receipt.revision == Agent.revisionText (case receipt.side of Agent.Base -> initial.base; Agent.Head -> initial.head)) $ throwError $ ReviewFailure "Check receipt references another revision"
                       unlessM (Reviews.recordCheck run receipt) $ throwError $ ReviewFailure "Check receipt conflicts with recorded execution"
-                      enlargeAfterOutOfMemory run.projectId run.owner run.repo receipt
+                      enlargeAfterOutOfMemory shape run.projectId run.owner run.repo receipt
                       for_ receipt.runtime \timing ->
                         Log.logInfo "Sandbox execution"
                           $ AE.object
@@ -2427,10 +2428,9 @@ projectMemory context attempt authorized request = do
 writeWiki :: Issues.RunContext -> Catalog.WikiWrite -> Tx.Transaction (Either Text AE.Value)
 writeWiki context write = response <$> Memory.writeRunPageTx context.projectId context.id write.edit
   where
-    response = \case
-      Left Memory.StaleRevision -> Left "Wiki page changed; read the latest revision before editing again"
-      Left Memory.PathTaken -> Left "Wiki path is already in use; choose another page ID for a new page"
-      Right page -> Right $ AE.toJSON page
+    -- A conflict is the agent's to resolve, so it is a result, not a tool error: pi-otel traces a tool error as a
+    -- failure, and each one became a critical issue.
+    response = Right . either (\e -> AE.object ["conflict" AE..= Memory.writeErrorGuidance e]) AE.toJSON
 
 
 requestKnowledge :: (DB es, HTTP.HTTP :> es, IOE :> es, State.State ReviewMemory :> es, Time.Time :> es) => Issues.RunContext -> UUIDId "agent_attempt" -> Git.RepoRef -> Eff es [Text] -> [Evidence] -> Agent.KnowledgeRequest -> Eff es (Either Text AE.Value)
@@ -3081,7 +3081,7 @@ runFix pid fid = bracket (Fixes.claimJob pid fid) (traverse_ Fixes.releaseJob) \
             recordCall
             recordUsage
             recordAllocation
-            (\receipt -> unlessM (Usage.recordCheck pid target receipt) (throwError $ ReviewFailure "Execution receipt conflicts with the fix attempt") >> enlargeAfterOutOfMemory pid setup.owner setup.repo receipt)
+            (\receipt -> unlessM (Usage.recordCheck pid target receipt) (throwError $ ReviewFailure "Execution receipt conflicts with the fix attempt") >> enlargeAfterOutOfMemory shape pid setup.owner setup.repo receipt)
             phase
             validate
       result <- require answer

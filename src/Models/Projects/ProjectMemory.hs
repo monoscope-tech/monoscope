@@ -1,4 +1,4 @@
-module Models.Projects.ProjectMemory (PagePath, mkPagePath, pagePathText, WriteError (..), PageFilter (..), pageAtPath, pageWindow, PageId, MemoryText, mkMemoryText, memoryText, Document (..), Author (..), Page (..), Edit (..), Request (..), parsePageQuery, discoverPages, Summary (..), summarize, pageLimit, latestPages, pageHistory, writePage, writePageTx, writeRunPageTx) where
+module Models.Projects.ProjectMemory (PagePath, mkPagePath, pagePathText, WriteError (..), writeErrorGuidance, PageFilter (..), pageAtPath, pageWindow, PageId, MemoryText, mkMemoryText, memoryText, Document (..), Author (..), Page (..), Edit (..), Request (..), parsePageQuery, discoverPages, Summary (..), summarize, pageLimit, latestPages, pageHistory, writePage, writePageTx, writeRunPageTx) where
 
 import Data.Aeson qualified as AE
 import Data.Aeson.Types qualified as AET
@@ -73,6 +73,12 @@ instance HI.DecodeValue PagePath where
 
 data WriteError = StaleRevision | PathTaken
   deriving stock (Eq, Show)
+
+
+writeErrorGuidance :: WriteError -> Text
+writeErrorGuidance = \case
+  StaleRevision -> "Wiki page changed; read the latest revision before editing again."
+  PathTaken -> "Wiki path is already in use; choose another page ID for a new page."
 
 
 type role MemoryText nominal
