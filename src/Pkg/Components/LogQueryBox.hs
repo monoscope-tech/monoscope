@@ -283,7 +283,7 @@ logQueryBox_ config = do
         -- Explorer-only: the widget editor has no timeline, and its Monitors tab owns alerts.
         whenNothing_ config.targetWidgetPreview $ div_ [class_ "flex shrink-0 items-center justify-end gap-3 whitespace-nowrap max-md:w-full"] do
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong"] do
-            uiToggle_ [class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init if window.innerWidth < 768 set my.checked to true|]]
+            uiToggle_ [class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init immediately if window.innerWidth < 768 set my.checked to true|]]
             span_ "Hide timeline"
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong group-has-[#viz-patterns:checked]/pg:hidden group-has-[#viz-sessions:checked]/pg:hidden"] do
             uiToggle_

@@ -1068,6 +1068,12 @@ fmtPct1 x = bool shown "<0.1%" (x > 0 && shown == "0.0%")
     shown = showFFloat' 1 x <> "%"
 
 
+-- | When the timeline is hidden. The last rule, which the filters panel shares, hides it at phone width until
+-- the toggle's script has ticked itself: painted first and hidden after, it made the list below jump.
+timelineHidden :: Text
+timelineHidden = "group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden max-md:group-has-[.toggle-chart:not([data-hyperscript-powered])]/pg:hidden "
+
+
 -- | Shimmer placeholder mirroring 'sessionsHeader_' (6-KPI grid + over-time bar
 -- card) so the summary region keeps its height during the sessions-viz swap.
 -- NB: the #page-summary-region wrapper classes are repeated verbatim at every
@@ -1075,7 +1081,7 @@ fmtPct1 x = bool shown "<0.1%" (x > 0 && shown == "0.0%")
 -- Tailwind's scanner and locality both want them written on the element.
 sessionsSummarySkeleton_ :: Html ()
 sessionsSummarySkeleton_ =
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2", role_ "status", Aria.label_ "Loading session summary"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2", role_ "status", Aria.label_ "Loading session summary"] do
     div_ [class_ "grid grid-cols-6 max-md:grid-cols-3 gap-2"]
       $ replicateM_ 6
       $ div_ [class_ "surface-raised rounded-2xl px-3 py-2 flex flex-col gap-1"] do
@@ -1091,7 +1097,7 @@ sessionsSummarySkeleton_ =
 -- summary region) so its height is preserved during the swap back from sessions.
 chartSummarySkeleton_ :: Html ()
 chartSummarySkeleton_ =
-  div_ [class_ "timeline flex flex-row gap-4 mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col", role_ "status", Aria.label_ "Loading chart"] do
+  div_ [class_ $ timelineHidden <> "timeline flex flex-row gap-4 mt-3 w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col", role_ "status", Aria.label_ "Loading chart"] do
     div_ [class_ "flex-1 min-w-0 rounded-2xl skeleton-shimmer"] ""
     div_ [class_ "flex-1 min-w-0 max-md:hidden rounded-2xl skeleton-shimmer"] ""
 
@@ -1201,7 +1207,7 @@ patternsHeader_ rowsV totalPatterns baseHourEpoch = do
         , ("Noisiest", fmtPct1 topShare, Just "of events")
         ]
 
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2"] do
     div_ [class_ "grid grid-cols-5 max-md:grid-cols-3 gap-2"] $ forM_ kpis kpiCard_
     -- Patterns volume is hourly (from the rollup), so a range under an hour
     -- resolves to a single full-width bar. Rather than hide the trend, the note
@@ -1249,7 +1255,7 @@ sessionsHeader_ summ = do
         , ("Services", prettyPrintCount $ fromIntegral summ.uniqueServices, Nothing)
         ]
 
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2"] do
     div_ [class_ "grid grid-cols-6 max-md:grid-cols-3 gap-2"] $ forM_ kpis kpiCard_
     summaryChartCard_ "Sessions over time" Nothing summ.bucketStartEpoch summ.bucketWidthSec axisM barEls
 
@@ -1443,8 +1449,8 @@ apiLogsPage page = do
     filtersLabel_ :: [Attribute] -> Html () -> Html ()
     filtersLabel_ attrs trailing = label_ (mergedAttrs $ [class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
       faSprite_ "side-chevron-left-in-box" "regular" "w-4 h-4 group-has-[.toggle-filters:checked]/pg:rotate-180 text-iconNeutral"
-      span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block"] "Show"
-      span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden"] "Hide"
+      span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:block"] "Show"
+      span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:hidden"] "Hide"
       "filters"
       trailing
 
@@ -1503,7 +1509,7 @@ apiLogsPage page = do
       div_ [id_ "page-summary-region"]
         $ if page.vizType `elem` [Widget.VizSessions, Widget.VizPatterns]
           then sessionsSummarySkeleton_
-          else div_ [class_ "timeline flex flex-row gap-4 mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col"] do
+          else div_ [class_ $ timelineHidden <> "timeline flex flex-row gap-4 mt-3 w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col"] do
             -- One radio pair drives the swap; both latency headers carry labels for it at the same
             -- right-hand spot, so switching back never moves the pointer. Remembered per browser.
             input_ [type_ "radio", name_ "latency-view", id_ "latency-view-lines", class_ "sr-only", checked_, [__|on change set localStorage.latencyView to 'lines'|]]
@@ -1537,7 +1543,7 @@ apiLogsPage page = do
       sidebar_
         FacetsConfig
           { elemId = "facets-container"
-          , extraClass = "will-change-[width] h-full overflow-y-scroll max-md:shrink max-md:max-h-[55vh] max-md:border-b max-md:border-strokeWeak group-has-[.toggle-filters:checked]/pg:max-w-0 group-has-[.toggle-filters:checked]/pg:overflow-hidden max-md:group-has-[.toggle-filters:checked]/pg:max-h-0"
+          , extraClass = "will-change-[width] h-full overflow-y-scroll max-md:shrink max-md:max-h-[55vh] max-md:border-b max-md:border-strokeWeak group-has-[.toggle-filters:checked]/pg:max-w-0 group-has-[.toggle-filters:checked]/pg:overflow-hidden max-md:group-has-[.toggle-filters:checked]/pg:max-h-0 max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:max-h-0 max-md:group-has-[.toggle-filters:not([data-hyperscript-powered])]/pg:overflow-hidden"
           , clear = Just [[__|on click repeat for cb in <input[data-field]:checked/> in closest .facet-rail call cb.click() end|]]
           , content = facetGroups <$> page.facetSummary
           , layout = Plain
@@ -1561,7 +1567,7 @@ apiLogsPage page = do
           [ class_ "toggle-filters sr-only"
           , id_ "toggle-filters"
           , [__|
-              init
+              init immediately
                 if window.innerWidth < 768 set my.checked to true
                 else set my.checked to (localStorage.getItem('toggle-filter-checked') is 'true')
                 end
