@@ -44,8 +44,8 @@ deps_image() {
   fi
   digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
 }
-# Everything at HEAD that decides what Dockerfile.deps installs. The layer cache
-# alone cannot spare a rebuild: it shares 10GB with every open PR's build cache and is evicted first.
+# Everything at HEAD that decides what Dockerfile.deps installs. deps-image.yml builds without a layer cache,
+# so only this comparison spares an hour's rebuild.
 deps_inputs() {
   local f
   { echo monoscope-deps-v1

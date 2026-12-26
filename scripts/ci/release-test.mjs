@@ -122,10 +122,10 @@ const opt = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefin
 // A blob bundle carries the keyless signer and the blob's hash.
 if (command.endsWith('-blob')) {
   const hash = require('node:crypto').createHash('sha256').update(fs.readFileSync(args.at(-1))).digest('hex');
-  if (command === 'sign-blob') fs.writeFileSync(opt('--bundle'), JSON.stringify({ signer: process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.TEST_OIDC_IDENTITY, hash }));
+  if (command === 'sign-blob') fs.writeFileSync(opt('--bundle'), JSON.stringify({ signer: process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.TEST_OIDC_IDENTITY, sha: process.env.TEST_OIDC_SHA, hash }));
   else {
     const bundle = JSON.parse(fs.readFileSync(opt('--bundle'), 'utf8'));
-    if (opt('--certificate-oidc-issuer') !== 'https://token.actions.githubusercontent.com' || bundle.signer !== opt('--certificate-identity') || bundle.hash !== hash) process.exit(1);
+    if (opt('--certificate-oidc-issuer') !== 'https://token.actions.githubusercontent.com' || bundle.signer !== opt('--certificate-identity') || (opt('--certificate-github-workflow-sha') ?? bundle.sha) !== bundle.sha || bundle.hash !== hash) process.exit(1);
   }
   process.exit(0);
 }
@@ -221,36 +221,46 @@ test('the installer refuses a release its workflow did not sign for that tag', (
   mkdirSync(pkg);
   const arch = execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim().replace('aarch64', 'arm64').replace('amd64', 'x86_64');
   const tarball = `monoscope-darwin-${arch}.tar.gz`;
-  const releaseAssets = (binary, signer) => {
+  const releaseAssets = (binary, signer, commit = 'merged') => {
     writeFileSync(join(pkg, 'monoscope'), `#!/bin/sh\necho ${binary}\n`, { mode: 0o755 });
     execFileSync('tar', ['-czf', join(assets, tarball), '-C', pkg, 'monoscope']);
     writeFileSync(join(assets, 'checksums.txt'), `${execFileSync('shasum', ['-a', '256', tarball], { cwd: assets, encoding: 'utf8' })}`);
     if (signer) spawnSync('cosign', ['sign-blob', '--yes', '--bundle', join(assets, 'checksums.txt.sigstore.json'), join(assets, 'checksums.txt')], {
-      env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: signer } });
+      env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: signer, TEST_OIDC_SHA: commit } });
   };
   writeFileSync(join(root, 'bin/curl'), `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2), out = args[args.indexOf('-o') + 1];
+if (args.at(-1).startsWith('https://api.github.com/')) {
+  if (!process.env.TEST_TAG_COMMIT) process.exit(22);
+  console.log(args.at(-1).endsWith('/commits/refs/tags/v1.2.3') ? process.env.TEST_TAG_COMMIT : '  "ahead_by": ' + (args.at(-1).endsWith('/compare/refs/heads/master...merged') ? 0 : 10) + ',');
+  process.exit(0);
+}
 const asset = require('node:path').join(process.env.TEST_ASSETS, args.at(-1).split('/').at(-1));
 if (!fs.existsSync(asset)) process.exit(22);
 fs.copyFileSync(asset, out);
 `, { mode: 0o755 });
-  const install = path => spawnSync('sh', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v1.2.3', '--force'], {
-    env: { ...env, PATH: path, MONOSCOPE_INSTALL_DIR: installed, TEST_ASSETS: assets }, encoding: 'utf8' });
+  const install = (path, commit = 'merged') => spawnSync('sh', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v1.2.3', '--force'], {
+    env: { ...env, PATH: path, MONOSCOPE_INSTALL_DIR: installed, TEST_ASSETS: assets, TEST_TAG_COMMIT: commit }, encoding: 'utf8' });
   const installedBinary = () => existsSync(join(installed, 'monoscope')) && execFileSync(join(installed, 'monoscope'), { encoding: 'utf8' }).trim();
   releaseAssets('signed', cliSigner('v1.2.3'));
   assert.equal(install(env.PATH).status, 0);
   assert.equal(installedBinary(), 'signed');
   // Replaced assets under the old signature, a signature from another tag or workflow, or none at all.
-  const refused = name => {
-    const result = install(env.PATH);
+  const refused = (name, commit, message = /[Ss]ignature/) => {
+    const result = install(env.PATH, commit);
     assert.notEqual(result.status, 0, name);
-    assert.match(result.stderr, /[Ss]ignature/, name);
+    assert.match(result.stderr, message, name);
     assert.equal(installedBinary(), 'signed', name);
   };
   for (const signer of [undefined, cliSigner('v9.9.9'), masterSigner]) {
     releaseAssets('planted', signer);
     refused(String(signer));
   }
+  // A commit that is not on master, a signature from another commit than the tag's, or no answer from GitHub.
+  releaseAssets('planted', cliSigner('v1.2.3'), 'unmerged');
+  refused('unmerged tag', 'unmerged', /on master/);
+  refused('moved tag', 'merged');
+  refused('no answer', '', /on master/);
   rmSync(join(assets, 'checksums.txt.sigstore.json'));
   refused('no signature');
   // Without cosign the installer still installs on the checksum, and says it could not check the signature.
@@ -347,8 +357,8 @@ test('GitHub builds and keylessly signs the image, then reuses it', () => {
   // signedBuild_importsRegistryWritableCache: any GH_TOKEN holder, PR code included, can write a registry cache.
   assert.ok(!build.some(arg => arg.startsWith('--cache-') || arg.startsWith('type=registry')), build.join(' '));
   // signedBuild_restoresMasterScopeDistCache: any master-scope job can save a cache key the signed build restores.
-  // The same holds for the CLI binaries a release publishes.
-  for (const path of ['.github/workflows/production-image.yml', '.github/workflows/cli-release.yml']) assert.ok(!/actions\/cache|cache-dance/.test(read(path)), path);
+  // The same holds for the CLI binaries a release publishes and the signed toolchain both compile with.
+  for (const path of ['.github/workflows/production-image.yml', '.github/workflows/cli-release.yml', '.github/workflows/deps-image.yml']) assert.ok(!/actions\/cache|cache-dance|type=gha/.test(read(path)), path);
   assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
   assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`, ...claims()]]);
   release(['verified', sha]);

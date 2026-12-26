@@ -299,8 +299,8 @@ To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
 `ghcr.io/monoscope-tech/monoscope-deps@sha256:<digest>`. Mutable tags are rejected.
 Without that pin, `monoscope-deps:latest` is used only if master's `deps-image.yml` signed it
 (or the Mac key did); that run signs the index over the digests its own arch builds pushed, never a tag lookup.
-No image build imports a registry layer cache, which any GH_TOKEN holder can write, and the runner
-build restores no Actions cache, which any job in master's cache scope can write. CI containers,
+No image build imports a registry layer cache, which any GH_TOKEN holder can write, and the runner and
+deps builds restore no Actions cache, which any job in master's cache scope can write. CI containers,
 CLI releases, `make ci` and the proof guest run the deps image by that same signed digest.
 CI consumes the completed commit image or its source-tree alias. It verifies
 Linux AMD64, the source-tree label and the builder's signature before reuse. Changes to floating base
