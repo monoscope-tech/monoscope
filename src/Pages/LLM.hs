@@ -507,7 +507,9 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
       want m xs = maybe True (`elem` xs) m
       -- An unset picker stays unset, so each tab opens on its own default window.
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
-  body <- withDeferredBody deferredM "llmContainer" url (tableSkeleton_ 8) do
+      -- Datasets and prompts are kept, not observed: no time range applies, and their short lists arrive with the page.
+      kept = view `elem` [DatasetsView, PromptsView]
+  body <- withDeferredBody (deferredM <|> "1" <$ guard kept) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
           (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
@@ -652,8 +654,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == view) | v <- universe] <> [("LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery, False)]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
             a_ [class_ "btn btn-sm", href_ $ urls.llmDashboardRedirect pid []] $ faSprite_ "dashboard" "regular" "h-3.5 w-3.5" >> "Dashboard"
-            -- Datasets and prompts are kept, not observed: no time range applies.
-            unless (view `elem` [DatasetsView, PromptsView]) $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
+            unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
       body
   where
