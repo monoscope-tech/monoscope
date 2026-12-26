@@ -395,6 +395,9 @@ fieldDoc defName field = Map.lookup (defName <> "." <> field) docs <|> Map.looku
         , ("discord_channels", "Discord channel ids (Copy Channel ID in Discord, a long number) notified for the team's alerts; Discord must be connected in project settings.")
         , ("phone_numbers", "Phone numbers, in E.164 form (e.g. +4915112345678), texted for the team's alerts.")
         , ("pagerduty_services", "PagerDuty Events API v2 integration keys (from the service's Integrations tab), one per service to page for the team's alerts.")
+        , ("pull_request", "GitHub pull request to review: its URL, or owner/repo#number. Its repository must be connected to this project.")
+        , ("ReviewAsked.status", "queued, or already_queued when a review of this commit is waiting or running.")
+        , ("ReviewAsked.url", "Page listing the project's repositories and their reviews.")
         , ("event_id", "Id of the log or span to share, from list_events or search_events.")
         , ("event_created_at", "The event's exact timestamp, as returned with it by list_events or search_events.")
         , ("event_type", "Kind of event shared: request, log or span. Defaults to request.")
@@ -796,8 +799,8 @@ serve reg host pid env = do
           deletes = access `elem` [Just Operations.Admin, Just Operations.PrivateAdmin] && (method == H.methodDelete || "bulk_" `T.isPrefixOf` t.name)
           -- Anything that changes or revokes what exists, rather than adding to it or toggling a reversible state.
           destructive = not readOnly && (overwrites || deletes || method == H.methodPatch || any (`T.isPrefixOf` t.name) ["delete_", "remove_", "deactivate_"])
-          -- A monitor definition sends alerts to Slack, email, PagerDuty and the like; a share link is public.
-          openWorld = t.name `elem` ["create_monitor", "update_monitor", "patch_monitor", "apply_monitor", "create_share_link"]
+          -- A monitor definition sends alerts to Slack, email, PagerDuty and the like; a share link is public; a review is posted on GitHub.
+          openWorld = t.name `elem` ["create_monitor", "update_monitor", "patch_monitor", "apply_monitor", "create_share_link", "request_review"]
        in AE.object
             $ [("outputSchema", schema) | Just schema <- [Map.lookup t.name dynamicOutputs <|> (case t.dispatch of ViaOpenApi b -> b.outputSchema; ViaComposite{} -> Nothing)]]
             <> [ "name" AE..= t.name
@@ -972,6 +975,7 @@ toolTitle = \case
   "bulk_log_patterns" -> "Acknowledge or ignore log patterns"
   "bulk_teams" -> "Delete teams in bulk"
   "patch_member" -> "Change member role"
+  "request_review" -> "Request pull request review"
   n -> case T.splitOn "_" n of
     "patch" : ws -> "Update " <> unwords (map word ws) <> " fields"
     "bulk" : ws -> "Bulk action on " <> unwords (map word ws)

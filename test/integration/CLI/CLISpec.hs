@@ -4,7 +4,7 @@
 -- the way the skills (github.com/monoscope-tech/skills) document it.
 module CLI.CLISpec (spec) where
 
-import CLI.Harness (runCLILifecycle, runCLILifecycleLive, runCLILifecyclePicking, withCliBin)
+import CLI.Harness (runCLILifecycle, runCLILifecycleLive, runCLILifecyclePicking, runCLILifecycleRecording, withCliBin)
 import Control.Lens ((^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
@@ -90,7 +90,7 @@ spec = around withCliResources $ describe "CLI" do
               , "dashboards", "dashboards create", "dashboards update", "dashboards patch", "dashboards bulk", "dashboards widget"
               , "dashboards widget upsert", "dashboards widget delete", "dashboards widget reorder", "dashboards render"
               , "chart", "status", "open", "api-keys deactivate", "api-keys revoke", "share-link", "share-link create", "project", "project patch"
-              , "issues", "issues list", "issues ack", "issues bulk", "endpoints", "endpoints list", "log-patterns", "log-patterns list", "log-patterns bulk"
+              , "issues", "issues list", "issues ack", "issues bulk", "endpoints", "endpoints list", "log-patterns", "log-patterns list", "log-patterns bulk", "reviews", "reviews request"
               , "teams", "teams create", "teams update", "teams patch", "teams bulk", "members", "members add", "members patch", "members remove"
               , "schema", "facets", "services list", "events search", "events context", "events tail", "metrics query", "metrics chart"
               , "auth login", "completion", "logs search"
@@ -217,6 +217,11 @@ spec = around withCliResources $ describe "CLI" do
     cliJson tr ["me"] >>= (`shouldHaveKeys` ["project", "project_id"])
     cliJson tr ["project", "get"] >>= (`shouldHaveKeys` ["summary"])
     cliJson tr ["incidents", "list"] >>= (`shouldHaveKeys` ["data", "pagination"])
+
+  it "reviews request sends the pull request and prints its status" \_ -> do
+    (sent, (ec, out)) <- runCLILifecycleRecording "{\"status\":\"queued\",\"url\":\"https://monoscope.test/reviews\"}" ["--json", "reviews", "request", "acme/checkout#42"]
+    [(T.takeWhileEnd (/= '/') url, AE.decode body) | (url, body) <- sent] `shouldBe` [("reviews", Just $ AE.object ["pull_request" AE..= ("acme/checkout#42" :: Text)])]
+    (ec, "queued" `T.isInfixOf` out) `shouldBe` (ExitSuccess, True)
 
   -- An expired login printed {"events":0,"errors":0,...} and exited 0: indistinguishable from a quiet project.
   it "status_rejectedCredential_exitsWithTheAuthError" \tr -> do

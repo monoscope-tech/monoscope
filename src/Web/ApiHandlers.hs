@@ -12,6 +12,9 @@ module Web.ApiHandlers (
   apiV1OpenApiSpec,
   apiV1Server,
   apiAuditActor,
+  apiReviewRequest,
+  ReviewAsk (..),
+  ReviewAsked (..),
   -- Monitors
   apiMonitorsList,
   apiMonitorGet,
@@ -142,6 +145,7 @@ import Models.Apis.ShareEvents qualified as ShareEvents
 import Models.Projects.ApiKeyScope (ApiKeyScope (..))
 import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
@@ -164,7 +168,7 @@ import System.Types (ATBaseCtx, ApiPrincipal (..), Refusal (..))
 import Utils (hostPath)
 import Web.ApiTypes hiding (count)
 import Web.FacetsFallback (facetsFallback)
-import Web.Links (AllQueryParams, QPage)
+import Web.Links (AllQueryParams, CookieProtectedRoutes (..), QPage, urls)
 import Web.Wire qualified as Wire
 
 
@@ -348,6 +352,7 @@ data ApiV1Routes mode = ApiV1Routes
   , issuesBulk :: mode :- Description "Apply one action to many issues: acknowledge, unacknowledge, archive, unarchive, merge (fold duplicates into the earliest-seen issue, which stays open) or unmerge (restore merged issues). Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "issues" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action, ids: [issue UUIDs from list_issues], duration_minutes (acknowledge only, optional), reason (merge only: the shared root cause)}. action is acknowledge (ack), unacknowledge (unack), archive, unarchive, merge or unmerge."] '[JSON] (BulkAction Issues.IssueId) :> Post '[JSON] (BulkResult Issues.IssueId)
   , incidentsList :: mode :- Description "List recent incidents (episodes of an issue or alert firing), newest first. Use it to answer what is or was on fire; follow issue_id with get_issue for the cause." :> "incidents" :> QueryParam' '[Optional, Strict, Description "Only incidents in this phase: active while firing, recovered once quiet but not yet closed, resolved when closed. Omit for all."] "phase" Incidents.EpisodePhase :> QueryParam' '[Optional, Strict, Description "Maximum incidents to return. Default 20, max 100."] "limit" Int :> Get '[JSON] [IncidentSummary]
   , incidentGet :: mode :- Description "Get one incident: when an issue or alert started firing, its phase and when it closed. Use list_incidents to find ids and get_issue on its issue_id for the cause. An unknown id returns not found." :> Refuses 404 :> "incidents" :> Capture' '[Description "Which incident: copy the id field of a list_incidents result."] "incident_id" Incidents.EpisodeId :> Get '[JSON] IncidentSummary
+  , reviewRequest :: mode :- Description "Ask Monoscope to review a GitHub pull request now, whatever the repository's review trigger is. The result is posted on the pull request. The repository must be connected to this project. Asking again reviews the same commit again. Returns {status: queued or already_queued, url}, where url lists the project's reviews." :> Refuses 400 :> "reviews" :> ReqBody' '[Required, Strict, Description "{pull_request: the pull request's GitHub URL, or owner/repo#number}"] '[JSON] ReviewAsk :> Post '[JSON] ReviewAsked
   , auditEventsList :: mode :- Description "List who changed what in the project, newest first: people's edits to monitors, dashboards, keys and members, issue status changes and AI agent operations. Page backwards with before; filter with source or actor." :> "audit_events" :> QueryParam' '[Optional, Strict, Description "Which ledger to read: audit holds people's changes to monitors, dashboards, keys and members; issue holds issue state changes; agent holds the AI agent's operations. Omit for all three."] "source" Projects.ActivitySource :> QueryParam' '[Optional, Strict, Description "Only entries whose actor email contains this text, e.g. alice@."] "actor" Text :> QueryParam' '[Optional, Strict, Description "Only entries before this ISO-8601 UTC time; pass the oldest entry's time to get the next page."] "before" UTCTime :> QueryParam' '[Optional, Strict, Description "Maximum entries. Default 100, max 500."] "limit" Int :> Get '[JSON] [Projects.ActivityEntry]
   , -- Teams + Members
     teamsList :: mode :- Description "List the project's teams, including the built-in everyone team. Teams group members and notification channels that monitors and dashboards alert. Open one with get_team; create one with create_team." :> "teams" :> Get '[JSON] [TeamSummary]
@@ -404,9 +409,13 @@ type EventsSearchHandler = Projects.ProjectId -> Maybe Text -> Maybe Text -> May
 type DashboardDataHandler = Projects.ProjectId -> Dashboards.DashboardId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> [(Text, Maybe Text)] -> ATBaseCtx DashboardData
 
 
+-- | Injected: the review agent's module depends on this one.
+type ReviewHandler = Projects.ProjectId -> (Text, Text, Int) -> ATBaseCtx (Either Text ImpactReviews.Reception)
+
+
 -- API v1 server
-apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
-apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
+apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> ReviewHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
+apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
   ApiV1Routes
     { ingestionKey = apiIngestionKey principal
     , eventsSearch = queryEvents pid
@@ -486,6 +495,7 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , issuesBulk = apiIssuesBulk actor pid
     , incidentsList = apiIncidentsList pid
     , incidentGet = apiIncidentGet pid
+    , reviewRequest = apiReviewRequest askReview pid
     , auditEventsList = \source actorM before limit -> do
         let role = case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
         visible <- Investigations.visibleConversationIds pid role $ maybe Investigations.ProjectViewer Investigations.MemberViewer (principalUser actor)
@@ -965,6 +975,32 @@ apiShareLinkCreate pid req = do
   ShareEvents.createShareLink shareId pid req.eventId (fromMaybe ShareEvents.ShareRequest req.eventType) req.eventCreatedAt
   let url = hostPath authCtx.config.hostUrl $ "share/r/" <> UUID.toText shareId
   pure ShareLinkCreated{id = shareId, url}
+
+
+newtype ReviewAsk = ReviewAsk {pullRequest :: Text}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake ReviewAsk
+  deriving (ToSchema) via SnakeSchema ReviewAsk
+
+
+data ReviewAsked = ReviewAsked {status :: Text, url :: Text}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake ReviewAsked
+  deriving (ToSchema) via SnakeSchema ReviewAsked
+
+
+apiReviewRequest :: ReviewHandler -> Projects.ProjectId -> ReviewAsk -> ATBaseCtx ReviewAsked
+apiReviewRequest askReview pid req = do
+  authCtx <- ask @AuthContext
+  target <- maybe (refuse $ InvalidRequest "pull_request must be a GitHub pull request URL or owner/repo#number") pure $ ImpactReviews.parsePullRequest req.pullRequest
+  status <-
+    askReview pid target >>= \case
+      Left err -> refuse $ InvalidRequest err
+      Right ImpactReviews.RunQueued -> pure "queued"
+      Right ImpactReviews.JoinedRun -> pure "already_queued"
+      Right ImpactReviews.NotReviewable -> refuse $ InvalidRequest "Only an open pull request can be reviewed"
+      Right ImpactReviews.Unmapped -> refuse $ InvalidRequest "Connect this repository to a service in Monoscope first"
+  pure ReviewAsked{status, url = hostPath authCtx.config.hostUrl $ urls.codeMappingsSettings pid Nothing}
 
 
 toProjectFull :: Projects.Project -> [Text] -> ProjectFull

@@ -1,6 +1,6 @@
 {-# LANGUAGE OrPatterns #-}
 
-module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
+module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~))
@@ -588,7 +588,7 @@ requestReview request = runErrorNoCallStack @Text do
       Reviews.Restore -> dismissal Nothing
       (Reviews.Review; Reviews.Prove; Reviews.Setup) -> do
         pr <- loadPr
-        (reception, comment) <- Reviews.receiveWithComment (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
+        (reception, comment) <- Reviews.receiveWithComment Nothing (Just request.ask) $ Reviews.pullRequestEvent request.owner request.repo request.installationId request.number pr
         -- A queued review takes the ask over; one already running reruns for it when it finishes.
         Log.logInfo "PR review ask received" (request.owner, request.repo, request.number, request.ask.command, show @Text reception)
         -- The review is queued either way, so a failed acknowledgement is not a failed request.
@@ -617,6 +617,20 @@ requestReview request = runErrorNoCallStack @Text do
         (run, feedback) <- revisionTarget conn ref request.installationId slug request.number pr
         let next = UUIDId $ UUID5.generateNamed run.projectId.unUUIDId $ BS.unpack $ toStrict $ AE.encode (slug, request.number, request.target)
         revise run next run.setup.base run.setup.imageBuildId $ feedback (Fixes.Reviewer request.ask.login) note
+
+
+-- | A review asked for through the API or CLI, for the caller's project only: other projects may map the same
+-- repository, and a run spends their budget. The ask has no comment to answer, so every refusal comes back here.
+requestProjectReview :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Projects.ProjectId -> (Text, Text, Int) -> Eff es (Either Text Reviews.Reception)
+requestProjectReview pid (owner, repo, number) = runErrorNoCallStack @Text do
+  whenNothingM_ (Issues.getEventRoutine pid Issues.EventPullRequest) $ throwError Reviews.routineMissingError
+  (_, _, installationId, conn) <- either (throwError . ((slug <> ": ") <>) . (<> ". Connect the repository to a service in this project's settings.")) pure =<< reviewConnection (pid, owner, repo)
+  pr <- either (throwError . (("Could not read " <> slug <> "#" <> show number <> " from GitHub: ") <>)) pure =<< Git.getPullRequest conn (Git.RepoRef owner repo "") number
+  (reception, _) <- Reviews.receiveWithComment (Just pid) (Just $ Reviews.Ask "api" Reviews.Review Nothing Nothing Nothing) $ Reviews.pullRequestEvent owner repo installationId number pr
+  Log.logInfo "PR review asked through the API" (pid, owner, repo, number, show @Text reception)
+  pure reception
+  where
+    slug = owner <> "/" <> repo
 
 
 localPullRequest :: Text -> Git.PullRequest -> Bool

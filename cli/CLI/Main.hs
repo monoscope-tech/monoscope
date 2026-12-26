@@ -500,6 +500,7 @@ commandTree leaves =
         , ("incidents", "Browse incident episodes")
         , ("endpoints", "Browse the API endpoint catalog")
         , ("log-patterns", "Triage log patterns")
+        , ("reviews", "Ask for pull request reviews")
         , ("teams", "Manage teams")
         , ("members", "Manage project members")
         ]

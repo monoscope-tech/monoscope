@@ -602,6 +602,19 @@ Acknowledging is the only way to silence an issue: there is no separate mute.
 
 ---
 
+## Pull request reviews
+
+Ask Monoscope to review a GitHub pull request now, whatever the repository's review trigger is. The result is posted on the pull request.
+
+```bash
+monoscope reviews request https://github.com/acme/checkout/pull/42
+monoscope reviews request acme/checkout#42
+```
+
+The repository must be connected to the project, and your role or API key must allow writes. Only open pull requests can be reviewed. The command prints `queued`, or `already_queued` when a review of that commit is waiting or running, and exits without waiting for the result. Asking again after a review finishes reviews the same commit again.
+
+---
+
 ## API Catalog (Endpoints)
 
 ```bash

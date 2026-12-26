@@ -18,6 +18,7 @@ module Models.Projects.ImpactReviews (
   CommentRequest (..),
   receiveEvent,
   receiveWithComment,
+  parsePullRequest,
   decodeEvent,
   decodeComment,
   parseAsk,
@@ -124,7 +125,7 @@ module Models.Projects.ImpactReviews (
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
-import Data.Char (isAsciiUpper, isDigit)
+import Data.Char (isAlphaNum, isAsciiUpper, isDigit)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Medians, Slots (..), VmShape (..))
 import Data.Effectful.CodeReview qualified as Agent
@@ -343,6 +344,25 @@ repositoryName repository = case T.splitOn "/" repository.fullName of
   _ -> Left InvalidPayload
 
 
+-- | The repository and number a member names a GitHub pull request by: its URL, or @owner\/repo#number@.
+--
+-- >>> map parsePullRequest ["https://github.com/Acme/Shop/pull/7", " github.com/acme/shop/pull/7/files?w=1#diff ", "Acme/Shop#7"]
+-- [Just ("acme","shop",7),Just ("acme","shop",7),Just ("acme","shop",7)]
+-- >>> mapMaybe parsePullRequest ["7", "shop#7", "acme/shop", "acme/shop#0", "acme/shop#x", "a/b/c#7", "acme/shop?x#7", "https://github.com/acme/shop/issues/7", "https://example.com/acme/shop/pull/7"]
+-- []
+parsePullRequest :: Text -> Maybe (Text, Text, Int)
+parsePullRequest (T.toLower . T.strip -> text) = do
+  let schemeless = fromMaybe text $ asum $ map (`T.stripPrefix` text) ["https://", "http://"]
+  (owner, repo, number) <- case T.splitOn "/" <$> T.stripPrefix "github.com/" schemeless of
+    Just (owner : repo : "pull" : number : _) -> Just (owner, repo, T.takeWhile isDigit number)
+    Just _ -> Nothing
+    Nothing | (path, number) <- T.breakOn "#" text, [owner, repo] <- T.splitOn "/" path -> Just (owner, repo, T.drop 1 number)
+    Nothing -> Nothing
+  let name part = not (T.null part) && T.all (\c -> isAlphaNum c || c `elem` ("-_." :: String)) part
+  guard $ name owner && name repo && T.length number <= 9 && T.all isDigit number
+  (owner,repo,) <$> mfilter (> 0) (readMaybe $ toString number)
+
+
 data CommentUser = CommentUser {login :: Text, type_ :: Text}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.Rename "type_" "type"]] CommentUser
@@ -470,11 +490,12 @@ mentions body = [(before, suffix) | (before, after) <- T.breakOnAll "@" $ unline
 -- A queued review queues its workspace build unless one for the same project, repository and base waits;
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
 receiveEvent :: DB es => Maybe Ask -> PullRequestEvent -> Eff es Reception
-receiveEvent request event = fst <$> receiveWithComment request event
+receiveEvent request event = fst <$> receiveWithComment Nothing request event
 
 
-receiveWithComment :: DB es => Maybe Ask -> PullRequestEvent -> Eff es (Reception, Maybe Int64)
-receiveWithComment request event =
+-- | 'receiveEvent' with the comment that will show the result. @only@ keeps the event to one of the projects that map the repository.
+receiveWithComment :: DB es => Maybe ProjectId -> Maybe Ask -> PullRequestEvent -> Eff es (Reception, Maybe Int64)
+receiveWithComment only request event =
   fromMaybe (NotReviewable, Nothing)
     <$> Hasql.interpOne
       ( [HI.sql|WITH eligible AS (
@@ -483,6 +504,7 @@ receiveWithComment request event =
     LEFT JOIN projects.pr_review_settings s ON s.project_id = m.project_id AND s.owner = lower(m.owner) AND s.repo = lower(m.repo)
     WHERE c.host = 'github' AND c.api_base IS NULL AND c.installation_id = #{event.installationId}
       AND lower(m.owner) = #{event.owner} AND lower(m.repo) = #{event.repo}
+      AND (#{only}::uuid IS NULL OR m.project_id = #{only})
   ), threads AS (
     INSERT INTO projects.pr_review_threads AS t (project_id, owner, repo, number, latest_revision, event_at, merge_commit, merge_branch, merged_at)
     SELECT project_id, #{event.owner}, #{event.repo}, #{event.number}, #{event.revision}, #{event.updatedAt}, #{commit}, #{branch}, #{mergedAt} FROM eligible

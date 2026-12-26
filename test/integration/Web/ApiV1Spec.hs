@@ -702,7 +702,7 @@ spec = describe "API v1" do
         `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
       -- OpenAI's tool review flags writes that reach outside Monoscope unless openWorldHint says so.
       [t ^. key "name" . _String | t <- tools, t ^? key "annotations" . key "openWorldHint" == Just (AE.Bool True)]
-        `shouldBe` ["apply_monitor", "create_monitor", "create_share_link", "patch_monitor", "update_monitor"]
+        `shouldBe` ["apply_monitor", "create_monitor", "create_share_link", "patch_monitor", "request_review", "update_monitor"]
       -- Discovery: any GET but a client's event-stream probe gets setup steps (directory crawlers send no
       -- text/html: setupPage_crawlerWithoutAccept_got405); the card and catalog point at the endpoint.
       forM_ @[] [[("Accept", "text/html")], [], [("Accept", "*/*")]] \accept -> do

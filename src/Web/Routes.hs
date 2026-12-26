@@ -81,6 +81,7 @@ import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Git qualified as Git
+import Pkg.ImpactReview qualified as ImpactReview
 import Pkg.Parser qualified as Parser
 import Pkg.Tickets qualified as Tickets
 import Pkg.UsageTelemetry qualified as UsageTelemetry
@@ -334,7 +335,7 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1ServerAs actor principal =
-  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \origin protocolVersion method name (ApiT.McpBody body) ->
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData ImpactReview.requestProjectReview \origin protocolVersion method name (ApiT.McpBody body) ->
     withRunInIO \run ->
       run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId MCP.Envelope{..} >>= \case
         MCP.Ok v -> Servant.respond (Servant.WithStatus @200 v)
