@@ -1447,13 +1447,12 @@ apiLogsPage page = do
     suffixText = " events…"
 
     -- Show/hide-filters label.
-    filtersLabel_ :: [Attribute] -> Html () -> Html ()
-    filtersLabel_ attrs trailing = label_ (mergedAttrs $ [class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
+    filtersLabel_ :: Html ()
+    filtersLabel_ = label_ [Lucid.for_ "toggle-filters", class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded group-has-[.toggle-filters:focus-visible]/pg:ring-2 group-has-[.toggle-filters:focus-visible]/pg:ring-strokeBrand-strong"] do
       faSprite_ "side-chevron-left-in-box" "regular" "w-4 h-4 group-has-[.toggle-filters:checked]/pg:rotate-180 text-iconNeutral"
       span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block"] "Show"
       span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden"] "Hide"
       "filters"
-      trailing
 
     -- data-fullscreen=details|trace drives layout via tailwind.css; single-valued so
     -- "at most one fullscreen mode" holds by construction. Several elements (detail
@@ -1496,7 +1495,7 @@ apiLogsPage page = do
           , sessionSort = page.sessionSort
           , patternSelected = page.targetPattern
           , mobileExtra = Just do
-              filtersLabel_ [Lucid.for_ "toggle-filters"] pass
+              filtersLabel_
               span_ [class_ "text-strokeWeak text-xs", Aria.hidden_ "true"] "·"
               rowCountDisplay_ "mobile" countText suffixText
           , parseError = page.parseError
@@ -1514,7 +1513,8 @@ apiLogsPage page = do
             -- One radio pair drives the swap; both latency headers carry labels for it at the same
             -- right-hand spot, so switching back never moves the pointer. Remembered per browser.
             input_ [type_ "radio", name_ "latency-view", id_ "latency-view-lines", class_ "sr-only", checked_, [__|on change set localStorage.latencyView to 'lines'|]]
-            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-heatmap", class_ "sr-only", [__|init if localStorage.latencyView is 'heatmap' set my.checked to true end on change set localStorage.latencyView to 'heatmap'|]]
+            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-heatmap", class_ "sr-only", [__|on change set localStorage.latencyView to 'heatmap'|]]
+            script_ "if(localStorage.latencyView==='heatmap')document.getElementById('latency-view-heatmap').checked=true"
             let latencyToggle_ = div_ [class_ "flex items-center gap-0.5 rounded-md bg-fillWeak p-0.5", role_ "radiogroup", Aria.label_ "Latency view"] do
                   label_ [Lucid.for_ "latency-view-lines", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-lines:checked]/pg:bg-bgRaised group-has-[#latency-view-lines:checked]/pg:text-textBrand", data_ "tippy-content" "Percentiles", Aria.label_ "Percentiles"] $ faSprite_ "chart-line" "regular" "h-3.5 w-3.5"
                   label_ [Lucid.for_ "latency-view-heatmap", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-heatmap:checked]/pg:bg-bgRaised group-has-[#latency-view-heatmap:checked]/pg:text-textBrand", data_ "tippy-content" "Heatmap", Aria.label_ "Heatmap"] $ faSprite_ "grid" "regular" "h-3.5 w-3.5"
@@ -1530,6 +1530,21 @@ apiLogsPage page = do
     -- Three-pane layout: facets sidebar, logs/viz/trace list, and the
     -- alert-form / log-details side panels (all resizable via `resizer_`).
     facetsAndLogListSection = div_ [class_ "flex max-md:flex-col h-full overflow-y-hidden max-md:overflow-y-auto", id_ "facets_and_loglist"] do
+      -- Ahead of the panel and set by a plain script, so no paint can come between the panel and its state.
+      uiToggle_
+        [ class_ "toggle-filters sr-only"
+        , id_ "toggle-filters"
+        , [__|
+            init
+              wait 300ms
+              js document.getElementById('filterElement')?.refreshLayout?.() end
+            on change
+              call localStorage.setItem('toggle-filter-checked', my.checked)
+              wait 200ms
+              js document.getElementById('filterElement')?.refreshLayout?.() end
+          |]
+        ]
+      script_ "document.getElementById('toggle-filters').checked=innerWidth<768||localStorage.getItem('toggle-filter-checked')==='true'"
       facetsPanel
       div_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden max-md:hidden mr-3.5", id_ "resizer-facets_width-wrapper"] $ resizer_ "facets-container" "facets_width" True
       logsListPanel
@@ -1563,22 +1578,7 @@ apiLogsPage page = do
     -- copies would also give the screen reader two aria-live regions for one count.
     -- It overlays the widget's header row; a panel too narrow to clear the centred title stacks it instead.
     rowCountHeader = div_ [class_ "max-md:hidden flex gap-2 py-1 text-sm z-10 w-max bg-bgBase -mb-6 @max-[640px]:mb-0 group-has-[#viz-patterns:checked]/pg:mb-0"] do
-      filtersLabel_ [] do
-        uiToggle_
-          [ class_ "toggle-filters sr-only"
-          , id_ "toggle-filters"
-          , [__|
-              init
-                wait 300ms
-                js document.getElementById('filterElement')?.refreshLayout?.() end
-              on change
-                call localStorage.setItem('toggle-filter-checked', my.checked)
-                wait 200ms
-                js document.getElementById('filterElement')?.refreshLayout?.() end
-            |]
-          ]
-        -- A plain script, so the panel is already hidden when the page first paints.
-        script_ "document.getElementById('toggle-filters').checked=innerWidth<768||localStorage.getItem('toggle-filter-checked')==='true'"
+      filtersLabel_
       span_ [class_ "text-strokeWeak", Aria.hidden_ "true"] "|"
       rowCountDisplay_ "" countText suffixText
 

@@ -281,6 +281,19 @@ test('filters hidden earlier stay hidden from the first frame', async ({ page })
   expect(await page.evaluate(() => [...(window as any).__lefts])).toHaveLength(1);
 });
 
+// Regression: the line chart showed until its script ran, then gave way to the heatmap.
+test('a remembered latency heatmap is there from the first frame', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('latencyView', 'heatmap');
+    (window as any).__lines = 0;
+    const look = () => { if (document.querySelector<HTMLElement>('label[for="latency-view-lines"]')?.checkVisibility() && document.querySelector<HTMLInputElement>('#latency-view-lines')?.checked) (window as any).__lines++; requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  await expect(page.locator('#latency-view-heatmap[data-hyperscript-powered]')).toBeChecked();
+  expect(await page.evaluate(() => (window as any).__lines)).toBe(0);
+});
+
 test('on a phone the timeline and filters start hidden, so the list does not jump', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {
