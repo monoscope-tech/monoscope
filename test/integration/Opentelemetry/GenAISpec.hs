@@ -212,6 +212,10 @@ spec = around withTestResources do
       -- Judged once; the running and message-less conversations are not scored, and a coin flip is not a failure.
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
       renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "Is not true", "New eval"]
+      -- evalForm_saysWhatRuns: it promised "every conversation" and results "in a minute", while a run skips live conversations and stops at 20.
+      renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"The assistant gave the user what they asked for.\""]
+      -- runNow_outsideSummary: a button inside a summary is not a control of its own to assistive tech.
+      (T.breakOn "</summary>" . snd . T.breakOn "<summary") (renderT scoresBody) `shouldSatisfy` not . T.isInfixOf "Run now" . fst
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
       -- Only the failure is flagged: a passing verdict is not a matched signal.
       [(c.key, map flag c.flags) | c <- toList convs.rows, not (null c.flags)] `shouldBe` [("conv-bad", [("Request resolved failed", Just "5% likely to meet the requirement, judged by a decision model")])]

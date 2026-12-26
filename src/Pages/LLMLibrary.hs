@@ -7,6 +7,8 @@ module Pages.LLMLibrary (
   promptColumns,
   saveCaseCard_,
   newPrompt_,
+  newItem_,
+  exampleRows_,
   trashButton_,
   caseDraft,
   datasetGetH,
@@ -55,6 +57,7 @@ import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxPost_, hxSwap_)
+import Lucid.Hyperscript (__)
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -361,12 +364,63 @@ newtype LiveForm = LiveForm {version :: Int32}
 
 -- | The form for a new prompt or, given a prompt's name and newest template, its next version.
 newPrompt_ :: Projects.ProjectId -> Bool -> Maybe (Text, Text) -> Html ()
-newPrompt_ pid open current = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
+newPrompt_ pid open current = newItem_ open (maybe "New prompt" (const "New version") current) $ promptForm_ pid current
+
+
+-- | A form behind its title.
+newItem_ :: Bool -> Html () -> Html () -> Html ()
+newItem_ open title form = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
   summary_ [class_ "flex cursor-pointer list-none items-center gap-3 px-4 py-3 text-sm font-semibold text-textStrong [&::-webkit-details-marker]:hidden"] do
     span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] $ faSprite_ "plus" "regular" "h-3 w-3"
-    span_ [class_ "flex-1"] $ maybe "New prompt" (const "New version") current
+    span_ [class_ "flex-1"] title
     faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
-  div_ [class_ "border-t border-strokeWeak p-4"] $ promptForm_ pid current
+  div_ [class_ "border-t border-strokeWeak p-4"] form
+
+
+-- | Starting points that fill the form around them, as (heading, grid classes, [(name, what it is, values by
+-- field name)]). A field still holding what an example put there is not the reader's own; filling over text
+-- that is offers it back.
+exampleRows_ :: [(Text, Text, [(Text, Text, [(Text, Text)])])] -> Html ()
+exampleRows_ groups = div_ [class_ "flex flex-col gap-2"] do
+  div_ [class_ "grid gap-x-4 gap-y-3 sm:grid-cols-2 xl:grid-cols-4 max-sm:max-h-72 max-sm:overflow-y-auto"] $ forM_ groups \(heading, grid, rows) ->
+    div_ [class_ $ "grid content-start gap-x-4 " <> grid, role_ "group", Aria.label_ $ "Examples: " <> heading] do
+      span_ [class_ "col-span-full pb-1 text-xs font-medium text-textWeak"] $ toHtml heading
+      forM_ rows \(name, about, values) ->
+        button_
+          [ type_ "button"
+          , class_ "-mx-2 flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-lg px-2 py-1.5 text-start transition-colors hover:bg-fillBrand-weak focus-visible:outline-2"
+          , title_ about
+          , data_ "fill" $ decodeUtf8 $ AE.encode values
+          , [__|on click
+              set form to my form
+              for field in form.elements
+                if field.defaultValue is not undefined and field.type is not 'radio' and field.value is not field.defaultValue
+                  set form.typed to Array.from(new FormData(form))
+                  remove @hidden from the first <[data-undo-example]/> in form
+                  break
+                end
+              end
+              for pair in JSON.parse(@data-fill)
+                set form.elements[pair[0]].value to pair[1]
+                set form.elements[pair[0]].defaultValue to pair[1]
+              end
+              trigger change on form|]
+          ]
+          do
+            span_ [class_ "text-xs font-medium text-textStrong"] $ toHtml name
+            span_ [class_ "line-clamp-2 text-xs text-textWeak"] $ toHtml about
+  div_ [role_ "status"]
+    $ p_ [hidden_ "", data_ "undo-example" "", class_ "text-xs text-textWeak"]
+    $ "The example replaced what you typed. "
+    >> button_
+      [ type_ "button"
+      , class_ "cursor-pointer font-medium text-textBrand underline underline-offset-2"
+      , [__|on click
+          for pair in my form.typed set my form.elements[pair[0]].value to pair[1] end
+          add @hidden to closest <[data-undo-example]/>
+          trigger change on my form|]
+      ]
+      "Undo"
 
 
 promptForm_ :: Projects.ProjectId -> Maybe (Text, Text) -> Html ()

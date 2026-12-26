@@ -82,7 +82,7 @@ import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
+import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done, successToast)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
@@ -410,7 +410,7 @@ viewHelp_ view = infoTip_ "llm-view-info" (T.toLower $ viewLabel view) do
     (purpose, section) :: (Text, Text) = case view of
       ConversationsView -> ("What your agents said and did, what it cost, and what went wrong.", "Find-a-Conversation")
       TopicsView -> ("What people ask for most, grouped by their opening request.", "Group-Conversations-by-Topic")
-      EvalsView -> ("Checks that run on every conversation and flag the ones that fail.", "Check-Conversations-with-Evals")
+      EvalsView -> ("Checks that flag the conversations that fail them. " <> modelChecks, "Check-Conversations-with-Evals")
       DatasetsView -> ("Questions your agent must always get right. Run them before you ship a change.", "Save-Test-Cases-in-a-Dataset")
       ExperimentsView -> ("Each run of a dataset through your agent, compared with the run before it.", "Compare-Changes-with-an-Experiment")
       PromptsView -> ("Your prompts and how each version performs. Change the live one without a deploy.", "Version-Your-Prompts")
@@ -701,43 +701,58 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
 
     -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
     newEval_ :: Bool -> Bool -> Html ()
-    newEval_ open isFirst = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
-      summary_ [class_ "flex cursor-pointer list-none flex-wrap items-center gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden"] do
-        span_ [class_ "inline-flex flex-1 items-center gap-2 text-sm font-semibold text-textStrong"] $ span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] (faSprite_ "plus" "regular" "h-3 w-3") >> "New eval"
-        unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Run now"
-        faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
-      form_ [class_ "flex flex-col gap-4 border-t border-strokeWeak p-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
-        div_ [class_ "flex flex-wrap items-center gap-1.5", role_ "group", Aria.labelledby_ "eval-examples"] $ span_ [id_ "eval-examples", class_ "me-1 text-xs text-textWeak"] "Examples" >> forM_ examples \(kind, name, description) ->
-          button_
-            [ type_ "button"
-            , class_ "rounded-full border border-strokeWeak px-3 py-1.5 text-xs text-textStrong transition-[background-color,border-color,scale] hover:border-strokeBrand-weak hover:bg-fillBrand-weak active:scale-[0.96]"
-            , data_ "flag" $ "flag-" <> toUrlPiece kind
-            , data_ "name" name
-            , data_ "description" description
-            , [__|on click set #eval-name.value to @data-name then set #eval-description.value to @data-description then set #{@data-flag}'s checked to true then call #eval-description.focus()|]
-            ]
-            $ toHtml name
+    newEval_ open isFirst = div_ [class_ "relative"] do
+      -- Over the summary's row, not in it: a summary's content is one control.
+      unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost absolute end-10 top-2 z-1", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none"] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Run now"
+      LLMLibrary.newItem_ open "New eval" $ form_ [class_ "flex flex-col gap-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
+        LLMLibrary.exampleRows_ [(heading, grid, [(name, description, [("kind", toUrlPiece kind), ("name", name), ("description", description)]) | (kind, name, description) <- rows]) | (heading, grid, rows) <- examples]
         formField_ FieldSm def{placeholder = "User frustration", extraAttrs = [maxlength_ "80"], inputId = Just "eval-name"} "Name" "name" True Nothing
         fieldset_ [class_ "flex flex-col gap-2"] do
           legend_ [class_ "mb-2 text-xs font-medium text-textStrong"] "Flag a conversation when this"
-          div_ [class_ "tabs tabs-box w-max"] $ forM_ ([(Decisions.KindSignal, "Happens"), (Decisions.KindJudge, "Is not true")] :: [(Decisions.SignalKind, Html ())]) \(kind, label) ->
-            label_ [class_ "tab has-[:checked]:tab-active"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, id_ $ "flag-" <> toUrlPiece kind, class_ "sr-only"] <> [checked_ | kind == Decisions.KindSignal]) >> label
-          textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ "The user repeats a request, says the answer is wrong, or gives up.", class_ "textarea textarea-sm w-full text-base sm:text-xs"] ""
-        div_ [class_ "flex items-center gap-2"] do
+          div_ [class_ "tabs tabs-box tabs-outline w-max"] $ forM_ ([(Decisions.KindSignal, "Happens", signalHint), (Decisions.KindJudge, "Is not true", "The assistant gave the user what they asked for.")] :: [(Decisions.SignalKind, Html (), Text)]) \(kind, label, hint) ->
+            label_ [class_ "tab has-[:checked]:tab-active has-[:checked]:font-semibold has-[:checked]:text-textStrong"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, class_ "sr-only", data_ "placeholder" hint] <> [checked_ | kind == Decisions.KindSignal]) >> label
+          textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ signalHint, class_ "textarea textarea-sm w-full text-base sm:text-xs", [__|on change from closest <form/> set my @placeholder to (the first <input[name=kind]:checked/> in my form)'s @data-placeholder|]] ""
+        div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
           primaryButton_ [type_ "submit"] "Create eval"
           infoTip_ "eval-usage" "eval usage" "Each result counts as one event towards your plan."
+          p_ [class_ "max-w-prose text-xs text-textWeak"] $ toHtml modelChecks
+      where
+        signalHint = "The user repeats a request, says the answer is wrong, or gives up."
 
-    examples :: [(Decisions.SignalKind, Text, Text)]
+    -- By whose behaviour they check, each group with its grid classes.
+    examples :: [(Text, Text, [(Decisions.SignalKind, Text, Text)])]
     examples =
-      [ (Decisions.KindSignal, "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
-      , (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
-      , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
-      , (Decisions.KindSignal, "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
-      , (Decisions.KindSignal, "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
-      , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
-      , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
-      , (Decisions.KindJudge, "On topic", "Every assistant reply is about the user's request.")
-      , (Decisions.KindJudge, "Same language as the user", "The assistant replies in the language the user writes in.")
+      [
+        ( "What the user does"
+        , ""
+        ,
+          [ (Decisions.KindSignal, "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
+          , (Decisions.KindSignal, "Question left unanswered", "The user asks something and the conversation ends without an answer to that question.")
+          , (Decisions.KindSignal, "Asks for a human", "The user asks to speak to a person, contact support, or escalate.")
+          ]
+        )
+      ,
+        ( "How it uses tools"
+        , ""
+        ,
+          [ (Decisions.KindSignal, "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
+          , (Decisions.KindSignal, "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
+          , (Decisions.KindSignal, "Redundant lookups", "The agent fetches the same data more than once, or looks up something it already had.")
+          ]
+        )
+      ,
+        ( "What the assistant says"
+        , "sm:col-span-2 sm:grid-cols-2"
+        ,
+          [ (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
+          , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
+          , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
+          , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
+          , (Decisions.KindJudge, "On topic", "Every assistant reply is about the user's request.")
+          , (Decisions.KindJudge, "Same language as the user", "The assistant replies in the language the user writes in.")
+          , (Decisions.KindJudge, "Courteous", "Every assistant reply is polite, even when the user is upset.")
+          ]
+        )
       ]
 
     conversationColumns :: [Column Conversation]
@@ -1041,6 +1056,20 @@ data StepKind = AgentStep | ModelStep | ToolStep | OtherStep
 -- * Evals described in plain language
 
 
+-- | How long a conversation must be quiet before a model checks it, since each is checked once.
+quietMinutes :: Int
+quietMinutes = 10
+
+
+-- | The most conversations one run checks for one eval.
+checksPerRun :: Int
+checksPerRun = 20
+
+
+modelChecks :: Text
+modelChecks = "A model checks conversations from the last 24 hours once they have been quiet for " <> show quietMinutes <> " minutes, up to " <> show checksPerRun <> " per eval each hour."
+
+
 -- | A behaviour a model checks conversations for, with how many it has judged and matched (a judge: passed).
 data LLMSignal = LLMSignal {id :: UUIDId "llm_signal", kind :: Decisions.SignalKind, name :: Text, description :: Text, matched :: Int64, judged :: Int64}
   deriving stock (Generic)
@@ -1065,7 +1094,7 @@ selectVerdicts pid keys =
         WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.conversation_key = ANY(#{V.fromList keys}) |]
 
 
--- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
+-- | Judges the day's conversations each signal has not judged yet (at most 'checksPerRun' per signal per run):
 -- one window read and one span fetch for the project (and one more per conversation a full fetch cut
 -- off), then one decision request per conversation,
 -- asking every eval pending for it at once. A conversation waits until it has gone quiet, since it is
@@ -1082,8 +1111,8 @@ evaluateSignals pid = do
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
           [HI.sql| SELECT signal_id, conversation_key FROM apis.llm_signal_matches
             WHERE signal_id = ANY(#{V.fromList $ map (.id) signals}) AND conversation_key = ANY(#{V.fromList $ map (.key) convs}) |]
-    let quiet = filter ((< addUTCTime (-600) now) . (.lastSeen)) convs
-        pending = [(c, sig.id) | sig <- signals, c <- take 20 [c | c <- quiet, not $ (sig.id, c.key) `S.member` judged]]
+    let quiet = filter ((< addUTCTime (fromIntegral $ -60 * quietMinutes) now) . (.lastSeen)) convs
+        pending = [(c, sig.id) | sig <- signals, c <- take checksPerRun [c | c <- quiet, not $ (sig.id, c.key) `S.member` judged]]
         wanted = ordNubOn (.key) $ map fst pending
         stepCap = 5000 :: Int
         fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
@@ -1196,8 +1225,8 @@ instance Outcome SignalQueued where
   outcomeToast =
     Just . \case
       SignalDeleted _ -> "Eval deleted"
-      SignalCreated _ -> "Eval created. Results appear in a minute."
-      SignalsRequeued -> "Running on today's conversations. Results appear in a minute."
+      SignalCreated _ -> successToast $ "Eval created. It is checking up to " <> show checksPerRun <> " finished conversations now."
+      SignalsRequeued -> successToast $ "Checking up to " <> show checksPerRun <> " more finished conversations per eval."
 
 
 llmSignalPostH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
