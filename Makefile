@@ -175,7 +175,7 @@ live-test-dev: build-chart-cli $(IMPACT_WORKER_DEPS) timefusion-start
 	@trap 'exit 130' INT TERM; while :; do \
 	  $(REAP_GHCI); \
 	  USE_EXTERNAL_DB=true LOG_LEVEL=attention TIMEFUSION_PG_TEST_URL=$(TIMEFUSION_PG_TEST_URL) \
-	  ghcid --command 'cabal repl monoscope:test:test-dev -fdevtest --no-semaphore --ghc-options="-j$(NCPUS) -O0" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
+	  ghcid --command 'cabal repl monoscope:test:test-dev -fdevtest --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
 		--test ':! $(REAP_GHCI)' --test ':cmd Prelude.fmap (":main " Prelude.++) (Prelude.readFile ".test-args")' --reload=.test-args $(RELOAD_ENV) --warnings 2>&1; \
 	  $(GHCID_RESTART); \
 	done | tee -a build-test-dev.log
