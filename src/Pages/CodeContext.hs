@@ -1251,7 +1251,7 @@ instance ToHtml RepositoryGet where
               setupRequired = (,True) . callout_ WarningBadge (Just "Setup required")
               (readiness, blocked) = case page.reviewReadiness of
                 ReviewReady settings -> (,False) do
-                  div_ [class_ "flex items-center gap-1"] $ colorChip_ (triggerBadge settings.trigger) "circle-check" (triggerLabel settings.trigger) >> infoTip_ "ask-review-info" "asking for a review" askHint
+                  div_ [class_ "flex items-center gap-1"] $ colorChip_ (triggerBadge settings.trigger) "circle-check" (triggerLabel settings.trigger) >> infoTip_ "ask-review-info" "asking for a review" (toHtml askHint)
                 ReviewNeedsWorker -> setupRequired "No review worker has checked in for three minutes, so reviews are waiting. Ask your administrator to start one (docs/agent-operations.md)."
                 ReviewNeedsRoutine -> setupRequired do
                   p_ "Reviews start once the review routine is active."

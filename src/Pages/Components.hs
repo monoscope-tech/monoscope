@@ -775,7 +775,7 @@ instance Default FieldCfg where def = FieldCfg Nothing "text" "" "" [] Nothing N
 formField_ :: Monad m => FieldSize -> FieldCfg -> Text -> Text -> Bool -> Maybe (HtmlT m ()) -> HtmlT m ()
 formField_ size cfg lbl name required customM =
   fieldset_ [class_ $ case size of { FieldSm -> "fieldset flex-1 min-w-0"; FieldMd -> "fieldset" }] do
-    maybe id (\tip l -> div_ [class_ "flex items-center gap-1"] $ l >> infoTip_ (fid <> "-info") lbl tip) cfg.info
+    maybe id (\tip l -> div_ [class_ "flex items-center gap-1"] $ l >> infoTip_ (fid <> "-info") lbl (toHtml tip)) cfg.info
       $ label_ [class_ $ case size of { FieldSm -> "label text-xs text-textStrong"; FieldMd -> "label flex w-full items-center gap-1 text-textStrong" }, Lucid.for_ fid] do
         whenJust cfg.dot \color -> div_ [class_ $ "w-1.5 h-1.5 rounded-full shrink-0 " <> color] ""
         whenJust cfg.icon \ic -> faSprite_ ic "solid" "w-4 h-4 text-iconNeutral shrink-0"
@@ -799,11 +799,11 @@ formField_ size cfg lbl name required customM =
 
 -- | Info icon beside a label. Its card opens on hover, keyboard focus or tap; @cardId@ is what a
 -- control names in @aria-describedby@, and @about@ is what the text explains.
-infoTip_ :: Monad m => Text -> Text -> Text -> HtmlT m ()
+infoTip_ :: Monad m => Text -> Text -> HtmlT m () -> HtmlT m ()
 infoTip_ cardId about tip = do
   button_ [type_ "button", Aria.label_ $ "About " <> about, term "popovertarget" cardId, term "popovertargetaction" "show", term "interestfor" cardId, class_ "tap-target -my-1 cursor-help rounded text-iconNeutral hover:text-textStrong"]
     $ faSprite_ "circle-info" "regular" "h-3.5 w-3.5"
-  div_ [id_ cardId, term "popover" "auto", class_ "info-card text-textStrong"] $ toHtml tip
+  div_ [id_ cardId, term "popover" "auto", class_ "info-card text-textStrong"] tip
 
 
 fieldIdOf :: FieldCfg -> Text -> Text

@@ -66,7 +66,7 @@ import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.LLMTypes (Rule (..), Unit (..))
 import Models.Telemetry.LLMTypes qualified as Evals
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
-import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
+import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, infoTip_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindowOr, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_)
 import Pages.LLMEvals qualified as Evals
@@ -401,6 +401,21 @@ tabOf = \case
   v@(ConversationsView; EvalsView; DatasetsView; PromptsView) -> v
 
 
+-- | What a view is for, with a link to where the guide explains it.
+viewHelp_ :: View -> Html ()
+viewHelp_ view = infoTip_ "llm-view-info" (T.toLower $ viewLabel view) do
+  p_ $ toHtml purpose
+  a_ [href_ $ "https://monoscopehq.com/docs/dashboard/dashboard-pages/llm-agents/#" <> section, target_ "_blank", rel_ "noopener", class_ "text-textBrand underline-offset-2 hover:underline"] "Learn more"
+  where
+    (purpose, section) :: (Text, Text) = case view of
+      ConversationsView -> ("What your agents said and did, what it cost, and what went wrong.", "Find-a-Conversation")
+      TopicsView -> ("What people ask for most, grouped by their opening request.", "Group-Conversations-by-Topic")
+      EvalsView -> ("Checks that run on every conversation and flag the ones that fail.", "Check-Conversations-with-Evals")
+      DatasetsView -> ("Questions your agent must always get right. Run them before you ship a change.", "Save-Test-Cases-in-a-Dataset")
+      ExperimentsView -> ("Each run of a dataset through your agent, compared with the run before it.", "Compare-Changes-with-an-Experiment")
+      PromptsView -> ("Your prompts and how each version performs. Change the live one without a deploy.", "Version-Your-Prompts")
+
+
 viewParam :: View -> Text
 viewParam = T.toLower . viewLabel
 
@@ -523,7 +538,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
-        base = table{features = table.features{header = table.features.header <> Just switch_, zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
+        base = table{features = table.features{header = table.features.header <> Just switch_, summaryInfo = Just $ viewHelp_ view, zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
         listing :: [Column a] -> [a] -> (a -> Text) -> Text -> ZeroState -> Table a
         listing columns rows to' summary none = base{columns, rows = V.fromList rows, features = base.features{rowLink = Just to', resultSummary = Just summary, zeroState = Just none}}
     case view of
