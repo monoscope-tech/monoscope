@@ -202,6 +202,12 @@ spec = around withTestResources do
       -- A failed score flags its conversation, and filters like any signal.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody failing))) <- page "conversations" (Just "grounded failed")
       map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded failed" (Just "Cites a missing order")])]
+      -- A tab opened next reuses those reads and arrives whole; a rating forgets them.
+      let opensWhole view =
+            call tr (LLM.llmGetH pid (Just view) Nothing Nothing Nothing Nothing from to Nothing Nothing) <&> \case
+              LLM.LLMPage _ (PageCtx _ (DeferredBody _)) -> True
+              LLM.LLMPage _ (PageCtx _ DeferredShell{}) -> False
+      traverse opensWhole ["topics", "signals", "scores"] `shouldReturn` [True, True, False]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody scores))) <- page "scores" Nothing
       sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]
       renderT scores `shouldContainAll` ["50%", "avg", "0.87"]
@@ -211,6 +217,7 @@ spec = around withTestResources do
       forM_ (["good", "bad"] :: [Text]) \rating -> do
         setTestTime tr.trTestClock (addUTCTime (if rating == "good" then 1 else 2) now)
         call tr (Evals.conversationRatePostH pid (Evals.RatingForm rating (Just "Wrong refund amount") (T.replicate 30 "0" <> "a1") (Just "conv-good"))) >>= (`shouldSatisfy` isRight)
+      opensWhole "topics" `shouldReturn` False
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody rated))) <- page "scores" Nothing
       [(s'.human, map (.score.verdict) $ toList s'.scores) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(True, [Evals.Failed])]
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])

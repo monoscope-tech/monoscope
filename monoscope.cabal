@@ -486,6 +486,7 @@ library
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
+      Models.Telemetry.LLMTypes
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
@@ -1089,6 +1090,7 @@ test-suite test-dev
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
+      Models.Telemetry.LLMTypes
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
