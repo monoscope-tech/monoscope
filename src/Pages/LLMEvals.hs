@@ -147,7 +147,7 @@ recordEvaluations :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sl
 recordEvaluations ctx pid evals = do
   saved <- Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
   -- The LLM tabs would otherwise show the scores from before these.
-  liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< liftIO (Cache.keys ctx.llmReadsCache)
+  liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< Cache.keys ctx.llmReadsCache
   pure saved
 
 
@@ -185,7 +185,13 @@ selectEvaluations pid from to scope =
           <> [HI.sql| ORDER BY timestamp DESC LIMIT #{evaluationCap} |]
       )
   where
-    scoreKey (e :: Evaluation) = (e.score.name, e.giver, if e.giver == Evaluator then Left (e.at, e.traceId, e.parentId, e.conversation, e.target) else Right (e.conversation <|> Just e.traceId))
+    scoreKey (e :: Evaluation) =
+      ( e.score.name
+      , e.giver
+      , case e.giver of
+          Evaluator -> Left (e.at, e.traceId, e.parentId, e.conversation, e.target)
+          (Judge; Member _) -> Right (e.conversation <|> Just e.traceId)
+      )
     evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user) =
       Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Judge else maybe Evaluator Member (user <* guard (source == Just humanSource))}
 

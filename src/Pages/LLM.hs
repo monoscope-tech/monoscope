@@ -536,8 +536,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
               }
       ScoresView -> do
         ctx <- ask @AuthContext
-        judges <- filter ((== Decisions.KindJudge) . (.kind)) <$> selectSignals pid
-        (evals, capped) <- Evals.selectEvaluations pid window.fromTime window.toTime Nothing
+        (judges, (evals, capped)) <- concurrently (filter ((== Decisions.KindJudge) . (.kind)) <$> selectSignals pid) $ Evals.selectEvaluations pid window.fromTime window.toTime Nothing
         let summaries = Evals.summarise evals
             status j
               | j.judged > 0 = countNoun j.judged "conversation" <> " checked"
@@ -696,7 +695,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
 
 
 deleteSignal_ :: Projects.ProjectId -> LLMSignal -> Html ()
-deleteSignal_ pid s = button_ [type_ "button", class_ "btn btn-xs btn-ghost", Aria.label_ $ "Delete " <> s.name, hxDelete_ $ (urls.traces pid).llmSignalDelete s.id, hxConfirm_ $ "Delete “" <> s.name <> "”? " <> consequence, hxSwap_ "none"] $ faSprite_ "trash" "regular" "h-3.5 w-3.5"
+deleteSignal_ pid s = LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) ("Delete “" <> s.name <> "”? " <> consequence)
   where
     consequence = case s.kind of
       Decisions.KindSignal -> "Conversations it flagged lose the flag."
@@ -999,34 +998,33 @@ selectMatches pid keys =
 
 
 -- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
--- one window read and one span fetch for the project, then one decision request per conversation,
+-- one window read and one span fetch for the project (and one more per conversation a full fetch cut
+-- off), then one decision request per conversation,
 -- asking every signal pending for it at once. A judge waits until a conversation has gone quiet, since
 -- one still running has not had its chance to pass, and its verdict is sent as a score.
 evaluateSignals :: (DB es, ELLM.LLM :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Sleep :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
 evaluateSignals pid = do
-  window <- mkWindowOr "24H" Nothing Nothing Nothing
-  convs <- conversationsOf <$> windowUnits pid window
   signals <- selectSignals pid
   now <- Time.currentTime
   ctx <- ask @AuthContext
   unless (null signals || T.null ctx.config.typesafeApiKey) do
+    convs <- fmap conversationsOf . windowUnits pid =<< mkWindowOr "24H" Nothing Nothing Nothing
     judged <-
       fromList
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
           [HI.sql| SELECT signal_id, conversation_key FROM apis.llm_signal_matches
             WHERE signal_id = ANY(#{V.fromList $ map (.id) signals}) AND conversation_key = ANY(#{V.fromList $ map (.key) convs}) |]
-    let pending :: LLMSignal -> [Conversation]
-        pending sig = take 20 [c | c <- convs, sig.kind == Decisions.KindSignal || c.lastSeen < addUTCTime (-600) now, not $ (sig.id, c.key) `S.member` judged]
-        wanted = ordNubOn (.key) $ concatMap pending signals
-    let stepCap = 5000 :: Int
+    let pending = [(c, sig.id) | sig <- signals, c <- take 20 [c | c <- convs, sig.kind == Decisions.KindSignal || c.lastSeen < addUTCTime (-600) now, not $ (sig.id, c.key) `S.member` judged]]
+        wanted = ordNubOn (.key) $ map fst pending
+        stepCap = 5000 :: Int
         fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
     calls <- maybe (pure []) fetch (nonEmpty wanted)
     -- A full fetch kept its oldest spans: a conversation seen after the last of them is read on its own.
-    let cutAt = guard (length calls >= stepCap) *> ((.timestamp) <$> viaNonEmpty last calls)
+    let cutAt = guard (length calls >= stepCap) *> viaNonEmpty last calls
         byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
     forM_ wanted \c -> do
-      steps <- if maybe False (<= c.lastSeen) cutAt then fetch (one c) else pure $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
-      let wantedBy = V.fromList [sig.id | sig <- signals, c.key `elem` map (.key) (pending sig)]
+      steps <- if any ((<= c.lastSeen) . (.timestamp)) cutAt then fetch (one c) else pure $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
+      let wantedBy = V.fromList [sid | (w, sid) <- pending, w.key == c.key]
       -- Read again: a run that overlaps this one may have judged the conversation since.
       due :: [UUIDId "llm_signal"] <-
         Hasql.interp
@@ -1035,7 +1033,7 @@ evaluateSignals pid = do
       let history = conversationHistory steps
           -- Without a captured reply (Claude Code logs prompts only) there is nothing to pass or fail:
           -- recorded as judged, never scored. A last call that failed is itself the outcome.
-          answered = any (\l -> not $ any (`T.isPrefixOf` l) ["system: ", "developer: ", "user: "]) history || (not (null history) && maybe False (.failed) (viaNonEmpty last steps))
+          answered = any ((`notElem` ["system", "developer", "user"]) . fst) history || (not (null history) && any (.failed) (viaNonEmpty last steps))
           (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`elem` due) . (.id)) signals
           (scoredTrace, conversation) = scoreTarget c.key steps
       ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
@@ -1062,20 +1060,20 @@ evaluateSignals pid = do
 
     -- What the judge reads: the opening request, every call's messages, and failed tools. A long
     -- conversation keeps its start and, for the outcome, more of its end.
-    conversationText :: Maybe Text -> [Text] -> [Call] -> Text
-    conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines history] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
+    conversationText :: Maybe Text -> [(Text, Text)] -> [Call] -> Text
+    conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines [role <> ": " <> body | (role, body) <- history]] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
       where
         clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
 
-    -- As "role: text". A call's input may repeat all, some or none of the history: only what is not there
+    -- As (role, text). A call's input may repeat all, some or none of the history: only what is not there
     -- yet is added, counting repeats, so a request the user makes twice is there twice.
-    conversationHistory :: [Call] -> [Text]
+    conversationHistory :: [Call] -> [(Text, Text)]
     conversationHistory calls = foldl' (\seen c -> seen <> (map line (msgs c "input") L.\\ seen) <> map line (msgs c "output")) [] source
       where
         source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
         inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
         msgs c = genAIMessages (unAesonTextMaybe c.attributes)
-        line (messageParts -> (role, parts)) = role <> ": " <> unwords (map part parts)
+        line (messageParts -> (role, parts)) = (role, unwords (map part parts))
         part p = case p ^? AL.key "type" . AL._String of
           Just "tool_call" -> "[calls " <> fromMaybe "tool" (p ^? AL.key "name" . AL._String) <> "]"
           Just "tool_call_response" -> "[result " <> T.take 200 (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"

@@ -182,7 +182,6 @@ spec = around withTestResources do
       now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
-          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
           chat n conv ago messages = ingestSpanLinked tr apiKey ("f" <> n) ("e" <> n) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages) (addUTCTime (negate ago) now)
           exchange q a = [("gen_ai.input.messages", said "user" q), ("gen_ai.output.messages", said "assistant" a)]
           view v = call tr $ LLM.llmGetH pid (Just v) Nothing Nothing Nothing Nothing from to Nothing (Just "1")
@@ -199,7 +198,6 @@ spec = around withTestResources do
       created `shouldBe` LLM.SignalCreated pid Decisions.KindJudge
       replicateM_ 2 run
       LLM.LLMPage _ (PageCtx _ (DeferredBody scoresBody)) <- view "scores"
-      let results = \case LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
       -- Judged once; the running and message-less conversations are not scored, and a coin flip is not a failure.
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
       renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "5 conversations checked", "New judge"]
@@ -225,14 +223,13 @@ spec = around withTestResources do
       now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
-          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
           step conv op trId n ago messages = mkSpanRequest trId (T.justifyRight 16 '0' $ show @Text (n :: Int)) Nothing op [] Nothing [mkAttr k v | (k, v) <- [("gen_ai.operation.name", op), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages] (mkResource apiKey []) (addUTCTime (negate ago) now)
           newJudge = call tr (LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for.") >>= (`shouldSatisfy` isRight)
           deleteJudge = dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
           judgeAt at p before = runTestBg at tr $ deciding (\d -> answeringAll p d <$ before) $ LLM.evaluateSignals pid
           verdicts = do
             LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "scores") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
-            pure $ case body of LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
+            pure $ results body
       -- judge_fullFetchKeepsNewestConversation: the spans of an older, busy conversation filled the fetch.
       ingestSpanReq tr
         $ mergeSpanRequests
@@ -380,7 +377,6 @@ spec = around withTestResources do
       now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
-          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
           save dataset input expected = call tr $ LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm dataset input (Just expected) (Just "conv-1")
       ingestSpanLinked tr apiKey "d1" "e1" Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-1"), ("gen_ai.input.messages", said "user" "Where is order 12?"), ("gen_ai.output.messages", said "assistant" "Order 12 was lost.")] now
       -- The conversation's own question and answer fill the form.
@@ -492,5 +488,14 @@ spec = around withTestResources do
 
 
 -- | An explicit window around the ingested spans, which carry real timestamps.
+-- | One message as instrumentations record it.
+said :: Text -> Text -> Text
+said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
+
+
+results :: LLM.LLMBody -> [(Maybe Text, Evals.Verdict)]
+results = \case LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
+
+
 around' :: UTCTime -> (Maybe Text, Maybe Text)
 around' t = (Just $ toText $ iso8601Show $ addUTCTime (-3600) t, Just $ toText $ iso8601Show $ addUTCTime 3600 t)
