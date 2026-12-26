@@ -105,7 +105,7 @@ flagLabel :: Flag -> Text
 flagLabel = \case
   Detected s -> signalLabel s
   Judged name _ -> name
-  FailedScore name _ -> name <> " failed"
+  FailedScore label _ -> label
 
 
 data Conversation = Conversation
@@ -409,7 +409,7 @@ withJudged pid convs = do
 
 -- | Appends the scores each conversation failed.
 withFailedScores :: [Evals.Evaluation] -> [Conversation] -> [Conversation]
-withFailedScores evals convs = [c{signals = c.signals <> ordNubOn flagLabel [FailedScore e.score.name e.score.reason | e <- M.findWithDefault [] c.key scored, e.score.verdict == Evals.Failed]} | c <- convs]
+withFailedScores evals convs = [c{signals = c.signals <> ordNubOn flagLabel [FailedScore (Evals.failureLabel e) e.score.reason | e <- M.findWithDefault [] c.key scored, e.score.verdict == Evals.Failed]} | c <- convs]
   where
     scored = Evals.evaluationsOf [(c.key, c.units) | c <- convs] evals
 

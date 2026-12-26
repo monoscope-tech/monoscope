@@ -11,6 +11,7 @@ module Pages.LLMEvals (
   Case (..),
   Change (..),
   evaluationEvent,
+  failureLabel,
   selectEvaluations,
   evaluationsOf,
   summarise,
@@ -232,10 +233,18 @@ verdictText = \case
   Errored -> "error"
 
 
--- | A score as name and result; the reason is a hover away.
+-- | A failed score as a conversation's flag.
+failureLabel :: Evaluation -> Text
+failureLabel e = if isJust e.rater then "Rated bad" else e.score.name <> " failed"
+
+
+-- | A score as name and result; the reason is a hover away. People rate good or bad, not pass or fail.
 scorePill_ :: Score -> Html ()
-scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" r | r <- toList s.reason]) $ tonePill_ tone $ truncateText 40 s.name <> " · " <> verdictText s.verdict
+scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" r | r <- toList s.reason]) $ tonePill_ tone label
   where
+    label
+      | s.name == humanScore, s.verdict `elem` [Passed, Failed] = if s.verdict == Passed then "Good" else "Bad"
+      | otherwise = truncateText 40 s.name <> " · " <> verdictText s.verdict
     tone = case s.verdict of
       Passed -> SuccessBadge
       Failed -> ErrorBadge
@@ -274,7 +283,7 @@ scoreColumns =
           whenJust s.target $ span_ [class_ "truncate text-xs text-textWeak"] . toHtml
       )
       & fillCol
-  , col "Result" (digest_ . digest . verdicts) & withAttrs [class_ "w-56"]
+  , col "Result" (digest_ . digest . verdicts) & withAttrs [class_ "min-w-56"]
   , col "Failed" (\s -> count_ "text-textError" $ length $ filter (== Failed) $ verdicts s) & withAttrs [class_ "w-20 text-right"]
   , col "Errors" (\s -> count_ "text-textWarning" $ length $ filter (== Errored) $ verdicts s) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Scored" (count_ "text-textWeak" . length . (.scores)) & withAttrs [class_ "w-20 text-right"]
@@ -347,7 +356,14 @@ scoreRow_ by s = div_ [class_ "flex flex-col gap-1"] do
 scoreCard_ :: Projects.ProjectId -> Maybe Text -> Text -> Maybe Text -> [Evaluation] -> Html ()
 scoreCard_ pid viewer trId conversation evals = do
   let (mine, others) = partition (\e -> isJust e.rater && e.rater == viewer) evals
-  forM_ others \e -> scoreRow_ (if isJust e.rater then "Teammate" else fromMaybe "Evaluator" e.target) e.score
+  -- A long conversation is scored every turn: one line per evaluator, with why it last failed.
+  forM_ (summarise others) \s -> case s.scores of
+    e :| [] -> scoreRow_ (if s.human then "Teammate" else fromMaybe "Evaluator" e.target) e.score
+    es -> div_ [class_ "flex flex-col gap-1"] do
+      div_ [class_ "flex flex-wrap items-center justify-between gap-2"] do
+        span_ [class_ "min-w-0 truncate text-xs font-medium text-textStrong"] $ toHtml s.name >> span_ [class_ "font-normal text-textWeak"] (toHtml $ " × " <> show @Text (length es))
+        div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList es
+      whenJust (find ((== Failed) . (.score.verdict)) es >>= (.score.reason)) $ p_ [class_ "text-xs text-textWeak line-clamp-3 break-words"] . toHtml . ("Failed: " <>)
   ownRating_ $ (.score) <$> viaNonEmpty head mine
   form_ [class_ "flex flex-col gap-2", hxPost_ (urls.traces pid).llmConversationRatePost, hxTarget_ "#own-rating", hxSwap_ "outerHTML"] do
     input_ [type_ "hidden", name_ "trace", value_ trId]
@@ -373,7 +389,9 @@ data Experiment = Experiment
   , cases :: Maybe Double
   , passRate :: Maybe Double
   , cost :: Maybe Double
-  -- ^ Its trace's model calls, evaluators' included.
+  -- ^ Its trace's model calls, evaluators' included. Nothing when runs share a trace, as the cost can't be split.
+  , crashed :: Int64
+  -- ^ Cases whose task raised. SDKs leave them out of the pass rate.
   }
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
@@ -386,21 +404,25 @@ selectExperiments pid from to = Hasql.withHasqlTimefusion do
     Hasql.interp
       [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
           COALESCE(attributes ->> 'name', name, 'experiment'), attributes ->> 'task_name', attributes ->> 'dataset_name',
-          (attributes ->> 'n_cases')::float8, (attributes ->> 'assertion_pass_rate')::float8, NULL::float8
+          (attributes ->> 'n_cases')::float8, (attributes ->> 'assertion_pass_rate')::float8, NULL::float8, 0::bigint
         FROM otel_logs_and_spans
         WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment'
         ORDER BY timestamp DESC LIMIT 200 |]
-  costs <-
-    if null runs
-      then pure mempty
-      else
-        M.fromList
-          <$> Hasql.interp @[(Text, Double)]
-            [HI.sql| SELECT context___trace_id, sum(attributes___gen_ai___usage___cost) FROM otel_logs_and_spans
-              WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___usage___cost IS NOT NULL
-                AND attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}) AND context___trace_id = ANY(#{V.fromList $ ordNub $ map (.traceId) runs})
-              GROUP BY 1 |]
-  pure [r{cost = M.lookup r.traceId costs} | r <- runs]
+  totals <- case nonEmpty runs of
+    Nothing -> pure []
+    Just rs ->
+      Hasql.interp @[(Text, Text, Maybe Double, Int64)]
+        [HI.sql| SELECT context___trace_id, COALESCE(parent_id, ''),
+            sum(CASE WHEN attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}) THEN attributes___gen_ai___usage___cost END),
+            sum(CASE WHEN status_code = 'ERROR' AND attributes ->> 'case_name' IS NOT NULL THEN 1 ELSE 0 END)::bigint
+          FROM otel_logs_and_spans
+          WHERE project_id = #{pid.toText} AND timestamp >= #{F1.minimum $ fmap (.started) rs} AND timestamp <= #{F1.maximum $ fmap runEnd rs}
+            AND context___trace_id = ANY(#{V.fromList $ ordNub $ map (.traceId) runs})
+          GROUP BY 1, 2 |]
+  let costs = M.fromListWith (+) [(trId, c) | (trId, _, Just c, _) <- totals]
+      crashes = M.fromListWith (+) [((trId, parent), n) | (trId, parent, _, n) <- totals]
+      runsIn = M.fromListWith (+) [(r.traceId, 1 :: Int) | r <- runs]
+  pure [r{cost = guard (M.lookup r.traceId runsIn == Just 1) *> M.lookup r.traceId costs, crashed = M.findWithDefault 0 (r.traceId, r.spanId) crashes} | r <- runs]
 
 
 data Case = Case
@@ -547,14 +569,17 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
       div_ [class_ "flex flex-wrap items-end gap-2"] do
         unless (null d.others) $ form_ [class_ "flex items-center gap-2", method_ "get"] do
           forM_ (TimePicker.rangePairs $ TimePicker.TimePicker d.window.sinceQuery d.window.fromQuery d.window.toQuery) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
-          label_ [Lucid.for_ "baseline", class_ "text-sm text-textWeak"] "Compare with"
+          label_ [Lucid.for_ "baseline", class_ "whitespace-nowrap text-sm text-textWeak"] "Compare with"
           select_ [id_ "baseline", name_ "baseline", class_ "select select-sm max-w-64 text-base sm:text-xs", [__|on change call my.form.requestSubmit()|]] do
             option_ [value_ "none"] "Nothing"
-            forM_ d.others \r -> option_ (value_ r.spanId : [selected_ "" | Just r.spanId == ((.spanId) . fst <$> d.baseline)]) $ toHtml $ truncateText 40 r.name <> " · " <> T.take 16 (T.replace "T" " " $ formatUTC r.started)
+            forM_ d.others \r -> option_ (value_ r.spanId : [selected_ "" | Just r.spanId == ((.spanId) . fst <$> d.baseline)]) $ toHtml $ truncateText 40 r.name <> " · " <> T.take 16 (T.replace "T" " " $ formatUTC r.started) <> " UTC"
         a_ (class_ "btn btn-sm" : LogItem.traceLinkAttrs_ d.pid run.traceId run.started) $ faSprite_ "diagram-project" "regular" "h-3.5 w-3.5" >> "Open trace"
     div_ [class_ "flex flex-wrap items-start gap-x-8 gap-y-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] do
-      forM_ evaluators \(name, now, before) -> result_ (toHtml name) (resultText now) $ whenJust before \b -> do
-        "was " >> toHtml (resultText b)
+      let was now = foldMap \b -> if b == now then "unchanged" else "was " <> b
+          crashes = show @Text . length . filter (isJust . (.failed))
+      forM_ evaluators \(name, now, before) -> result_ name (resultText now) $ was (resultText now) $ resultText <$> before
+      -- Crashed cases have no scores, so without this a run that crashes more can look better.
+      when (any (isJust . (.failed)) $ d.cases <> maybe [] snd d.baseline) $ result_ "Crashed cases" (crashes d.cases) $ was (crashes d.cases) $ crashes . snd <$> d.baseline
       when (null evaluators) $ p_ [class_ "text-sm text-textWeak"] "No evaluator scored this run."
     when (isJust d.baseline)
       $ p_ [class_ "flex flex-wrap items-center gap-2 text-sm text-textWeak", role_ "status"]
@@ -579,14 +604,14 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
     resultText = \case
       PassRate r -> percent r
       Average x -> formatScore x
-      Labels ls -> maybe "—" fst $ viaNonEmpty head ls
+      Labels ls -> maybe "—" (\(l, n) -> truncateText 24 l <> " " <> percent (fromIntegral n / fromIntegral (sum $ map snd ls))) $ viaNonEmpty head ls
       NoResult -> "—"
 
-    result_ :: Html () -> Text -> Html () -> Html ()
+    result_ :: Text -> Text -> Text -> Html ()
     result_ label value sub = div_ [class_ "flex min-w-24 flex-col gap-0.5"] do
-      span_ [class_ "text-xs font-medium text-textWeak"] label
+      span_ [class_ "text-xs font-medium text-textWeak"] $ toHtml label
       span_ [class_ "text-xl font-semibold tabular-nums text-textStrong"] $ toHtml value
-      span_ [class_ "text-xs tabular-nums text-textWeak"] sub
+      span_ [class_ "text-xs tabular-nums text-textWeak"] $ toHtml sub
 
     caseColumns :: [Column (Change, (Case, Maybe Case))]
     caseColumns =
@@ -615,15 +640,15 @@ experimentColumns =
   [ col
       "Experiment"
       ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
-          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> when r.failed (tonePill_ ErrorBadge "Error")
+          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> if r.crashed > 0 then tonePill_ ErrorBadge (show r.crashed <> " crashed") else when r.failed (tonePill_ ErrorBadge "Error")
           whenJust (mfilter (/= r.name) r.task) $ span_ [class_ "truncate text-xs text-textWeak"] . toHtml
       )
       & fillCol
-  , col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 max-md:hidden"]
-  , col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "w-44"]
+  , col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 whitespace-nowrap max-md:hidden"]
+  , col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "min-w-44"]
   , col "Cases" (maybe dash_ (number_ . prettyPrintCount . round) . (.cases)) & withAttrs [class_ "w-16 text-right"]
   , col "Cost" (maybe dash_ (number_ . GenAI.formatUsd) . (.cost)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
-  , col "Time" (number_ . toText . getDurationNSMS . fromIntegral . (.duration)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+  , col "Time" (number_ . toText . getDurationNSMS . fromIntegral . (.duration)) & withAttrs [class_ "w-20 whitespace-nowrap text-right max-md:hidden"]
   , col "Started" (localTimeFmt_ "MMM dd, HH:mm" . (.started)) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
   where

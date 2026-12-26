@@ -5,9 +5,11 @@ module Opentelemetry.GenAISpec (spec) where
 import Control.Lens ((.~), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, values, _Number, _String)
+import Data.ByteString qualified as BS
 import Data.Effectful.Hasql (setTestTime)
 import Data.Effectful.LLM qualified as ELLM
 import Data.List (lookup)
+import Data.ProtoLens (defMessage)
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
@@ -29,7 +31,8 @@ import Pkg.GenAI qualified as GenAI
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
-import Data.ByteString qualified as BS
+import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
+import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import System.Config (AuthContext (..), EnvConfig (..))
 
 
@@ -184,7 +187,7 @@ spec = around withTestResources do
       telemetryDbQuery @_ @(Only (Maybe Text)) tr [sql| SELECT DISTINCT name FROM otel_logs_and_spans WHERE project_id = ? AND kind = 'log' |] (Only pid) `shouldReturn` [Only (Just "gen_ai.evaluation.result")]
       -- A failed score flags its conversation, and filters like any signal.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody failing))) <- page "conversations" (Just "grounded failed")
-      map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded" (Just "Cites a missing order")])]
+      map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded failed" (Just "Cites a missing order")])]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody scores))) <- page "scores" Nothing
       sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"])]
       renderT scores `shouldContainAll` ["50%", "avg", "0.87"]
@@ -196,7 +199,7 @@ spec = around withTestResources do
         call tr (Evals.conversationRatePostH pid (Evals.RatingForm rating (Just "Wrong refund amount") (T.replicate 30 "0" <> "a1") (Just "conv-good"))) >>= (`shouldSatisfy` isRight)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody rated))) <- page "scores" Nothing
       [(s'.human, map (.score.verdict) $ toList s'.scores) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(True, [Evals.Failed])]
-      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["User rating failed", "Wrong refund amount", "You"])
+      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])
       call tr (Evals.conversationRatePostH pid (Evals.RatingForm "great" Nothing "a1" Nothing)) >>= (`shouldBe` Just Evals.RatingUnknown) . leftToMaybe
 
     it "compares an experiment with the previous run of its dataset, regressions first" \tr -> do
@@ -215,14 +218,16 @@ spec = around withTestResources do
           pad = T.justifyRight 16 '0'
       run "e1" "c1" "refunds" (addUTCTime (-120) now) "0.5" [("steady", "42", exact "true", recall "0.5"), ("breaks", "42", exact "true", recall "1"), ("fixed", "41", exact "false", recall "1")]
       run "e2" "c2" "refunds" (addUTCTime (-60) now) "0.67" [("steady", "42", exact "true", recall "0.9"), ("breaks", "7", exact "false", recall "1"), ("fixed", "42", exact "true", recall "1")]
+      -- A crashed case has no scores, so the SDK's pass rate leaves it out; the run must still say so.
+      ingestSpanReq tr $ mkSpanRequest "e2" "c2f" (Just "c2") "case: {case_name}" [] (Just $ defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR & PTF.message .~ "context length exceeded") [mkAttr "case_name" "crashes", mkAttr "inputs" "x"] (mkResource apiKey []) (addUTCTime (-59) now)
       run "e3" "c3" "other" (addUTCTime (-90) now) "1" [("steady", "42", exact "true", recall "1")]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid (Just "experiments") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
-      [(e.name, e.dataset, e.cases, e.passRate) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67), ("run e3", Just "other", Just 1, Just 1), ("run e1", Just "refunds", Just 3, Just 0.5)]
+      [(e.name, e.dataset, e.cases, e.passRate, e.crashed) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67, 1), ("run e3", Just "other", Just 1, Just 1, 0), ("run e1", Just "refunds", Just 3, Just 0.5, 0)]
       detail <- open (pad "c2") Nothing
       ((.name) . fst <$> detail.baseline, map (.name) detail.others) `shouldBe` (Just "run e1", ["run e1"])
-      [(c.name, Evals.changeOf (find ((== c.name) . (.name)) $ maybe [] snd detail.baseline) c) | c <- detail.cases] `shouldBe` [("steady", Evals.Unchanged), ("breaks", Evals.Regressed), ("fixed", Evals.Improved)]
+      [(c.name, Evals.changeOf (find ((== c.name) . (.name)) $ maybe [] snd detail.baseline) c) | c <- detail.cases] `shouldBe` [("steady", Evals.Unchanged), ("breaks", Evals.Regressed), ("fixed", Evals.Improved), ("crashes", Evals.NotCompared)]
       let html = renderT detail
-      html `shouldContainAll` ["run e2", "dataset refunds", "Regressed", "Improved", "recall · 0.9", "was 0.5", "67%", "was 67%"]
+      html `shouldContainAll` ["run e2", "dataset refunds", "Regressed", "Improved", "recall · 0.9", "was 0.5", "67%", "unchanged", "Crashed cases", "was 0", "context length exceeded"]
       -- The regression leads the table.
       T.length (fst $ T.breakOn ">breaks<" html) `shouldSatisfy` (< T.length (fst $ T.breakOn ">steady<" html))
       -- "Nothing" turns the comparison off; an unknown run says so instead of failing.
