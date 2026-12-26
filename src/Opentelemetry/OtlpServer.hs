@@ -1877,13 +1877,12 @@ decodeBusy = "OTLP ingest is decoding too many exports at once; retry"
 runExport :: Logger -> AuthContext -> TracerProvider -> Text -> Text -> ATBackgroundCtx () -> IO ()
 runExport appLogger appCtx tp transport label task =
   tryAny (runBackground appLogger appCtx tp $ withSpanKind Server ("otlp." <> transport <> "." <> label) (("otlp.signal", OA.toAttribute label) : [("rpc.system", "grpc") | transport == "grpc"]) (const task)) >>= flip whenLeft_ \e -> do
-    let kind = if isJust (fromException @Hasql.HasqlException e) then "hasql" else "other" :: Text
-        status = fromException @GrpcException e
+    let status = fromException @GrpcException e
         -- As for a dead key in 'processBatchPipeline': the sender's mistake, so not at attention.
         level = if any ((`elem` [GrpcUnauthenticated, GrpcInvalidArgument]) . (.grpcError)) status then LogBase.LogInfo else LogAttention
     runLogT "monoscope" appLogger LogBase.LogInfo
       $ LogBase.logMessage level "OTLP_EXPORT_FAILED"
-      $ AE.object ["error_id" AE..= ("OTLP_EXPORT_FAILED" :: Text), "transport" AE..= transport, "handler" AE..= label, "kind" AE..= kind, "error" AE..= show @Text e]
+      $ AE.object ["error_id" AE..= ("OTLP_EXPORT_FAILED" :: Text), "transport" AE..= transport, "handler" AE..= label, "error" AE..= show @Text e]
     maybe (throwGrpc GrpcUnavailable "OTLP ingest failed; retry") throwIO status
 
 

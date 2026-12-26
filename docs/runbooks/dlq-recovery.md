@@ -29,7 +29,7 @@ Topic/group names (defaults): mainline group `apitoolkit_eu`, DLQ-replay group
 - `TF behind TS by …%` / `TF INGEST STALLED` — TimeFusion is losing writes.
 - `consumer group … has 0 live members` — ingestion or DLQ replay is dead.
 - `messages PARKED in the last 90m` — data is silently waiting for a human.
-- `write-failures entered otlp_deadletter …` — a write leg is failing.
+- `messages were dead-lettered to otlp_deadletter …` — writes are failing or payloads are undeliverable; read each record's `error-reason` header first.
 
 ## 2. Diagnose
 
