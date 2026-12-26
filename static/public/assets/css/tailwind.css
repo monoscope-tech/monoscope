@@ -1140,10 +1140,15 @@ body, :host {
     width: var(--grid-preload-width, var(--gs-column-width)) !important;
     height: var(--grid-preload-height, var(--gs-cell-height)) !important;
   }
+  /* Here the grid has 6 columns (columnOpts in dashboard-page.ts) but the preloaded positions are for 12. */
+  @container dashboard (400px < width <= 800px) {
+    .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) { visibility: hidden; }
+  }
   @container dashboard (max-width: 400px) {
     .grid-stack { display: flex !important; flex-direction: column; gap: .5rem; height: auto !important; }
     .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) > .grid-stack-item { position: relative !important; left: auto !important; top: auto !important; width: 100% !important; }
-    .grid-stack > .grid-stack-item:not([data-mobile-autofit]) { height: 180px !important; }
+    .grid-stack > .grid-stack-item:not([data-mobile-autofit]),
+    .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) > .grid-stack-item:not([data-mobile-autofit]) { height: 180px !important; }
     .grid-stack > .grid-stack-item[data-mobile-autofit] { height: auto !important; }
     .nested-grid > .grid-stack-item { height: 120px !important; }
   }

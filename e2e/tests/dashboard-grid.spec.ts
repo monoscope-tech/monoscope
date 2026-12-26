@@ -446,3 +446,28 @@ test("a dashboard entered from another one lays out as it does on a full load", 
   await page.reload();
   await expect.poll(layout).toEqual(swapped);
 });
+
+// Regression: until its script ran, the grid gave phones and tablets their desktop layout, so everything
+// below the first row moved by up to 800px once it did.
+for (const width of [390, 820, 1440]) test(`widgets first appear where the grid puts them at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 844 });
+  await page.addInitScript(() => {
+    const seen: Record<string, string[]> = ((window as any).__places = {});
+    const look = () => {
+      document.querySelectorAll('.grid-stack-item:not([data-mobile-autofit])').forEach((el) => {
+        if (!el.checkVisibility({ visibilityProperty: true })) return;
+        const { top, height } = el.getBoundingClientRect(), place = `${Math.round(top)}+${Math.round(height)}`;
+        const places = (seen[el.id] ??= []);
+        if (height && !places.includes(place)) places.push(place);
+      });
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/rum`);
+  await expect(page.locator('.grid-stack:not(.grid-stack-initialized)')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  const places: Record<string, string[]> = await page.evaluate(() => (window as any).__places);
+  expect(Object.keys(places).length).toBeGreaterThan(3);
+  expect(Object.entries(places).filter(([, seen]) => seen.length > 1)).toEqual([]);
+});
