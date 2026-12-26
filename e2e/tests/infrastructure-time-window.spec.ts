@@ -217,7 +217,9 @@ for (const [route, container, filters] of views) {
     const held = new Promise<void>(resolve => { release = resolve; });
     await page.route(/\/public\/assets\/(?:js\/main\.|web-components\/dist\/js\/index\.).*\.js$/, async route => { await held; await route.continue(); });
     try {
-      await page.goto(`/p/${DEMO_PROJECT}/infrastructure/${route}?${new URLSearchParams({ ...filters, from: "", to: "", since: "5M" })}&since=5m`, { waitUntil: "commit" });
+      // The server reads the first `since` and the shell's request the last. Nothing loads "3M", so no
+      // cached snapshot lets the server answer without the shell under test.
+      await page.goto(`/p/${DEMO_PROJECT}/infrastructure/${route}?${new URLSearchParams({ ...filters, from: "", to: "", since: "3M" })}&since=5m`, { waitUntil: "commit" });
       const entries = page.locator(`#${container} ${route === "host-map" ? 'button[data-hx-get*="/infrastructure/hosts/detail"]' : 'tr[role="button"]'}`);
       await page.waitForFunction(() => Boolean((window as any).htmx));
       await expect.poll(() => page.evaluate(() => typeof (window as any).params)).toBe("undefined");
