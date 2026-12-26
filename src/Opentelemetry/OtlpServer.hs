@@ -488,7 +488,7 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
 
     let !deadCount = length deadMsgs
         -- Forced, as is the count above: a lazy one would hold the decoded requests through the insert.
-        !anonymousIn = force [(ackId, n) | (ackId, _, from, _, _) <- written, let n = anonymous from, n > 0]
+        !anonymousIn = force [(ackId, n) | (ackId, _, from, _, _) <- deadMsgs <> written, let n = anonymous from, n > 0]
     outcome <-
       if allEmpty
         then pure (Right (writeAckIds, poison))
@@ -1163,8 +1163,8 @@ keylessSet :: AuthContext -> HS.HashSet Projects.ProjectId
 keylessSet = HS.fromList . (.config.otlpKeylessProjectIds)
 
 
+-- | An empty set never asks for the id, which can cost a scan of the resource's records.
 parseKeylessId :: HS.HashSet Projects.ProjectId -> Maybe Text -> Maybe Projects.ProjectId
--- An empty set never asks for the id, which can cost a scan of the resource's records.
 parseKeylessId keyless projectId = guard (not $ HS.null keyless) *> mfilter (`HS.member` keyless) (Projects.projectIdFromText =<< projectId)
 
 
@@ -1703,7 +1703,7 @@ httpExport label reqName reject process resourceAttrs appLogger appCtx tp keyM s
         let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
          in first refusal <$> try (encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runExport appLogger appCtx tp "http" label (process keyM req)))
   where
-    -- Exporters resend a 503 and give up on the rest; the 500 an escaping exception makes was dropped.
+    -- Exporters resend a 503, but not a 500 or a 4xx.
     refusal :: GrpcException -> ServerError
     refusal e = (case e.grpcError of GrpcUnauthenticated -> err401; GrpcInvalidArgument -> err400; _ -> err503){errBody = foldMap encodeUtf8 e.grpcErrorMessage}
 
@@ -1727,7 +1727,7 @@ logsServiceExport = otlpExport processLogsRequest
 -- | Process metrics request with optional API key from gRPC metadata (extracted for testing)
 processMetricsRequest :: (Concurrent :> es, DB es, Eff.Reader AuthContext :> es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => Maybe Text -> MS.ExportMetricsServiceRequest -> Eff es ()
 processMetricsRequest metadataApiKey req = do
-  when (metricRequestHasOverflow req) $ throwGrpc GrpcInternal "OTLP metric count exceeds BIGINT maximum"
+  when (metricRequestHasOverflow req) $ throwGrpc GrpcInvalidArgument "OTLP metric count exceeds BIGINT maximum"
   processSignalRequest "Metrics" "metrics" "Received metrics export request" "metrics" "metric_count" metadataApiKey req insertMetrics convertResourceMetricsToMetricRecords
 
 
@@ -1871,9 +1871,8 @@ decodeBusy :: IsString s => s
 decodeBusy = "OTLP ingest is decoding too many exports at once; retry"
 
 
--- | Run a direct export. A failure is logged, then answered as a gRPC status ('httpExport' maps it):
--- swallowed, it reached the client as success and the export was lost. Anything that is not already a
--- status is ours, hence UNAVAILABLE: resend.
+-- | Run a direct export. A failure is logged and thrown as a gRPC status, which 'httpExport' maps.
+-- Anything that is not already a status is ours, hence UNAVAILABLE: resend.
 runExport :: Logger -> AuthContext -> TracerProvider -> Text -> Text -> ATBackgroundCtx () -> IO ()
 runExport appLogger appCtx tp transport label task =
   tryAny (runBackground appLogger appCtx tp $ withSpanKind Server ("otlp." <> transport <> "." <> label) (("otlp.signal", OA.toAttribute label) : [("rpc.system", "grpc") | transport == "grpc"]) (const task)) >>= flip whenLeft_ \e -> do
@@ -1882,7 +1881,7 @@ runExport appLogger appCtx tp transport label task =
         level = if any ((`elem` [GrpcUnauthenticated, GrpcInvalidArgument]) . (.grpcError)) status then LogBase.LogInfo else LogAttention
     runLogT "monoscope" appLogger LogBase.LogInfo
       $ LogBase.logMessage level "OTLP_EXPORT_FAILED"
-      $ AE.object ["error_id" AE..= ("OTLP_EXPORT_FAILED" :: Text), "transport" AE..= transport, "handler" AE..= label, "error" AE..= show @Text e]
+      $ AE.object ["transport" AE..= transport, "handler" AE..= label, "error" AE..= show @Text e]
     maybe (throwGrpc GrpcUnavailable "OTLP ingest failed; retry") throwIO status
 
 

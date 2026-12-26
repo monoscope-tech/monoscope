@@ -291,7 +291,7 @@ spec = do
           `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
         http tr.trATCtx key >>= (`shouldSatisfy` isRight)
-        -- grpcFailure_answeredAsSuccess: a rejected or unwritten export was logged, then answered OK, so the client dropped it.
+        -- grpcFailure_answeredAsSuccess: a failed export was logged, then answered OK, so the client dropped it.
         status (Compr.none, logOf 1) `shouldReturn` Left GrpcUnauthenticated
         http tr.trATCtx "" `shouldReturn` Left 401
       -- Postgres down, on a key not yet looked up: it fails at once, where a write retries for its whole budget.
@@ -299,7 +299,7 @@ spec = do
       broken <- breakPools True False tr{trATCtx = ctx}
       http broken.trATCtx unseen `shouldReturn` Left 503
       withAsync (OtlpServer.runServer tr.trLogger broken.trATCtx tr.trTracerProvider) \_ -> do
-        void $ eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight
+        eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight >>= (`shouldSatisfy` isRight)
         status (Compr.none, BL.fromStrict $ encodeMessage $ createOtelLogAtTime unseen ["grpc"] frozenTime) `shouldReturn` Left GrpcUnavailable
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
