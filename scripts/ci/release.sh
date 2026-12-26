@@ -98,25 +98,20 @@ newer_trees() {
   git fetch -q "$REMOTE" master 2>/dev/null && git merge-base --is-ancestor "$1" FETCH_HEAD || return 1
   git log --format=%T "$1..FETCH_HEAD"
 }
-# The Mac usually builds the image first (one build at a time, skipping the heads that land meanwhile).
-# Poll the registry for up to IMAGE_WAIT_MINUTES (return 1 on timeout), and hand off only once a newer
-# master commit has an image (return 2), since its run then deploys. Handing off to any newer push
-# starved production: the commit being built was superseded before its image landed, every time.
-await_image() { # sha tree
-  local deadline=$((SECONDS + ${IMAGE_WAIT_MINUTES:-0} * 60)) digest trees t
-  while :; do
-    digest=$(registry_digest "$IMAGE:$1" 2>/dev/null || registry_digest "$IMAGE:tree-$2" 2>/dev/null) && { echo "$digest"; return; }
-    [ "$SECONDS" -lt "$deadline" ] || return 1
-    if [ "${GITHUB_REF:-}" = refs/heads/master ] && trees=$(newer_trees "$1"); then
-      for t in $trees; do
-        registry_digest "$IMAGE:tree-$t" >/dev/null 2>&1 || continue
-        echo "release: $1 is superseded by a newer master commit with an image; its run deploys" >&2
-        return 2
-      done
-    fi
-    echo "release: waiting for $IMAGE:$1 to be built on the Mac" >&2
-    sleep 60
-  done
+# The image this tree already has, if any. Returns 1 when it must be built, or 2 when a newer master
+# commit has an image, since that commit's run deploys. Never hand off to a newer push without one:
+# the commit being built was then superseded before its image landed, every time.
+find_image() { # sha tree
+  local trees t
+  registry_digest "$IMAGE:$1" 2>/dev/null || registry_digest "$IMAGE:tree-$2" 2>/dev/null && return
+  if [ "${GITHUB_REF:-}" = refs/heads/master ] && trees=$(newer_trees "$1"); then
+    for t in $trees; do
+      registry_digest "$IMAGE:tree-$t" >/dev/null 2>&1 || continue
+      echo "release: $1 is superseded by a newer master commit with an image; its run deploys" >&2
+      return 2
+    done
+  fi
+  return 1
 }
 
 # Production only moves forward along master: $1 must be on it, and :latest (promoted by every
@@ -134,7 +129,7 @@ current_master() {
 
 require_local_context() {
   local endpoint
-  [ -z "${GITHUB_ACTIONS:-}" ] || die "production image is missing; generate it locally on the Mac before updating the pull request"
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "this image is built on the Mac"
   [ "$(uname -s)" = Darwin ] || die "production image generation requires the Mac's local OrbStack builder"
   [ "${DOCKER_CONTEXT:-}" = orbstack ] || die "set DOCKER_CONTEXT=orbstack for local image generation"
   [ "${MONOSCOPE_BUILDER:-}" = monoscope-local-amd64 ] || die "set MONOSCOPE_BUILDER=monoscope-local-amd64; remote builders and fallback builds are prohibited"
@@ -150,18 +145,12 @@ require_local_builder() {
 }
 
 result() { output digest "$digest"; output fingerprint "$fingerprint"; printf '%s@%s\n' "$IMAGE" "$digest"; }
-# CI's lookup of the Mac's image, retagged for the commit, into the caller's digest. Leaves digest
-# empty, rather than failing, only when the runner may build the image instead.
+# CI's lookup of an existing image, retagged for the commit, into the caller's digest; empty when there is none.
 resolve() { # sha tree
-  local waited=0 fingerprint
-  digest=$(await_image "$1" "$2") || waited=$?
-  [ "$waited" != 2 ] || die "not building $1: a newer master commit's image deploys instead"
-  if [ "$waited" != 0 ]; then
-    [ "${IMAGE_BUILD_FALLBACK:-}" = true ] ||
-      die "production image is missing; generate it locally on the Mac (make deploy-image, or leave make image-follow running)"
-    digest=
-    return
-  fi
+  local found=0 fingerprint
+  digest=$(find_image "$1" "$2") || found=$?
+  [ "$found" != 2 ] || die "not building $1: a newer master commit's image deploys instead"
+  [ "$found" = 0 ] || { digest=; return 0; }
   fingerprint=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image}}' | node -e '
     let input = "";
     process.stdin.on("data", chunk => input += chunk);
@@ -201,7 +190,7 @@ build() {
     # No build imports a registry layer cache: any GH_TOKEN holder, PR code included, can write one.
     set --
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      echo "release: no image for $sha after the wait; building on the runner" >&2
+      echo "release: no image for $sha; building on the runner" >&2
     else
       require_local_builder
       set -- --builder "$MONOSCOPE_BUILDER"
@@ -277,7 +266,6 @@ worker() {
 
 case "${1:-}" in
   build) shift; build "$@" ;;
-  await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
   deps-image) deps=$(deps_image); output image "$deps"; echo "$deps" ;;
   deps-current) deps_current ;;
@@ -293,5 +281,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | await | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
 esac

@@ -4,16 +4,15 @@ Run checks locally before pushing. Use `make ci-signoff` to run the CI checks an
 The final status output shows which checks still need a remote run.
 
 GitHub runs checks without matching attestations on standard GitHub-hosted runners.
-For work from this Mac, generate production images locally with OrbStack before a push.
-GitHub Actions builds a master commit's image itself when the Mac has not pushed it within 45 minutes;
-the Mac only gets there first. Do not use production servers for image generation.
+GitHub Actions builds, signs and deploys the production image for every master commit. This Mac builds one
+only by hand (`make ship`, `make deploy-image`). Do not use production servers for image generation.
 
 A signoff records passing checks for specific file contents. It does not bypass failed checks or approve different contents.
 Repository push access identifies who can publish these records. A Git `Signed-off-by` trailer does not replace CI results.
 
 ## The short version
 
-Before the first run, [create the local builder](#local-amd64-images-on-this-mac).
+Before the first `make ship` or `make deploy-image`, [create the local builder](#local-amd64-images-on-this-mac).
 
 ```bash
 export DOCKER_CONTEXT=orbstack
@@ -114,9 +113,8 @@ Two deliberate differences from your normal `make test`:
   three slots, picked by a hash of the branch name, so sessions interleaving
   branches stop undoing each other's builds. `make ci-down` keeps them;
   `make ci-clean` deletes them for every checkout.
-- **Image builds queue.** `ci.sh image` holds a host-wide lock, so sign-offs and
-  image-follow build one image at a time, and a queued build of an already-built
-  tree reuses it. A sign-off's image build stops when that sign-off exits.
+- **Image builds queue.** `ci.sh image` holds a host-wide lock, so this Mac builds one
+  image at a time, and a queued build of an already-built tree reuses it.
   Each `integration-tests` invocation recreates only the ephemeral Postgres,
   MinIO, and TimeFusion service containers, so deterministic fixture IDs and
   telemetry rows never leak into the next run. The build-cache volumes remain.
@@ -195,10 +193,8 @@ detached process from that checkout. Preserve active watchers and other worktree
 
 ## Production images and deployment
 
-Same-repository PRs run `Production image ready` and publish a production image.
-Configure branch protection to require `Production image ready / Production image`
-and `Release regression tests` before merging. Fork and Dependabot PRs run checks but cannot publish production
-images; master builds their image after merge.
+Pull requests build no image. Master's Deploy workflow builds it on a GitHub runner, in parallel with the
+tests, unless this tree already has a signed one.
 
 Images are indexed by the complete committed source tree, `linux/amd64`, and the
 registry digests of both the dependency image and Debian runtime image. These
@@ -209,11 +205,10 @@ is deliberately conservative: even a file outside the Docker context can
 trigger a new image.
 
 Master reuses the existing immutable digest when these inputs match, including
-across squash merges. Changed sources or base-image digests require a new build,
-including a dependency-image update between the PR build and merge. Commit-SHA tags are
+across squash merges. Changed sources or base-image digests require a new build. Commit-SHA tags are
 aliases; the image retains OCI labels for the original build revision, source
 tree, input fingerprint, and builder. Its embedded `GIT_HASH` and
-`GIT_COMMIT_DATE` describe the original build, which can be the PR revision.
+`GIT_COMMIT_DATE` describe the original build, which can be another commit of the same tree.
 
 Image builds never update `latest`. After the test gate passes, the deployment
 job serializes with other GitHub deployments and checks the live master ref
@@ -288,16 +283,14 @@ DOCKER_CONTEXT=orbstack MONOSCOPE_BUILDER=monoscope-local-amd64 make deploy-imag
 
 `release.sh` checks the Mac host, explicit context, Unix socket, builder name,
 and sole `orbstack` node before image generation. Missing builders fail instead
-of falling back. CI can reuse and alias a completed registry image. On a miss, a pull
-request fails with instructions to build locally; master's Deploy workflow waits 45 minutes for
-the Mac, then builds on the runner, carrying the compile cache in the Actions cache.
+of falling back. CI reuses and aliases a completed registry image, and otherwise builds it on the runner.
 
 `make builder-setup` now creates only the local OrbStack builder. It rejects
 `BUILD_HOST` before any SSH or Docker operation. The default builder name is
 `monoscope-local-amd64`; select the context and builder explicitly as above.
 Registry pulls and pushes transfer artifacts. They do not move compilation to another host.
 
-`ci-signoff` runs checks and an image build. Report their progress separately.
+`ci-signoff` runs the checks and rehearses unapplied migrations on production's schema; it builds no image.
 The image fingerprint includes immutable dependency and runtime image digests.
 Local builds resolve base tags once and include their digests in the fingerprint.
 To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
@@ -305,7 +298,7 @@ To resume a build with the same dependency base, set `MONOSCOPE_DEPS_IMAGE` to
 Without that pin, `monoscope-deps:latest` is used only if master's `deps-image.yml` signed it
 (or the Mac key did); that run signs the index over the digests its own arch builds pushed, never a tag lookup.
 No image build imports a registry layer cache, which any GH_TOKEN holder can write, and the runner
-fallback restores no Actions cache, which any job in master's cache scope can write. CI containers,
+build restores no Actions cache, which any job in master's cache scope can write. CI containers,
 CLI releases, `make ci` and the proof guest run the deps image by that same signed digest.
 CI consumes the completed commit image or its source-tree alias. It verifies
 Linux AMD64, the source-tree label and the builder's signature before reuse. Changes to floating base
@@ -329,7 +322,7 @@ Deploying needs three values, read from the environment or `.env` (gitignored):
 | `CAPROVER_APP_TOKEN` | that app's deploy token (CapRover → app → Deployment) |
 | `CAPROVER_PASSWORD` | optional, admin password — only `make deploy-status` needs it |
 | `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service token; `make deploy-status` needs it since the CapRover dashboard API is behind Access |
-| `PROD_DB_SSH` | optional ssh host of production's Postgres container (or the file `~/.config/monoscope/prod-db-ssh`), never a PgDog URL; every image build then rehearses the migrations production has not applied on a schema-only copy of production (read-only), and refuses an image whose migration would fail there |
+| `PROD_DB_SSH` | optional ssh host of production's Postgres container (or the file `~/.config/monoscope/prod-db-ssh`), never a PgDog URL; every sign-off and local image build then rehearses the migrations production has not applied on a schema-only copy of production (read-only), and refuses an image whose migration would fail there |
 | `IMPACT_WORKER_HOST` | optional, ssh target of the KVM host; `make ship` then rebuilds the proof worker from the deployed image and restarts it (`make deploy-worker` alone) |
 
 The KVM host takes no SSH on its public address. `IMPACT_WORKER_HOST` (and `scripts/disk-guard/install.sh`,
@@ -361,7 +354,7 @@ by one of two trusted signers: the Mac builder's key, or keylessly by GitHub Act
 `https://github.com/monoscope-tech/monoscope/.github/workflows/production-image.yml@refs/heads/master`;
 pull requests and other branches never match). Every promotion verifies the signature, against the committed
 public key `scripts/ci/cosign.pub` or that identity, before using the digest: CI's image lookup, `:latest`, `make deploy`/`make ship`
-(rollbacks included), the CapRover deploy job, image-follow's "already built" skip, and the worker
+(rollbacks included), the CapRover deploy job, image-follow's wait for the production image, and the worker
 host's `worker-follow` (worker images are Mac-built and key-signed only). A missing key, a missing `cosign`, an unsigned digest, or a signature for a
 different tree stops the promotion. Reused images (same inputs) are verified first and rebuilt if unsigned.
 
@@ -386,8 +379,7 @@ of their inputs rebuilds rather than reuses them, and a rollback to one is refus
 
 ## Building the deploy image yourself
 
-`make deploy-image` uses the same `scripts/ci/release.sh` recipe as the PR and
-master image jobs. It requires a clean tree and registry access. It publishes
+`make deploy-image` uses the same `scripts/ci/release.sh` recipe as the master image job. It requires a clean tree and registry access. It publishes
 an immutable digest, a content-input tag, and commit-SHA and source-tree aliases
 without moving `latest`. Master reuses that artifact when its source tree matches.
 Image labels preserve who built it and from which revision.
@@ -400,7 +392,6 @@ CI resolves that alias once, then verifies and uses the immutable digest.
 |---|---|
 | `CHECKS="a b"` | restrict `make ci` / `make ci-status` to these checks |
 | `CI_FORCE=true` | re-run even when an attestation already exists |
-| `CI_KEEP_GOING=true` | don't stop the sweep at the first failure |
 | `CI_ALLOW_DEGRADED=true` | run checks whose capabilities are missing, unattested |
 | `CI_NO_ATTEST=true` | run, publish nothing |
 | `CI_SHARDS=n` | integration-test shard count (4, as on GitHub; more shards collide on the shared TimeFusion's fixed project ids) |
