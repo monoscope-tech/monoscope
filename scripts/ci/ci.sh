@@ -412,12 +412,14 @@ run_body() { # <check>
       # modules this tree lacks (reported dead) and lack them for modules it has (GHC can
       # recompile a module without rewriting its .hie, hiding every reference it makes).
       cabal build integration-tests unit-tests -j $CABAL_FLAGS "$CABAL_OPTS"
+      # Only this compiler's output: weeder refuses .hie files another GHC version left behind.
+      local dist; dist=$(echo dist-newstyle/build/*/"ghc-$(ghc --numeric-version)")
       rebuilt=$(python3 -c '
-import os, re, subprocess
+import os, re, subprocess, sys
 srcs = {re.sub(r"\.hs$", "", re.sub(r"^(src|shared/src|cli/exe|cli/test|cli|test/[a-z]+|app)/", "", p))
         for p in subprocess.check_output(["git", "ls-files", "*.hs"], text=True).splitlines()}
 missing = 0
-for root, _, files in os.walk("dist-newstyle"):
+for root, _, files in os.walk(sys.argv[1]):
     for fn in files:
         if not fn.endswith(".o"): continue
         o = os.path.join(root, fn)
@@ -432,14 +434,14 @@ for root, _, files in os.walk("dist-newstyle"):
                 if os.path.exists(p): os.remove(p)
             missing += 1
 print(missing)
-')
+' "$dist")
       [ "$rebuilt" -eq 0 ] || cabal build integration-tests unit-tests -j $CABAL_FLAGS "$CABAL_OPTS"
       command -v weeder >/dev/null 2>&1 || cabal install weeder --install-method=copy --installdir=/usr/local/bin --overwrite-policy=always
       python3 -c '
-import os, re, subprocess
+import os, re, subprocess, sys
 srcs = {re.sub(r"\.hs$", "", re.sub(r"^(src|shared/src|cli/exe|cli/test|cli|test/[a-z]+|app)/", "", p))
         for p in subprocess.check_output(["git", "ls-files", "*.hs"], text=True).splitlines()}
-for root, _, files in os.walk("dist-newstyle"):
+for root, _, files in os.walk(sys.argv[1]):
     for fn in files:
         if not fn.endswith(".hie"): continue
         f = os.path.join(root, fn)
@@ -447,8 +449,8 @@ for root, _, files in os.walk("dist-newstyle"):
         for sep in ("/build/", "/hie/", "-tmp/"):
             if sep in m: m = m.split(sep)[-1]
         if m not in srcs: os.remove(f)
-'
-      weeder --config weeder.toml --hie-directory dist-newstyle
+' "$dist"
+      weeder --config weeder.toml --hie-directory "$dist"
       ;;
     release-tests) release_tests ;;
     hlint)   hlint -j src/ shared/src cli ;;

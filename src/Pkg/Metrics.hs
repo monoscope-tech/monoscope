@@ -45,6 +45,7 @@ module Pkg.Metrics (
   otlpDecodeBusyRejected,
   freeTierSampledOut,
   unkeyedProjectRefused,
+  anonymousResourceDropped,
   inactiveProjectDropped,
   pubsubCredentialMismatch,
   pubsubUnbound,
@@ -412,6 +413,12 @@ unkeyedProjectRefused = mkCounter "monoscope.ingest.unkeyed_project.refused" Not
 {-# NOINLINE unkeyedProjectRefused #-}
 
 
+-- | OTLP resources carrying neither an API key nor a project id; dropped, as nothing says whose they are.
+anonymousResourceDropped :: Counter Int64
+anonymousResourceDropped = mkCounter "monoscope.ingest.anonymous_resource.dropped" Nothing
+{-# NOINLINE anonymousResourceDropped #-}
+
+
 -- | Pub/Sub messages whose body named a project that is unknown, deleted or deactivated.
 inactiveProjectDropped :: Counter Int64
 inactiveProjectDropped = mkCounter "monoscope.ingest.inactive_project.dropped" Nothing
@@ -431,7 +438,7 @@ pubsubUnbound = mkCounter "monoscope.ingest.pubsub.unbound" Nothing
 
 
 -- | OTLP messages whose every API key is unknown, revoked, or on a deleted project per a fresh
--- database read; acked without being stored or dead-lettered.
+-- database read; acked without being stored.
 deadIdentityDropped :: Counter Int64
 deadIdentityDropped = mkCounter "monoscope.ingest.dead_identity.dropped" Nothing
 {-# NOINLINE deadIdentityDropped #-}

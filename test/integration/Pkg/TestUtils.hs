@@ -325,7 +325,8 @@ migrationsChecksum :: IO Text
 migrationsChecksum = do
   files <- sort <$> listDirectory migrationsDirr
   sizes <- mapM (getFileSize . (migrationsDirr <>)) files
-  pure $ toText (show (zip files sizes))
+  -- The suffix versions 'ensureTemplateDatabase''s own setup, which a stored template also carries.
+  pure $ toText (show (zip files sizes)) <> " retention-off"
 
 
 -- | A short, filename-safe fingerprint of the migration set.
@@ -548,6 +549,8 @@ ensureTemplateDatabase connInfo templateDbName = do
       Safe.bracket (connect $ connInfo (toString templateDbName)) close $ \templateConn -> do
         _ <- Migration.runMigration templateConn Migration.defaultOptions MigrationInitialization
         _ <- Migration.runMigration templateConn Migration.defaultOptions $ MigrationDirectory migrationsDirr
+        -- Retention runs on the server's clock, so it deletes rows dated around 'frozenTime' mid-test.
+        void (PGS.query_ templateConn "SELECT remove_retention_policy(format('%I.%I', hypertable_schema, hypertable_name)::regclass)::text FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'" :: IO [Only (Maybe Text)])
         -- Nil user as sudo + demo project + test API key.
         void
           $ execute
