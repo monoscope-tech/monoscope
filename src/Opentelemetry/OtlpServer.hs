@@ -1514,7 +1514,6 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
     mkRecord validTime startTime attrs exemplars_ mType mValue fls temporality_ monotonic_ payloadBytes =
       Telemetry.MetricRecord
         { projectId = unUUIDId pid
-        , id = Nothing
         , metricName = mName
         , metricDescription = mDesc
         , metricUnit = mUnit
