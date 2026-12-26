@@ -72,9 +72,9 @@ document.addEventListener('click', (e) => {
   visit(url);
 });
 
-// hyperscript finds what to clean up by its marker, which the server's markup never carries.
-(window as any).htmx?.config.morphIgnore.push('data-hyperscript-powered');
 (window as any).htmx?.registerExtension('page-navigation', {
+  // hyperscript finds what to clean up by its marker, which the server's markup never carries.
+  init: () => (window as any).htmx.config.morphIgnore.push('data-hyperscript-powered'),
   htmx_before_request(_elt: Element, { ctx }: any) {
     if (!isPageSwap(ctx)) return;
     abortCurrent?.();
