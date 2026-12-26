@@ -31,7 +31,7 @@ import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Telemetry qualified as TelemetryPage
 import Pkg.AI qualified as AI
-import Pkg.Components.Table (Table (..))
+import Pkg.Components.Table (Features (pagination), Pagination (..), Table (..))
 import Pkg.Decisions qualified as Decisions
 import Pkg.GenAI qualified as GenAI
 import Pkg.TestUtils
@@ -288,7 +288,7 @@ spec = around withTestResources do
           page n size search = do
             LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody t))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing n size search from to Nothing (Just "1") Nothing
             pure (map (.key) (toList t.rows), (\p -> (p.currentPage, p.totalCount)) <$> t.features.pagination)
-      forM_ [1 .. 5 :: Int] \i -> do
+      forM_ ([1 .. 5] :: [Int]) \i -> do
         let conv = "conv-" <> show i
         ingestSpanLinked tr apiKey ("d" <> show i) ("e" <> show i) Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] (addUTCTime (negate $ fromIntegral i) now)
       page Nothing (Just "2") Nothing `shouldReturn` (["conv-1", "conv-2"], Just (0, 5))
