@@ -40,10 +40,11 @@ import Data.Effectful.Sleep (Sleep)
 import Data.Foldable1 qualified as F1
 import Data.HashSet qualified as HS
 import Data.List (partition)
+import Data.List qualified as L
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -457,7 +458,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
   body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || isJust cached)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
           (units, (evals, scoresCapped)) <- flip fromMaybe (pure <$> cached) do
-            fresh <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
+            fresh <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
             fresh <$ unless (null $ fst fresh) (liftIO $ Cache.purgeExpired llmReads >> Cache.insert llmReads (snapshotKey pid window) fresh)
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
@@ -1066,16 +1067,13 @@ evaluateSignals pid = do
       where
         clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
 
-    -- Every message once, as "role: text". A call either repeats the history before it, and then replaces
-    -- the thread it continues, or sends only its own turn, and then adds to it.
+    -- As "role: text". A call's input may repeat all, some or none of the history: only what is not there
+    -- yet is added, counting repeats, so a request the user makes twice is there twice.
     conversationHistory :: [Call] -> [Text]
-    conversationHistory calls = concat $ foldl' continue [] [(map line $ msgs c "input", map line $ msgs c "output") | c <- source]
+    conversationHistory calls = foldl' (\seen c -> seen <> (map line (msgs c "input") L.\\ seen) <> map line (msgs c "output")) [] source
       where
         source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
         inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-        continue threads (input, output) = filter (not . repeatedBy input) threads <> [input <> output]
-        repeatedBy input thread = length input >= length thread && isJust (opening thread) && opening input == opening thread
-        opening = find $ \l -> not $ any (`T.isPrefixOf` l) ["system: ", "developer: "]
         msgs c = genAIMessages (unAesonTextMaybe c.attributes)
         line (messageParts -> (role, parts)) = role <> ": " <> unwords (map part parts)
         part p = case p ^? AL.key "type" . AL._String of

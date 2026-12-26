@@ -3,7 +3,7 @@
 module Opentelemetry.GenAISpec (spec) where
 
 import BackgroundJobs qualified
-import Control.Lens ((.~), (^..), (^?))
+import Control.Lens ((.~), (^.), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, values, _Number, _String)
 import Data.ByteString qualified as BS
@@ -241,6 +241,9 @@ spec = around withTestResources do
       newJudge
       judgeAt now 0.05 pass
       verdicts `shouldReturn` [(Just "conv-late", Evals.Failed)]
+      -- judge_scoreAfterThePastRange: a range that ended before the verdict was given still flags the conversation.
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody past))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing from (Just $ toText $ iso8601Show $ addUTCTime (-600) now) Nothing (Just "1")
+      [c.key | c <- toList past.rows, LLM.FailedScore{} <- c.signals] `shouldBe` ["conv-late"]
       -- judge_recreatedVerdictReplacesOld: rewording a judge is a delete and a create under the same name.
       deleteJudge >> newJudge
       judgeAt (addUTCTime 60 now) 0.95 pass
@@ -257,20 +260,20 @@ spec = around withTestResources do
       judgeAt (addUTCTime 180 now) 0.95 $ whenM ((== 1) <$> atomicModifyIORef' asked (\n -> (n + 1, n + 1))) $ judgeAt (addUTCTime 180 now) 0.95 $ modifyIORef' asked (+ 1)
       readIORef asked `shouldReturn` 3
       (sort . map fst <$> verdicts) `shouldReturn` [Just "conv-late", Just "conv-more"]
-      -- judge_readsEveryTurn: an app that sends only each turn's messages had just its last turn judged; one that resends them is read once.
-      let turn conv trId n ago input reply = step conv "chat" trId n ago [("gen_ai.input.messages", input), ("gen_ai.output.messages", said "assistant" reply)]
-          both a b = T.dropEnd 1 a <> "," <> T.drop 1 b
-      ingestSpanReq tr $ mergeSpanRequests
-        [ turn "conv-turns" "b5" 9004 1000 (said "user" "Where is order 14?") "Not my problem"
-        , turn "conv-turns" "b5" 9005 990 (said "user" "Please check") "It ships today"
-        , turn "conv-resent" "b6" 9006 1000 (said "user" "Where is order 15?") "Looking now"
-        , turn "conv-resent" "b6" 9007 990 (said "user" "Where is order 15?" `both` said "assistant" "Looking now" `both` said "user" "And?") "It ships today"
-        ]
+      -- judge_readsEveryTurn: an app that sends only each turn's messages had just its last turn judged. Whatever
+      -- part of the history a call resends is read once, but a request or a reply made twice is read twice.
+      let turn conv trId n ago input reply = step conv "chat" trId n ago [("gen_ai.input.messages", "[" <> T.intercalate "," (map (T.dropEnd 1 . T.drop 1 . uncurry said) input) <> "]"), ("gen_ai.output.messages", said "assistant" reply)]
+          system = ("system", "You are ShopBot")
+          first' = ("user", "Where is order 14?")
+          again = ("user", "Please check")
+          expected = ["system: You are ShopBot", "user: Where is order 14?", "assistant: Looking", "user: Please check", "assistant: Looking", "user: Please check", "assistant: It ships today"]
+      forM_ (zip3 [0 ..] ["conv-new-only", "conv-resent", "conv-trimmed"] [([system, first'], [system, again], []), ([system, first'], [system, first', ("assistant", "Looking"), again], [system, first', ("assistant", "Looking"), again, ("assistant", "Looking"), again]), ([system, first'], [system, ("assistant", "Looking"), again], [again, ("assistant", "Looking"), again])])
+        $ \(k, conv, (one', two, three)) ->
+          ingestSpanReq tr $ mergeSpanRequests $ [turn conv ("c" <> show (k :: Int)) (9100 + 10 * k) 1000 one' "Looking", turn conv ("c" <> show k) (9101 + 10 * k) 990 two "Looking"] <> [turn conv ("c" <> show k) (9102 + 10 * k) 980 three "It ships today" | not (null three)]
       read' <- newIORef []
-      runTestBg (addUTCTime 240 now) tr $ deciding (\d -> answeringAll 0.95 d <$ modifyIORef' read' (show @Text d.state :)) $ LLM.evaluateSignals pid
-      states <- readIORef read'
-      [map (`T.count` s) ["Not my problem", "It ships today"] | s <- states, "order 14" `T.isInfixOf` s] `shouldBe` [[1, 1]]
-      [map (`T.count` s) ["assistant: Looking now", "It ships today"] | s <- states, "order 15" `T.isInfixOf` s] `shouldBe` [[1, 1]]
+      runTestBg (addUTCTime 240 now) tr $ deciding (\d -> answeringAll 0.95 d <$ modifyIORef' read' ((d.state ^. key "conversation" . _String) :)) $ LLM.evaluateSignals pid
+      let messageLines = filter (\l -> any (`T.isPrefixOf` l) ["system: ", "user: ", "assistant: "]) . lines
+      readIORef read' >>= (`shouldMatchList` [take 5 expected, expected, expected]) . map messageLines
       -- judge_scoreIsDatedWhenGiven: dated at the conversation's end, it fell before every monitor's window.
       telemetryDbQuery tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = 'gen_ai.evaluation.result' AND timestamp < ? |] (pid, now) `shouldReturn` [Only (0 :: Int)]
       deleteJudge
