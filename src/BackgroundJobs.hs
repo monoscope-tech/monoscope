@@ -392,6 +392,11 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     CompressReplaySessions -> Replay.compressAndMergeReplaySessions
     MergeReplaySession pid sid -> Replay.mergeReplaySession pid sid
     ExpireReplayData -> Replay.expireOldReplayData
+    -- Admin verbs exist only on TimeFusion's simple protocol, hence Session.script. 31 days keeps 30 whole ones in every time zone.
+    ExpireTelemetry -> do
+      pids <- Projects.thirtyDayRetentionProjects
+      forM_ pids \pid -> withHasqlTimefusion $ Hasql.use $ Session.script $ "EXPIRE PROJECT '" <> pid.toText <> "' OLDER THAN 31 DAYS"
+      Log.logInfo "Expired telemetry past the 30-day plan retention" ("project_count", length pids)
     -- 48h expiry + 30d grace so "Link expired" still renders before deletion.
     ExpireShareEvents -> do
       now <- Time.currentTime
@@ -1161,7 +1166,7 @@ runDailyJobScheduling authCtx =
           -- ExpireReplayData is the 30-day replay retention sweep; it re-enqueues itself
           -- if it hit the batch cap, so backlog drains across multiple runs.
           enqueueJobs authCtx
-            $ [Jobs.MonoscopeAdminDaily, Jobs.UsageAuditReport, Jobs.ExpireReplayData, Jobs.ExpireShareEvents, Jobs.SlackConnectSweep]
+            $ [Jobs.MonoscopeAdminDaily, Jobs.UsageAuditReport, Jobs.ExpireReplayData, Jobs.ExpireTelemetry, Jobs.ExpireShareEvents, Jobs.SlackConnectSweep]
             <> [Jobs.CleanupDemoProject | dayOfWeek currentDay == Monday]
           -- Spread over six hours so installs do not all report at midnight.
           when (UsageTelemetry.modeOf authCtx.config /= UsageTelemetry.Off) $ liftIO (randomRIO (0, 6 * 3600 :: Int)) >>= \delay -> enqueueAt authCtx (addUTCTime (fromIntegral delay) currentTime) [Jobs.UsageReport]

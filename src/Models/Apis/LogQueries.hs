@@ -354,8 +354,8 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
 -- refused; GROUP BY ROLLUP stays legal because only a leading ROLLUP is rejected.
 --
--- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
--- [True,True,True,True,True,True,True,True,True,True,True]
+-- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "EXPIRE PROJECT 'p' OLDER THAN 30 DAYS", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
+-- [True,True,True,True,True,True,True,True,True,True,True,True]
 --
 -- Mixed case, SELECT … INTO, and EXPLAIN ANALYZE DELETE (which runs the delete) are refused;
 -- a quoted identifier named like a verb is conservatively refused too (telemetry never needs it):
