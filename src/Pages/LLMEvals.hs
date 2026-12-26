@@ -34,6 +34,7 @@ module Pages.LLMEvals (
 ) where
 
 import Data.Aeson qualified as AE
+import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
@@ -56,6 +57,7 @@ import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
+import Models.Telemetry.LLMTypes (Evaluation (..), Score (..), Verdict (..))
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), callout_, localTimeFmt_, tonePill_)
@@ -67,7 +69,6 @@ import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
-import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
@@ -78,14 +79,6 @@ import Web.Links
 
 
 -- * Scores
-
-
-data Verdict = Passed | Failed | Measured Double | Labelled Text | Errored
-  deriving stock (Eq, Show)
-
-
-data Score = Score {name :: Text, verdict :: Verdict, reason :: Maybe Text}
-  deriving stock (Eq, Show)
 
 
 -- | The verdict an event's error, label and value add up to. Labels are free text, so only the
@@ -103,20 +96,6 @@ verdictOf err label value
   | otherwise = fromMaybe Errored $ (Measured <$> value) <|> (Labelled <$> nonEmptyT label)
   where
     word = T.toLower . T.strip <$> label
-
-
--- | A score event with what it judged: a step (its parent span), a trace, or a conversation.
-data Evaluation = Evaluation
-  { score :: Score
-  , at :: UTCTime
-  , traceId :: Text
-  , parentId :: Maybe Text
-  , conversation :: Maybe Text
-  , target :: Maybe Text
-  , rater :: Maybe Text
-  -- ^ The member who gave it on the conversation page; an evaluator's score has none.
-  }
-  deriving stock (Show)
 
 
 eventName, humanSource :: Text
@@ -347,11 +326,14 @@ conversationRatePostH pid form = act do
     | maybe False ((> 2000) . T.length) reason -> pure $ Left RatingCommentTooLong
     | Just verdict <- M.lookup form.rating $ M.fromList [("good", Passed), ("bad", Failed)] -> do
         let score = Score humanScore verdict reason
-        bimapF (const RatingNotSaved) (const $ Rated score)
-          $ Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite
-          $ Telemetry.mintOtelLogIds
-          $ V.singleton
-          $ evaluationEvent pid Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
+        saved <-
+          Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite
+            $ Telemetry.mintOtelLogIds
+            $ V.singleton
+            $ evaluationEvent pid Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
+        -- The LLM tabs would otherwise show the scores from before this rating.
+        liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< liftIO (Cache.keys ctx.llmReadsCache)
+        pure $ bimap (const RatingNotSaved) (const $ Rated score) saved
     | otherwise -> pure $ Left RatingUnknown
 
 

@@ -29,6 +29,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AL
+import Data.Cache qualified as Cache
 import Data.Char (isAlpha)
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
@@ -59,9 +60,10 @@ import Models.Ids qualified as Projects
 import Models.Projects.DashboardTemplates qualified as DashboardTemplates
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
+import Models.Telemetry.LLMTypes (Unit (..))
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
-import Pages.Containers (mkWindowOr, windowed)
+import Pages.Containers (mkWindowOr, snapshotKey, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
@@ -131,69 +133,6 @@ data Conversation = Conversation
   -- ^ The first tool call, named when no prompt was captured (Pi sends only each turn's delta).
   }
   deriving stock (Generic, Show)
-
-
--- | One trace's GenAI spans within an hour, aggregated in the store; a trace-less record (a log) is its own unit.
-data Unit = Unit
-  { unit :: Text
-  , conversation :: Maybe Text
-  , agent :: Maybe Text
-  , model :: Maybe Text
-  , user :: Maybe Text
-  , service :: Maybe Text
-  , started :: UTCTime
-  , lastSeen :: UTCTime
-  , endUs :: Int64
-  , llmCalls :: Int64
-  , toolCalls :: Int64
-  , agentRuns :: Int64
-  , tokens :: Double
-  , cost :: Maybe Double
-  , errors :: Int64
-  , toolErrors :: Int64
-  , modelErrors :: Int64
-  , truncated :: Int64
-  , filtered :: Int64
-  , repeats :: Int64
-  , maxInput :: Maybe Double
-  , firstPreview :: Maybe Text
-  , firstTool :: Maybe Text
-  }
-  deriving stock (Generic, Show)
-  deriving anyclass (HI.DecodeRow)
-
-
--- | One trace's hours as one unit. Repeats are summed per hour, so a tool call repeated across an
--- hour boundary goes uncounted.
-instance Semigroup Unit where
-  a <> b =
-    Unit
-      { unit = a.unit
-      , conversation = max a.conversation b.conversation
-      , agent = max a.agent b.agent
-      , model = max a.model b.model
-      , user = max a.user b.user
-      , service = max a.service b.service
-      , started = min a.started b.started
-      , lastSeen = max a.lastSeen b.lastSeen
-      , endUs = max a.endUs b.endUs
-      , llmCalls = a.llmCalls + b.llmCalls
-      , toolCalls = a.toolCalls + b.toolCalls
-      , agentRuns = a.agentRuns + b.agentRuns
-      , tokens = a.tokens + b.tokens
-      , cost = both (+) a.cost b.cost
-      , errors = a.errors + b.errors
-      , toolErrors = a.toolErrors + b.toolErrors
-      , modelErrors = a.modelErrors + b.modelErrors
-      , truncated = a.truncated + b.truncated
-      , filtered = a.filtered + b.filtered
-      , repeats = a.repeats + b.repeats
-      , maxInput = max a.maxInput b.maxInput
-      , firstPreview = both min a.firstPreview b.firstPreview
-      , firstTool = both min a.firstTool b.firstTool
-      }
-    where
-      both f x y = liftA2 f x y <|> x <|> y
 
 
 -- | A conversation with no captured prompt is named after its first tool call, else its agent.
@@ -507,9 +446,14 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
       -- Datasets and prompts are kept, not observed: no time range applies, and their short lists arrive with the page.
       kept = view `elem` [DatasetsView, PromptsView]
-  body <- withDeferredBody (deferredM <|> "1" <$ guard kept) "llmContainer" url (tableSkeleton_ 8) do
+  llmReads <- (.llmReadsCache) <$> ask @AuthContext
+  -- Only a tab's first request reuses another tab's reads: a refresh always reads again.
+  cached <- if isNothing deferredM && view `elem` [ConversationsView, SignalsView, TopicsView] then liftIO $ Cache.lookup llmReads $ snapshotKey pid window else pure Nothing
+  body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || isJust cached)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
-          (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
+          (units, (evals, scoresCapped)) <- flip fromMaybe (pure <$> cached) do
+            fresh <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
+            fresh <$ unless (null $ fst fresh) (liftIO $ Cache.purgeExpired llmReads >> Cache.insert llmReads (snapshotKey pid window) fresh)
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
