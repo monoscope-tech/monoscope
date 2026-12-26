@@ -284,11 +284,14 @@ spec = do
         let budget = tr.trATCtx.ingestBudget
             holdingAll :: (Bool -> IO a) -> IO a
             holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
-            http = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
+            httpAs presented = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider presented Nothing (encodeMessage $ createOtelLogAtTime (fromMaybe "" presented) ["decode budget"] frozenTime)
+            http = httpAs (Just key)
         holdingAll (\_ -> (,) . first (.grpcError) <$> try @_ @GrpcException (export (Compr.none, logOf 1)) <*> (first errHTTPCode <$> http))
           `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
         http >>= (`shouldSatisfy` isRight)
+        -- otlpHttp_invalidKey_is401: it answered 500, as if the server had failed.
+        traverse (fmap (first errHTTPCode) . httpAs) ([Nothing, Just "not-a-key"] :: [Maybe Text]) `shouldReturn` [Left 401, Left 401]
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]

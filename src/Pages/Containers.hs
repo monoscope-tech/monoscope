@@ -9,7 +9,7 @@
 -- happen here in Haskell over that result. That keeps the store doing exactly one short-window
 -- read per page view, which matters because wide aggregates over @otel_metrics@ are the query
 -- shape that has repeatedly OOM-killed TimeFusion.
-module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, mkWindow, windowed, infraSnapshot, snapshotBody, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, utilizationClass, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
+module Pages.Containers (containersGetH, containerDetailGetH, ContainersGet (..), ContainerVM (..), ContainerFilters (..), applyFilters, matchesAny, matchesFilter, mkWindow, mkWindowOr, windowed, infraSnapshot, snapshotBody, infrastructureBW, pctText, runtimeLabel, formatBytes, coresText, utilizationClass, freshnessLabel, emDash_, readyBadge_, kqlFilter, nodeField, clusterField) where
 
 import Data.Cache qualified as Cache
 import Data.Default (def)
@@ -32,7 +32,7 @@ import Pkg.Components.Widget qualified as Widget
 import Relude
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (drawerRowAttrs_, faSprite_, formatBytes, formatFixedCommas, kqlQuoted, showFFloat')
+import Utils (drawerRowAttrs_, faSprite_, formatBytes, formatFixedCommas, kqlQuoted, nonEmptyT, showFFloat')
 import Web.Links
 
 
@@ -98,6 +98,12 @@ matchesFilter selected = matchesAny selected . maybeToList
 
 mkWindow :: Time.Time :> es => Maybe Text -> Maybe Text -> Maybe Text -> Eff es TimePicker.TimeWindow
 mkWindow fromParam toParam sinceParam = (\now -> TimePicker.mkTimeWindow now fromParam toParam sinceParam) <$> Time.currentTime
+
+
+-- | 'mkWindow' opening on @fallback@ rather than the app-wide five minutes. The refreshing shell
+-- resends an unset picker as @since=&from=&to=@, so blanks count as absent.
+mkWindowOr :: Time.Time :> es => Text -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es TimePicker.TimeWindow
+mkWindowOr fallback fromP toP sinceP = mkWindow fromP toP $ nonEmptyT sinceP <|> (fallback <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
 
 
 -- | The one cached snapshot every infrastructure view is a projection of.

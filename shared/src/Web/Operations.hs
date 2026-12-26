@@ -156,6 +156,11 @@ operations =
   , -- Endpoints
     op "list_endpoints" GET "/endpoints" (Just View) "List endpoints" [list "endpoints list" (paging <> [flag "search" "TEXT" "Substring filter" (Query "search") Str, flag "outgoing" "" "Only outgoing endpoints" (Query "outgoing") Switch]) "id" [self "method" Plain, self "host" Brand, self "url_path" Plain, col "service" "service_name" Muted]]
   , op "get_endpoint" GET "/endpoints/{endpoint_id}" (Just View) "Get endpoint by ID" [at "endpoints get" []]
+  , -- LLM datasets and prompts
+    op "list_llm_datasets" GET "/llm_datasets" (Just View) "List LLM test-case datasets" [list "llm-datasets list" [] "name" [col "cases" "cases" Numeric, col "updated" "updated_at" Muted]]
+  , op "get_llm_dataset" GET "/llm_datasets/{dataset}" (Just View) "Get a dataset's test cases, in the format Pydantic Evals loads" [at "llm-datasets get" []]
+  , op "list_llm_prompts" GET "/llm_prompts" (Just View) "List managed LLM prompts" [list "llm-prompts list" [] "name" [col "live" "live_version" Numeric, col "latest" "latest_version" Numeric, col "updated" "updated_at" Muted]]
+  , op "get_llm_prompt" GET "/llm_prompts/{prompt}" (Just View) "Get a prompt's live template, or another version" [at "llm-prompts get" [flag "version" "N" "Version to read (default: the live one)" (Query "version") Int]]
   , -- Log patterns
     op "list_log_patterns" GET "/log_patterns" (Just View) "List log patterns" [list "log-patterns list" paging "id" [col "count" "occurrence_count" Numeric, col "last" "last_seen_at" Muted, col "pattern" "pattern_hash" Plain]]
   , op "get_log_pattern" GET "/log_patterns/{pattern_id}" (Just View) "Get log pattern by ID" [at "log-patterns get" []]

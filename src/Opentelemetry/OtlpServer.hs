@@ -102,7 +102,7 @@ import Pkg.UsageTelemetry qualified as UsageTelemetry
 import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
-import Servant (NoContent (..), ServerError (..), err400, err404, err503)
+import Servant (NoContent (..), ServerError (..), err400, err401, err404, err503)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.IO.Unsafe (unsafePerformIO)
 import System.Logging qualified as Log
@@ -1727,7 +1727,14 @@ httpExport reqName reject process resourceAttrs appLogger appCtx tp keyM sender 
       Left err -> pure $ Left err400{errBody = encodeUtf8 ("invalid " <> reqName <> " protobuf: " <> toText err)}
       Right req' ->
         let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
-         in Right . encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runBackground appLogger appCtx tp (process keyM req))
+         in handleJust callerFault (pure . Left) $ Right . encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runBackground appLogger appCtx tp (process keyM req))
+  where
+    -- A refusal the sender can fix; anything else is ours and stays a 500.
+    callerFault (e :: GrpcException) =
+      (\status -> status{errBody = maybe "" encodeUtf8 e.grpcErrorMessage}) <$> case e.grpcError of
+        GrpcUnauthenticated -> Just err401
+        GrpcInvalidArgument -> Just err400
+        _ -> Nothing
 
 
 -- | Shared body of the metadata-less Export handlers below: dispatch the signal's

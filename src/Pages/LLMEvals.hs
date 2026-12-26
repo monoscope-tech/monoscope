@@ -10,15 +10,17 @@ module Pages.LLMEvals (
   Experiment (..),
   Case (..),
   Change (..),
-  evaluationEvent,
   failureLabel,
   selectEvaluations,
   evaluationsOf,
   summarise,
   scorePill_,
+  dash_,
+  number_,
   scoreColumns,
   scoreCard_,
   selectExperiments,
+  withTotals,
   runCap,
   experimentColumns,
   changeOf,
@@ -32,7 +34,6 @@ module Pages.LLMEvals (
 ) where
 
 import Data.Aeson qualified as AE
-import Data.Aeson.KeyMap qualified as KM
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
@@ -44,6 +45,7 @@ import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful (Eff, (:>))
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Labeled (Labeled)
 import Effectful.Reader.Static (ask)
 import Effectful.Time qualified as Time
@@ -55,10 +57,9 @@ import Lucid.Hyperscript (__)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Numeric (showFFloat)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), callout_, localTimeFmt_, tonePill_)
-import Pages.Containers (mkWindow, windowed)
+import Pages.Containers (mkWindowOr, pctText, windowed)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
@@ -67,10 +68,11 @@ import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
+import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
-import Utils (countNoun, drawerRowAttrs_, faSprite_, formatUTC, getDurationNSMS, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, truncateText)
+import Utils (countNoun, drawerRowAttrs_, faSprite_, fmtDate, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -128,7 +130,7 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
   where
     event = base{Telemetry.context = (\c -> c{Telemetry.trace_id = Just e.traceId}) <$> base.context}
     base = Telemetry.mkSystemLog pid eventName Telemetry.SLInfo ("evaluation: " <> e.score.name <> " " <> verdictText e.score.verdict) attrs Nothing e.at
-    attrs = case nestedJsonFromDotNotation (catMaybes fields) of AE.Object o -> KM.toMapText o; _ -> mempty
+    attrs = fold $ jsonToMap $ nestedJsonFromDotNotation $ catMaybes fields
     fields =
       [ Just ("gen_ai.evaluation.name", AE.String e.score.name)
       , ("gen_ai.evaluation.score.label",) . AE.String <$> label
@@ -191,7 +193,7 @@ data EvaluationRow = EvaluationRow UTCTime Text (Maybe Text) (Maybe Text) (Maybe
 
 -- | Which conversation each score belongs to: the one it names, else the one its trace is part of.
 evaluationsOf :: [(Text, [Text])] -> [Evaluation] -> Map Text [Evaluation]
-evaluationsOf conversations evals = M.fromListWith (flip (<>)) [(key, [e]) | e <- evals, Just key <- [mfilter (`M.member` byKey) e.conversation <|> M.lookup e.traceId byTrace]]
+evaluationsOf conversations evals = M.fromListWith (<>) [(key, [e]) | e <- reverse evals, Just key <- [mfilter (`M.member` byKey) e.conversation <|> M.lookup e.traceId byTrace]]
   where
     byKey = M.fromList conversations
     byTrace = M.fromList [(t, key) | (key, traces) <- conversations, t <- traces]
@@ -205,7 +207,7 @@ summarise :: [Evaluation] -> [ScoreSummary]
 summarise evals =
   sortOn
     (Down . length . (.scores))
-    [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (flip (<>)) [((e.score.name, e.target, isJust e.rater), one e) | e <- evals]]
+    [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (<>) [((e.score.name, e.target, isJust e.rater), one e) | e <- reverse evals]]
 
 
 -- | A set of verdicts at a glance: a pass rate, else an average, else its most common labels.
@@ -217,15 +219,10 @@ data Digest = PassRate Double | Average Double | Labels [(Text, Int)] | NoResult
 -- [PassRate 0.75,Average 0.75,Labels [("a",2),("b",1)],NoResult]
 digest :: [Verdict] -> Digest
 digest vs
-  | not (null judged) = PassRate $ mean [bool 0 1 (v == Passed) | v <- judged]
-  | not (null measured) = Average $ mean measured
-  | not (null labelled) = Labels $ sortWith (Down . snd) $ M.toList $ M.fromListWith (+) $ map (,1) labelled
+  | Just xs <- nonEmpty [bool 0 1 (v == Passed) | v <- vs, v `elem` [Passed, Failed]] = PassRate $ average1 xs
+  | Just xs <- nonEmpty [x | Measured x <- vs] = Average $ average1 xs
+  | ls@(_ : _) <- [(l, 1) | Labelled l <- vs] = Labels $ sortWith (Down . snd) $ M.toList $ M.fromListWith (+) ls
   | otherwise = NoResult
-  where
-    judged = filter (`elem` [Passed, Failed]) vs
-    measured = [x | Measured x <- vs]
-    labelled = [l | Labelled l <- vs]
-    mean xs = sum xs / fromIntegral (length xs)
 
 
 -- | Two decimals at most, without trailing zeros.
@@ -235,7 +232,7 @@ digest vs
 formatScore :: Double -> Text
 formatScore x = if trimmed == "-0" then "0" else trimmed
   where
-    trimmed = T.dropWhileEnd (== '.') $ T.dropWhileEnd (== '0') $ toText $ showFFloat (Just 2) x ""
+    trimmed = T.dropWhileEnd (== '.') $ T.dropWhileEnd (== '0') $ showFFloat' 2 x
 
 
 verdictText :: Verdict -> Text
@@ -267,15 +264,11 @@ scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" 
       Labelled _ -> NeutralBadge
 
 
-percent :: Double -> Text
-percent r = show (round (100 * r) :: Int) <> "%"
-
-
 digest_ :: Digest -> Html ()
 digest_ = \case
   PassRate r -> div_ [class_ "flex items-center gap-2"] do
-    div_ [class_ "h-1.5 flex-1 overflow-hidden rounded-full bg-fillWeak"] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> percent r] ""
-    strong_ [class_ "w-10 text-right font-medium tabular-nums text-textStrong"] $ toHtml $ percent r
+    div_ [class_ "h-1.5 flex-1 overflow-hidden rounded-full bg-fillWeak"] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> pctText r] ""
+    strong_ [class_ "w-10 text-right font-medium tabular-nums text-textStrong"] $ toHtml $ pctText r
     span_ [class_ "sr-only"] "passed"
   Average x -> span_ [class_ "text-textWeak"] $ "avg " >> strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml $ formatScore x)
   Labels ls -> div_ [class_ "flex flex-wrap gap-1"] do
@@ -286,6 +279,10 @@ digest_ = \case
 
 dash_ :: Html ()
 dash_ = span_ [class_ "text-textWeak"] "—"
+
+
+number_ :: Text -> Html ()
+number_ = span_ [class_ "tabular-nums text-textWeak"] . toHtml
 
 
 scoreColumns :: [Column ScoreSummary]
@@ -370,9 +367,9 @@ scoreRow_ by s = div_ [class_ "flex flex-col gap-1"] do
 
 
 -- | A conversation's scores, and the form that adds yours.
-scoreCard_ :: Projects.ProjectId -> Maybe Text -> Text -> Maybe Text -> [Evaluation] -> Html ()
+scoreCard_ :: Projects.ProjectId -> Text -> Text -> Maybe Text -> [Evaluation] -> Html ()
 scoreCard_ pid viewer trId conversation evals = do
-  let (mine, others) = partition (\e -> isJust e.rater && e.rater == viewer) evals
+  let (mine, others) = partition ((== Just viewer) . (.rater)) evals
   -- A long conversation is scored every turn: one line per evaluator, with why it last failed.
   forM_ (summarise others) \s -> case s.scores of
     e :| [] -> scoreRow_ (if s.human then "Teammate" else fromMaybe "Evaluator" e.target) e.score
@@ -414,33 +411,40 @@ data Experiment = Experiment
   deriving stock (Show)
 
 
--- | The window's runs, newest first.
-selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Experiment]
-selectExperiments pid from to = Hasql.withHasqlTimefusion do
-  runs <-
-    map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
-      <$> Hasql.interp
-        [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
+-- | The window's runs, newest first and without their totals; @only@ narrows them to one dataset, before the cap.
+selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe Text -> Eff es [Experiment]
+selectExperiments pid from to only =
+  Hasql.withHasqlTimefusion
+    $ map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
+    <$> Hasql.interp
+      [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
           COALESCE(attributes ->> 'name', name, 'experiment'), attributes ->> 'task_name', attributes ->> 'dataset_name',
           attributes ->> 'n_cases', attributes ->> 'assertion_pass_rate'
         FROM otel_logs_and_spans
-        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment'
+        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment' ^{inDataset}
         ORDER BY timestamp DESC LIMIT #{runCap} |]
-  totals <- case nonEmpty runs of
+  where
+    inDataset = foldMap (\d -> [HI.sql| AND attributes ->> 'dataset_name' = #{d} |]) only
+
+
+-- | Adds cost and crashes to @wanted@; @runs@, all of the window's, tells which of them share a trace.
+withTotals :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> [Experiment] -> [Experiment] -> Eff es [Experiment]
+withTotals pid runs wanted = Hasql.withHasqlTimefusion do
+  totals <- case nonEmpty wanted of
     Nothing -> pure []
     Just rs ->
       Hasql.interp @[(Text, Text, Maybe Double, Int64)]
-        [HI.sql| SELECT context___trace_id, COALESCE(parent_id, ''),
+        [HI.sql| SELECT context___trace_id, COALESCE(CASE WHEN status_code = 'ERROR' AND attributes ->> 'case_name' IS NOT NULL THEN parent_id END, ''),
             sum(CASE WHEN attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}) THEN attributes___gen_ai___usage___cost END),
             sum(CASE WHEN status_code = 'ERROR' AND attributes ->> 'case_name' IS NOT NULL THEN 1 ELSE 0 END)::bigint
           FROM otel_logs_and_spans
           WHERE project_id = #{pid.toText} AND timestamp >= #{F1.minimum $ fmap (.started) rs} AND timestamp <= #{F1.maximum $ fmap runEnd rs}
-            AND context___trace_id = ANY(#{V.fromList $ ordNub $ map (.traceId) runs})
+            AND context___trace_id = ANY(#{V.fromList $ ordNub $ map (.traceId) wanted})
           GROUP BY 1, 2 |]
   let costs = M.fromListWith (+) [(trId, c) | (trId, _, Just c, _) <- totals]
       crashes = M.fromListWith (+) [((trId, parent), n) | (trId, parent, _, n) <- totals]
       runsIn = M.fromListWith (+) [(r.traceId, 1 :: Int) | r <- runs]
-  pure [r{cost = guard (M.lookup r.traceId runsIn == Just 1) *> M.lookup r.traceId costs, crashed = M.findWithDefault 0 (r.traceId, r.spanId) crashes} | r <- runs]
+  pure [r{cost = guard (M.lookup r.traceId runsIn == Just 1) *> M.lookup r.traceId costs, crashed = M.findWithDefault 0 (r.traceId, r.spanId) crashes} | r <- wanted]
 
 
 data Case = Case
@@ -503,12 +507,8 @@ caseOf (rowId, at, spanTime, errored, message, unAesonTextMaybe -> attrs) = do
 -- >>> caseScores AE.Null
 -- []
 caseScores :: AE.Value -> [Score]
-caseScores v = case v of
-  AE.String t -> maybe [] caseScores $ mfilter isObject $ AE.decodeStrict $ encodeUtf8 t
-  AE.Object o -> [Score name verdict (nonEmptyT $ jsonAsText <$> M.lookup "reason" result) | (name, AE.Object r) <- M.toAscList $ KM.toMapText o, let result = KM.toMapText r, Just verdict <- [M.lookup "value" result >>= verdictIn]]
-  _ -> []
+caseScores v = [Score name verdict (nonEmptyT $ jsonAsText <$> M.lookup "reason" result) | (name, jsonToMap -> Just result) <- M.toAscList $ fold $ jsonToMap =<< GenAI.json v, Just verdict <- [M.lookup "value" result >>= verdictIn]]
   where
-    isObject = \case AE.Object _ -> True; _ -> False
     verdictIn = \case
       AE.Bool b -> Just $ bool Failed Passed b
       AE.String l -> Just $ Labelled l
@@ -558,15 +558,17 @@ newtype ExperimentGet = ExperimentPage (PageCtx ExperimentDetail)
 experimentGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders ExperimentGet)
 experimentGetH pid key baselineP fromP toP sinceP = do
   (_, _, bw) <- mkPageCtx pid
-  window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("30D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
-  runs <- selectExperiments pid window.fromTime window.toTime
-  let run = find ((== key) . (.spanId)) runs
-      others = [r | r <- runs, Just x <- [run], r.dataset == x.dataset, isJust x.dataset || r.task == x.task, r.spanId /= x.spanId]
+  window <- mkWindowOr "30D" fromP toP sinceP
+  runs <- selectExperiments pid window.fromTime window.toTime Nothing
+  let found = find ((== key) . (.spanId)) runs
+      others = [r | r <- runs, Just x <- [found], r.dataset == x.dataset, isJust x.dataset || r.task == x.task, r.spanId /= x.spanId]
       chosen = case nonEmptyT baselineP of
         Just k -> find ((== k) . (.spanId)) others
-        Nothing -> run >>= \x -> find ((< x.started) . (.started)) others
-  cases <- maybe (pure []) (selectCases pid) run
-  baseline <- traverse (traverseToSnd (selectCases pid)) chosen
+        Nothing -> found >>= \x -> find ((< x.started) . (.started)) others
+  ((run, cases), baseline) <-
+    concurrently
+      (concurrently (listToMaybe <$> withTotals pid runs (toList found)) $ maybe (pure []) (selectCases pid) found)
+      (traverse (traverseToSnd (selectCases pid)) chosen)
   addRespHeaders
     $ ExperimentPage
     $ PageCtx
@@ -591,14 +593,14 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
     header_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
       div_ [class_ "flex min-w-0 flex-col gap-1"] do
         h1_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml run.name
-        p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [("dataset " <>) <$> run.dataset, bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case" <$ guard True, Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
+        p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [("dataset " <>) <$> run.dataset, Just $ bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case", Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
       div_ [class_ "flex flex-wrap items-end gap-2"] do
         unless (null d.others) $ form_ [class_ "flex items-center gap-2", method_ "get"] do
           forM_ (TimePicker.rangePairs $ TimePicker.TimePicker d.window.sinceQuery d.window.fromQuery d.window.toQuery) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
           label_ [Lucid.for_ "baseline", class_ "whitespace-nowrap text-sm text-textWeak"] "Compare with"
           select_ [id_ "baseline", name_ "baseline", class_ "select select-sm max-w-64 text-base sm:text-xs", [__|on change call my.form.requestSubmit()|]] do
             option_ [value_ "none"] "Nothing"
-            forM_ d.others \r -> option_ (value_ r.spanId : [selected_ "" | Just r.spanId == ((.spanId) . fst <$> d.baseline)]) $ toHtml $ truncateText 40 r.name <> " · " <> T.take 16 (T.replace "T" " " $ formatUTC r.started) <> " UTC"
+            forM_ d.others \r -> option_ (value_ r.spanId : [selected_ "" | Just r.spanId == ((.spanId) . fst <$> d.baseline)]) $ toHtml $ truncateText 40 r.name <> " · " <> fmtDate "%Y-%m-%d %H:%M UTC" r.started
         a_ (class_ "btn btn-sm" : LogItem.traceLinkAttrs_ d.pid run.traceId run.started) $ faSprite_ "diagram-project" "regular" "h-3.5 w-3.5" >> "Open trace"
     div_ [class_ "flex flex-wrap items-start gap-x-8 gap-y-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] do
       let was now = foldMap \b -> if b == now then "unchanged" else "was " <> b
@@ -609,9 +611,9 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
       when (null evaluators) $ p_ [class_ "text-sm text-textWeak"] "No evaluator scored this run."
     when (isJust d.baseline)
       $ p_ [class_ "flex flex-wrap items-center gap-2 text-sm text-textWeak", role_ "status"]
-      $ if all ((`elem` [Unchanged, NotCompared, StillFailing]) . fst) compared
+      $ if all ((`notElem` moved) . fst) compared
         then "No case changed between passing and failing."
-        else forM_ [Regressed, Improved] \c -> let n = length $ filter ((== c) . fst) compared in when (n > 0) $ changePill_ c >> toHtml (countNoun n "case")
+        else forM_ moved \c -> let n = length $ filter ((== c) . fst) compared in when (n > 0) $ changePill_ c >> toHtml (countNoun n "case")
     toHtml
       Table
         { columns = caseColumns
@@ -623,14 +625,16 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
         , config = def{renderAsTable = True}
         }
   where
+    moved = [Regressed, Improved]
     baselineCases = M.fromList [(c.name, c) | c <- maybe [] snd d.baseline]
     compared = sortWith fst [(changeOf before c, (c, before)) | c <- d.cases, let before = M.lookup c.name baselineCases]
-    byEvaluator cs = M.fromListWith (flip (<>)) [(s.name, [s.verdict]) | c <- cs, s <- c.scores]
-    evaluators = [(name, digest vs, digest <$> M.lookup name (byEvaluator $ maybe [] snd d.baseline)) | (name, vs) <- M.toList $ byEvaluator d.cases]
+    byEvaluator cs = M.fromListWith (<>) [(s.name, [s.verdict]) | c <- reverse cs, s <- reverse c.scores]
+    baselineVerdicts = byEvaluator $ maybe [] snd d.baseline
+    evaluators = [(name, digest vs, digest <$> M.lookup name baselineVerdicts) | (name, vs) <- M.toList $ byEvaluator d.cases]
     resultText = \case
-      PassRate r -> percent r
+      PassRate r -> pctText r
       Average x -> formatScore x
-      Labels ls -> maybe "—" (\(l, n) -> truncateText 24 l <> " " <> percent (fromIntegral n / fromIntegral (sum $ map snd ls))) $ viaNonEmpty head ls
+      Labels ls -> maybe "—" (\(l, n) -> truncateText 24 l <> " " <> pctText (fromIntegral n / fromIntegral (sum $ map snd ls))) $ viaNonEmpty head ls
       NoResult -> "—"
 
     result_ :: Text -> Text -> Text -> Html ()
@@ -661,8 +665,9 @@ changePill_ = \case
   NotCompared -> pass
 
 
-experimentColumns :: [Column Experiment]
-experimentColumns =
+-- | With the dataset column, or without it on the dataset's own page.
+experimentColumns :: Bool -> [Column Experiment]
+experimentColumns withDataset =
   [ col
       "Experiment"
       ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
@@ -670,12 +675,11 @@ experimentColumns =
           whenJust (mfilter (/= r.name) r.task) $ span_ [class_ "truncate text-xs text-textWeak"] . toHtml
       )
       & fillCol
-  , col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 whitespace-nowrap max-md:hidden"]
-  , col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "min-w-44"]
-  , col "Cases" (maybe dash_ (number_ . prettyPrintCount . round) . (.cases)) & withAttrs [class_ "w-16 text-right"]
-  , col "Cost" (maybe dash_ (number_ . GenAI.formatUsd) . (.cost)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
-  , col "Time" (number_ . toText . getDurationNSMS . fromIntegral . (.duration)) & withAttrs [class_ "w-20 whitespace-nowrap text-right max-md:hidden"]
-  , col "Started" (localTimeFmt_ "MMM dd, HH:mm" . (.started)) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
-  where
-    number_ = span_ [class_ "tabular-nums text-textWeak"] . toHtml
+    <> [col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 whitespace-nowrap max-md:hidden"] | withDataset]
+    <> [ col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "min-w-44"]
+       , col "Cases" (maybe dash_ (number_ . prettyPrintCount . round) . (.cases)) & withAttrs [class_ "w-16 text-right"]
+       , col "Cost" (maybe dash_ (number_ . GenAI.formatUsd) . (.cost)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+       , col "Time" (number_ . toText . getDurationNSMS . fromIntegral . (.duration)) & withAttrs [class_ "w-20 whitespace-nowrap text-right max-md:hidden"]
+       , col "Started" (localTimeFmt_ "MMM dd, HH:mm" . (.started)) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
+       ]

@@ -14,6 +14,7 @@ module Pkg.GenAI (
   inferenceOps,
   agentRunOps,
   num,
+  json,
   formatUsd,
   FinishReasons (..),
   Abnormal (..),
@@ -256,6 +257,7 @@ normalizeGenAI kvs
         <|> (text "llm.request.type" >>= (`lookup` [("chat", "chat"), ("completion", "text_completion"), ("embedding", "embeddings"), ("rerank", "rerank")]))
         <|> (text "traceloop.span.kind" >>= (`lookup` [("workflow", "invoke_workflow"), ("agent", "invoke_agent"), ("tool", "execute_tool"), ("task", "task")]))
         <|> (text "ai.operationId" >>= vercelOp)
+        <|> (text "langfuse.observation.type" >>= (`lookup` [("generation", "chat"), ("embedding", "embeddings")]))
         <|> (ccEvent >>= (`lookup` [("api_request", "chat"), ("api_error", "chat"), ("tool_result", "execute_tool"), ("user_prompt", "user_prompt")]))
         -- Raw keys, not the derived counts: those are guarded on this very operation.
         <|> ("chat" <$ guard (isJust model && isJust (firstOf inputTokenKeys)))
@@ -355,6 +357,8 @@ normalizeGenAI kvs
           , emit "gen_ai.response.finish_reasons" (asList <$> finishReasons)
           , emit "gen_ai.conversation.id" conversation
           , emit "gen_ai.agent.name" (firstOf ["agent.name", "traceloop.workflow.name", "ai.telemetry.functionId"])
+          , emit "gen_ai.prompt.name" (firstOf ["langfuse.observation.prompt.name"])
+          , emit "gen_ai.prompt.version" (AE.String <$> text "langfuse.observation.prompt.version" <|> firstOf ["langfuse.observation.prompt.version"])
           , emit "gen_ai.tool.name" (guard tool *> (firstOf ["tool.name", "ai.toolCall.name", "traceloop.entity.name"] <|> cc "tool_name"))
           , emit "gen_ai.tool.call.id" (guard tool *> (firstOf ["tool_call.id", "ai.toolCall.id"] <|> cc "tool_use_id"))
           , emit "gen_ai.tool.call.arguments" (guard tool *> (firstOf ["tool.parameters", "ai.toolCall.args", "ai.toolCall.input", "traceloop.entity.input", "input.value"] <|> cc "tool_parameters"))

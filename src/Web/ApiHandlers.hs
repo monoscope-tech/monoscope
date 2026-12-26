@@ -65,6 +65,10 @@ module Web.ApiHandlers (
   apiProjectPatch,
   apiEndpointsList,
   apiEndpointGet,
+  apiDatasetsList,
+  apiDatasetGet,
+  apiPromptsList,
+  apiPromptGet,
   apiLogPatternsList,
   apiLogPatternGet,
   apiLogPatternAck,
@@ -110,7 +114,7 @@ import Data.Aeson.Types qualified as AET
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAlphaNum)
-import Data.Data.Lens (template)
+import Data.Data.Lens qualified as DataLens
 import Data.Default (def)
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
@@ -137,6 +141,7 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations (foreignDiscordChannels)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
@@ -323,6 +328,10 @@ data ApiV1Routes mode = ApiV1Routes
           :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 100."] "per_page" Int
           :> Get '[JSON] (Paged EndpointSummary)
   , endpointGet :: mode :- Description "Get one API endpoint Monoscope discovered from traffic, including the path parameters detected in its URL. Use list_endpoints to find ids, then search_events with its url_path to see the requests behind it. An unknown id returns not found." :> Refuses 404 :> "endpoints" :> Capture' '[Description "Which endpoint: copy the id field of a list_endpoints result."] "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
+  , datasetsList :: mode :- Description "List the datasets of LLM test cases the team saved from production conversations, most recently added to first. Open one with get_llm_dataset." :> "llm_datasets" :> Get '[JSON] [DatasetSummary]
+  , datasetGet :: mode :- Description "Get a dataset's test cases in the format Pydantic Evals loads with Dataset.from_dict: each case's inputs, expected output and source conversation. An unknown name returns not found." :> Refuses 404 :> "llm_datasets" :> Capture' '[Description "Which dataset: copy the name field of a list_llm_datasets result."] "dataset" Text :> Get '[JSON] DatasetExport
+  , promptsList :: mode :- Description "List the project's managed LLM prompts with their live and latest versions, most recently changed first. Read a template with get_llm_prompt." :> "llm_prompts" :> Get '[JSON] [PromptSummary]
+  , promptGet :: mode :- Description "Get a prompt's template: the live version, or the one named by version. Fill in its {{variables}} yourself, and record the returned name and version on the model call as gen_ai.prompt.name and gen_ai.prompt.version so its usage is counted. An unknown name or version returns not found." :> Refuses 404 :> "llm_prompts" :> Capture' '[Description "Which prompt: copy the name field of a list_llm_prompts result."] "prompt" Text :> QueryParam' '[Optional, Strict, Description "Version number to read. Omit for the live version."] "version" Int32 :> Get '[JSON] PromptTemplate
   , logPatternsList
       :: mode
         :- Description "List log patterns (log lines grouped by template), paginated, to spot noisy or new messages. For what is spiking right now use find_error_patterns; open one with get_log_pattern."
@@ -386,7 +395,7 @@ apiV1OpenApiSpec =
       & OA.security
     .~ [OA.SecurityRequirement (fromList [("BearerAuth", [])])]
       & (OA.components . OA.schemas %~ IOH.fromList . map (first componentName) . IOH.toList)
-      & (template %~ \(OA.Reference r) -> OA.Reference (componentName r))
+      & (DataLens.template %~ \(OA.Reference r) -> OA.Reference (componentName r))
   where
     -- openapi3 names a parameterised schema after its type, e.g. BulkAction_(UUIDId_"issue"); component
     -- names must match [A-Za-z0-9._-]+, and OpenAI rejects the whole MCP tool list over one that doesn't.
@@ -481,6 +490,10 @@ apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
     , projectPatch = apiProjectPatch who pid
     , endpointsList = apiEndpointsList pid
     , endpointGet = apiEndpointGet pid
+    , datasetsList = apiDatasetsList pid
+    , datasetGet = apiDatasetGet pid
+    , promptsList = apiPromptsList pid
+    , promptGet = apiPromptGet pid
     , logPatternsList = apiLogPatternsList pid
     , logPatternGet = apiLogPatternGet pid
     , logPatternAck = apiLogPatternAck actor pid
@@ -1084,6 +1097,27 @@ apiEndpointGet :: Projects.ProjectId -> Endpoints.EndpointId -> ATBaseCtx Endpoi
 apiEndpointGet pid eid = do
   e <- notFoundOr REndpoint =<< Endpoints.getEndpointById pid eid
   pure EndpointFull{summary = endpointToSummary e, urlParams = e.urlParams, createdAt = e.createdAt, updatedAt = e.updatedAt}
+
+
+apiDatasetsList :: Projects.ProjectId -> ATBaseCtx [DatasetSummary]
+apiDatasetsList pid = map (\d -> DatasetSummary{name = d.name, cases = d.cases, updatedAt = d.updatedAt}) <$> Library.datasets pid Nothing
+
+
+apiDatasetGet :: Projects.ProjectId -> Text -> ATBaseCtx DatasetExport
+apiDatasetGet pid name = do
+  dataset <- notFoundOr RDataset =<< Library.datasetByName pid name
+  exportDataset name <$> Library.datasetCases Nothing dataset.id
+
+
+apiPromptsList :: Projects.ProjectId -> ATBaseCtx [PromptSummary]
+apiPromptsList pid = map (\p -> PromptSummary{name = p.name, liveVersion = p.live, latestVersion = p.latest, updatedAt = p.updatedAt}) <$> Library.prompts pid Nothing
+
+
+apiPromptGet :: Projects.ProjectId -> Text -> Maybe Int32 -> ATBaseCtx PromptTemplate
+apiPromptGet pid name versionM = do
+  prompt <- notFoundOr RPrompt =<< Library.promptByName pid name
+  v <- notFoundOr RPrompt . listToMaybe =<< Library.promptVersions prompt.id (Just $ fromMaybe prompt.live versionM)
+  pure PromptTemplate{name, version = v.version, live = v.version == prompt.live, template = v.template, variables = Library.templateVariables v.template, note = v.note, createdAt = v.createdAt}
 
 
 logPatternToSummary :: LogPatterns.LogPattern -> LogPatternSummary

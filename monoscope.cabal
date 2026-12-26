@@ -368,6 +368,7 @@ extra-source-files:
     static/migrations/0360_everyone_team_first_member.sql
     static/migrations/0361_issue_trackers.sql
     static/migrations/0362_deployments.sql
+    static/migrations/0363_llm_datasets_and_prompts.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -455,6 +456,7 @@ library
       Models.Apis.IssueEnhancement
       Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
+      Models.Apis.LLMLibrary
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
       Models.Apis.MonitorDefinitions
@@ -509,6 +511,7 @@ library
       Pages.Issues
       Pages.LLM
       Pages.LLMEvals
+      Pages.LLMLibrary
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -1052,6 +1055,7 @@ test-suite test-dev
       Models.Apis.IssueEnhancement
       Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
+      Models.Apis.LLMLibrary
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
       Models.Apis.MonitorDefinitions
@@ -1106,6 +1110,7 @@ test-suite test-dev
       Pages.Issues
       Pages.LLM
       Pages.LLMEvals
+      Pages.LLMLibrary
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem

@@ -46,6 +46,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful (Eff, (:>))
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Reader.Static (Reader, ask)
@@ -55,15 +56,17 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_, hxVals_)
 import Lucid.Hyperscript (__)
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Ids qualified as Projects
 import Models.Projects.DashboardTemplates qualified as DashboardTemplates
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
-import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
-import Pages.Containers (mkWindow, windowed)
+import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
+import Pages.Containers (mkWindowOr, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
 import Pages.LLMEvals qualified as Evals
+import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Features (..), Table (..), ZeroState (..), col, countedFilter, facetActions, fillCol, inventoryTable, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
@@ -76,7 +79,7 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
-import Utils (TabStrip (..), countNoun, drawerRowAttrs_, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
+import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -416,14 +419,6 @@ withFailedScores evals convs = [c{signals = c.signals <> ordNubOn flagLabel [Fai
     scored = Evals.evaluationsOf [(c.key, c.units) | c <- convs] evals
 
 
--- | Conversations span hours, so these pages open on a day rather than the app-wide five minutes.
-llmWindow :: Time.Time :> es => Text -> Maybe Text -> Maybe Text -> Maybe Text -> Eff es TimePicker.TimeWindow
---
--- The refreshing shell resends an unset picker as @since=&from=&to=@; blanks are absent here too,
--- or the list read the app-wide five minutes while the page's charts read the day.
-llmWindow fallback fromP toP sinceP = mkWindow fromP toP (nonEmptyT sinceP <|> (fallback <$ guard (all (isNothing . nonEmptyT) [fromP, toP])))
-
-
 -- | Recurring openings: Drain over the conversations' first user messages, the clustering log patterns use.
 data Topic = Topic {template :: Text, conversations :: [Conversation]}
 
@@ -446,7 +441,7 @@ topicsOf now convs = sortOn (Down . length . (.conversations)) [Topic tmpl membe
     assigned = [(c, (.templateStr) <$> find (matching toks) results) | (c, toks) <- titled]
 
 
-data View = ConversationsView | TopicsView | SignalsView | ScoresView | ExperimentsView
+data View = ConversationsView | TopicsView | SignalsView | ScoresView | ExperimentsView | DatasetsView | PromptsView
   deriving stock (Bounded, Enum, Eq)
 
 
@@ -457,13 +452,15 @@ viewLabel = \case
   SignalsView -> "Signals"
   ScoresView -> "Scores"
   ExperimentsView -> "Experiments"
+  DatasetsView -> "Datasets"
+  PromptsView -> "Prompts"
 
 
 viewParam :: View -> Text
 viewParam = T.toLower . viewLabel
 
 
-data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | SignalsBody (Table SignalRow) | ScoresBody (Table Evals.ScoreSummary) | ExperimentsBody (Table Evals.Experiment)
+data LLMBody = ConversationsBody (Table Conversation) | TopicsBody (Table Topic) | SignalsBody (Table SignalRow) | ScoresBody (Table Evals.ScoreSummary) | ExperimentsBody (Table Evals.Experiment) | DatasetsBody (Table Library.Dataset) | PromptsBody (Table Library.Prompt)
 
 
 -- | A Signals table row: a built-in rule counted over the window's conversations, or a plain-language signal's verdicts.
@@ -477,6 +474,8 @@ instance ToHtml LLMBody where
     SignalsBody t -> toHtml t
     ScoresBody t -> toHtml t
     ExperimentsBody t -> toHtml t
+    DatasetsBody t -> toHtml t
+    PromptsBody t -> toHtml t
   toHtmlRaw = toHtml
 
 
@@ -501,7 +500,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
   let view = fromMaybe ConversationsView $ find ((== viewM) . Just . viewParam) universe
       -- Experiments run far less often than conversations happen.
       defaultWindow = if view == ExperimentsView then "7D" else "24H"
-  window <- llmWindow defaultWindow fromP toP sinceP
+  window <- mkWindowOr defaultWindow fromP toP sinceP
   now <- Time.currentTime
   let link v a m s t = windowed window ((urls.traces pid).llmGetH (Just $ viewParam v) a m s t)
       url = link view agentM modelM signalM topicM (Just "1")
@@ -510,16 +509,17 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
   body <- withDeferredBody deferredM "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
-          units <- windowUnits pid window
-          (evals, scoresCapped) <- Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
+          (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
-        scoreExplorerUrl name = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> decodeUtf8 (AE.encode name)) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+        scoreExplorerUrl name = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
         base = table{features = table.features{zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
+        listing :: [Column a] -> [a] -> (a -> Text) -> Text -> ZeroState -> Table a
+        listing columns rows to' summary none = base{columns, rows = V.fromList rows, features = base.features{rowLink = Just to', resultSummary = Just summary, zeroState = Just none}}
     case view of
       ConversationsView -> do
         (conversations, capped) <- conversationsIn
@@ -613,30 +613,26 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
         let summaries = Evals.summarise evals
         pure
           $ ScoresBody
-            base
-              { columns = Evals.scoreColumns
-              , rows = V.fromList summaries
-              , features =
-                  base.features
-                    { rowLink = Just \s -> scoreExplorerUrl s.name
-                    , resultSummary = Just $ countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result" <> capped
-                    , zeroState = Just ZeroState{icon = "circle-check", title = "No scores yet", description = "Send gen_ai.evaluation.result events from your evaluators, or rate a conversation Good or Bad.", action = docs "Send scores"}
-                    }
-              }
+          $ listing Evals.scoreColumns summaries (scoreExplorerUrl . (.name)) (countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result" <> capped)
+          $ ZeroState{icon = "circle-check", title = "No scores yet", description = "Send gen_ai.evaluation.result events from your evaluators, or rate a conversation Good or Bad.", action = docs "Send scores"}
       ExperimentsView -> do
-        runs <- Evals.selectExperiments pid window.fromTime window.toTime
+        runs <- (\rs -> Evals.withTotals pid rs rs) =<< Evals.selectExperiments pid window.fromTime window.toTime Nothing
         pure
           $ ExperimentsBody
-            base
-              { columns = Evals.experimentColumns
-              , rows = V.fromList runs
-              , features =
-                  base.features
-                    { rowLink = Just \r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)
-                    , resultSummary = Just $ countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap)
-                    , zeroState = Just ZeroState{icon = "flask", title = "No experiments in this time range", description = "Run a dataset through your agent with Pydantic Evals and export its spans here to compare runs.", action = docs "Run an experiment"}
-                    }
-              }
+          $ listing (Evals.experimentColumns True) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
+          $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "Run a dataset through your agent with Pydantic Evals and export its spans here to compare runs.", action = docs "Run an experiment"}
+      DatasetsView -> do
+        rows <- Library.datasets pid Nothing
+        pure
+          $ DatasetsBody
+          $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset")
+          $ ZeroState{icon = "database", title = "No datasets yet", description = "Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
+      PromptsView -> do
+        rows <- Library.prompts pid Nothing
+        let t =
+              listing LLMLibrary.promptColumns rows (\p -> (urls.traces pid).llmPromptGetH p.name Nothing Nothing Nothing) (countNoun (length rows) "prompt")
+                $ ZeroState{icon = "file-lines", title = "No prompts yet", description = "Create one above. Your code fetches the live version, so you can change it without a deploy.", action = ESNone}
+        pure $ PromptsBody t{features = t.features{header = Just $ div_ [class_ "mt-3"] $ LLMLibrary.newPrompt_ pid (null rows) Nothing}}
       TopicsView -> do
         (conversations, capped) <- conversationsIn
         let topics = topicsOf now conversations
@@ -656,7 +652,8 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == view) | v <- universe] <> [("LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery, False)]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
             a_ [class_ "btn btn-sm", href_ $ urls.llmDashboardRedirect pid []] $ faSprite_ "dashboard" "regular" "h-3.5 w-3.5" >> "Dashboard"
-            TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
+            -- Datasets and prompts are kept, not observed: no time range applies.
+            unless (view `elem` [DatasetsView, PromptsView]) $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
       body
   where
@@ -740,7 +737,7 @@ flagHelp = \case
 -- * Conversation detail
 
 
-data ConversationDetail = ConversationDetail {pid :: Projects.ProjectId, key :: Text, window :: TimePicker.TimeWindow, summary :: Maybe Conversation, steps :: [Call], evals :: [Evals.Evaluation], viewer :: Maybe Text}
+data ConversationDetail = ConversationDetail {pid :: Projects.ProjectId, key :: Text, window :: TimePicker.TimeWindow, summary :: Maybe Conversation, steps :: [Call], evals :: [Evals.Evaluation], viewer :: Text, datasets :: [Text]}
 
 
 newtype ConversationGet = ConversationPage (PageCtx ConversationDetail)
@@ -750,12 +747,15 @@ newtype ConversationGet = ConversationPage (PageCtx ConversationDetail)
 conversationGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders ConversationGet)
 conversationGetH pid key fromP toP sinceP = do
   (sess, _, bw) <- mkPageCtx pid
-  window <- llmWindow "24H" fromP toP sinceP
+  window <- mkWindowOr "24H" fromP toP sinceP
   unscored <- viaNonEmpty head <$> (withJudged pid . filter ((== key) . (.key)) . conversationsOf =<< windowUnits pid window)
   now <- Time.currentTime
   -- A conversation may be scored long after its last span, and after the window being viewed.
-  evals <- maybe (pure []) (\c -> fst <$> Evals.selectEvaluations pid c.started (max now c.lastSeen) (Just (c.key, c.units))) unscored
-  steps <- maybe (pure []) (\c -> selectCalls pid c.started c.lastSeen 2000 c.units) unscored
+  (evals, steps) <-
+    concurrently
+      (maybe (pure []) (\c -> fst <$> Evals.selectEvaluations pid c.started (max now c.lastSeen) (Just (c.key, c.units))) unscored)
+      (maybe (pure []) (\c -> selectCalls pid c.started c.lastSeen 2000 c.units) unscored)
+  datasets <- map (.name) <$> Library.datasets pid Nothing
   let summary = viaNonEmpty head . withFailedScores evals . one =<< unscored
   addRespHeaders
     $ ConversationPage
@@ -767,7 +767,7 @@ conversationGetH pid key fromP toP sinceP = do
         , menuItem = Just "LLM & Agents"
         , pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
-      ConversationDetail{pid, key, window, summary, steps, evals, viewer = Just sess.user.id.toText}
+      ConversationDetail{pid, key, window, summary, steps, evals, viewer = sess.user.id.toText, datasets}
 
 
 instance ToHtml ConversationDetail where
@@ -812,6 +812,8 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
         section_ [class_ "hidden group-has-[.ctab-transcript:checked]/ctab:block"] transcript_
       aside_ [class_ "flex flex-col gap-4"] do
         card_ "Scores" $ Evals.scoreCard_ d.pid d.viewer lastTrace (d.key <$ guard (d.key /= lastTrace)) d.evals
+        disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4"] "text-sm font-semibold text-textStrong" "Save as test case"
+          $ LLMLibrary.saveCaseCard_ d.pid d.key d.datasets (LLMLibrary.caseDraft inference)
         card_ "Cost by model" $ forM_ byModel \(model, calls) -> do
           let cost = sum (mapMaybe (.cost) calls)
           div_ [class_ "flex flex-col gap-1"] do
@@ -1008,7 +1010,7 @@ selectMatches pid keys =
 -- asking every signal pending for it at once.
 evaluateSignals :: (DB es, ELLM.LLM :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
 evaluateSignals pid = do
-  window <- llmWindow "24H" Nothing Nothing Nothing
+  window <- mkWindowOr "24H" Nothing Nothing Nothing
   convs <- conversationsOf <$> windowUnits pid window
   signals <- selectSignals pid
   ctx <- ask @AuthContext
