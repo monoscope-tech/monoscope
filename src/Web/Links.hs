@@ -553,6 +553,7 @@ data TelemetryRoutes' mode = TelemetryRoutes'
   , metricServicesGetH :: mode :- "metrics" :> "services" :> QPT "service_search" :> QPT "metric_source" :> Get '[HTML] (RespHeaders (Opaque "Metrics.MetricServices"))
   , llmGetH :: mode :- "llm" :> QPT "view" :> QPT "agent" :> QPT "model" :> QPT "signal" :> QPT "topic" :> QPT "page" :> QPT "per_page" :> QPT "search" :> QPT "from" :> QPT "to" :> QPT "since" :> QPT "deferred" :> HXCurrentURL :> Get '[HTML] (RespHeaders (Opaque "LLM.LLMGet"))
   , llmSignalPost :: mode :- "llm" :> "signals" :> ReqBody '[FormUrlEncoded] (Opaque "LLM.SignalForm") :> Action 'POST (Opaque "LLM.SignalRejection") (Opaque "LLM.SignalQueued")
+  , llmSignalTryPost :: mode :- "llm" :> "signals" :> "try" :> ReqBody '[FormUrlEncoded] (Opaque "LLM.SignalForm") :> Post '[HTML] (RespHeaders (Opaque "LLM.SignalTrial"))
   , llmSignalDelete :: mode :- "llm" :> "signals" :> Capture "signal" (UUIDId "llm_signal") :> Action 'DELETE (Opaque "LLM.SignalRejection") (Opaque "LLM.SignalQueued")
   , llmSignalRunPost :: mode :- "llm" :> "signals" :> "run" :> Unrefusable 'POST (Opaque "LLM.SignalQueued")
   , llmConversationRatePost :: mode :- "llm" :> "ratings" :> ReqBody '[FormUrlEncoded] (Opaque "LLMEvals.RatingForm") :> Action 'POST (Opaque "LLMEvals.RatingRejection") (Opaque "LLMEvals.Rated")

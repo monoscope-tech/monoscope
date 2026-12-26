@@ -1303,7 +1303,7 @@ estimatedTokens :: AE.ToJSON a => a -> Int
 estimatedTokens = ceiling . (/ 4) . (fromIntegral :: Int64 -> Double) . BSL.length . AE.encode
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageSignalTrial | UsageBackground
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 

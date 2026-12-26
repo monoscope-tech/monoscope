@@ -205,6 +205,22 @@ spec = around withTestResources do
       chat "4" "conv-unclear" 1200 $ exchange "Refund order 14" "UNCLEAR"
       chat "5" "conv-silent" 1100 []
       chat "6" "conv-running" 60 $ exchange "Refund order 15" "One moment"
+      -- trySignal_predictsAndKeepsNothing: a draft answers as the saved eval would, about finished conversations only.
+      let resolved = LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
+          draft form = runTestBg now tr $ deciding judgeOf $ LLM.trySignal pid form
+          answers = fmap (sort . map (\(c, answer) -> (c.key, show @Text $ fst <$> answer))) . (.tried)
+          saying = sort . map (second $ show @Text @(Either Text Evals.Verdict))
+      trial <- draft resolved
+      answers trial `shouldBe` Right (saying [("conv-good", Right Evals.Passed), ("conv-long", Right Evals.Passed), ("conv-bad", Right Evals.Failed), ("conv-unclear", Right $ Evals.Labelled "unsure"), ("conv-silent", Left "No captured reply")])
+      renderT trial `shouldContainAll` ["Would flag 1 of 5 recent conversations", "5% likely", "Unsure", "No captured reply"]
+      (`shouldBe` Right (saying [("conv-good", Right Evals.Failed), ("conv-long", Right Evals.Failed), ("conv-bad", Right Evals.Passed), ("conv-unclear", Right $ Evals.Labelled "unsure"), ("conv-silent", Right Evals.Passed)])) . answers =<< draft resolved{LLM.kind = Decisions.KindSignal}
+      answers <$> draft resolved{LLM.description = " "} `shouldReturn` Left LLM.NothingToCheck
+      answers <$> call tr (LLM.llmSignalTryH pid resolved) `shouldReturn` Left LLM.TrialsNotConfigured
+      -- Metered apart from saved evals' runs, and stopped at the hour's limit: a paid plan has no other.
+      dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) `shouldReturn` (9 :: Int)
+      dbExec tr [sql| INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) SELECT ?, 'jev', 'signal_trial', 1, 0, 0, ? FROM generate_series(1, 82) |] (pid, now)
+      answers <$> draft resolved `shouldReturn` Left LLM.TrialsUsedUp
+      dbOne tr [sql| SELECT count(*)::int FROM apis.llm_signals WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
       Right created <- call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
       created `shouldBe` LLM.SignalCreated pid
       replicateM_ 2 run

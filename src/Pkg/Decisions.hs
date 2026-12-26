@@ -10,6 +10,7 @@ module Pkg.Decisions (
   readAnswers,
   decide,
   decideOr,
+  logFailure,
   indexed,
 
   -- * Pattern deduplication
@@ -160,13 +161,15 @@ decideWithUsage config pid source facts judgment = answers <&> (>>= \reply -> (,
 
 -- | 'decide', or @fallback@ with the failure logged unless decisions are not configured.
 decideOr :: (DB es, ELLM.LLM :> es, Log :> es, Time :> es) => Text -> a -> Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> AE.Value -> Ask a -> Eff es a
-decideOr what fallback config pid source facts = decide config pid source facts >=> either (\failure -> fallback <$ logged failure) pure
-  where
-    logged = \case
-      NotConfigured -> pass
-      AllowanceSpent -> Log.logInfo what AllowanceSpent
-      MissingAnswers -> Log.logAttention what MissingAnswers
-      failure@(RequestFailed _) -> Log.logAttention what failure
+decideOr what fallback config pid source facts = decide config pid source facts >=> either (\failure -> fallback <$ logFailure what failure) pure
+
+
+logFailure :: Log :> es => Text -> DecisionFailure -> Eff es ()
+logFailure what = \case
+  NotConfigured -> pass
+  AllowanceSpent -> Log.logInfo what AllowanceSpent
+  MissingAnswers -> Log.logAttention what MissingAnswers
+  failure@(RequestFailed _) -> Log.logAttention what failure
 
 
 noul :: Text -> Text -> Text -> ELLM.Question
