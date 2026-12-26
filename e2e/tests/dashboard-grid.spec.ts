@@ -430,6 +430,24 @@ test("a dashboard reached by boosted nav from Home hydrates its grid", async ({ 
 
 // Regression: RUM and Product Analytics both have a "sessions" tile. The morph carried RUM's over and
 // its old grid then wrote its old position back, so the group wrapped and pushed the page down.
+// Regression: both pickers were required though the queries read an empty one as "all", and a refresh
+// onto the same grid lost the classes and sizes GridStack had set, so every widget shrank to a sliver.
+test("optional variables can stay empty, and widgets keep their size when a variable or the environment changes", async ({ page }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/llm/dashboard`);
+  const sizes = () => page.$$eval(ROOT_ITEMS, els => els.map(e => { const r = e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+  await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
+  await expect.soft(page.locator(ROOT_GRID).getByText("Choose")).toHaveCount(0);
+  const before = await sizes();
+  expect(before[0][0]).toBeGreaterThan(600);
+  await page.evaluate(() => { const url = new URL(location.href); url.searchParams.set("var-service", "checkout"); history.pushState({}, "", url); window.dispatchEvent(new Event("update-query")); });
+  await page.waitForTimeout(1500);
+  expect.soft(await sizes()).toEqual(before);
+  await page.evaluate(() => { document.addEventListener("htmx:after:swap", () => { (window as any).__swapped = true; }); (window as any).setQueryParamAndReload("env", "staging"); });
+  await page.waitForFunction(() => (window as any).__swapped);
+  await page.waitForTimeout(1000);
+  expect(await sizes()).toEqual(before);
+});
+
 test("a dashboard entered from another one lays out as it does on a full load", async ({ page }) => {
   const layout = () => page.locator(`${ROOT_GRID}.grid-stack-initialized .grid-stack-item`).evaluateAll((els: any[]) =>
     els.map((el) => [el.id, ...["x", "y", "w", "h"].map((k) => el.gridstackNode?.[k])].join()).sort());
