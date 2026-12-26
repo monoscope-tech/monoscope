@@ -49,7 +49,6 @@ module Models.Projects.ProjectMembers (
   channelTargets,
   isChannelEnabled,
   whenChannelEnabled,
-  isEveryoneChannelEnabled,
   teamHasAnyEnabledChannel,
   resolveTeamEmails,
 ) where
@@ -651,13 +650,6 @@ isChannelEnabled ch t = not $ V.elem (display ch) t.disabled_channels
 
 whenChannelEnabled :: Applicative f => NotificationChannel -> Team -> f () -> f ()
 whenChannelEnabled ch team = when (isChannelEnabled ch team && not (V.null $ channelTargets ch team))
-
-
--- | Fetch @everyone and ask whether a channel type is enabled there. Defaults to False
--- when the team doesn't exist — the caller is about to dispatch, and silently dispatching
--- with no team would route nowhere.
-isEveryoneChannelEnabled :: DB es => NotificationChannel -> Projects.ProjectId -> Eff es Bool
-isEveryoneChannelEnabled ch pid = maybe False (isChannelEnabled ch) <$> getEveryoneTeam pid
 
 
 -- | True iff at least one channel has a populated, enabled target list.

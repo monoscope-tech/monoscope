@@ -330,6 +330,8 @@ spec = around withTestResources do
     -- and Home refused every project still on ONBOARDING, so most new projects never saw their data.
     let defaults = dbQuery tr [sql|SELECT alert_config->>'title', ? = ANY(teams) FROM monitors.query_monitors WHERE project_id = ? ORDER BY 1|]
     Just everyone <- runQueryEffect tr $ ProjectMembers.getEveryoneTeam pid
+    -- newProject_startedWithNoAlertRecipients: the creator was never added, so alerts were mailed to nobody.
+    everyone.notify_emails `shouldBe` ["test@monoscope.tech"]
     replicateM_ 2 do
       (finishHeaders, _) <- testServant tr $ Onboarding.onboardingFinishPostH pid
       lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header (urls.homeGet pid)
