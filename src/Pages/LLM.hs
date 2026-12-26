@@ -83,7 +83,7 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
-import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
+import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links
@@ -455,14 +455,16 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
   body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || switching)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
-          (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
+          -- A model checks a conversation up to a day after it ended. Read apart, so that day's results cannot use up the window's cap.
+          let results from to = Evals.selectEvaluations pid from to Nothing
+          (units, ((during, scoresCapped), (after, _))) <- concurrently (windowUnits pid window) $ concurrently (results (unitsStart window) window.toTime) $ if window.toTime >= now then pure ([], "") else results window.toTime (addUTCTime nominalDay window.toTime)
           let convs = conversationsOf units
-          given <- (evals <>) <$> selectVerdicts pid (map (.key) convs)
+          given <- ((after <> during) <>) <$> selectVerdicts pid (map (.key) convs)
           pure (withFlags given convs, given, bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
-        resultsUrl name = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+        resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
         base = table{features = table.features{zeroState = Just zero, searchPlaceholder = Just $ "Search " <> viewParam view}}
@@ -484,6 +486,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
               , features =
                   base.features
                     { rowLink = Just \c -> windowed window ((urls.traces pid).llmConversationGetH c.key)
+                    , zeroState = Just $ if null conversations then zero else ZeroState{icon = "circle-check", title = "No matching conversations", description = "None of this time range's " <> countNoun (length conversations) "conversation" <> " match.", action = ESLink reset "Show all"}
                     , resultSummary = Just $ show (V.length shown) <> " of " <> show (V.length all') <> " conversations" <> capped
                     , facets =
                         Just
@@ -502,21 +505,23 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
         let owned = Evals.evaluationsOf [(c.key, c.units) | c <- conversations] given
             -- A verdict given after the window counts only for the window's own conversations.
             inWindow = [e | e <- given, e.at <= window.toTime] <> [e | e <- concat (M.elems owned), e.at > window.toTime]
-            subject e = fromMaybe e.traceId e.conversation
+            owner = M.fromList [((e.traceId, e.conversation), key) | (key, es) <- M.toList owned, e <- es]
+            subject e = M.findWithDefault (fromMaybe e.traceId e.conversation) (e.traceId, e.conversation) owner
             isOf d s = s.giver == Evals.Model d.kind && s.name == d.name
             summaries = Evals.summarise inWindow
             row giver name about results described' =
-              EvalRow{name, giver, about, results, flagged = length $ ordNub [subject e | e <- results, e.score.verdict == Evals.Failed], url = opens, described = described'}
+              EvalRow{name, giver, about, results, flagged = length failed, url = opens, described = described'}
               where
-                flag = Evals.flagLabel giver name
-                inList = any (any ((== flag) . flagOf) . (.flags)) conversations
-                settles = any ((`elem` [Evals.Passed, Evals.Failed]) . (.score.verdict)) results
-                failed = any ((== Evals.Failed) . (.score.verdict)) results
-                -- A number, a label or a lone trace flags no conversation: those rows open their results.
-                opens = if inList || (settles && not failed) || null results then link ConversationsView Nothing Nothing (Just flag) Nothing Nothing else resultsUrl name
-            waiting
+                failed = ordNub [subject e | e <- results, e.score.verdict == Evals.Failed]
+                flagging = link ConversationsView Nothing Nothing (Just $ Evals.flagLabel giver name) Nothing Nothing
+                -- A code eval that flagged none of these conversations (a number, a label, a lone trace) opens its results.
+                opens = case giver of
+                  Evals.BuiltIn _; Evals.Model _ -> flagging
+                  Evals.Evaluator; Evals.Member _ -> if any (`M.member` owned) failed then flagging else resultsUrl name results
+            waiting d
+              | d.judged > 0 = countNoun d.judged "conversation" <> " checked, no result in this time range"
               | T.null ctx.config.typesafeApiKey = "Not running: this server has no TYPESAFE_API_KEY"
-              | otherwise = "Waiting for conversations" :: Text
+              | otherwise = "Waiting for conversations"
             rows =
               sortWith
                 (\r -> (Down r.flagged, r.giver == Evals.Evaluator, r.name))
@@ -582,7 +587,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
     num :: Double -> Html ()
     num = span_ [class_ "tabular-nums text-textWeak"] . toHtml . prettyPrintCount . round
 
-    evalColumns :: Text -> [Column EvalRow]
+    evalColumns :: (LLMSignal -> Text) -> [Column EvalRow]
     evalColumns waiting =
       [ col
           "Eval"
@@ -596,7 +601,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM curren
           ( \r -> do
               let errors = length [() | e <- r.results, e.score.verdict == Evals.Errored]
               if
-                | null r.results -> span_ [class_ "text-xs text-textWeak"] $ toHtml $ if isJust r.described then waiting else "—"
+                | null r.results -> span_ [class_ "text-xs text-textWeak"] $ toHtml $ maybe "—" waiting r.described
                 | errors < length r.results -> Evals.digest_ $ Evals.digest $ map (.score.verdict) r.results
                 | otherwise -> pass
               when (errors > 0) $ span_ [class_ "text-xs tabular-nums text-textWarning"] $ toHtml $ countNoun errors "error"
@@ -958,11 +963,12 @@ selectSignals pid =
 
 
 -- | The verdicts of the evals that flag on a match, among these conversations: only the others' are telemetry.
+-- An unsettled answer is stored as no match, so its probability tells it apart.
 selectVerdicts :: DB es => Projects.ProjectId -> [Text] -> Eff es [Evals.Evaluation]
 selectVerdicts pid keys =
-  map (\(key, name, matched, reason, at) -> Evals.Evaluation{score = Evals.Score name (bool Evals.Passed Evals.Failed matched) (Just reason), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.Model Decisions.KindSignal})
+  map (\(key, name, matched, unsure, reason, at) -> Evals.Evaluation{score = Evals.Score name (if | matched -> Evals.Failed | unsure -> Evals.Labelled "unsure" | otherwise -> Evals.Passed) (Just reason), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.Model Decisions.KindSignal})
     <$> Hasql.interp
-      [HI.sql| SELECT m.conversation_key, s.name, m.matched, m.reason, m.evaluated_at FROM apis.llm_signal_matches m JOIN apis.llm_signals s ON s.id = m.signal_id
+      [HI.sql| SELECT m.conversation_key, s.name, m.matched, COALESCE(substring(m.reason FROM '^Judged (\d+)% likely')::int > 30, false), m.reason, m.evaluated_at FROM apis.llm_signal_matches m JOIN apis.llm_signals s ON s.id = m.signal_id
         WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.conversation_key = ANY(#{V.fromList keys}) |]
 
 

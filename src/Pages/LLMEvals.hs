@@ -360,19 +360,24 @@ why_ = p_ [class_ "text-xs text-textWeak whitespace-pre-wrap break-words line-cl
 
 
 -- | Every eval's result for a conversation, what flagged it first and why, and the form that adds your rating.
--- @flags@ are its failed results, one per eval.
+-- Of the built-in evals only the @flags@ are given: a rule that found nothing goes without saying.
 evalCard_ :: Projects.ProjectId -> Text -> Text -> Maybe Text -> [Evaluation] -> [Evaluation] -> Html ()
 evalCard_ pid viewer trId conversation flags evals = do
   let (mine, others) = partition ((== Member viewer) . (.giver)) evals
-      flagged = filter ((/= Member viewer) . (.giver)) flags
-      isFlagged s = any (\e -> flagLabel e.giver e.score.name == flagLabel s.giver s.name) flagged
-      -- A long conversation is scored every turn: one line per evaluator.
-      (repeated, single) = partition ((> 1) . length . (.results)) $ filter (not . isFlagged) $ summarise others
-  when (null flagged) $ p_ [class_ "text-xs text-textWeak"] "Nothing flagged"
-  forM_ flagged \e -> div_ [class_ "flex flex-col items-start gap-1"] $ tonePill_ (flagTone e.giver) (flagLabel e.giver e.score.name) >> whenJust e.score.reason why_
-  forM_ repeated \s -> div_ [class_ "flex flex-wrap items-center justify-between gap-2"] do
-    span_ [class_ "min-w-0 truncate text-xs font-medium text-textStrong"] $ toHtml s.name >> span_ [class_ "font-normal text-textWeak"] (toHtml $ " × " <> show @Text (length s.results))
-    div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList s.results
+      builtIn e = case e.giver of BuiltIn _ -> True; (Model _; Evaluator; Member _) -> False
+      failure s = find ((== Failed) . (.score.verdict)) s.results
+      (flagged, unflagged) = partition (isJust . failure) $ summarise $ filter builtIn flags <> others
+      -- A long conversation is checked every turn: one line per evaluator.
+      (repeated, single) = partition ((> 1) . length . (.results)) unflagged
+      tally s = div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList s.results
+      times s = span_ [class_ "font-normal text-textWeak"] $ toHtml $ " × " <> show @Text (length s.results)
+  when (null flags) $ p_ [class_ "text-xs text-textWeak"] "Nothing flagged"
+  forM_ flagged \s -> div_ [class_ "flex flex-col gap-1"] do
+    div_ [class_ "flex flex-wrap items-center justify-between gap-2 text-xs"] do
+      span_ [class_ "min-w-0"] $ tonePill_ (flagTone s.giver) (flagLabel s.giver s.name) >> when (length s.results > 1) (times s)
+      if length s.results > 1 then tally s else whenJust s.target $ span_ [class_ "text-textWeak"] . toHtml
+    whenJust (failure s >>= (.score.reason)) why_
+  forM_ repeated \s -> div_ [class_ "flex flex-wrap items-center justify-between gap-2"] $ span_ [class_ "min-w-0 truncate text-xs font-medium text-textStrong"] (toHtml s.name >> times s) >> tally s
   unless (null single) $ div_ [class_ "flex flex-wrap gap-1.5"] $ forM_ single $ scorePill_ . (.score) . head . (.results)
   ownRating_ $ (.score) <$> viaNonEmpty head mine
   form_ [class_ "flex flex-col gap-2", hxPost_ (urls.traces pid).llmConversationRatePost, hxTarget_ "#own-rating", hxSwap_ "outerHTML"] do

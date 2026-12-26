@@ -321,6 +321,17 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody scores))) <- page "scores" Nothing
       sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ s'.results) | s' <- toList scores.rows, s'.giver == Evals.Evaluator] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]
       renderT scores `shouldContainAll` ["50%", "avg", "0.87"]
+      -- evals_passingEvaluatorOpensItsResults: with nothing flagged, its row opened an empty list of conversations.
+      [(r.name, "log_explorer" `T.isInfixOf` r.url) | r <- toList scores.rows, r.name `elem` ["batch", "grounded"]] `shouldMatchList` [("batch", True), ("grounded", False)]
+      -- evals_flaggedCountsConversations: two failed traces of one conversation are one flagged conversation.
+      chat "a3" "b3" "conv-two" >> chat "a4" "b4" "conv-two"
+      forM_ ([(0xa3, "No source"), (0xa4, "Wrong source")] :: [(Word8, Text)]) \(t, why) -> evaluate t "" "citations" [("gen_ai.evaluation.score.label", "fail"), ("gen_ai.evaluation.explanation", why)]
+      -- evals_unsettledIsNotAPass: a coin flip is stored as no match, and read as a pass.
+      _ <- dbExec tr [sql| WITH s AS (INSERT INTO apis.llm_signals (project_id, name, description) VALUES (?, 'User frustration', 'The user gives up.') RETURNING id)
+        INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason) SELECT id, v.k, false, v.r FROM s, (VALUES ('conv-good', 'Judged 55% likely by a decision model'), ('conv-bad', 'Judged 4% likely by a decision model')) v(k, r) |] (Only pid)
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody more))) <- page "evals" Nothing
+      [(r.name, r.flagged, sort $ map (show @Text . (.score.verdict)) r.results) | r <- toList more.rows, r.name `elem` ["citations", "User frustration"]]
+        `shouldMatchList` [("citations", 1, ["Failed", "Failed"]), ("User frustration", 0, ["Labelled \"unsure\"", "Passed"])]
       -- The step an evaluator judged shows its scores beside it.
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["grounded · pass", "relevance · 0.87", "Good", "Bad"])
       -- Rating again replaces your earlier rating.
@@ -329,7 +340,9 @@ spec = around withTestResources do
         call tr (Evals.conversationRatePostH pid (Evals.RatingForm rating (Just "Wrong refund amount") (T.replicate 30 "0" <> "a1") (Just "conv-good"))) >>= (`shouldSatisfy` isRight)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody rated))) <- page "evals" Nothing
       [(s'.flagged, map (.score.verdict) s'.results) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(1, [Evals.Failed])]
-      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])
+      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= \html -> do
+        html `shouldContainAll` ["Rated bad", "Wrong refund amount", "You"]
+        html `shouldSatisfy` not . T.isInfixOf "Nothing flagged"
       -- A rating given while viewing a past window is still there on reload.
       setTestTime tr.trTestClock (addUTCTime 3 now)
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from (Just $ toText $ iso8601Show now) Nothing) >>= (`shouldContainAll` ["Rated bad"])
