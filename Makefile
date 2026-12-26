@@ -136,7 +136,7 @@ live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log
 
 live-test-reload:
-	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
 
 live-test-reload-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
@@ -182,7 +182,7 @@ live-test-dev: build-chart-cli $(IMPACT_WORKER_DEPS) timefusion-start
 
 hot-reload:
 	livereload -f reload.trigger static/public/ & \
-	ghcid --command 'cabal repl --no-semaphore' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl --no-semaphore --ghc-options=-Wno-error=unused-imports' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
 
 watch:
 	# https://github.com/MercuryTechnologies/ghciwatch/issues/143
@@ -295,7 +295,7 @@ live-test-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
 
 live-reload-doctests:
-	ghcid --command 'cabal repl lib:monoscope --no-semaphore --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
+	ghcid --command 'cabal repl lib:monoscope --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
 
 # One pinned fourmolu for laptops and the fourmolu workflow: a different version
 # reformats nearly every file, so the bot rewrote signed-off trees and the
