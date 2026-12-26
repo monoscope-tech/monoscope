@@ -75,7 +75,7 @@ import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, mkPageCtx, pageActions, pageTitle)
-import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, mergedAttrs, resetFormOnSuccessAttr_, resizer_)
+import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, resetFormOnSuccessAttr_, resizer_)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.LogExplorer.QueryLibrary (SaveQueryForm (..))
 import Pages.Monitors qualified as AlertUI
