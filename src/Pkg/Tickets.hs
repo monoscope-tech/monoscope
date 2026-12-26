@@ -321,7 +321,7 @@ updateTicket activity = do
 ticketCloses :: Issues.IssueEvent -> Maybe Bool
 ticketCloses event
   | event `elem` [Issues.IEResolved, Issues.IEAutoResolved] = Just True
-  | event `elem` [Issues.IEReopened, Issues.IERegressed] = Just False
+  | event `elem` [Issues.IEReopened, Issues.IEUnarchived, Issues.IERegressed] = Just False
   | otherwise = Nothing
 
 
