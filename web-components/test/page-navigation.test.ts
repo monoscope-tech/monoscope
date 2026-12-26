@@ -80,13 +80,16 @@ test('a state written by a filter sync keeps the mark htmx restores by', () => {
   expect(history.state).toEqual({ htmx: true, filter: 1 });
 });
 
-test('the latest of two links wins, whichever answers last', async () => {
+test.each([[15, 1], [1, 15]])('the latest of two links wins, whichever answers last (%i, %i)', async (slow, fast) => {
   mount(`<a id="slow" href="${P}/slow">s</a><a id="fast" href="${P}/fast">f</a>`);
-  answer((url) => (url.endsWith('slow') ? 15 : 1));
+  answer((url) => (url.endsWith('slow') ? slow : fast));
   document.getElementById('slow')!.click();
   document.getElementById('fast')!.click();
+  const text = () => document.getElementById('main-content')!.textContent;
+  // A busy machine can take longer than one settle to swap; the page must then stay.
+  await vi.waitFor(() => expect(text()).toBe(P + '/fast'));
   await settle();
-  expect(document.getElementById('main-content')!.textContent).toBe(P + '/fast');
+  expect(text()).toBe(P + '/fast');
 });
 
 test('an element that renders itself is rendered again when its page is swapped for the same page', async () => {
