@@ -442,6 +442,20 @@ spec = around withTestResources $ describe "Error patterns" do
     dbOne tr [sql|SELECT verdict FROM apis.error_group_reviews WHERE project_id = ? AND group_key = 'budget-shape'|] (Only testPid) `shouldReturn` ("routes" :: Text)
     dbOne @_ @Int tr [sql|SELECT sum(cost_microusd)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
 
+  -- runtimeErrors_allCritical: 842 of one month's 843 were critical (2026-12-26), so the rating ranked nothing.
+  it "severity: a runtime error's follows its impact, only rises, and leaves one set by hand alone" \tr -> do
+    let hit h n user = bg tr $ BackgroundJobs.processProjectErrors testPid (V.replicate n (mkErr "ImpactError" (Just $ "shape-" <> h) h ("impact " <> h)){ErrorPatterns.userId = user}) frozenTime
+        rating h = ((.severity) &&& (.critical)) <$> issueOf tr h
+        rates h steps = forM steps \(n, user) -> hit h n user >> fst <$> rating h
+    rates "impact-count" [(1, Nothing), (19, Nothing), (979, Nothing), (1, Nothing)] `shouldReturn` [Issues.Info, Issues.Warning, Issues.Warning, Issues.Critical]
+    rates "impact-users" [(1, Just $ "u" <> show @Text n) | n <- [1 .. 5 :: Int]] `shouldReturn` replicate 4 Issues.Warning <> [Issues.Critical]
+    rates "impact-both" [(1, Just "u1"), (99, Nothing)] `shouldReturn` [Issues.Warning, Issues.Critical]
+    rating "impact-both" `shouldReturn` (Issues.Critical, True)
+    void $ hit "impact-hand" 1 Nothing
+    byHand <- issueOf tr "impact-hand"
+    void $ bg tr $ Issues.setIssuePriority testPid [byHand.id] Issues.Low
+    rates "impact-hand" [(1000, Just "u1")] `shouldReturn` [Issues.Low]
+
   it "notifications: Slack and Discord alerts thread their reminders, and a regression alerts again" \tr -> do
     seedSlackChannel tr
     dbExec tr [sql| INSERT INTO apis.discord (project_id, guild_id) VALUES (?, 'G_TEST') ON CONFLICT (project_id) DO UPDATE SET guild_id = 'G_TEST' |] (Only testPid)

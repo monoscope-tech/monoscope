@@ -2599,6 +2599,8 @@ processProjectErrors pid errors now = do
                   enqueueJobs authCtx [EnhanceIssuesWithLLM pid (V.singleton issue.id)]
                   Log.logInfo "Created issue for new error" (pid, err.id, issue.id)
       notifyErrorSubscriptions pid (V.uniq $ V.modify VA.sort $ V.map (.hash) errors)
+      -- After the issues exist, so a new one is rated too.
+      void $ Issues.raiseErrorSeverity pid $ V.map (.hash) errors
   where
     createIssueForError pid' err' = do
       issue <- Issues.createNewErrorIssue pid' err'
@@ -5854,6 +5856,7 @@ detectErrorSpikes pid = do
               forM_ woken \iid -> Issues.logIssueActivity pid iid Issues.IEEscalated Nothing Nothing
               issue <- Issues.createErrorSpikeIssue pid errRate spike.currentRate mean spike.zScore
               Issues.insertIssue issue
+              void $ Issues.raiseErrorSeverity pid $ V.singleton errRate.hash
               ctx <- ask @Config.AuthContext
               enqueueJobs ctx [EnhanceIssuesWithLLM pid (V.singleton issue.id)]
               notifyErrorSubscriptions pid (V.singleton errRate.hash)

@@ -27,7 +27,8 @@ import Relude hiding (id)
 
 
 -- | The LLM writes the prose (title, briefing, root cause); one decision request over the issue's
--- facts settles severity, error category and migration complexity.
+-- facts settles severity, error category and migration complexity. A runtime error is rated by its
+-- impact instead ('Issues.raiseErrorSeverity').
 enrichIssue :: (Text -> Eff es (Either Text Text)) -> (AE.Value -> Decisions.Ask Decisions.IssueJudgement -> Eff es (Either Decisions.DecisionFailure Decisions.IssueJudgement)) -> UTCTime -> Issues.Issue -> Eff es (Either Text IssueEnrichment)
 enrichIssue complete judge analyzedAt issue = runExceptT do
   let runtime = case Issues.issuePayload issue of Just (Issues.RuntimeExceptionP d) -> Just d; _ -> Nothing
@@ -35,7 +36,7 @@ enrichIssue complete judge analyzedAt issue = runExceptT do
   (enhancedDescription, recommendedAction) <- ExceptT $ generateEnhancedDescription complete issue
   cause <- traverse (ExceptT . fmap (>>= nonEmptyLine) . complete . buildAnalysisPrompt) runtime
   -- Without decision models (an OpenAI-only deployment) the prose still lands; complexity is "n/a".
-  verdict <- ExceptT $ (\case Left Decisions.NotConfigured -> Right Nothing; judged -> bimap show Just judged) <$> judge facts (Decisions.issueJudgement (issue.issueType /= Issues.ApiChange) (isJust runtime))
+  verdict <- ExceptT $ (\case Left Decisions.NotConfigured -> Right Nothing; judged -> bimap show Just judged) <$> judge facts (Decisions.issueJudgement (issue.issueType /= Issues.ApiChange && isNothing runtime) (isJust runtime))
   pure
     IssueEnrichment
       { enhancement = IssueEnhancement{issueId = issue.id, enhancedTitle, enhancedDescription, recommendedAction, migrationComplexity = maybe "n/a" (.complexity) verdict}
