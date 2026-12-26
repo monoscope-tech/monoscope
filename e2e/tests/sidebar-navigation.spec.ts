@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { DEMO_PROJECT, makeDashboard, deleteDashboard, mirrorToTf, sql } from './helpers';
+import { DEMO_PROJECT, makeDashboard, deleteDashboard } from './helpers';
 
 const project = `/p/${DEMO_PROJECT}`;
 const cases = [
@@ -273,46 +273,32 @@ test('elements that render themselves survive a swap to the page they are on', a
   }
 });
 
-// Regression: every view is a projection of one cached snapshot, but each tab still answered with a
-// skeleton and a second request, and the two asked for differently spelled windows, so neither reused it.
-test("switching views shows the loaded inventory without a skeleton between them", async ({ page }) => {
-  test.skip(!process.env.E2E_BASE_URL, "Requires a disposable fixture database");
-  // An empty inventory is never cached, so this needs a container reporting right now.
-  const name = `e2e-warm-tabs-${Date.now()}`;
-  const row = `project_id='${DEMO_PROJECT}' AND series_id='${name}'`;
-  sql(`INSERT INTO otel_metrics (project_id,id,series_id,timestamp,metric_name,metric_type,value,resource___k8s___container___name,resource)
-    VALUES ('${DEMO_PROJECT}',gen_random_uuid(),'${name}',now(),'container.cpu.usage','GAUGE',1,'${name}','${JSON.stringify({ k8s: { container: { name }, node: { name } }, container: { image: { name } } })}');`);
-  mirrorToTf("otel_metrics", row);
-  sql(`DELETE FROM otel_metrics WHERE ${row}`);
-  await page.goto(`/p/${DEMO_PROJECT}/infrastructure/hosts`);
-  await expect(page.locator("#hostsContainer:not([data-deferred-shell])")).toBeVisible();
-  const requests: string[] = [];
-  page.on("request", (r) => new URL(r.url()).pathname.endsWith("/infrastructure/images") && requests.push(r.url()));
-  await page.locator('#main-navbar a[href*="/infrastructure/images"]').click();
-  await expect(page.locator("#imagesContainer")).toBeVisible();
-  await page.waitForTimeout(500);
-  expect(requests.filter((url) => url.includes("deferred=1"))).toEqual([]);
-  await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
-});
-
-// Regression: each server kept its own copy of the loaded data, so two switches in three still showed a skeleton.
-test("an LLM tab stays on screen until the next one is ready", async ({ page }) => {
-  await page.goto(`/p/${DEMO_PROJECT}/llm`);
-  await expect(page.locator("#llmContainer:not([data-deferred-shell])")).toBeVisible();
-  await page.evaluate(() => {
-    (window as any).__shells = 0;
-    new MutationObserver(() => { (window as any).__shells += document.querySelectorAll("#llmContainer[data-deferred-shell]").length; }).observe(document.body, { subtree: true, childList: true, attributes: true });
+// Regression: a tab answered with a skeleton and a second request. Caching the data hid that only when the
+// same server answered again, so two switches in three still flashed.
+for (const [section, tabs] of Object.entries({
+  llm: ["/llm?view=datasets", "/llm?view=evals", "/llm?view=conversations"],
+  "infrastructure/hosts": ["containers", "images", "kubernetes", "host-map", "hosts"].map((tab) => `/infrastructure/${tab}`),
+})) {
+  test(`a ${section} tab stays on screen until the next one is ready`, async ({ page }) => {
+    await page.goto(`/p/${DEMO_PROJECT}/${section}`);
+    await expect(page.locator("#main-content")).toBeVisible();
+    await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
+    await page.evaluate(() => {
+      (window as any).__shells = 0;
+      new MutationObserver(() => { (window as any).__shells += document.querySelectorAll("[data-deferred-shell]").length; }).observe(document.body, { subtree: true, childList: true, attributes: true });
+    });
+    for (const tab of tabs) {
+      const link = page.locator(`#main-navbar a[href*="${tab}"]`);
+      await link.click();
+      await expect(link).toHaveAttribute("aria-current", "page");
+      expect(page.url()).toContain(tab);
+      expect(page.url()).not.toContain("deferred");
+      await page.waitForTimeout(300);
+    }
+    expect(await page.evaluate(() => (window as any).__shells)).toBe(0);
   });
-  for (const view of ["datasets", "evals", "conversations"]) {
-    await page.locator(`#main-navbar a[href*="/llm?view=${view}"]`).click();
-    await expect(page.locator(`#main-navbar a[href*="/llm?view=${view}"]`)).toHaveAttribute("aria-current", "page");
-    await expect(page.locator("#llmContainer:not([data-deferred-shell])")).toBeVisible();
-    expect(new URL(page.url()).searchParams.has("deferred")).toBe(false);
-  }
-  expect(await page.evaluate(() => (window as any).__shells)).toBe(0);
-});
+}
 
-// Regression: a morph drops what a script added on load, and that script does not run again.
 test("a swap onto the same page keeps the time zone list and hidden columns", async ({ page }) => {
   await page.goto(`${project}/settings`);
   const zones = page.locator('select[name="timeZone"] option');
