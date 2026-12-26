@@ -207,7 +207,7 @@ test('one repository list owns service links and independent capabilities in bot
     await page.getByText('Move existing resources into this folder', { exact: true }).click();
     await page.getByRole('combobox', { name: /Cron/ }).selectOption(cron);
     await page.getByRole('combobox', { name: /Cron/ }).locator('..').locator('..').getByRole('button', { name: 'Move into folder', exact: true }).press('Enter');
-    await expect(page.getByText(`monitors/cron-${cron}.yaml`, { exact: true })).toBeVisible();
+    await expect(page.getByRole('code').filter({ hasText: `monitors/cron-${cron}.yaml` })).toBeVisible();
     expect(sql(`SELECT local_id FROM projects.repository_resources WHERE sync_id = '${sync}' AND kind = 'cron'`).toString().trim()).toBe(cron);
     for (const theme of ['dark', 'light']) {
       await page.context().addCookies([{ name: 'theme', value: theme, url: baseURL! }]);
