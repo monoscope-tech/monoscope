@@ -864,6 +864,9 @@ cmd_local() {
         note "using locally built $TF_LOCAL_IMAGE (native arm64)"
       fi
     fi
+    # compose never re-pulls a tag it already has: the published :latest stayed at its first pull (12-13), and
+    # every sign-off tested master's 12-26 metric-point change against it (21 specs "tf-failed").
+    [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || compose pull -q timefusion || note "WARNING: could not refresh the published TimeFusion image; using the local copy"
     note "starting Postgres and TimeFusion…"
     compose up -d postgres timefusion || note "TimeFusion did not start — integration-tests will report missing capabilities"
   fi
