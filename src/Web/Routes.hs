@@ -643,6 +643,7 @@ telemetryServer pid =
     , metricServicesGetH = Metrics.metricServicesGetH pid
     , llmGetH = LLM.llmGetH pid
     , llmSignalPost = LLM.llmSignalPostH pid
+    , llmSignalDelete = LLM.llmSignalDeleteH pid
     , llmSignalRunPost = LLM.llmSignalRunPostH pid
     , llmConversationRatePost = LLMEvals.conversationRatePostH pid
     , llmExperimentGetH = LLMEvals.experimentGetH pid

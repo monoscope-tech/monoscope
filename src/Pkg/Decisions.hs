@@ -21,7 +21,8 @@ module Pkg.Decisions (
   groupReview,
   groupVerdict,
 
-  -- * LLM conversation signals
+  -- * LLM conversation signals and judges
+  SignalKind (..),
   signals,
   signalReason,
 
@@ -53,12 +54,14 @@ import Effectful (Eff, (:>))
 import Effectful.Log (Log)
 import Effectful.Log qualified as Log
 import Effectful.Time (Time)
+import Hasql.Interpolate qualified as HI
 import Models.Projects.Projects qualified as Projects
-import Pkg.DeriveUtils (DB, UUIDId (..))
+import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..))
 import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Relude hiding (ask)
 import System.Config qualified as Config
+import Web.HttpApiData (FromHttpApiData, ToHttpApiData)
 
 
 -- | Where a probability lands against the 0.7 / 0.3 bands; between them the state does not settle it.
@@ -319,18 +322,31 @@ groupVerdict kind stage members
       (ErrorMessages, Challenge) -> (No, Nothing)
 
 
--- | Per (key, name, description) signal, the probability that the conversation shows it; all asked
--- over the same conversation, which is read once for every signal.
-signals :: [(Text, Text, Text)] -> Ask [Double]
-signals = traverse \(key, name, description) -> probability key (ELLM.Noul ("Does `conversation` show this, which the signal “" <> name <> "” describes: " <> description) Nothing)
+-- | A signal flags the conversations that show a behaviour; a judge passes the ones that meet a
+-- requirement and fails the rest.
+data SignalKind = KindSignal | KindJudge
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData) via WrappedEnumSC 'Nothing "Kind" SignalKind
 
 
--- | Stored beside a verdict as its reason.
+-- | Per (kind, key, name, description), the probability that the conversation shows it or meets it; all
+-- asked over the same conversation, which is read once for every question.
+signals :: [(SignalKind, Text, Text, Text)] -> Ask [Double]
+signals = traverse \(kind, key, name, description) -> probability key $ flip ELLM.Noul Nothing $ case kind of
+  KindSignal -> "Does `conversation` show this, which the signal “" <> name <> "” describes: " <> description
+  KindJudge -> "Is this requirement, called “" <> name <> "”, true of `conversation`: " <> description
+
+
+-- | Stored beside a verdict as its reason. A judge's states what was likely, so it reads the same under a pass or a fail.
 --
--- >>> signalReason 0.866
--- "Judged 87% likely by a decision model"
-signalReason :: Double -> Text
-signalReason p = "Judged " <> show @Text (round @Double @Int (p * 100)) <> "% likely by a decision model"
+-- >>> map (`signalReason` 0.866) [KindSignal, KindJudge]
+-- ["Judged 87% likely by a decision model","87% likely to meet the requirement, judged by a decision model"]
+signalReason :: SignalKind -> Double -> Text
+signalReason kind p = case kind of
+  KindSignal -> "Judged " <> likely <> " by a decision model"
+  KindJudge -> likely <> " to meet the requirement, judged by a decision model"
+  where
+    likely = show @Text (round @Double @Int (p * 100)) <> "% likely"
 
 
 data IssueJudgement = IssueJudgement {complexity :: Text, critical :: Maybe Bool, category :: Maybe Text}

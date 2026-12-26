@@ -2,7 +2,8 @@
 -- and Monoscope's own assistant, traced and re-ingested, reads back as one agent run.
 module Opentelemetry.GenAISpec (spec) where
 
-import Control.Lens ((.~), (^..), (^?))
+import BackgroundJobs qualified
+import Control.Lens ((.~), (^.), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, values, _Number, _String)
 import Data.ByteString qualified as BS
@@ -31,6 +32,7 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Telemetry qualified as TelemetryPage
 import Pkg.AI qualified as AI
 import Pkg.Components.Table (Table (..))
+import Pkg.Decisions qualified as Decisions
 import Pkg.GenAI qualified as GenAI
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
@@ -88,14 +90,14 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.TopicsBody topics))) <- call tr $ LLM.llmGetH pid (Just "topics") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\t -> (t.template, length t.conversations)) (toList topics.rows) `shouldBe` [("Why is checkout slow?", 1)]
       -- A plain-language signal: one judge call over the day's conversations, matches shown as pills and a facet.
-      Right LLM.SignalCreated{} <- call tr $ LLM.llmSignalPostH pid (LLM.SignalForm "Slow checkout" "The user asks why checkout is slow.")
-      traverse (call tr . LLM.llmSignalPostH pid) [LLM.SignalForm " slow CHECKOUT " "again", LLM.SignalForm "Tool error" "clashes with a built-in", LLM.SignalForm "  " "blank"]
+      Right LLM.SignalCreated{} <- call tr $ LLM.llmSignalPostH pid (LLM.SignalForm Decisions.KindSignal "Slow checkout" "The user asks why checkout is slow.")
+      traverse (call tr . LLM.llmSignalPostH pid) [LLM.SignalForm Decisions.KindSignal " slow CHECKOUT " "again", LLM.SignalForm Decisions.KindSignal "Tool error" "clashes with a built-in", LLM.SignalForm Decisions.KindSignal "  " "blank"]
         `shouldReturn` [Left (LLM.SignalNameTaken "slow CHECKOUT"), Left (LLM.SignalNameTaken "Tool error"), Left LLM.SignalIncomplete]
       -- signalJudge_spendIsBounded: re-runs coalesce into the one queued judge job, and a project's signals are capped.
       replicateM_ 2 $ call tr $ LLM.llmSignalRunPostH pid
       dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? AND status = 'queued' |] (Only pid.toText) `shouldReturn` (1 :: Int)
       dbExec tr [sql| INSERT INTO apis.llm_signals (project_id, name, description) SELECT ?, 'Filler ' || n, 'x' FROM generate_series(1, 19) n |] (Only pid)
-      call tr (LLM.llmSignalPostH pid (LLM.SignalForm "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
+      call tr (LLM.llmSignalPostH pid (LLM.SignalForm Decisions.KindSignal "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
       dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name LIKE 'Filler %' |] (Only pid)
       -- One decision request per conversation, one question per signal; a judged pair is not asked again.
       asked <- newIORef []
@@ -108,7 +110,7 @@ spec = around withTestResources do
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.SignalsBody signals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       -- Plain-language signals list their verdicts; every built-in rule is listed beside them.
-      [(s'.name, s'.matched, s'.judged, s'.builtIn) | s' <- toList signals.rows] `shouldSatisfy` \rs -> take 1 rs == [("Slow checkout", 1, 1, False)] && map (\(n, _, _, _) -> n) (drop 1 rs) == map LLM.signalLabel universe
+      [(s'.name, s'.matched, s'.judged, isNothing s'.custom) | s' <- toList signals.rows] `shouldSatisfy` \rs -> take 1 rs == [("Slow checkout", 1, 1, False)] && map (\(n, _, _, _) -> n) (drop 1 rs) == map LLM.signalLabel universe
       -- Rows open the full span view in the drawer: a partial response is a lone hidden tab panel.
       T.isInfixOf "partial" (renderT table) `shouldBe` False
       -- A trace that only ran a workflow is a conversation, so its trace page links to it.
@@ -172,6 +174,111 @@ spec = around withTestResources do
       map LLM.displayTitle (toList table.rows) `shouldBe` ["submit_review: Retry budget outlasts the deploy"]
       telemetryDbQuery @_ @(Maybe Text, Maybe Int64) tr [sql| SELECT attributes->'gen_ai'->'provider'->>'name', attributes___gen_ai___usage___input_tokens FROM otel_logs_and_spans WHERE project_id = ? AND name LIKE 'chat %' |] (Only pid)
         `shouldReturn` [(Just "anthropic", Just 1060), (Just "anthropic", Just 1060)]
+
+    it "judges finished conversations as passing or failing, and stops when the judge is deleted" \tr -> do
+      pid <- createTestProject tr "LLM judges"
+      other <- createTestProject tr "LLM judges, another project"
+      apiKey <- createTestAPIKey tr pid "judges"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          chat n conv ago messages = ingestSpanLinked tr apiKey ("f" <> n) ("e" <> n) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages) (addUTCTime (negate ago) now)
+          exchange q a = [("gen_ai.input.messages", said "user" q), ("gen_ai.output.messages", said "assistant" a)]
+          view v = call tr $ LLM.llmGetH pid (Just v) Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+          judgeOf = \d -> pure $ answeringAll (if "GOOD" `T.isInfixOf` show d.state then 0.95 else if "UNCLEAR" `T.isInfixOf` show d.state then 0.5 else 0.05) d
+          run = runTestBg now tr $ deciding judgeOf $ LLM.evaluateSignals pid
+      chat "1" "conv-good" 1500 $ exchange "Refund order 12" "GOOD"
+      -- judge_readsTheEndOfLongConversations: the transcript was cut to its start, which lost the outcome.
+      chat "2" "conv-long" 1400 $ exchange (T.replicate 9000 "x") "GOOD"
+      chat "3" "conv-bad" 1300 $ exchange "Refund order 13" "No."
+      chat "4" "conv-unclear" 1200 $ exchange "Refund order 14" "UNCLEAR"
+      chat "5" "conv-silent" 1100 []
+      chat "6" "conv-running" 60 $ exchange "Refund order 15" "One moment"
+      Right created <- call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
+      created `shouldBe` LLM.SignalCreated pid Decisions.KindJudge
+      replicateM_ 2 run
+      LLM.LLMPage _ (PageCtx _ (DeferredBody scoresBody)) <- view "scores"
+      -- Judged once; the running and message-less conversations are not scored, and a coin flip is not a failure.
+      sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
+      renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "5 conversations checked", "New judge"]
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
+      -- Only the failure is flagged: a passing verdict is not a matched signal.
+      [(c.key, c.signals) | c <- toList convs.rows, not (null c.signals)] `shouldBe` [("conv-bad", [LLM.FailedScore "Request resolved failed" (Just "5% likely to meet the requirement, judged by a decision model")])]
+      renderT <$> call tr (LLM.conversationGetH pid "conv-bad" from to Nothing) >>= (`shouldContainAll` ["Request resolved · fail", "5% likely to meet the requirement"])
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.SignalsBody signals))) <- view "signals"
+      map (.name) (toList signals.rows) `shouldBe` map LLM.signalLabel universe
+      -- Another project cannot delete it; deleting stops the judging and keeps the scores given.
+      [sid] <- map (\(Only i) -> i) <$> dbQuery tr [sql| SELECT id FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
+      call tr (LLM.llmSignalDeleteH other sid) `shouldReturn` Left LLM.SignalGone
+      call tr (LLM.llmSignalDeleteH pid sid) `shouldReturn` Right (LLM.SignalDeleted pid Decisions.KindJudge)
+      call tr (LLM.llmSignalDeleteH pid sid) `shouldReturn` Left LLM.SignalGone
+      setTestTime tr.trTestClock (addUTCTime 1200 now)
+      runTestBg (addUTCTime 1200 now) tr $ deciding judgeOf $ LLM.evaluateSignals pid
+      LLM.LLMPage _ (PageCtx _ (DeferredBody after)) <- view "scores"
+      length (results after) `shouldBe` 4
+
+    it "judges survive a full span fetch, a delete mid-run, a re-created judge and an idle project" \tr -> do
+      pid <- createTestProject tr "LLM judges, edge cases"
+      apiKey <- createTestAPIKey tr pid "judges"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          step conv op trId n ago messages = mkSpanRequest trId (T.justifyRight 16 '0' $ show @Text (n :: Int)) Nothing op [] Nothing [mkAttr k v | (k, v) <- [("gen_ai.operation.name", op), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages] (mkResource apiKey []) (addUTCTime (negate ago) now)
+          newJudge = call tr (LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for.") >>= (`shouldSatisfy` isRight)
+          deleteJudge = dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
+          judgeAt at p before = runTestBg at tr $ deciding (\d -> answeringAll p d <$ before) $ LLM.evaluateSignals pid
+          verdicts = do
+            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "scores") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+            pure $ results body
+      -- judge_fullFetchKeepsNewestConversation: the spans of an older, busy conversation filled the fetch.
+      ingestSpanReq tr
+        $ mergeSpanRequests
+        $ [step "conv-busy" "execute_tool" "b1" n 1800 [] | n <- [1 .. 5000]]
+        <> [step "conv-late" "chat" "b2" 9001 1300 [("gen_ai.input.messages", said "user" "Refund order 12"), ("gen_ai.output.messages", said "assistant" "Done")]]
+      newJudge
+      judgeAt now 0.05 pass
+      verdicts `shouldReturn` [(Just "conv-late", Evals.Failed)]
+      -- judge_scoreAfterThePastRange: a range that ended before the verdict was given still flags the conversation.
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody past))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing from (Just $ toText $ iso8601Show $ addUTCTime (-600) now) Nothing (Just "1")
+      [c.key | c <- toList past.rows, LLM.FailedScore{} <- c.signals] `shouldBe` ["conv-late"]
+      -- judge_recreatedVerdictReplacesOld: rewording a judge is a delete and a create under the same name.
+      deleteJudge >> newJudge
+      judgeAt (addUTCTime 60 now) 0.95 pass
+      verdicts `shouldReturn` [(Just "conv-late", Evals.Passed)]
+      -- judge_deletedMidRun: the verdict of a judge that is gone must not fail the job.
+      deleteJudge >> newJudge
+      judgeAt (addUTCTime 120 now) 0.95 $ void deleteJudge
+      -- judge_promptWithoutReplyIsNotScored: Claude Code logs the prompt and never the reply, which read as a failure.
+      ingestSpanReq tr $ step "conv-prompt" "chat" "b3" 9002 1200 [("gen_ai.input.messages", said "user" "Fix the build")]
+      ingestSpanReq tr $ step "conv-more" "chat" "b4" 9003 1100 [("gen_ai.input.messages", said "user" "Refund order 13"), ("gen_ai.output.messages", said "assistant" "Done")]
+      newJudge
+      -- judge_overlappingRunsAskOnce: a second run finishes while the first waits for its first answer.
+      asked <- newIORef (0 :: Int)
+      judgeAt (addUTCTime 180 now) 0.95 $ whenM ((== 1) <$> atomicModifyIORef' asked (\n -> (n + 1, n + 1))) $ judgeAt (addUTCTime 180 now) 0.95 $ modifyIORef' asked (+ 1)
+      readIORef asked `shouldReturn` 3
+      (sort . map fst <$> verdicts) `shouldReturn` [Just "conv-late", Just "conv-more"]
+      -- judge_readsEveryTurn: an app that sends only each turn's messages had just its last turn judged. Whatever
+      -- part of the history a call resends is read once, but a request or a reply made twice is read twice.
+      let turn conv trId n ago input reply = step conv "chat" trId n ago [("gen_ai.input.messages", "[" <> T.intercalate "," (map (T.dropEnd 1 . T.drop 1 . uncurry said) input) <> "]"), ("gen_ai.output.messages", said "assistant" reply)]
+          system = ("system", "You are ShopBot")
+          first' = ("user", "Where is order 14?")
+          again = ("user", "Please check")
+          expected = ["system: You are ShopBot", "user: Where is order 14?", "assistant: Looking", "user: Please check", "assistant: Looking", "user: Please check", "assistant: It ships today"]
+      forM_ (zip3 [0 ..] ["conv-new-only", "conv-resent", "conv-trimmed"] [([system, first'], [system, again], []), ([system, first'], [system, first', ("assistant", "Looking"), again], [system, first', ("assistant", "Looking"), again, ("assistant", "Looking"), again]), ([system, first'], [system, ("assistant", "Looking"), again], [again, ("assistant", "Looking"), again])])
+        $ \(k, conv, (one', two, three)) ->
+          ingestSpanReq tr $ mergeSpanRequests $ [turn conv ("c" <> show (k :: Int)) (9100 + 10 * k) 1000 one' "Looking", turn conv ("c" <> show k) (9101 + 10 * k) 990 two "Looking"] <> [turn conv ("c" <> show k) (9102 + 10 * k) 980 three "It ships today" | not (null three)]
+      read' <- newIORef []
+      runTestBg (addUTCTime 240 now) tr $ deciding (\d -> answeringAll 0.95 d <$ modifyIORef' read' ((d.state ^. key "conversation" . _String) :)) $ LLM.evaluateSignals pid
+      let messageLines = filter (\l -> any (`T.isPrefixOf` l) ["system: ", "user: ", "assistant: "]) . lines
+      readIORef read' >>= (`shouldMatchList` [take 5 expected, expected, expected]) . map messageLines
+      -- judge_scoreIsDatedWhenGiven: dated at the conversation's end, it fell before every monitor's window.
+      telemetryDbQuery tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = 'gen_ai.evaluation.result' AND timestamp < ? |] (pid, now) `shouldReturn` [Only (0 :: Int)]
+      deleteJudge
+      -- judge_idleProjectStillJudged: a conversation that ended just before its project went idle is judged by the next hourly run.
+      newJudge
+      _ <- dbExec tr [sql| DELETE FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' |] ()
+      runTestBg (addUTCTime 7200 now) tr $ BackgroundJobs.runHourlyJob (addUTCTime 7200 now) 0
+      dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? |] (Only pid.toText) `shouldReturn` (1 :: Int)
 
     it "scores conversations from evaluation events and people, on the list, the step and the Scores tab" \tr -> do
       pid <- createTestProject tr "LLM scores"
@@ -273,7 +380,6 @@ spec = around withTestResources do
       now <- Telemetry.roundUTCToMicros <$> getCurrentTime
       setTestTime tr.trTestClock now
       let (from, to) = around' now
-          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
           save dataset input expected = call tr $ LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm dataset input (Just expected) (Just "conv-1")
       ingestSpanLinked tr apiKey "d1" "e1" Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-1"), ("gen_ai.input.messages", said "user" "Where is order 12?"), ("gen_ai.output.messages", said "assistant" "Order 12 was lost.")] now
       -- The conversation's own question and answer fill the form.
@@ -385,5 +491,14 @@ spec = around withTestResources do
 
 
 -- | An explicit window around the ingested spans, which carry real timestamps.
+-- | One message as instrumentations record it.
+said :: Text -> Text -> Text
+said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
+
+
+results :: LLM.LLMBody -> [(Maybe Text, Evals.Verdict)]
+results = \case LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
+
+
 around' :: UTCTime -> (Maybe Text, Maybe Text)
 around' t = (Just $ toText $ iso8601Show $ addUTCTime (-3600) t, Just $ toText $ iso8601Show $ addUTCTime 3600 t)

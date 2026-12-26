@@ -1592,7 +1592,8 @@ runHourlyJob scheduledTime hour = do
   tryStep "slack-event-retention" $ Integrations.redactSlackEvents (addUTCTime (-(30 * nominalDay)) scheduledTime) >>= \n -> when (n > 0) $ Log.logInfo "Redacted Slack message content past retention" ("redacted_count", AE.toJSON n)
 
   enqueueJobs ctx [Jobs.CompressReplaySessions, Jobs.DashboardsAutoProvision scheduledTime]
-  tryStep "llm-signals" $ Hasql.interp @[Projects.ProjectId] [HI.sql| SELECT DISTINCT project_id FROM apis.llm_signals WHERE project_id = ANY(#{V.fromList activeProjects}) |] >>= enqueueJobs ctx . map Jobs.EvaluateLLMSignals
+  -- A judge waits for a conversation to go quiet, by when its project may have too.
+  tryStep "llm-signals" $ Hasql.interp @[Projects.ProjectId] [HI.sql| SELECT DISTINCT project_id FROM apis.llm_signals WHERE project_id = ANY(#{V.fromList activeProjects}) OR kind = 'judge' |] >>= enqueueJobs ctx . map Jobs.EvaluateLLMSignals
 
   checkFreeTierUsageNotifications activeProjects scheduledTime
 
