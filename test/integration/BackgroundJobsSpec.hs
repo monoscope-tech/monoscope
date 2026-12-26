@@ -261,26 +261,34 @@ spec = around withTestResources do
     sweep `shouldReturn` []
     advanceMinutes tr 61
     alerted
-    runTestBgNoReset tr BackgroundJobs.expireLapsedAcks
+    runTestBgNoReset tr $ BackgroundJobs.expireLapsedAcks >> BackgroundJobs.runSlackIncidentDeliveries
     dbQuery tr [sql|SELECT i.acknowledged_at IS NULL, EXISTS (SELECT 1 FROM apis.issue_activity_log a WHERE a.issue_id = i.id AND a.event = 'ack_expired') FROM apis.issues i WHERE i.id = ?|] (Only issueId)
       `shouldReturn` [(True, True)]
 
     -- "Notify every N" died once its pattern was a day old: project selection bounded every row by created_at.
     -- created_at is compared against SQL now(), the cadence against the app clock.
-    let later = addUTCTime 3660 frozenTime
+    -- A minute past the alert above: the same instant would be the same incident event.
+    let later = addUTCTime 3720 frozenTime
     dbExec tr [sql|UPDATE apis.error_patterns SET created_at = now() - interval '3 days', subscribed = TRUE, notify_every_minutes = 30, last_notified_at = ? WHERE project_id = ?|] (addUTCTime (-3600) later, testPid)
     (subscribed, _) <- runTestBackgroundWithNotifications later tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationSweep later
     -- The reminder's thread reply and its root edit.
     [sd.threadTs | SlackNotification sd <- subscribed] `shouldSatisfy` \ts -> length ts == 2 && length (filter isJust ts) == 1
+    let mailed ns = [e.receiver | EmailNotification e <- ns]
+    mailed subscribed `shouldBe` ["hello@monoscope.tech"]
 
     -- Unsubscribed reminders for a recurring error decay: daily in its first week, weekly after, never past 30 days.
+    -- errorReminders_mailedEachTime: they outnumbered new-error alerts, 250 to 228 in two weeks (2026-12-26). Slack
+    -- hears of each; email lists the error once in the daily digest.
     hash <- dbOne @_ @Text tr [sql|SELECT target_hash FROM apis.issues WHERE id = ?|] (Only issueId)
     let remindAt t (ageDays, sinceHours) = do
           dbExec tr [sql|UPDATE apis.error_patterns SET subscribed = FALSE, state = 'ongoing', created_at = ?, last_notified_at = ? WHERE project_id = ? AND hash = ?|] (addUTCTime (-(ageDays * 86400)) t, addUTCTime (-(sinceHours * 3600)) t, testPid, hash)
           dbExec tr [sql|INSERT INTO apis.error_hourly_stats (project_id, error_id, hour_bucket, event_count, user_count) SELECT project_id, id, date_trunc('hour', ?::timestamptz), 1, 1 FROM apis.error_patterns WHERE project_id = ? AND hash = ? ON CONFLICT DO NOTHING|] (t, testPid, hash)
-          void $ runTestBackgroundWithNotifications t tr.trLogger tr.trATCtx (BackgroundJobs.notifyErrorSubscriptions testPid (V.singleton hash))
-          (== Just t) <$> dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.error_patterns WHERE project_id = ? AND hash = ?|] (testPid, hash)
-    zipWithM remindAt [addUTCTime (fromIntegral h * 3600) later | h <- [2 :: Int ..]] [(3, 25), (10, 25), (10, 169), (31, 169)] `shouldReturn` [True, False, True, False]
+          (sent, ()) <- runTestBackgroundWithNotifications t tr.trLogger tr.trATCtx (BackgroundJobs.notifyErrorSubscriptions testPid (V.singleton hash))
+          (,mailed sent,not $ null [() | SlackNotification _ <- sent]) . (== Just t) <$> dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.error_patterns WHERE project_id = ? AND hash = ?|] (testPid, hash)
+    zipWithM remindAt [addUTCTime (fromIntegral h * 3600) later | h <- [2 :: Int ..]] [(3, 25), (10, 25), (10, 169), (31, 169)] `shouldReturn` [(True, [], True), (False, [], False), (True, [], True), (False, [], False)]
+    title <- dbOne @_ @Text tr [sql|SELECT title FROM apis.issues WHERE id = ?|] (Only issueId)
+    (digest, ()) <- runTestBackgroundWithNotifications later tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationDigest later
+    [(e.receiver, T.count ("Still firing: " <> title) e.htmlBody) | EmailNotification e <- digest] `shouldBe` [("hello@monoscope.tech", 1)]
 
     -- One Warp transport error from different stacks groups to one pattern.
     let warp = "Warp: Client closed connection prematurely"
