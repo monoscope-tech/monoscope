@@ -173,6 +173,7 @@ data Features a = Features
   , treeConfig :: Maybe (TreeConfig a)
   , facets :: Maybe TableHeaderActions
   , resultSummary :: Maybe Text
+  , summaryInfo :: Maybe (Html ()) -- help beside the summary
   , exportName :: Maybe Text
   , customizeColumns :: Bool
   , grouping :: Maybe SelectControl
@@ -639,7 +640,9 @@ renderTable tbl =
 
     renderResultToolbar :: Html ()
     renderResultToolbar = div_ [class_ "flex min-h-9 flex-wrap items-center justify-between gap-2"] do
-      whenJust tbl.features.resultSummary $ \summary -> span_ [class_ "text-sm text-textWeak", role_ "status", Aria.live_ "polite"] $ toHtml summary
+      whenJust tbl.features.resultSummary $ \summary -> div_ [class_ "flex items-center gap-1.5"] do
+        span_ [class_ "text-sm text-textWeak", role_ "status", Aria.live_ "polite"] $ toHtml summary
+        sequence_ tbl.features.summaryInfo
       forM_ tbl.features.facets $ \facets -> div_ [class_ "flex flex-wrap gap-2"] $ renderFilterChips facets
       div_ [class_ "ml-auto flex flex-wrap items-center gap-2"] do
         forM_ tbl.features.grouping selectControl_
