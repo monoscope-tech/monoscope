@@ -30,7 +30,6 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens qualified as AL
-import Data.Cache qualified as Cache
 import Data.Char (isAlpha)
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
@@ -68,7 +67,7 @@ import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.LLMTypes (Unit (..))
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
-import Pages.Containers (mkWindowOr, snapshotKey, windowed)
+import Pages.Containers (mkWindowOr, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_, roleAvatar_)
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
@@ -82,7 +81,6 @@ import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
-import System.Clock (TimeSpec (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
 import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, tokenFlow, truncateText)
@@ -438,8 +436,8 @@ overview_ :: Projects.ProjectId -> Html ()
 overview_ pid = div_ [class_ "px-4 pt-3"] $ Widget.embeddedWidgets_ pid $ take 3 $ DashboardTemplates.templateTab "llm-observability.yaml" "Overview" []
 
 
-llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
-llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
+llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
+llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM currentUrlM = do
   (_, _, bw) <- mkPageCtx pid
   let view = fromMaybe ConversationsView $ find ((== viewM) . Just . viewParam) universe
       -- Experiments run far less often than conversations happen.
@@ -453,15 +451,12 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
       -- Datasets and prompts are kept, not observed: no time range applies, and their short lists arrive with the page.
       kept = view `elem` [DatasetsView, PromptsView]
-  llmReads <- (.llmReadsCache) <$> ask @AuthContext
-  -- Only a tab's first request reuses another tab's reads: a refresh always reads again.
-  cached <- if isNothing deferredM && view `elem` [ConversationsView, SignalsView, TopicsView] then liftIO $ Cache.lookup llmReads $ snapshotKey pid window else pure Nothing
-  body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || isJust cached)) "llmContainer" url (tableSkeleton_ 8) do
+      path = T.takeWhile (/= '?')
+      -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
+      switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
+  body <- withDeferredBody (deferredM <|> "1" <$ guard (kept || switching)) "llmContainer" url (tableSkeleton_ 8) do
     let conversationsIn = do
-          (units, (evals, scoresCapped)) <- flip fromMaybe (pure <$> cached) do
-            fresh <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
-            -- An empty read is kept briefly, so an app connected meanwhile still shows up soon.
-            fresh <$ liftIO (Cache.purgeExpired llmReads >> Cache.insert' llmReads (Just $ TimeSpec (if null $ fst fresh then 15 else 60) 0) (snapshotKey pid window) fresh)
+          (units, (evals, scoresCapped)) <- concurrently (windowUnits pid window) $ Evals.selectEvaluations pid (unitsStart window) (addUTCTime nominalDay window.toTime) Nothing -- a judge scores up to a day after the conversation
           (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}

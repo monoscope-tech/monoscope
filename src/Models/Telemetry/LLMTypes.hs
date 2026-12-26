@@ -1,13 +1,9 @@
--- | What the LLM pages read from telemetry, apart from the pages so 'System.Config.AuthContext' can cache it.
-module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..), LLMReads) where
+-- | What the LLM pages read from telemetry.
+module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..)) where
 
 import Data.Time (UTCTime)
 import Hasql.Interpolate qualified as HI
 import Relude
-
-
--- | A window's units, and its scores with the note when their cap cut them.
-type LLMReads = ([Unit], ([Evaluation], Text))
 
 
 -- | One trace's GenAI spans within an hour, aggregated in the store; a trace-less record (a log) is its own unit.

@@ -36,7 +36,6 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Projects.ApiKeyScope (ApiKeyScope, KeyUse)
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.ContainerTypes qualified as Containers
-import Models.Telemetry.LLMTypes (LLMReads)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.Connection qualified as NC
 import Network.HTTP.Client qualified as HC
@@ -562,8 +561,6 @@ data AuthContext = AuthContext
   -- Completed results live in PostgreSQL's query_cache and are shared by replicas.
   , infrastructureCache :: Cache Containers.ContainerSnapshotKey (V.Vector Containers.ContainerRow)
   -- ^ One expensive metrics pivot feeds every infrastructure tab and detail drawer.
-  , llmReadsCache :: Cache Containers.ContainerSnapshotKey LLMReads
-  -- ^ The LLM page's last telemetry reads, so switching between its tabs shows no skeleton.
   , codeBlobCache :: Cache CodeBlobKey ByteString
   -- ^ Source blobs for stack-trace code context, keyed @(owner, repo, ref, path)@. One git-host
   -- API call per frame opened otherwise, and a hot issue viewed repeatedly re-fetches every
@@ -782,7 +779,6 @@ configToEnv config = do
   endpointStatsCache <- liftIO $ newCache (Just $ TimeSpec 300 0)
   rawQueryFlights <- liftIO QueryCache.newQueryFlights
   infrastructureCache <- liftIO $ newCache (Just $ TimeSpec 15 0)
-  llmReadsCache <- liftIO $ newCache (Just $ TimeSpec 60 0)
   -- 15 min: a mutable ref (a branch name) must not pin a stale blob for long, and the value
   -- here is collapsing the burst of frames opened while reading ONE issue, not long-term
   -- storage. A commit-sha ref is immutable and would tolerate far longer, but the key cannot
@@ -850,7 +846,6 @@ configToEnv config = do
       , endpointStatsCache
       , rawQueryFlights
       , infrastructureCache
-      , llmReadsCache
       , codeBlobCache
       , repoListCache
       , extractionWorker

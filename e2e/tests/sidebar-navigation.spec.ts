@@ -289,6 +289,23 @@ test("switching views shows the loaded inventory without a skeleton between them
   await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
 });
 
+// Regression: each server kept its own copy of the loaded data, so two switches in three still showed a skeleton.
+test("an LLM tab stays on screen until the next one is ready", async ({ page }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/llm`);
+  await expect(page.locator("#llmContainer:not([data-deferred-shell])")).toBeVisible();
+  await page.evaluate(() => {
+    (window as any).__shells = 0;
+    new MutationObserver(() => { (window as any).__shells += document.querySelectorAll("#llmContainer[data-deferred-shell]").length; }).observe(document.body, { subtree: true, childList: true, attributes: true });
+  });
+  for (const view of ["topics", "signals", "scores", "conversations"]) {
+    await page.locator(`#main-navbar a[href*="/llm?view=${view}"]`).click();
+    await expect(page.locator(`#main-navbar a[href*="/llm?view=${view}"]`)).toHaveAttribute("aria-current", "page");
+    await expect(page.locator("#llmContainer:not([data-deferred-shell])")).toBeVisible();
+    expect(new URL(page.url()).searchParams.has("deferred")).toBe(false);
+  }
+  expect(await page.evaluate(() => (window as any).__shells)).toBe(0);
+});
+
 // Regression: a morph drops what a script added on load, and that script does not run again.
 test("a swap onto the same page keeps the time zone list and hidden columns", async ({ page }) => {
   await page.goto(`${project}/settings`);
