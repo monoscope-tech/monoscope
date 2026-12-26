@@ -1,7 +1,7 @@
 module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, clearReviewLabels, outdateReviewLabels, reviewLabels, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
-import Control.Lens ((%~))
+import Control.Lens ((%~), (<>~))
 import Control.Monad.Extra (findM)
 import Control.Monad.Trans.Except (mapExceptT, throwE)
 import Data.Aeson qualified as AE
@@ -1576,8 +1576,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                               $ if needsProof
                                 then Left "Proof was requested. Record it or explain the blocker in an unverified claim."
                                 else when (isNothing candidate.noProofNeeded && not (Reviews.setupOnly run)) $ Left "Record a proof, explain in an unverified claim why none could be recorded, or say in noProofNeeded what the diff shows."
+                            -- An omitted outstanding claim is published as unverified rather than rejected: on mirror #13
+                            -- a renamed one exhausted the submissions and lost six proven claims with it.
                             for_ (Map.toList $ fold mem.retryProofs) \(title, keys) ->
                               case filter ((== title) . (.title)) candidate.claims of
+                                [] -> pass
                                 [claim] | claim.status `elem` [Blocked, Unverified] || checkedClaim claim && any (`elem` keys) claim.proofKeys -> pass
                                 _ -> Left $ retryInstructions ((title, "") :| [])
                       -- Rejections go back to the agent only; a review that runs out of submissions is undiagnosable without them.
@@ -1586,7 +1589,8 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   )
             output <- require answer
             parsed <- require $ first (const "Review agent returned invalid review JSON") $ AE.eitherDecodeStrict @ReviewDraft $ encodeUtf8 output
-            (Just parsed,Map.elems memory.evidence,memory.notes,) <$> recordedProofs
+            let omitted = [Claim (Just False) title Unverified "Not rechecked in this review." [] | title <- Map.keys (fold memory.retryProofs), title `notElem` map (.title) parsed.claims]
+            (Just (parsed & field @"claims" <>~ omitted),Map.elems memory.evidence,memory.notes,) <$> recordedProofs
           else pure (Nothing, [], [], [])
       let allEvidence = evidence <> queried
           queryGaps =

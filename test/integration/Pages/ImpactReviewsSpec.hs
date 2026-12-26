@@ -3885,6 +3885,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
     when requested $ dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing Nothing), review.id)
     seen <- newIORef ([] :: [(Bool, Bool, Bool, Bool)])
+    omitFinal <- newIORef False
     let title = "Existing preferences survive"
         gap = "The existing preference row was never seeded"
         draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status (if status == Impact.Unverified then gap else "Checked the migration") keys] :: [Impact.Claim])]
@@ -3903,8 +3904,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   pure key
             when retry $ void $ record "Column exists" []
             unrelated <- unlift $ check $ matched "proof-1"
-            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, gap `T.isInfixOf` fromMaybe request.prompt repair, isLeft dropped, isLeft unrelated)])
-            answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
+            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, gap `T.isInfixOf` fromMaybe request.prompt repair, isRight dropped, isLeft unrelated)])
+            answer <- if retry then matched <$> record "Migration recovers" [title] else bool partial (draft "Column exists" Impact.Unverified []) <$> readIORef omitFinal
             (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
           operation -> pure $ refuse operation
         run offset retry = void $ runTestBgRecordingHTTP (addUTCTime offset frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
@@ -3938,6 +3939,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.retryRun testPid review.id
     run 120 False
     runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [(title, gap)]
+    -- outstandingClaim_omittedFromTheFinalDraftIsPublishedUnverified: mirror #13 renamed one, exhausted its submissions
+    -- and lost six proven claims; the review now publishes rather than rejecting.
+    writeIORef omitFinal True
+    runQueryEffect tr $ Reviews.retryRun testPid review.id
+    run 180 False
+    runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [("Column exists", gap), (title, "Not rechecked in this review.")]
     replay `shouldReturn` Nothing
 
   for_ [("descendant", T.replicate 40 "c"), ("squash", revision)] \(label, deployed) -> it ("mergedProof_replaysOnlyAfterMappedProductionTrafficOnAVerifiedRevision " <> label) \tr -> do
