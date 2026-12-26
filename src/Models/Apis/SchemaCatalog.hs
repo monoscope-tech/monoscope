@@ -49,6 +49,7 @@ import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
+import Data.List (partition)
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time (UTCTime)
@@ -524,6 +525,29 @@ insertAnomalies rows =
     evidences = V.map (asScrubbedJsonb . (.fieldEvidence)) rows
 
 
+-- | Shapes without the additions another server already announced. Each server diffs against what it has
+-- learned itself, so every one of them used to report a new field as its own discovery. A shape that is
+-- already stored is a retried flush and stays whole, so its job is still queued.
+withoutAnnounced :: DB es => V.Vector AnomalyInsertRow -> Eff es (V.Vector AnomalyInsertRow)
+withoutAnnounced rows
+  | null candidates = pure rows
+  | otherwise = do
+      let (pids, hashes) = unzip candidates
+      stored :: HS.HashSet (UUID, Text) <-
+        HS.fromList <$> Hasql.interp [HI.sql| SELECT project_id, target_hash FROM apis.anomalies JOIN unnest(#{pids}::uuid[], #{hashes}::text[]) m(pid, th) ON project_id = m.pid AND target_hash = m.th |]
+      let has r hash = HS.member (r.projectId.unUUIDId, hash) stored
+          prune r
+            | null r.delta.newFields || has r r.targetHash = Just r
+            | null fresh && null r.delta.modifiedFields = Nothing
+            | otherwise = Just r{delta = r.delta{SchemaLearning.newFields = fresh}, fieldEvidence = V.filter ((`notElem` announced) . (.path)) r.fieldEvidence}
+            where
+              (announced, fresh) = partition (has r . fieldHash r) r.delta.newFields
+      pure $ V.mapMaybe prune rows
+  where
+    candidates = [(r.projectId, hash) | r <- V.toList rows, not $ null r.delta.newFields, hash <- r.targetHash : map (fieldHash r) r.delta.newFields]
+    fieldHash r path = T.takeWhile (/= ':') r.targetHash <> ":f:" <> SchemaLearning.fieldHashSuffix path
+
+
 -- | Enqueue one @NewAnomaly@ background job per (project, anomalyType) group
 -- so the existing notification fan-out (legacy @new_anomaly_proc@'s job
 -- emitter) keeps firing. Coalesces with an already-queued job for the same
@@ -623,8 +647,7 @@ flushDirty ref = SchemaLearning.withDirty ref \dirty -> do
         if V.null unknownKeys
           then pure HM.empty
           else getByKeysBatch (V.map (\(k, _) -> (k.projectId, k.keyHash)) unknownKeys)
-      let priors = HM.union inMemoryPriors dbPriors
-          anomalyRows = buildAnomalyRows priors dirty
+      anomalyRows <- withoutAnnounced $ buildAnomalyRows (HM.union inMemoryPriors dbPriors) dirty
       anomaliesN <- insertAnomalies anomalyRows
       enqueueAnomalyJobs anomalyRows
       -- 2. Upserts.
