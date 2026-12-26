@@ -45,7 +45,7 @@ COPY proto ./proto
 
 # Production profiling (Haskell counterpart of timefusion's --features profiling):
 # prof-way build with LATE cost centres on monoscope code only — deps are built
-# prof-way but with no cost centres, so runtime overhead (~2-5%) stays on our
+# prof-way but with no cost centres, so runtime overhead stays on our
 # code. Enables +RTS -p CPU samples and -hc heap censuses (see GHCRTS below).
 # The server links only profiled objects; the vanilla pass exists only to run Template Haskell
 # splices, so it builds at -O0 (package.yaml's ghc-prof-options restores -O1 for the profiled pass).
@@ -73,6 +73,14 @@ COPY package.yaml ./
 COPY src ./src
 COPY test ./test
 COPY app ./app
+
+# Rendering a page enters thousands of small functions, and a cost centre on each costs about a fifth
+# of the response time even with the profiler stopped, so the modules that build HTML carry none; their
+# cost shows under the caller. The pragma joins line 1 to keep the line numbers our spans report.
+RUN if [ "$ENABLE_PROF" = "true" ]; then \
+      grep -rlE '^import (qualified )?Lucid' src | grep -vE '^src/(BackgroundJobs|System/Types)\.hs$' | \
+        xargs sed -i '1s/^/{-# OPTIONS_GHC -fno-prof-late #-} /'; \
+    fi
 
 # Build frontend assets and the PNG renderer from this checkout. The renderer
 # in the dependency image is only a cache and may predate chart source changes.
