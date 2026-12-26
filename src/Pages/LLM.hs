@@ -1017,27 +1017,40 @@ evaluateSignals pid = do
     let pending :: LLMSignal -> [Conversation]
         pending sig = take 20 [c | c <- convs, sig.kind == Decisions.KindSignal || c.lastSeen < addUTCTime (-600) now, not $ (sig.id, c.key) `S.member` judged]
         wanted = ordNubOn (.key) $ concatMap pending signals
-    calls <- maybe (pure []) (\ws -> selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) 5000 (concatMap (.units) ws)) (nonEmpty wanted)
-    let byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
+    let stepCap = 5000 :: Int
+        fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
+    calls <- maybe (pure []) fetch (nonEmpty wanted)
+    -- A full fetch kept its oldest spans: a conversation seen after the last of them is read on its own.
+    let cutAt = guard (length calls >= stepCap) *> ((.timestamp) <$> viaNonEmpty last calls)
+        byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
     forM_ wanted \c -> do
-      let steps = sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
-          history = conversationHistory steps
-          -- Without captured messages there is nothing to pass or fail: recorded as judged, never scored.
-          (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || not (null history)) [sig | sig <- signals, c.key `elem` map (.key) (pending sig)]
+      steps <- if maybe False (<= c.lastSeen) cutAt then fetch (one c) else pure $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
+      let wantedBy = V.fromList [sig.id | sig <- signals, c.key `elem` map (.key) (pending sig)]
+      -- Read again: a run that overlaps this one may have judged the conversation since.
+      due :: [UUIDId "llm_signal"] <-
+        Hasql.interp
+          [HI.sql| SELECT s.id FROM apis.llm_signals s WHERE s.id = ANY(#{wantedBy})
+            AND NOT EXISTS (SELECT 1 FROM apis.llm_signal_matches m WHERE m.signal_id = s.id AND m.conversation_key = #{c.key}) |]
+      let history = conversationHistory steps
+          -- Without a captured reply (Claude Code logs prompts only) there is nothing to pass or fail:
+          -- recorded as judged, never scored. A last call that failed is itself the outcome.
+          answered = any (\l -> not $ any (`T.isPrefixOf` l) ["system: ", "developer: ", "user: "]) history || (not (null history) && maybe False (.failed) (viaNonEmpty last steps))
+          (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`elem` due) . (.id)) signals
           (scoredTrace, conversation) = scoreTarget c.key steps
       ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
       let verdicts = [(sig, Decisions.settle p, Decisions.signalReason sig.kind p) | (sig, p) <- zip asked ps]
-          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf settled) (Just reason), at = c.lastSeen, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, rater = Nothing} | (sig, settled, reason) <- verdicts, sig.kind == Decisions.KindJudge]
+          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf settled) (Just reason), at = now, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Judge} | (sig, settled, reason) <- verdicts, sig.kind == Decisions.KindJudge]
       -- Scores first: a verdict recorded without its score would never be given again.
       sent <-
         if V.null scores
           then pure True
           else Evals.recordEvaluations ctx pid scores >>= either (\e -> False <$ Log.logAttention "LLM judge scores were not saved; the next run judges again" (c.key, displayException e)) (\() -> pure True)
-      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | (sig, settled, reason) <- verdicts, sent || sig.kind == Decisions.KindSignal] <> [(sig.id, False, "No message content to judge") | sig <- unreadable]
+      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | (sig, settled, reason) <- verdicts, sent || sig.kind == Decisions.KindSignal] <> [(sig.id, False, "No captured reply to judge") | sig <- unreadable]
       unless (null sids)
         $ Hasql.interpExecute_
           [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
-            SELECT s, #{c.key}, m, r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
+            SELECT v.s, #{c.key}, v.m, v.r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
+            JOIN apis.llm_signals live ON live.id = v.s -- one deleted during this run has no row to refer to
             ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
   where
     -- An unsettled answer is neither: a coin flip must not flag a conversation or move the pass rate.
@@ -1046,16 +1059,23 @@ evaluateSignals pid = do
       Decisions.No -> Evals.Failed
       Decisions.Unsettled -> Evals.Labelled "unsure"
 
-    -- What the judge reads: the opening request, the latest call's messages, and failed tools. A long
+    -- What the judge reads: the opening request, every call's messages, and failed tools. A long
     -- conversation keeps its start and, for the outcome, more of its end.
     conversationText :: Maybe Text -> [Text] -> [Call] -> Text
     conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines history] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
       where
         clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
 
+    -- Every message once, as "role: text". A call either repeats the history before it, and then replaces
+    -- the thread it continues, or sends only its own turn, and then adds to it.
     conversationHistory :: [Call] -> [Text]
-    conversationHistory calls = map line $ maybe [] (\c -> msgs c "input" <> msgs c "output") $ viaNonEmpty last [c | c <- calls, not $ null $ msgs c "input"]
+    conversationHistory calls = concat $ foldl' continue [] [(map line $ msgs c "input", map line $ msgs c "output") | c <- source]
       where
+        source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
+        inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
+        continue threads (input, output) = filter (not . repeatedBy input) threads <> [input <> output]
+        repeatedBy input thread = length input >= length thread && isJust (opening thread) && opening input == opening thread
+        opening = find $ \l -> not $ any (`T.isPrefixOf` l) ["system: ", "developer: "]
         msgs c = genAIMessages (unAesonTextMaybe c.attributes)
         line (messageParts -> (role, parts)) = role <> ": " <> unwords (map part parts)
         part p = case p ^? AL.key "type" . AL._String of

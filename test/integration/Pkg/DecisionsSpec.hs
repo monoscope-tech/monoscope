@@ -37,6 +37,11 @@ spec = aroundAll withTestResources do
     map D.settle
       <$> ask' tr (conversation, D.signals [(D.KindSignal, "slow", "Slow checkout", "The user asks why checkout is slow."), (D.KindSignal, "refund", "Refund request", "The user asks for a refund of a payment.")])
       `shouldReturn` [D.Yes, D.No]
+    let judged text = map D.settle <$> ask' tr (AE.object ["conversation" AE..= (text :: Text)], D.signals [(D.KindJudge, "resolved", "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for."), (D.KindJudge, "courteous", "Courteous", "Every assistant reply is polite, even when the user is upset.")])
+    judged "Opening request: Refund order 1182, it arrived broken\nuser: Refund order 1182, it arrived broken\nassistant: [calls refund_order]\ntool: [result {\"status\":\"refunded\"}]\nassistant: Sorry it arrived broken. I have refunded 42 EUR to your card.\nuser: great, thanks"
+      `shouldReturn` [D.Yes, D.Yes]
+    judged "Opening request: Refund order 1183\nuser: Refund order 1183\nassistant: I can't find it.\nuser: I sent you the number twice already!\nassistant: Then you typed it wrong. Not my problem."
+      `shouldReturn` [D.No, D.No]
     let issue facts = ask' tr (AE.object facts, D.issueJudgement True True)
     crash <- issue ["Issue type" AE..= ("Runtime exception" :: Text), "Title" AE..= ("NullPointerException in CheckoutController.placeOrder" :: Text), "Error message" AE..= ("Cannot invoke \"Cart.total()\" because \"cart\" is null" :: Text), "Service" AE..= ("checkout" :: Text), "Environment" AE..= ("production" :: Text), "Request context" AE..= ("POST /api/checkout" :: Text), "Occurrences" AE..= (340 :: Int)]
     (crash.critical, crash.category) `shouldBe` (Just True, Just "runtime")

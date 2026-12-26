@@ -6,6 +6,7 @@ module Pages.LLMEvals (
   Verdict (..),
   Score (..),
   Evaluation (..),
+  Giver (..),
   ScoreSummary (..),
   Experiment (..),
   Case (..),
@@ -60,7 +61,7 @@ import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_)
 import Lucid.Hyperscript (__)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.LLMTypes (Evaluation (..), Score (..), Verdict (..))
+import Models.Telemetry.LLMTypes (Evaluation (..), Giver (..), Score (..), Verdict (..))
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), callout_, localTimeFmt_, tonePill_)
@@ -72,6 +73,7 @@ import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
+import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
@@ -101,9 +103,16 @@ verdictOf err label value
     word = T.toLower . T.strip <$> label
 
 
-eventName, humanSource :: Text
+isMember :: Evaluation -> Bool
+isMember e = case e.giver of
+  Member _ -> True
+  (Evaluator; Judge) -> False
+
+
+eventName, humanSource, judgeSource :: Text
 eventName = "gen_ai.evaluation.result"
 humanSource = "human"
+judgeSource = "monoscope"
 
 
 -- | A person's rating or a judge's verdict as the event an evaluator would send, so one query reads both.
@@ -118,10 +127,14 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       , ("gen_ai.evaluation.score.label",) . AE.String <$> label
       , ("gen_ai.evaluation.score.value",) . AE.toJSON <$> value
       , ("gen_ai.evaluation.explanation",) . AE.String <$> e.score.reason
-      , Just ("gen_ai.evaluation.evaluator.source", AE.String $ maybe "monoscope" (const humanSource) e.rater)
+      , ("gen_ai.evaluation.evaluator.source",) . AE.String <$> source
       , ("gen_ai.conversation.id",) . AE.String <$> e.conversation
-      , ("user.id",) . AE.String <$> e.rater
+      , ("user.id",) . AE.String <$> member
       ]
+    (source, member) = case e.giver of
+      Evaluator -> (Nothing, Nothing)
+      Judge -> (Just judgeSource, Nothing)
+      Member uid -> (Just humanSource, Just uid)
     (label, value) = case e.score.verdict of
       Passed -> (Just "pass", Just 1)
       Failed -> (Just "fail", Just 0)
@@ -150,11 +163,12 @@ numberIn = (GenAI.num . AE.String =<<)
 
 
 -- | The window's scores, newest first, and a note when the cap cut them; @scope@ narrows them to one
--- conversation (its id and traces). A person who rates again replaces their earlier rating.
+-- conversation (its id and traces). A person who rates again, or a judge that judges
+-- again (deleted and re-created under its name), replaces what it gave the conversation before.
 selectEvaluations :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe (Text, [Text]) -> Eff es ([Evaluation], Text)
 selectEvaluations pid from to scope =
   ( \rows ->
-      ( ordNubOn (\e -> maybe (Left (e.at, e.traceId, e.parentId, e.conversation, e.target, e.score.name)) (\r -> Right (r, e.score.name, e.conversation <|> Just e.traceId)) e.rater) $ map evaluation rows
+      ( ordNubOn scoreKey $ map evaluation rows
       , bool "" (" (newest " <> show evaluationCap <> " scores)") (length rows >= fromIntegral evaluationCap)
       )
   )
@@ -171,8 +185,9 @@ selectEvaluations pid from to scope =
           <> [HI.sql| ORDER BY timestamp DESC LIMIT #{evaluationCap} |]
       )
   where
+    scoreKey (e :: Evaluation) = (e.score.name, e.giver, if e.giver == Evaluator then Left (e.at, e.traceId, e.parentId, e.conversation, e.target) else Right (e.conversation <|> Just e.traceId))
     evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user) =
-      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, rater = user <* guard (source == Just humanSource)}
+      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, giver = if source == Just judgeSource then Judge else maybe Evaluator Member (user <* guard (source == Just humanSource))}
 
 
 -- | A 'selectEvaluations' row, positionally as its query selects it.
@@ -197,7 +212,7 @@ summarise :: [Evaluation] -> [ScoreSummary]
 summarise evals =
   sortOn
     (Down . length . (.scores))
-    [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (<>) [((e.score.name, e.target, isJust e.rater), one e) | e <- reverse evals]]
+    [ScoreSummary{name, target, human, scores} | ((name, target, human), scores) <- M.toList $ M.fromListWith (<>) [((e.score.name, e.target, isMember e), one e) | e <- reverse evals]]
 
 
 -- | A set of verdicts at a glance: a pass rate, else an average, else its most common labels.
@@ -236,7 +251,7 @@ verdictText = \case
 
 -- | A failed score as a conversation's flag.
 failureLabel :: Evaluation -> Text
-failureLabel e = if isJust e.rater then "Rated bad" else e.score.name <> " failed"
+failureLabel e = if isMember e then "Rated bad" else e.score.name <> " failed"
 
 
 -- | A score as name and result; the reason is a hover away. People rate good or bad, not pass or fail.
@@ -339,7 +354,7 @@ conversationRatePostH pid form = act do
         let score = Score humanScore verdict reason
         bimapF (const RatingNotSaved) (const $ Rated score)
           $ recordEvaluations ctx pid
-          $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
+          $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, giver = Member sess.user.id.toText}
     | otherwise -> pure $ Left RatingUnknown
 
 
@@ -356,7 +371,7 @@ scoreRow_ by s = div_ [class_ "flex flex-col gap-1"] do
 -- | A conversation's scores, and the form that adds yours.
 scoreCard_ :: Projects.ProjectId -> Text -> Text -> Maybe Text -> [Evaluation] -> Html ()
 scoreCard_ pid viewer trId conversation evals = do
-  let (mine, others) = partition ((== Just viewer) . (.rater)) evals
+  let (mine, others) = partition ((== Member viewer) . (.giver)) evals
   -- A long conversation is scored every turn: one line per evaluator, with why it last failed.
   forM_ (summarise others) \s -> case s.scores of
     e :| [] -> scoreRow_ (if s.human then "Teammate" else fromMaybe "Evaluator" e.target) e.score

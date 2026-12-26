@@ -2,6 +2,7 @@
 -- and Monoscope's own assistant, traced and re-ingested, reads back as one agent run.
 module Opentelemetry.GenAISpec (spec) where
 
+import BackgroundJobs qualified
 import Control.Lens ((.~), (^..), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, values, _Number, _String)
@@ -217,6 +218,67 @@ spec = around withTestResources do
       runTestBg (addUTCTime 1200 now) tr $ deciding judgeOf $ LLM.evaluateSignals pid
       LLM.LLMPage _ (PageCtx _ (DeferredBody after)) <- view "scores"
       length (results after) `shouldBe` 4
+
+    it "judges survive a full span fetch, a delete mid-run, a re-created judge and an idle project" \tr -> do
+      pid <- createTestProject tr "LLM judges, edge cases"
+      apiKey <- createTestAPIKey tr pid "judges"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
+          step conv op trId n ago messages = mkSpanRequest trId (T.justifyRight 16 '0' $ show @Text (n :: Int)) Nothing op [] Nothing [mkAttr k v | (k, v) <- [("gen_ai.operation.name", op), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages] (mkResource apiKey []) (addUTCTime (negate ago) now)
+          newJudge = call tr (LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for.") >>= (`shouldSatisfy` isRight)
+          deleteJudge = dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
+          judgeAt at p before = runTestBg at tr $ deciding (\d -> answeringAll p d <$ before) $ LLM.evaluateSignals pid
+          verdicts = do
+            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "scores") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+            pure $ case body of LLM.ScoresBody t -> [(e.conversation, e.score.verdict) | s' <- toList t.rows, e <- toList s'.scores]; _ -> []
+      -- judge_fullFetchKeepsNewestConversation: the spans of an older, busy conversation filled the fetch.
+      ingestSpanReq tr
+        $ mergeSpanRequests
+        $ [step "conv-busy" "execute_tool" "b1" n 1800 [] | n <- [1 .. 5000]]
+        <> [step "conv-late" "chat" "b2" 9001 1300 [("gen_ai.input.messages", said "user" "Refund order 12"), ("gen_ai.output.messages", said "assistant" "Done")]]
+      newJudge
+      judgeAt now 0.05 pass
+      verdicts `shouldReturn` [(Just "conv-late", Evals.Failed)]
+      -- judge_recreatedVerdictReplacesOld: rewording a judge is a delete and a create under the same name.
+      deleteJudge >> newJudge
+      judgeAt (addUTCTime 60 now) 0.95 pass
+      verdicts `shouldReturn` [(Just "conv-late", Evals.Passed)]
+      -- judge_deletedMidRun: the verdict of a judge that is gone must not fail the job.
+      deleteJudge >> newJudge
+      judgeAt (addUTCTime 120 now) 0.95 $ void deleteJudge
+      -- judge_promptWithoutReplyIsNotScored: Claude Code logs the prompt and never the reply, which read as a failure.
+      ingestSpanReq tr $ step "conv-prompt" "chat" "b3" 9002 1200 [("gen_ai.input.messages", said "user" "Fix the build")]
+      ingestSpanReq tr $ step "conv-more" "chat" "b4" 9003 1100 [("gen_ai.input.messages", said "user" "Refund order 13"), ("gen_ai.output.messages", said "assistant" "Done")]
+      newJudge
+      -- judge_overlappingRunsAskOnce: a second run finishes while the first waits for its first answer.
+      asked <- newIORef (0 :: Int)
+      judgeAt (addUTCTime 180 now) 0.95 $ whenM ((== 1) <$> atomicModifyIORef' asked (\n -> (n + 1, n + 1))) $ judgeAt (addUTCTime 180 now) 0.95 $ modifyIORef' asked (+ 1)
+      readIORef asked `shouldReturn` 3
+      (sort . map fst <$> verdicts) `shouldReturn` [Just "conv-late", Just "conv-more"]
+      -- judge_readsEveryTurn: an app that sends only each turn's messages had just its last turn judged; one that resends them is read once.
+      let turn conv trId n ago input reply = step conv "chat" trId n ago [("gen_ai.input.messages", input), ("gen_ai.output.messages", said "assistant" reply)]
+          both a b = T.dropEnd 1 a <> "," <> T.drop 1 b
+      ingestSpanReq tr $ mergeSpanRequests
+        [ turn "conv-turns" "b5" 9004 1000 (said "user" "Where is order 14?") "Not my problem"
+        , turn "conv-turns" "b5" 9005 990 (said "user" "Please check") "It ships today"
+        , turn "conv-resent" "b6" 9006 1000 (said "user" "Where is order 15?") "Looking now"
+        , turn "conv-resent" "b6" 9007 990 (said "user" "Where is order 15?" `both` said "assistant" "Looking now" `both` said "user" "And?") "It ships today"
+        ]
+      read' <- newIORef []
+      runTestBg (addUTCTime 240 now) tr $ deciding (\d -> answeringAll 0.95 d <$ modifyIORef' read' (show @Text d.state :)) $ LLM.evaluateSignals pid
+      states <- readIORef read'
+      [map (`T.count` s) ["Not my problem", "It ships today"] | s <- states, "order 14" `T.isInfixOf` s] `shouldBe` [[1, 1]]
+      [map (`T.count` s) ["assistant: Looking now", "It ships today"] | s <- states, "order 15" `T.isInfixOf` s] `shouldBe` [[1, 1]]
+      -- judge_scoreIsDatedWhenGiven: dated at the conversation's end, it fell before every monitor's window.
+      telemetryDbQuery tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = 'gen_ai.evaluation.result' AND timestamp < ? |] (pid, now) `shouldReturn` [Only (0 :: Int)]
+      deleteJudge
+      -- judge_idleProjectStillJudged: a conversation that ended just before its project went idle is judged by the next hourly run.
+      newJudge
+      _ <- dbExec tr [sql| DELETE FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' |] ()
+      runTestBg (addUTCTime 7200 now) tr $ BackgroundJobs.runHourlyJob (addUTCTime 7200 now) 0
+      dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? |] (Only pid.toText) `shouldReturn` (1 :: Int)
 
     it "scores conversations from evaluation events and people, on the list, the step and the Scores tab" \tr -> do
       pid <- createTestProject tr "LLM scores"

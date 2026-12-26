@@ -1,5 +1,5 @@
 -- | What the LLM pages read from telemetry, apart from the pages so 'System.Config.AuthContext' can cache it.
-module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), LLMReads) where
+module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..), LLMReads) where
 
 import Data.Time (UTCTime)
 import Hasql.Interpolate qualified as HI
@@ -89,7 +89,11 @@ data Evaluation = Evaluation
   , parentId :: Maybe Text
   , conversation :: Maybe Text
   , target :: Maybe Text
-  , rater :: Maybe Text
-  -- ^ The member who gave it on the conversation page; an evaluator's score has none.
+  , giver :: Giver
   }
   deriving stock (Show)
+
+
+-- | Who gave a score: an evaluator the customer runs, one of the project's judges, or a member.
+data Giver = Evaluator | Judge | Member Text
+  deriving stock (Eq, Ord, Show)
