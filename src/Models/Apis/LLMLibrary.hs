@@ -38,7 +38,7 @@ data Dataset = Dataset {id :: UUIDId "llm_dataset", name :: Text, cases :: Int64
   deriving anyclass (HI.DecodeRow)
 
 
-data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text}
+data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text, savedAt :: UTCTime}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -65,7 +65,7 @@ datasetCases :: DB es => Maybe Int32 -> UUIDId "llm_dataset" -> Eff es [DatasetC
 datasetCases clip did =
   Hasql.interp
     [HI.sql| SELECT id, CASE WHEN title = input THEN title ELSE title || ' (' || left(md5(input), 6) || ')' END,
-        left(input, COALESCE(#{clip}::int, 2147483647)), left(expected, COALESCE(#{clip}::int, 2147483647)), conversation_key
+        left(input, COALESCE(#{clip}::int, 2147483647)), left(expected, COALESCE(#{clip}::int, 2147483647)), conversation_key, created_at
       FROM (SELECT *, left(regexp_replace(btrim(input), '\s+', ' ', 'g'), 60) title FROM apis.llm_dataset_cases WHERE dataset_id = #{did}) titled
       ORDER BY created_at, id |]
 

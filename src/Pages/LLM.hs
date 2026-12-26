@@ -600,18 +600,18 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
                     }
               }
       ExperimentsView -> do
-        runs <- (\rs -> Evals.withTotals pid rs rs) =<< Evals.selectExperiments pid window.fromTime window.toTime Nothing
+        runs <- (\rs -> Evals.withTotals pid rs rs) =<< Evals.selectExperiments pid window.fromTime window.toTime Evals.EveryRun
         pure
           $ ExperimentsBody
           $ paged (\r -> r.name : maybeToList r.dataset)
           $ listing (Evals.experimentColumns True) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
           $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "An experiment is one run of a dataset through your agent. Open a dataset for the code to run it, then compare runs here to see what got better or worse.", action = docs "Run an experiment"}
       DatasetsView -> do
-        rows <- LLMLibrary.selectDatasetRows pid
+        (runsKnown, rows) <- LLMLibrary.selectDatasetRows pid
         pure
           $ DatasetsBody
           $ paged (pure . (.name))
-          $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset")
+          $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset" <> bool " · runs could not be loaded, reload to try again" "" runsKnown)
           $ ZeroState{icon = "database", title = "No datasets yet", description = "A dataset is a set of test cases to run your agent against. Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
       PromptsView -> do
         rows <- Library.prompts pid Nothing
@@ -639,7 +639,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         , menuItem = Just "LLM & Agents"
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
-            let jump_ icon label to' = a_ [class_ "btn btn-sm", href_ to', Aria.label_ label] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
+            let jump_ icon label to' = a_ [class_ "btn btn-sm", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
             jump_ "list-tree" "LLM calls" $ llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery
             jump_ "dashboard" "Dashboard" $ urls.llmDashboardRedirect pid []
             unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly

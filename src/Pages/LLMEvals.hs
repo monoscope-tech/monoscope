@@ -25,6 +25,10 @@ module Pages.LLMEvals (
   number_,
   evalCard_,
   selectExperiments,
+  Runs (..),
+  countRuns,
+  runBadge_,
+  originUrl,
   withTotals,
   runCap,
   experimentColumns,
@@ -48,7 +52,7 @@ import Data.Foldable1 qualified as F1
 import Data.List (partition)
 import Data.Map.Strict qualified as M
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime)
+import Data.Time (UTCTime, addUTCTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
@@ -83,7 +87,7 @@ import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
-import Utils (countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtDate, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
+import Utils (countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtDate, formatUTC, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links
@@ -435,20 +439,40 @@ data Experiment = Experiment
   deriving stock (Show)
 
 
--- | The window's runs, newest first and without their totals; @only@ narrows them to one dataset, before the cap.
-selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe Text -> Eff es [Experiment]
-selectExperiments pid from to only =
+-- | @LastTwo@ of each dataset, so one that runs all day cannot push the others past the cap.
+data Runs = EveryRun | RunsOf Text | LastTwo
+
+
+-- | The window's runs, newest first and without their totals.
+selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Runs -> Eff es [Experiment]
+selectExperiments pid from to which =
   Hasql.withHasqlTimefusion
-    $ map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
+    $ map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, dataset = nonEmptyT dataset, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
     <$> Hasql.interp
-      [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
-          COALESCE(attributes ->> 'name', name, 'experiment'), attributes ->> 'task_name', attributes ->> 'dataset_name',
-          attributes ->> 'n_cases', attributes ->> 'assertion_pass_rate'
-        FROM otel_logs_and_spans
-        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment' ^{inDataset}
-        ORDER BY timestamp DESC LIMIT #{runCap} |]
+      [HI.sql| SELECT span_id, trace_id, started, duration, failed, run_name, task, dataset, cases, pass_rate
+        FROM (SELECT COALESCE(context___span_id, '') span_id, COALESCE(context___trace_id, '') trace_id, timestamp started, COALESCE(duration, 0) duration,
+            COALESCE(status_code = 'ERROR', false) failed, COALESCE(attributes ->> 'name', name, 'experiment') run_name, attributes ->> 'task_name' task,
+            attributes ->> 'dataset_name' dataset, attributes ->> 'n_cases' cases, attributes ->> 'assertion_pass_rate' pass_rate ^{rank}
+          FROM otel_logs_and_spans
+          WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment' ^{narrowed}) r
+        ^{newest} ORDER BY started DESC LIMIT #{cap} |]
   where
-    inDataset = foldMap (\d -> [HI.sql| AND attributes ->> 'dataset_name' = #{d} |]) only
+    (narrowed, rank, newest, cap) = case which of
+      EveryRun -> (mempty, mempty, mempty, runCap)
+      RunsOf d -> ([HI.sql| AND attributes ->> 'dataset_name' = #{d} |], mempty, mempty, runCap)
+      LastTwo -> ([HI.sql| AND attributes ->> 'dataset_name' <> '' |], [HI.sql| , row_number() OVER (PARTITION BY attributes ->> 'dataset_name' ORDER BY timestamp DESC) nth |], [HI.sql| WHERE nth <= 2 |], 10 * runCap)
+
+
+-- | How often each dataset ran in the window.
+countRuns :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (Map Text Int64)
+countRuns pid from to =
+  Hasql.withHasqlTimefusion
+    $ M.fromList
+    <$> Hasql.interp
+      [HI.sql| SELECT attributes ->> 'dataset_name', count(*)::bigint FROM otel_logs_and_spans
+        WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment'
+          AND attributes ->> 'dataset_name' <> ''
+        GROUP BY 1 |]
 
 
 -- | Adds cost and crashes to @wanted@; @runs@, all of the window's, tells which of them share a trace.
@@ -572,7 +596,12 @@ passes c = [Nothing | isNothing c.failed] <> [Just s.name | s <- c.scores, s.ver
 
 
 data ExperimentDetail = ExperimentDetail {pid :: Projects.ProjectId, window :: TimePicker.TimeWindow, run :: Maybe Experiment, cases :: [Case], baseline :: Maybe (Experiment, [Case]), others :: [Experiment], origins :: Map Text Text}
--- ^ @origins@: the conversation each saved case came from, by the case's name.
+-- ^ @origins@: a link to the conversation each saved case came from, by the case's name.
+
+
+-- | The conversation a case was saved from. Cases outlive any recent window, so it opens on the time around the save.
+originUrl :: Projects.ProjectId -> Library.DatasetCase -> Maybe Text
+originUrl pid c = c.conversation <&> \k -> (urls.traces pid).llmConversationGetH k (Just $ formatUTC $ addUTCTime (negate $ 30 * nominalDay) c.savedAt) Nothing Nothing
 
 
 newtype ExperimentGet = ExperimentPage (PageCtx ExperimentDetail)
@@ -584,13 +613,13 @@ experimentGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Mayb
 experimentGetH pid key baselineP fromP toP sinceP = do
   (_, _, bw) <- mkPageCtx pid
   window <- mkWindowOr "30D" fromP toP sinceP
-  runs <- selectExperiments pid window.fromTime window.toTime Nothing
+  runs <- selectExperiments pid window.fromTime window.toTime EveryRun
   let found = find ((== key) . (.spanId)) runs
       others = [r | r <- runs, Just x <- [found], r.dataset == x.dataset, isJust x.dataset || r.task == x.task, r.spanId /= x.spanId]
       chosen = case nonEmptyT baselineP of
         Just k -> find ((== k) . (.spanId)) others
         Nothing -> found >>= \x -> find ((< x.started) . (.started)) others
-      originsOf name = Library.datasetByName pid name >>= maybe (pure []) (Library.datasetCases (Just 0) . (.id)) <&> \cs -> M.fromList [(c.name, k) | c <- cs, Just k <- [c.conversation]]
+      originsOf name = Library.datasetByName pid name >>= maybe (pure []) (Library.datasetCases (Just 0) . (.id)) <&> \cs -> M.fromList [(c.name, url) | c <- cs, Just url <- [originUrl pid c]]
   ((origins, (run, cases)), baseline) <-
     concurrently
       (concurrently (maybe (pure mempty) originsOf $ found >>= (.dataset)) $ concurrently (listToMaybe <$> withTotals pid runs (toList found)) $ maybe (pure []) (selectCases pid) found)
@@ -673,7 +702,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
 
     caseColumns :: [Column (Change, (Case, Maybe Case))]
     caseColumns =
-      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change >> whenJust (M.lookup c.name d.origins) \k -> a_ [class_ "text-xs text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmConversationGetH k Nothing Nothing (Just "30D"), term "hx-on:click" "event.stopPropagation()"] "Original conversation") & withAttrs [class_ "w-48"]
+      [ col "Case" (\(change, (c, _)) -> div_ [class_ "flex min-w-0 flex-col gap-1"] $ span_ [class_ "font-medium text-textStrong break-words"] (toHtml c.name) >> changePill_ change >> whenJust (M.lookup c.name d.origins) \url -> a_ [class_ "text-xs text-textBrand hover:underline", href_ url, term "hx-on:click" "event.stopPropagation()"] "Original conversation") & withAttrs [class_ "w-48"]
       , col "Input" (\(_, (c, _)) -> text_ c.input) & withAttrs [class_ "min-w-48"]
       , col "Output" (\(_, (c, _)) -> maybe (maybe dash_ text_ c.output) (span_ [class_ "text-textError"] . toHtml . truncateText 200) c.failed) & withAttrs [class_ "min-w-48"]
       , col "Expected" (\(_, (c, _)) -> maybe dash_ text_ c.expected) & withAttrs [class_ "min-w-48 max-lg:hidden"]
@@ -693,12 +722,19 @@ changePill_ = \case
 
 
 -- | With the dataset column, or without it on the dataset's own page.
+-- | Why a run's pass rate is not the whole story.
+runBadge_ :: Experiment -> Html ()
+runBadge_ r
+  | r.crashed > 0 = tonePill_ ErrorBadge $ show r.crashed <> " crashed"
+  | otherwise = when r.failed $ tonePill_ ErrorBadge "Error"
+
+
 experimentColumns :: Bool -> [Column Experiment]
 experimentColumns withDataset =
   [ col
       "Experiment"
       ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
-          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> if r.crashed > 0 then tonePill_ ErrorBadge (show r.crashed <> " crashed") else when r.failed (tonePill_ ErrorBadge "Error")
+          span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> runBadge_ r
           whenJust (mfilter (/= r.name) r.task) $ span_ [class_ "truncate text-xs text-textWeak"] . toHtml
       )
       & fillCol
