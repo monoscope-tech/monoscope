@@ -435,8 +435,12 @@ test("a dashboard entered from another one lays out as it does on a full load", 
     els.map((el) => [el.id, ...["x", "y", "w", "h"].map((k) => el.gridstackNode?.[k])].join()).sort());
   await page.goto(`/p/${DEMO_PROJECT}/rum`);
   await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
+  // Only RUM has a variable picker, taller than its tabs: it must not set where the page starts.
+  const pageTop = () => page.locator("#dashboardPage").evaluate((el) => el.getBoundingClientRect().top);
+  const top = await pageTop();
   await page.locator('#main-sidenav a.main-nav-link[aria-label="Product Analytics"]').click();
   await expect(page.locator("#users_widgetEl")).toBeVisible();
+  expect(await pageTop()).toBe(top);
   await page.waitForTimeout(500); // groups fit themselves to their tiles a frame after the swap
   const swapped = await layout();
   await page.reload();
