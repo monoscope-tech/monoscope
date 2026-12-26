@@ -525,10 +525,10 @@ data Change = Regressed | StillFailing | Improved | Unchanged | NotCompared
 
 -- | >>> import Data.Time (UTCTime (UTCTime), fromGregorian)
 -- >>> let c v err = Case "" (UTCTime (fromGregorian 2026 1 1) 0) "a" "" Nothing Nothing 0 err [Score "exact" v Nothing]
--- >>> [changeOf (Just $ c Passed Nothing) (c Failed Nothing), changeOf (Just $ c Failed Nothing) (c Passed Nothing), changeOf (Just $ c Failed Nothing) (c Failed Nothing), changeOf (Just $ c Passed Nothing) (c Passed (Just "boom")), changeOf Nothing (c Passed Nothing)]
+-- >>> map (uncurry changeOf) [(Just $ c Passed Nothing, c Failed Nothing), (Just $ c Failed Nothing, c Passed Nothing), (Just $ c Failed Nothing, c Failed Nothing), (Just $ c Passed Nothing, c Passed (Just "boom")), (Nothing, c Passed Nothing)]
 -- [Regressed,Improved,StillFailing,Regressed,NotCompared]
--- >>> let c scores = Case "" (UTCTime (fromGregorian 2026 1 1) 0) "a" "" Nothing Nothing 0 Nothing [Score n v Nothing | (n, v) <- scores]
--- >>> changeOf (Just $ c [("exact", Passed)]) (c [("exact", Passed), ("new", Failed)])
+-- >>> let scored scores = Case "" (UTCTime (fromGregorian 2026 1 1) 0) "a" "" Nothing Nothing 0 Nothing [Score n v Nothing | (n, v) <- scores]
+-- >>> changeOf (Just $ scored [("exact", Passed)]) (scored [("exact", Passed), ("new", Failed)])
 -- NotCompared
 changeOf :: Maybe Case -> Case -> Change
 changeOf baseline c = case baseline of

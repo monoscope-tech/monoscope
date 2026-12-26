@@ -211,6 +211,7 @@ spec = around withTestResources do
       [(s'.human, map (.score.verdict) $ toList s'.scores) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(True, [Evals.Failed])]
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])
       -- A rating given while viewing a past window is still there on reload.
+      setTestTime tr.trTestClock (addUTCTime 3 now)
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from (Just $ toText $ iso8601Show now) Nothing) >>= (`shouldContainAll` ["Rated bad"])
       call tr (Evals.conversationRatePostH pid (Evals.RatingForm "great" Nothing "a1" Nothing)) >>= (`shouldBe` Just Evals.RatingUnknown) . leftToMaybe
 
