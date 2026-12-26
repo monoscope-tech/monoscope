@@ -254,6 +254,20 @@ test("deep paging and live delivery preserve the row under the reader", async ({
 
 // Regression: the page painted with its chart and filters, then scripts hid both at phone width and
 // the list below jumped up 268px.
+// Regression: the filters showed until their script ran, then collapsed and moved the list 287px.
+test('filters hidden earlier stay hidden from the first frame', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('toggle-filter-checked', 'true');
+    const lefts: Set<number> = ((window as any).__lefts = new Set());
+    const look = () => { const list = document.getElementById('logs_list_container'); if (list) lefts.add(Math.round(list.getBoundingClientRect().left)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  await expect(page.locator('#toggle-filters[data-hyperscript-powered]')).toBeChecked();
+  await expect(page.locator('#facets-container')).toHaveCSS('width', '0px');
+  expect(await page.evaluate(() => [...(window as any).__lefts])).toHaveLength(1);
+});
+
 test('on a phone the timeline and filters start hidden, so the list does not jump', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => {
