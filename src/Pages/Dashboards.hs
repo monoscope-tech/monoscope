@@ -2744,6 +2744,8 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
 -- Just (Awaiting (("step1","Step 1") :| [("step2","Step 2")]))
 -- >>> (markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "/pricing")] funnel).awaitingInput
 -- Nothing
+-- >>> (markAwaiting vars [] funnel{Widget.query = Just "\"{{var-step1}}\" == \"\" or name == \"{{var-step1}}\""}).awaitingInput
+-- Nothing
 markAwaiting :: [Dashboards.Variable] -> [(Text, Maybe Text)] -> Widget.Widget -> Widget.Widget
 markAwaiting vars params w =
   w
@@ -2751,9 +2753,10 @@ markAwaiting vars params w =
     & #children . _Just . traverse %~ markAwaiting vars params
 
 
--- | The dashboard variables a widget's own queries (not its children's) substitute.
+-- | The dashboard variables a widget's own queries (not its children's) need. One a query tests
+-- against "" is optional: unpicked means all.
 pickersOf :: [Dashboards.Variable] -> Widget.Widget -> [Dashboards.Variable]
-pickersOf vars w = [v | v <- vars, ("{{var-" <> v.key <> "}}") `T.isInfixOf` queryText]
+pickersOf vars w = [v | v <- vars, let var = "{{var-" <> v.key <> "}}", var `T.isInfixOf` queryText, not $ ("\"" <> var <> "\" == \"\"") `T.isInfixOf` queryText]
   where
     queryText = T.concat $ catMaybes $ [w.query, w.sql] <> concatMap (\q -> [q ^. #query, q ^. #sql]) (fold w.queries)
 

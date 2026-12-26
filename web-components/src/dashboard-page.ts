@@ -14,11 +14,12 @@ const retireGrid = (el: HTMLElement) => {
 const retireRemovedGrids = () => [...dashboardGrids.keys()].filter((el) => !el.isConnected).forEach(retireGrid);
 
 // Before the swap, not after: a morph moves a tile whose id both pages use into the new grid, and
-// the old one, while it lives, writes the tile's old position back.
-const retireLeavingGrids = (event: Event) => {
-  for (const { target, fragment, swapSpec } of (event as CustomEvent).detail?.tasks ?? []) {
+// the old one, while it lives, writes the tile's old position back. A grid that stays is retired too:
+// the morph strips the classes and sizes GridStack gave it, so it has to start again.
+const retireSwappedGrids = (event: Event) => {
+  for (const { target, swapSpec } of (event as CustomEvent).detail?.tasks ?? []) {
     if (!(target instanceof Element) || !/^(inner|outer)/.test(swapSpec?.style ?? '')) continue;
-    [...dashboardGrids.keys()].filter((el) => el.id && target.contains(el) && !fragment.querySelector(`#${CSS.escape(el.id)}`)).forEach(retireGrid);
+    [...dashboardGrids.keys()].filter((el) => target.contains(el)).forEach(retireGrid);
   }
 };
 
@@ -271,7 +272,7 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
     w.initializeGrids = initializeGrids;
     if (!w.__dashboardSwapHooked) {
       w.__dashboardSwapHooked = true;
-      document.addEventListener('htmx:before:swap', retireLeavingGrids);
+      document.addEventListener('htmx:before:swap', retireSwappedGrids);
       ['htmx:after:swap', 'htmx:after:settle'].forEach(name => {
         document.addEventListener(name, (event: Event) => {
           retireRemovedGrids();
