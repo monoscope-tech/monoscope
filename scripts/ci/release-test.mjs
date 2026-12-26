@@ -565,6 +565,25 @@ test('deps-image signs the index over its own builds, never what its tags name l
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=${deps}@${latest}`));
 });
 
+// depsLatest_movesBeforeItsSignature: a0c81d4d6's deploy read :latest between its push and its signature.
+test('deps-image moves latest only once signed, and skips a push that changes no dependency', () => {
+  const deps = 'ghcr.io/monoscope-tech/monoscope-deps', digests = ['1', '2'].map(c => `sha256:${c.repeat(64)}`);
+  const commit = (path, text) => { mkdirSync(join(repo, path, '..'), { recursive: true }); writeFileSync(join(repo, path), text); git('add', '-A'); git('commit', '-qm', path); return git('rev-parse', 'HEAD'); };
+  const cabal = (modules, dep) => `name: x\nlibrary\n  exposed-modules:\n${modules.map(m => `      ${m}\n`).join('')}  build-depends:\n      ${dep}\n`;
+  commit('scripts/ci/dep-manifests.awk', read('scripts/ci/dep-manifests.awk'));
+  const head = commit('x.cabal', cabal(['A'], 'base'));
+  const gh = { GITHUB_ACTIONS: 'true', TEST_OIDC_IDENTITY: depsSigner };
+  release(['deps-manifest', head, ...digests], false, gh); // no OIDC token, so nothing is signed
+  assert.equal(registry()[`${deps}:latest`], undefined);
+  release(['deps-manifest', head, ...digests], true, { ...gh, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' });
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: registry()[`${deps}:latest`] }));
+  release(['deps-current']);
+  commit('x.cabal', cabal(['A', 'B'], 'base'));
+  release(['deps-current']);
+  commit('x.cabal', cabal(['A', 'B'], 'text'));
+  release(['deps-current'], false);
+});
+
 // unsignedDepsLatestContainer_buildsCliReleaseAndCi: CI jobs, CLI releases and `make ci` ran monoscope-deps:latest,
 // a tag any GH_TOKEN holder can move, as their toolchain.
 test('CI containers and the local CI runner use only the dependency image master signed', () => {

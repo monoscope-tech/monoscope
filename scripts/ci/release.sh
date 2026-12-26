@@ -19,13 +19,13 @@ need_cosign() {
   command -v cosign >/dev/null || die "cosign is not installed; images are signed and verified with it (docs/local-ci.md)"
   [ -f "$PUBKEY" ] || die "$PUBKEY is missing; commit the builder's cosign public key before promoting images (docs/local-ci.md)"
 }
-verify() { # image digest [tree] [workflow] — any builder signature when tree is omitted
+verify() { # image digest [tree] [workflow] [annotation] — any builder signature when tree is omitted
   need_cosign
-  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null 2>&1 ||
+  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} ${5:+-a "$5"} "$1@$2" >/dev/null 2>&1 ||
     cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity "https://github.com/monoscope-tech/monoscope/.github/workflows/${4:-production-image}.yml@refs/heads/master" \
       --certificate-github-workflow-repository monoscope-tech/monoscope --certificate-github-workflow-ref refs/heads/master \
-      ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
+      ${3:+-a "io.monoscope.source-tree=$3"} ${5:+-a "$5"} "$1@$2" >/dev/null ||
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
 }
 # What a --metadata-file says was pushed: buildx build writes the digest, imagetools create the descriptor.
@@ -44,14 +44,32 @@ deps_image() {
   fi
   digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
 }
+# Everything at HEAD that decides what Dockerfile.deps installs, matching deps-image.yml's paths. The layer cache
+# alone cannot spare a rebuild: it shares 10GB with every open PR's build cache and is evicted first.
+deps_inputs() {
+  local f
+  { echo monoscope-deps-v1
+    git ls-files -s -- Dockerfile.deps scripts/ci/dep-manifests.awk 'cabal.project*' proto/Setup.hs proto/opentelemetry \
+      package.json package-lock.json web-components/package.json web-components/package-lock.json \
+      e2e/package.json e2e/package-lock.json web-components/src/chart-cli.ts
+    git ls-files -- '*.cabal' | while read -r f; do echo "$f"; awk -f scripts/ci/dep-manifests.awk "$f"; done; } | sha256
+}
+# Whether master's deps-image run already built :latest from these inputs.
+deps_current() {
+  local digest
+  digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image "io.monoscope.deps-inputs=$(deps_inputs)"
+}
 # deps-image.yml's index over the digests its own arch builds pushed; their tags stay writable until this signs.
 deps_manifest() { # sha amd64-digest arm64-digest
-  local metadata
+  local metadata digest
   [[ "$2 $3" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "deps-manifest needs both arch build digests"
   metadata=$(mktemp -t monoscope-deps.XXXXXX)
   trap 'rm -f "$metadata"' EXIT
-  docker buildx imagetools create --metadata-file "$metadata" -t "$DEPS:latest" -t "$DEPS:$1" "$DEPS@$2" "$DEPS@$3"
-  sign "$DEPS" "$(pushed_digest "$metadata")" "$(git rev-parse "$1^{tree}")"
+  docker buildx imagetools create --metadata-file "$metadata" -t "$DEPS:$1" "$DEPS@$2" "$DEPS@$3"
+  digest=$(pushed_digest "$metadata")
+  sign "$DEPS" "$digest" "$(git rev-parse "$1^{tree}")" -a "io.monoscope.deps-inputs=$(deps_inputs)"
+  # Only once signed: a build that read :latest before its signature failed a0c81d4d6's deploy.
+  docker buildx imagetools create --prefer-index=false -t "$DEPS:latest" "$DEPS@$digest"
   rm -f "$metadata"
   trap - EXIT
 }
@@ -262,6 +280,7 @@ case "${1:-}" in
   await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
   worker) worker "$2" ;;
   deps-image) deps=$(deps_image); output image "$deps"; echo "$deps" ;;
+  deps-current) deps_current ;;
   deps-manifest) deps_manifest "$2" "${3:-}" "${4:-}" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
@@ -274,5 +293,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | await | worker sha | deps-image | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | await | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
 esac
