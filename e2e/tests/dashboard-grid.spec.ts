@@ -449,7 +449,7 @@ test("a dashboard entered from another one lays out as it does on a full load", 
 
 // Regression: until its script ran, the grid gave phones and tablets their desktop layout, so everything
 // below the first row moved by up to 800px once it did.
-for (const width of [390, 820, 1440]) test(`widgets first appear where the grid puts them at ${width}px`, async ({ page }) => {
+for (const width of [390, 430, 820, 1440]) test(`widgets first appear where the grid puts them at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 844 });
   await page.addInitScript(() => {
     const seen: Record<string, string[]> = ((window as any).__places = {});
