@@ -1,4 +1,5 @@
 'use strict';
+import { visit } from './page-navigation';
 import { chartDisposers, chartDataPrefetch, type ChartPrefetch, type ChartDataResponse, type ChartRow, type ChartCell } from './chart-lifecycle';
 export { registerChartDisposer } from './chart-lifecycle';
 import { asShown, logFailure, ShownFailure } from './fetch-failures';
@@ -1182,7 +1183,7 @@ export const attachExemplars = async (chart: any, url: string, signal: AbortSign
   });
   chart.setOption({ series }, false);
   chart.on('click', (p: { seriesName?: string; data?: [number, number, Exemplar] }) =>
-    p.seriesName === 'Exemplars' && p.data?.[2]?.url ? (window.location.href = p.data[2].url) : undefined
+    p.seriesName === 'Exemplars' && p.data?.[2]?.url ? visit(p.data[2].url) : undefined
   );
 };
 
@@ -1293,7 +1294,7 @@ export const chartWidget = (raw: WidGetData) => {
           // A dashboard query still carries its variables; the page URL holds their values.
           const vars = new URLSearchParams(window.location.search);
           const events = (widgetData.query ?? '').split('|')[0].trim().replace(/\{\{var-([\w-]+)\}\}/g, (_, k) => vars.get(`var-${k}`) ?? '');
-          window.location.href = `/p/${widgetData.pid}/log_explorer?${new URLSearchParams({ query: [events, filter].filter(Boolean).join(' and '), from, to })}`;
+          visit(`/p/${widgetData.pid}/log_explorer?${new URLSearchParams({ query: [events, filter].filter(Boolean).join(' and '), from, to })}`);
           return;
       }
       const url = new URL(window.location.href);
@@ -1324,7 +1325,7 @@ export const chartWidget = (raw: WidGetData) => {
         copyParams(vars, params);
         params.set('query', q);
         if (viz) params.set('viz_type', viz);
-        window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
+        visit(`/p/${widgetData.pid}/log_explorer?${params}`);
       };
       // The server renders the menu only where there is a second action (a sankey needs a funnel tab).
       const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
@@ -1340,7 +1341,7 @@ export const chartWidget = (raw: WidGetData) => {
               const path = flowPathFrom(opt.dataset.source, Number(name.split('|')[0]), value);
               // A path shorter than the funnel leaves the rest unset, to be picked, not a stale step.
               [1, 2, 3].forEach((i) => (path[i - 1] ? url.searchParams.set(`var-step${i}`, path[i - 1]) : url.searchParams.delete(`var-step${i}`)));
-              window.location.href = url.href;
+              visit(url.href);
             },
       };
       const click = p.event?.event as MouseEvent | undefined;
