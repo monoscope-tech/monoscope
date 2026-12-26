@@ -2055,7 +2055,8 @@ spec = around withTestResources do
     it "durableQueryHint_reusesResultsWithoutChangingTheToolReceipts" \tr -> do
       seen <- newIORef []
       let conv = conversation 90
-          query = fn "run_query" [("query", AE.String "name != null | summarize count()")]
+          -- Shards share this project's telemetry, so count only rows no other spec writes.
+          query = fn "run_query" [("query", AE.String "name == \"durable-query-hint\" | summarize count()")]
       mode <- scheduledInvocation tr conv Issues.Autonomous
       let config = (durable tr conv mode){AI.sourceConfig = Just tr.trATCtx.config{typesafeApiKey = "fixture", proofDecisionPercent = Just 100}}
       Right response <- runTestBg frozenTime tr $ scripted seen [query, query] "done" $ deciding (pure . answeringAll 0.95) $ chat config "Check the event count"
