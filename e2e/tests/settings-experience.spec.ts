@@ -158,6 +158,8 @@ test('notification settings remain clean until the user changes a value', async 
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
   await page.reload();
   await expect(page.locator('#notifsForm .tagify__tag').first()).toBeVisible();
+  // Tagify fills the field just after it draws the tag; removing the tag before then changes nothing, so no change event.
+  await expect(page.locator('#emails_input')).toHaveValue(/@/);
   await page.locator('#notifsForm .tagify__tag__removeBtn').first().click();
   await expect(page.locator('#integrations-save-status')).toHaveText('Unsaved changes');
 });
