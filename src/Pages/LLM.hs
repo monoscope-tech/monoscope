@@ -1036,7 +1036,7 @@ evaluateSignals pid = do
         if V.null scores
           then pure True
           else Evals.recordEvaluations ctx pid scores >>= either (\e -> False <$ Log.logAttention "LLM eval results were not saved; the next run checks again" (c.key, displayException e)) (\() -> pure True)
-      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | (sig, settled, reason) <- verdicts, sent] <> [(sig.id, False, "No captured reply to judge") | sig <- unreadable]
+      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | sent, (sig, settled, reason) <- verdicts] <> [(sig.id, False, "No captured reply to judge") | sig <- unreadable]
       unless (null sids)
         $ Hasql.interpExecute_
           [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
