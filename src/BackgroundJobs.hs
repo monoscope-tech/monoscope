@@ -1762,11 +1762,10 @@ sendAlertToChannels
   -> Issues.Issue
   -> Projects.Project
   -> Text
-  -> Text
-  -> Html ()
+  -> Maybe (Text, Html ())
   -> ATBackgroundCtx Bool
-sendAlertToChannels teamIds alert (rootPayload, replyPayload) issue project alertUrl subj html =
-  (alertTargets project.id subj html =<< ProjectMembers.teamsOrEveryone project.id teamIds) >>= \case
+sendAlertToChannels teamIds alert (rootPayload, replyPayload) issue project alertUrl mail =
+  (alertTargets project.id mail =<< ProjectMembers.teamsOrEveryone project.id teamIds) >>= \case
     [] -> do
       Log.logAttention "sendAlertToChannels: no @everyone team for project; no dispatch" (AE.object ["project_id" AE..= project.id])
       pure False
@@ -1799,16 +1798,17 @@ sendAlertToChannels teamIds alert (rootPayload, replyPayload) issue project aler
 
 -- | Each alert team with its fan-out (Slack through the incident outbox). A team mails its
 -- notify_emails, @everyone included, so an owner can drop a teammate from alerts without
--- removing them from the project; an address two teams share is mailed once.
-alertTargets :: Projects.ProjectId -> Text -> Html () -> [ProjectMembers.Team] -> ATBackgroundCtx [(ProjectMembers.Team, Fanout)]
-alertTargets pid subj html teams = do
+-- removing them from the project; an address two teams share is mailed once. Without a mail,
+-- a (subject, body), the other channels still hear.
+alertTargets :: Projects.ProjectId -> Maybe (Text, Html ()) -> [ProjectMembers.Team] -> ATBackgroundCtx [(ProjectMembers.Team, Fanout)]
+alertTargets pid mail teams = do
   forM_ teams \t -> when (null t.notify_emails && ProjectMembers.isChannelEnabled ProjectMembers.Email t) $ Log.logWarn "Alert team has email enabled but no notify_emails: zero email recipients" (pid, t.id, t.is_everyone)
   pure $ snd $ mapAccumL assign mempty teams
   where
-    body = ET.renderEmail subj html
+    rendered = mail <&> \(subject, html) -> (subject, ET.renderEmail subject html)
     assign seen t =
       let to = filter (`notElem` seen) $ ordNub $ ProjectMembers.resolveTeamEmails t
-       in (seen <> to, (t, Fanout{slack = QueuedSlack, threads = Nothing, email = Just FanoutEmail{recipients = map CI.original to, subject = subj, body}}))
+       in (seen <> to, (t, Fanout{slack = QueuedSlack, threads = Nothing, email = rendered <&> \(subject, body) -> FanoutEmail{recipients = map CI.original to, subject, body}}))
 
 
 -- | Who a project's own notifications (digests, host wake-ups) are mailed to: the @everyone
@@ -2143,7 +2143,11 @@ runNotificationDigest _scheduledTime = do
             |]
         unless (null rows) do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
-              entries = [bool ("[" <> reason <> "] ") "New endpoint: " (reason == newEndpointReason) <> title | (_, reason, title) <- rows]
+              label reason
+                | reason == newEndpointReason = "New endpoint: "
+                | reason == newLogPatternReason = "" -- the issue's title says so
+                | otherwise = "[" <> reason <> "] "
+              entries = [label reason <> title | (_, reason, title) <- rows]
               subj = "[" <> project.title <> "] " <> countNoun (length rows) "notification" <> " today"
               url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
               rendered = ET.renderEmail subj $ ET.digestEmail project.title url (hostPath ctx.config.hostUrl $ urls.projects.integrationGet pid) entries
@@ -2163,6 +2167,11 @@ runNotificationDigest _scheduledTime = do
 -- | The digest reason of a newly discovered endpoint.
 newEndpointReason :: Text
 newEndpointReason = "new_endpoint"
+
+
+-- | The digest reason of a newly seen log pattern.
+newLogPatternReason :: Text
+newLogPatternReason = "log_pattern"
 
 
 -- | Eligibility clauses:
@@ -2465,10 +2474,9 @@ notifyIssue
   -> NotificationAlerts
   -> (Incidents.SlackPayload, Incidents.SlackPayload)
   -> Text -- alert url
-  -> Text -- email subject
-  -> Html () -- email body
+  -> Maybe (Text, Html ()) -- email subject and body; Nothing lists the issue in the daily digest
   -> ATBackgroundCtx Bool
-notifyIssue teamIds issue project cooldownHours digestReason alert slackMessages alertUrl subj html
+notifyIssue teamIds issue project cooldownHours digestReason alert slackMessages alertUrl mail
   | not project.errorAlerts = pure False
   | otherwise = do
       now <- Time.currentTime
@@ -2477,7 +2485,10 @@ notifyIssue teamIds issue project cooldownHours digestReason alert slackMessages
       if
         | not claimed -> pure False
         | allowed -> do
-            dispatched <- sendAlertToChannels teamIds alert slackMessages issue project alertUrl subj html
+            dispatched <- sendAlertToChannels teamIds alert slackMessages issue project alertUrl mail
+            when (isNothing mail)
+              $ whenM (any (ProjectMembers.isChannelEnabled ProjectMembers.Email) <$> ProjectMembers.getEveryoneTeam project.id)
+              $ enqueueDigest project.id Nothing (Just issue.id) digestReason issue.title
             Log.logInfo "issue_notification_sent" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= digestReason, "dispatched" AE..= dispatched])
             pure dispatched
         | otherwise -> do
@@ -3307,7 +3318,7 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
         Right (Just (alertUrl, flapping)) -> do
           let alert = if isRecovery then MonitorsRecoveryAlert monitor.alertConfig.title alertUrl else MonitorsAlert monitor.alertConfig.title alertUrl chartUrlM
               (subj, html) = if isRecovery then ET.monitorRecoveryEmail p.title monitor.alertConfig.title alertUrl else ET.monitorAlertEmail p.title monitor.alertConfig.title alertUrl value threshold (display thresholdDir) chartUrlM
-          when (delivery == Incidents.PublishIncident && not flapping) $ alertTargets monitor.projectId subj html targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
+          when (delivery == Incidents.PublishIncident && not flapping) $ alertTargets monitor.projectId (Just (subj, html)) targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
           tryStep "slack-incident-delivery" runSlackIncidentDeliveries
           pure True
 
@@ -5188,7 +5199,7 @@ alertCheckIssue fresh check = do
     let issue = (fresh :: Issues.Issue){Issues.id = persisted}
         url = issuePageUrl ctx fresh.projectId persisted
         (subj, html) = ET.checkAlertEmail project.title check.headline check.facts url
-    void $ notifyIssue check.teams issue project Issues.issueNotifyDedupHours check.digestReason (MonitorsAlert check.headline url Nothing) (check.slack url) url subj html
+    void $ notifyIssue check.teams issue project Issues.issueNotifyDedupHours check.digestReason (MonitorsAlert check.headline url Nothing) (check.slack url) url $ Just (subj, html)
 
 
 -- | Archive a recovered signal's open issue and log it as resolved. A check that
@@ -5210,7 +5221,7 @@ resolveOpenIssue pid teamIds hash ty now extra =
       tryStep "slack-incident-delivery" runSlackIncidentDeliveries
       Projects.projectById pid >>= traverse_ \project -> do
         let (subj, html) = ET.monitorRecoveryEmail project.title i.title url
-        targets <- alertTargets pid subj html =<< ProjectMembers.teamsOrEveryone pid teamIds
+        targets <- alertTargets pid (Just (subj, html)) =<< ProjectMembers.teamsOrEveryone pid teamIds
         forM_ targets \(team, fan) -> fanOutToTeam team fan (MonitorsRecoveryAlert i.title url) pid project.title url
 
 
@@ -5678,7 +5689,7 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
           rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
           alert = LogPatternRateChangeAlert rateChange
           (subj, html) = ET.logPatternRateChangeEmail project.title issueUrl lpRate.logPattern lpRate.logLevel lpRate.serviceName dir sr.currentRate sr.mean changePct
-      void $ notifyIssue mempty issue project Issues.issueNotifyDedupHours "log_pattern_rate_change" alert (Mail.cardMessages $ Mail.rateChangeCard rateChange project.title) issueUrl subj html
+      void $ notifyIssue mempty issue project Issues.issueNotifyDedupHours "log_pattern_rate_change" alert (Mail.cardMessages $ Mail.rateChangeCard rateChange project.title) issueUrl $ Just (subj, html)
     pure issue.id
 
   -- Clear the pending markers for anything we just fired; a new detection
@@ -5722,8 +5733,7 @@ processNewLogPatterns pid authCtx = do
           whenJust projectM \project -> do
             let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
-                (subj, html) = ET.logPatternEmail project.title alert
-            void $ notifyIssue mempty issue project newPatternCooldownHours "log_pattern" (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl subj html
+            void $ notifyIssue mempty issue project newPatternCooldownHours newLogPatternReason (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl Nothing
           pure issue.id
         unless (V.null results) $ enqueueJobs authCtx [EnhanceIssuesWithLLM pid results]
 

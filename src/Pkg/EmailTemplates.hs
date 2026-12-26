@@ -16,7 +16,6 @@ module Pkg.EmailTemplates (
   runtimeErrorsEmail,
   escalatingErrorsEmail,
   NewLogPattern (..),
-  logPatternEmail,
   logPatternRateChangeEmail,
   regressedErrorsEmail,
   errorSpikesEmail,
@@ -392,27 +391,6 @@ data NewLogPattern = NewLogPattern
   , occurrenceCount :: Int
   , isError :: Bool
   }
-
-
-logPatternEmail :: Text -> NewLogPattern -> (Text, Html ())
-logPatternEmail projectName NewLogPattern{..} =
-  patternIssueEmail
-    ("[···] New " <> kindLabel <> " pattern - " <> projectName)
-    ("New " <> kindLabel <> " pattern detected in " <> projectName)
-    issueUrl
-    [ Just ("Level", fromMaybe "—" logLevel, Nothing)
-    , ("Service",,Nothing) <$> serviceName
-    , Just ("Occurrences", show occurrenceCount, Nothing)
-    , Just ("Source", sourceField, Nothing)
-    ]
-    ( ("Pattern", stripSummaryBadges patternText)
-        : [("Sample", truncateText 400 (stripSummaryBadges s)) | s <- maybeToList sampleMessage]
-    )
-  where
-    kindLabel
-      | isError = "error log"
-      | any (\l -> T.toLower l `elem` (["warn", "warning"] :: [Text])) logLevel = "warning log"
-      | otherwise = "log" :: Text
 
 
 logPatternRateChangeEmail
