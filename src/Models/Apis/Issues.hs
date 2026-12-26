@@ -1223,8 +1223,9 @@ data SignalVerdict = SignalSpam | SignalFlapping | SignalImprovement | SignalIss
 -- >>> let verdict firing n mins = signalVerdict QueryAlert firing n (Just $ mins * 60) False
 -- >>> (verdict False 79 17, verdict False 7 203, verdict True 79 17, verdict False 2 5)
 -- (SignalFlapping,SignalIssue,SignalIssue,SignalIssue)
--- >>> signalVerdict Performance False 0 Nothing <$> [False, True]
--- [SignalImprovement,SignalSpam]
+-- >>> let slow = signalVerdict Performance False 0 Nothing
+-- >>> (slow False, slow True)
+-- (SignalImprovement,SignalSpam)
 signalVerdict :: IssueType -> Bool -> Int -> Maybe Double -> Bool -> SignalVerdict
 signalVerdict issueType firing recoveries longestSecs spam
   | spam = SignalSpam
