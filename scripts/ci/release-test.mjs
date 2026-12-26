@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, test } from 'node:test';
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ let root, repo, env, sha;
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const builds = () => calls().filter(args => args[0] === 'buildx' && args[1] === 'build');
+const imageBuilds = () => builds().filter(args => !args.includes('compile-cache-out'));
 const registry = () => JSON.parse(readFileSync(env.REGISTRY, 'utf8'));
 const release = (args, success = true, overrides = {}) => {
   const result = spawnSync('bash', [script, ...args], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
@@ -90,10 +91,12 @@ else if (is('buildx', 'imagetools', 'inspect')) {
 } else if (is('buildx', 'build')) {
   fs.writeFileSync(process.env.CALLS + '-context.tar', fs.readFileSync(0));
   if (process.env.FAIL_BUILD) process.exit(2);
-  const digest = 'sha256:' + 'c'.repeat(64);
+  const cache = args.includes('compile-cache-out');
+  if (cache && process.env.FAIL_CACHE) process.exit(3);
+  const digest = 'sha256:' + (cache ? 'f' : 'c').repeat(64);
   args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = digest; });
   const labels = Object.fromEntries(args.flatMap((arg, i) => arg === '--label' ? [args[i + 1].split('=')] : []));
-  state.config = { os: 'linux', architecture: 'amd64', config: { Labels: labels } };
+  if (!cache) state.config = { os: 'linux', architecture: 'amd64', config: { Labels: labels } };
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('--metadata-file')) fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify({ 'containerimage.digest': digest }));
 } else if (is('buildx', 'imagetools', 'create')) {
@@ -284,17 +287,6 @@ test('source and toolchain changes both rebuild', () => {
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${deps}`));
 });
 
-test('only a build containing master writes back the shared compile cache', () => {
-  release(['build']);
-  git('commit', '--allow-empty', '-qm', 'newer master');
-  git('push', '-q', 'origin', 'HEAD:master');
-  git('checkout', '-q', '-b', 'stale', sha);
-  writeFileSync(join(repo, 'source'), 'stale branch');
-  git('commit', '-qam', 'stale');
-  release(['build']);
-  assert.deepEqual(builds().map(args => args.includes('CACHE_WRITE_BACK=true')), [true, false]);
-});
-
 // A newer master commit whose image is promoted to latest; the old sha is then stale.
 const newerLatest = () => {
   writeFileSync(join(repo, 'source'), 'newer');
@@ -332,6 +324,16 @@ test('CI builds no image for a commit whose newer master commit already has one'
   assert.equal(builds().length, 0);
 });
 
+// Builds restore the last build's objects, and cabal then skips GHC unless a file it tracks changed.
+test('every file spliced in at compile time is one cabal tracks', () => {
+  const at = path => fileURLToPath(new URL(`../../${path}`, import.meta.url)), tracked = read('monoscope.cabal');
+  const files = readdirSync(at('src'), { recursive: true }).filter(f => f.endsWith('.hs')).flatMap(f =>
+    [...read(`src/${f}`).matchAll(/(?:embedFile|embedDir) "([^"]+)"|"(static\/[^"]+\.svg)"/g)].map(m => m[1] ?? m[2]))
+    .flatMap(f => statSync(at(f)).isDirectory() ? readdirSync(at(f)).map(name => `${f}/${name}`) : [f]).filter(f => !/\.(hs|md)$/.test(f));
+  assert.ok(files.some(f => f.endsWith('.svg')) && files.some(f => f.includes('i18n')) && files.some(f => f.includes('dashboards')));
+  assert.deepEqual(files.filter(f => !tracked.includes(`\n    ${f}\n`)), []);
+});
+
 test('GitHub builds and keylessly signs the image, then reuses it', () => {
   // Master moved on without an image; a shallow checkout could not see the ancestry either way.
   git('commit', '--allow-empty', '-qm', 'newer master');
@@ -351,7 +353,24 @@ test('GitHub builds and keylessly signs the image, then reuses it', () => {
   assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`, ...claims()]]);
   release(['verified', sha]);
   release(['build'], true, gh);
-  assert.equal(builds().length, 1);
+  assert.equal(imageBuilds().length, 1);
+});
+
+// The cache is compiled code the server links, and any GH_TOKEN holder can push its tag.
+test('image builds reuse the compile cache only when master\'s image workflow signed it', () => {
+  const cache = `${image}-compile-cache`, planted = `sha256:${'9'.repeat(64)}`, context = args => args.find(arg => arg.startsWith('compile-cache=')),
+    gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
+  const commit = text => { writeFileSync(join(repo, 'source'), text); git('commit', '-qam', text); git('push', '-q', 'origin', 'HEAD:master'); };
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${cache}:latest`]: planted }));
+  release(['build'], true, gh);
+  assert.equal(context(imageBuilds()[0]), undefined);
+  assert.equal(registry()[`${cache}:latest`], `sha256:${'f'.repeat(64)}`);
+  commit('second');
+  release(['build'], true, { ...gh, FAIL_CACHE: '1' }); // an unpublished cache does not fail the image
+  assert.equal(context(imageBuilds()[1]), `compile-cache=docker-image://${cache}@sha256:${'f'.repeat(64)}`);
+  commit('third');
+  release(['build']);
+  assert.equal(builds().filter(args => args.includes('compile-cache-out')).length, 2, 'only GitHub publishes the cache');
 });
 
 test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {

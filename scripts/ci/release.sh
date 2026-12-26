@@ -169,8 +169,19 @@ resolve() { # sha tree
   result
 }
 
+# This build's dist-newstyle for the next one. A cache is executable input, and any GH_TOKEN holder can write
+# the tag, so builds take only a digest that master's image workflow (or the Mac's key) signed.
+COMPILE_CACHE=$IMAGE-compile-cache
+publish_compile_cache() { # the image build's own flags; its layers are reused, so this only exports
+  local cache
+  git archive "$sha" | docker buildx build "$@" --target compile-cache-out \
+    --output "type=image,name=$COMPILE_CACHE:$sha,push=true,compression=zstd" - &&
+    cache=$(pushed_digest "$metadata") && sign "$COMPILE_CACHE" "$cache" "$tree" &&
+    docker buildx imagetools create --prefer-index=false -t "$COMPILE_CACHE:latest" "$COMPILE_CACHE@$cache"
+}
+
 build() {
-  local sha tree deps runtime fingerprint digest='' metadata
+  local sha tree deps runtime fingerprint digest='' metadata cache
   sha=$(git rev-parse "${1:-HEAD}^{commit}")
   [ "$sha" = "$(git rev-parse HEAD)" ] || die "requested revision does not match checkout"
   [ -z "$(git status --porcelain)" ] || die "working tree is dirty"
@@ -198,26 +209,23 @@ build() {
     fi
     metadata=$(mktemp -t monoscope-image.XXXXXX)
     trap 'rm -f "$metadata"' EXIT
-    # Only a build containing master may overwrite the shared compile cache; a stale base
-    # regresses it, and the next build then recompiles everything the base lacked.
-    # CI builds only master commits, and its shallow checkout cannot show their ancestry.
-    writeback=false
-    if [ "${GITHUB_REF:-}" = refs/heads/master ] ||
-      git merge-base --is-ancestor "$(git ls-remote "$REMOTE" refs/heads/master | cut -f1)" "$sha" 2>/dev/null; then writeback=true; fi
-    git archive "$sha" | docker buildx build "$@" --platform linux/amd64 -f Dockerfile \
-      --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" \
+    if cache=$(registry_digest "$COMPILE_CACHE:latest" 2>/dev/null) && verify "$COMPILE_CACHE" "$cache"; then
+      set -- "$@" --build-context "compile-cache=docker-image://$COMPILE_CACHE@$cache"
+    else echo "release: no signed compile cache; compiling everything" >&2; fi
+    set -- "$@" --platform linux/amd64 -f Dockerfile --build-arg "DEPS_IMAGE=$deps" --metadata-file "$metadata" --provenance=false
+    git archive "$sha" | docker buildx build "$@" --build-arg "RUNTIME_IMAGE=$runtime" \
       --build-arg "GIT_HASH=$sha" --build-arg "GIT_COMMIT_DATE=$(git show -s --format=%cI HEAD)" \
-      --build-arg "CACHE_WRITE_BACK=$writeback" \
       --label "org.opencontainers.image.revision=$sha" \
       --label "org.opencontainers.image.source=https://github.com/monoscope-tech/monoscope" \
       --label "io.monoscope.builder=${GITHUB_ACTOR:-$(git config user.name)}" \
       --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
-      --metadata-file "$metadata" --provenance=false --push \
-      -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
+      --push -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
     digest=$(pushed_digest "$metadata")
+    sign "$IMAGE" "$digest" "$tree"
+    # Losing the cache only costs the next build time, so it never fails this one.
+    [ -z "${GITHUB_ACTIONS:-}" ] || publish_compile_cache "$@" || echo "::warning::the compile cache was not published" >&2
     rm -f "$metadata"
     trap - EXIT
-    sign "$IMAGE" "$digest" "$tree"
   fi
   result
 }
