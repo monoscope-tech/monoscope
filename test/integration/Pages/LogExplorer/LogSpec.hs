@@ -490,6 +490,9 @@ spec = do
         <> elementsWith ["Loading trace…", "Retry loading trace"] traced
         <> tagsWith ["name=\"environment\"", "name=\"service\""] alertForm
         <> elementsWith [">Create monitor</h3>"] alertForm
+      -- Opened from an eval, the form only needs saving: named, and firing on any result.
+      titled <- renderT <$> call tr (Log.alertFormH testPid Nothing (Just "Slow checkout"))
+      (tagsWith ["name=\"title\"", "value=\"Slow checkout\""] titled, tagsWith ["name=\"alertThreshold\"", "value=\"1"] titled) `shouldSatisfy` \(a, b) -> not (null a) && not (null b)
 
     it "detail panel: telemetry-store reads, lazy tabs, identity pills, SDK bodies anchored on the request" \tr -> do
       apiKey <- createTestAPIKey tr testPid "detail-key"

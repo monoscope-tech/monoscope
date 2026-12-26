@@ -102,10 +102,18 @@ spec = around withTestResources do
       -- One decision request per conversation, one question per signal; a judged pair is not asked again.
       asked <- newIORef []
       let judge = deciding \d -> modifyIORef asked (d :) $> answeringAll 0.9 d
-      replicateM_ 2 $ runTestBg (addUTCTime 60 now) tr $ judge $ LLM.evaluateSignals pid
+      -- A conversation is checked once, so not while it may still go on.
+      runTestBg (addUTCTime 60 now) tr $ judge $ LLM.evaluateSignals pid
+      readIORef asked >>= (`shouldBe` 0) . length
+      replicateM_ 2 $ runTestBg (addUTCTime 1200 now) tr $ judge $ LLM.evaluateSignals pid
       readIORef asked >>= (`shouldSatisfy` \ds -> length ds == 1 && all (\d -> "Why is checkout slow?" `T.isInfixOf` show d.state && any (("The user asks why checkout is slow." `T.isInfixOf`) . (.instructions)) d.questions) ds)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody flagged))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing (Just "Slow checkout") Nothing from to Nothing (Just "1") Nothing
       (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Judged 90% likely" `T.isInfixOf` html
+      -- The list says which eval it is filtered by, and opens an alert on it: a query that finds the result just given.
+      renderT flagged `shouldContainAll` ["The user asks why checkout is slow.", "Create alert", "alert_title=Slow%20checkout"]
+      V.length . (.logsData) <$> call tr (Log.logExplorerDataH pid def{Log.query = Evals.failedQuery (Evals.Model Decisions.KindSignal) "Slow checkout", Log.from = from, Log.to = Just $ toText $ iso8601Show $ addUTCTime 3600 now}) `shouldReturn` 1
+      -- signalVerdict_countedOnce: read from its event and from its stored verdict, it is one flag.
+      [(e.score.name, e.giver) | c <- toList flagged.rows, e <- c.flags, e.score.name == "Slow checkout"] `shouldBe` [("Slow checkout", Evals.Model Decisions.KindSignal)]
       -- The verdict reaches the conversation page too.
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
