@@ -427,3 +427,18 @@ test("a dashboard reached by boosted nav from Home hydrates its grid", async ({ 
   expect(await page.locator(ROOT_ITEMS).first().evaluate((el: any) => Boolean(el.gridstackNode))).toBe(true);
   expect(errors).toEqual([]);
 });
+
+// Regression: RUM and Product Analytics both have a "sessions" tile. The morph carried RUM's over and
+// its old grid then wrote its old position back, so the group wrapped and pushed the page down.
+test("a dashboard entered from another one lays out as it does on a full load", async ({ page }) => {
+  const layout = () => page.locator(`${ROOT_GRID}.grid-stack-initialized .grid-stack-item`).evaluateAll((els: any[]) =>
+    els.map((el) => [el.id, ...["x", "y", "w", "h"].map((k) => el.gridstackNode?.[k])].join()).sort());
+  await page.goto(`/p/${DEMO_PROJECT}/rum`);
+  await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
+  await page.locator('#main-sidenav a.main-nav-link[aria-label="Product Analytics"]').click();
+  await expect(page.locator("#users_widgetEl")).toBeVisible();
+  await page.waitForTimeout(500); // groups fit themselves to their tiles a frame after the swap
+  const swapped = await layout();
+  await page.reload();
+  await expect.poll(layout).toEqual(swapped);
+});
