@@ -226,3 +226,43 @@ test('navigation opens a page at its top; Back returns to the previous one where
   await expect(page.locator('#main-sidenav a[aria-current="page"]')).toHaveAttribute('aria-label', 'API Catalog');
   expect(await page.evaluate(() => ['main-sidenav', 'ai-dock'].map((id) => (document.getElementById(id) as any).survives))).toEqual([true, true]);
 });
+
+// Links carry no htmx attributes of their own: the shell makes them swap, and page-navigation.ts
+// sends anything that is not a page of this shell to a real navigation.
+test('in-page links and pickers swap the page; errors and other shells load natively', async ({ page }) => {
+  const dash = await makeDashboard(page, `E2E Nav Link ${Date.now()}`);
+  const mark = () => page.evaluate(() => { (window as any).sameDocument = true; });
+  const same = () => page.evaluate(() => Boolean((window as any).sameDocument));
+  try {
+    await page.goto(project + '/dashboards');
+    await mark();
+    await page.locator('#main-content').getByRole('link', { name: dash.title }).click();
+    await expect(page).toHaveURL(new RegExp(dash.id));
+    await expect(page.locator('#main-navbar')).toContainText(dash.title);
+    expect(await same()).toBe(true);
+    await page.evaluate(() => (window as any).setQueryParamAndReload('env', 'staging'));
+    await expect(page).toHaveURL(/env=staging/);
+    expect(await same()).toBe(true);
+    for (const path of ['/no-such-page', '/onboarding']) {
+      await page.goto(project + '/dashboards');
+      await mark();
+      await page.locator('#main-content').getByRole('link', { name: dash.title }).evaluate((a: HTMLAnchorElement, href) => { a.setAttribute('href', href); a.click(); }, project + path);
+      await expect.poll(() => same().catch(() => true), { message: path }).toBe(false);
+      await expect(page.locator('#main-sidenav')).toHaveCount(0);
+    }
+  } finally {
+    await deleteDashboard(page, dash);
+  }
+});
+
+// Their server markup is empty, so a morph onto the same page used to leave them connected and blank.
+test('elements that render themselves survive a swap to the page they are on', async ({ page }) => {
+  for (const [path, parts] of [['/live_tail', ['live-tail']], ['/log_explorer', ['query-editor', 'query-builder', 'analysis-builder']]] as const) {
+    await page.goto(project + path);
+    for (const part of parts) await expect(page.locator(`#main-content ${part} > *`).first()).toBeAttached();
+    const swapped = page.evaluate(() => new Promise<void>((done) => document.addEventListener('htmx:after:swap', () => done(), { once: true })));
+    await page.evaluate(() => (window as any).setQueryParamAndReload('env', 'staging'));
+    await swapped;
+    for (const part of parts) await expect(page.locator(`#main-content ${part} > *`).first(), `${part} on ${path}`).toBeAttached();
+  }
+});

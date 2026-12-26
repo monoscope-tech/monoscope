@@ -1,5 +1,5 @@
 // Page-to-page navigation inside one document. Links swap three regions (navTabAttrs in
-// Utils.hs); Back and Forward do the same here, because htmx's own restore rebuilds the whole
+// Utils.hs, or the click listener below); Back and Forward do the same, because htmx's own restore rebuilds the whole
 // <body>: the sidebar blinks and the assistant dock and its running session are thrown away.
 
 const main = () => document.getElementById('main-content');
@@ -19,26 +19,80 @@ const entryKey = () => (window as any).navigation?.currentEntry?.key as string |
   if (key) scrollTops.set(key, main()?.scrollTop ?? 0);
 });
 
-let restoring: AbortController | undefined;
+const PAGE = {
+  target: '#main-content',
+  select: '#main-content',
+  selectOOB: '#main-sidenav:outerMorph,#main-navbar:outerMorph',
+  swap: 'outerMorph',
+};
+const isPageSwap = (ctx: any) => ctx?.select === PAGE.select && ctx.request.method === 'GET';
+const shellProject = () => (document.getElementById('main-sidenav') ? location.pathname.match(/^\/p\/[^/]+/)?.[0] : undefined);
+const inShell = (url: URL) => {
+  const project = shellProject();
+  return Boolean(project && main() && url.origin === location.origin && (url.pathname + '/').startsWith(project + '/'));
+};
+
+// The latest navigation wins: a slow page must not replace the one asked for after it.
+let abortCurrent: (() => void) | undefined;
+const swapPage = (path: string, extra: object, headers: Record<string, string>, anchor = '') => {
+  abortCurrent?.(); // htmx queues requests made from script behind each other
+  const aborter = new AbortController();
+  return (window as any).htmx
+    .ajax('GET', path, { ...PAGE, ...extra, request: { headers, anchor, signal: aborter.signal, abort: () => aborter.abort() } })
+    .then(() => !aborter.signal.aborted) as Promise<boolean>;
+};
+
+/** Follow `url` from script the way a link would. */
+export const visit = (url: string | URL) => {
+  const next = new URL(url, location.href);
+  if (!inShell(next)) return location.assign(next);
+  // push 'true' records where the server's redirects ended, which a path given here would not.
+  void swapPage(next.pathname + next.search, { push: 'true', swap: 'outerMorph scroll:top' }, { 'HX-Request': 'true', 'HX-Boosted': 'true' }, next.hash.slice(1));
+};
+
 document.addEventListener('htmx:before:history:restore', (e) => {
-  if (!main() || !document.getElementById('main-sidenav')) return;
+  if (!inShell(new URL(location.href))) return;
   e.preventDefault();
-  restoring?.abort();
-  restoring = new AbortController();
-  const { signal } = restoring;
-  void (window as any).htmx
-    .ajax('GET', (e as CustomEvent).detail.path, {
-      target: '#main-content',
-      select: '#main-content',
-      selectOOB: '#main-sidenav:outerMorph,#main-navbar:outerMorph',
-      swap: 'outerMorph',
-      request: { headers: { 'HX-History-Restore-Request': 'true' }, signal },
-    })
-    .then(() => {
-      if (!signal.aborted) main()?.scrollTo({ top: scrollTops.get(entryKey() ?? '') ?? 0 });
-    });
+  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true' }).then((current) => {
+    if (current) main()?.scrollTo({ top: scrollTops.get(entryKey() ?? '') ?? 0 });
+  });
 });
-document.addEventListener('htmx:before:request', (e) => {
-  // A link followed while a restore is in flight wins; the late page must not replace it.
-  if ((e as CustomEvent).detail.ctx.request.headers['HX-Boosted']) restoring?.abort();
+
+// Every plain link to a page of this project swaps that page in, so it needs no attributes to avoid
+// a reload. Listening here rather than boosting from <body> keeps the body's hover preload off long
+// lists of links, and runs after a link's own handlers have changed or stopped the click.
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const link = (e.target as Element | null)?.closest?.<HTMLAnchorElement>('a[href]');
+  if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+  if (link.hasAttribute('data-htmx-powered') || !URL.canParse(link.href)) return;
+  const url = new URL(link.href);
+  if (!inShell(url) || (url.hash && url.pathname + url.search === location.pathname + location.search)) return;
+  e.preventDefault();
+  visit(url);
+});
+
+// hyperscript finds what to clean up by its marker, which the server's markup never carries.
+(window as any).htmx?.config.morphIgnore.push('data-hyperscript-powered');
+(window as any).htmx?.registerExtension('page-navigation', {
+  htmx_before_request(_elt: Element, { ctx }: any) {
+    if (!isPageSwap(ctx)) return;
+    abortCurrent?.();
+    abortCurrent = ctx.request.abort;
+  },
+  // An element that renders its own children reads the page's query as it connects. Morphed onto the
+  // next page's empty copy it would stay connected and end up blank, so let that copy connect instead.
+  htmx_before_swap(_elt: Element, { ctx }: any) {
+    if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => (el as any).renderRoot === el && el.remove());
+  },
+  // An error page, a download or a page with another shell cannot be swapped in; go there instead.
+  htmx_after_request(_elt: Element, { ctx }: any) {
+    if (!isPageSwap(ctx) || ctx.response.headers.get('HX-Redirect')) return;
+    if (ctx.response.status < 400 && ctx.text.includes('id="main-sidenav"')) return;
+    location.assign(ctx.response.raw.url || ctx.request.action);
+    return false;
+  },
+  htmx_error(_elt: Element, { ctx, error }: any) {
+    if (isPageSwap(ctx) && error?.name !== 'AbortError' && ctx.status.startsWith('error')) location.assign(ctx.request.action);
+  },
 });

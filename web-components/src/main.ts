@@ -6,7 +6,7 @@
 // itself on the hx-ext marker attribute the call sites already carry.
 import { copyParams, getDashboardConstants, parseSince, SCOPE_PARAMS, SINCE_UNITS, TIME_PARAMS } from './time-range-utils';
 import { asShown, logFailure } from './fetch-failures';
-import './page-navigation';
+import { visit } from './page-navigation';
 
 const htmx4 = (window as any).htmx;
 
@@ -112,7 +112,7 @@ window.setQueryParamAndReload = (key: string, value: string) => {
   if (value) url.searchParams.set(key, value);
   else url.searchParams.delete(key);
   for (const stale of INVALIDATED_BY[key] ?? []) url.searchParams.delete(stale);
-  window.location.href = url.toString();
+  visit(url);
 };
 
 window.downloadJson = function (event: any) {
