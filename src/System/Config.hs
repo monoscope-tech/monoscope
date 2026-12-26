@@ -516,7 +516,7 @@ instance Var LogLevel where
 
 -- Rename to AppContext
 
-type HostStatsKey = (Projects.ProjectId, Endpoints.HostQuery)
+type HostStatsKey = (Projects.ProjectId, Endpoints.Since, Endpoints.Period, Maybe Text)
 
 
 type EndpointStatsKey = (Projects.ProjectId, Endpoints.EndpointQuery)
@@ -550,7 +550,7 @@ data AuthContext = AuthContext
   -- This describes pool wiring, hence it lives here and not on env-decoded EnvConfig.
   , projectCache :: Cache Projects.ProjectId Projects.ProjectCache
   , logsPatternCache :: Cache Projects.ProjectId (V.Vector Text)
-  , hostStatsCache :: Cache HostStatsKey [Endpoints.HostEvents]
+  , hostStatsCache :: Cache HostStatsKey [Endpoints.HostTelRow]
   -- ^ api_catalog per-host traffic stats. The underlying telemetry aggregate scans a
   -- full window of spans (tens of seconds), so tab and period toggles must not re-run
   -- it; a few minutes of staleness is invisible on a rolling 24h count.

@@ -49,16 +49,13 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
       sortV = bool Endpoints.SortEvents Endpoints.SortName (currentSort `elem` ["-name", "+name"])
 
   appCtx <- ask @AuthContext
-  -- The host list is a cheap Postgres read; the per-host counts and sparkline scan a
-  -- full window of spans in the telemetry store and can take tens of seconds. So the
-  -- first request renders a shell and HTMX immediately re-fetches it with stats=true,
-  -- and that (much slower) response is memoised for a few minutes so tab and period
-  -- toggles — and every other viewer of the project — read it for free.
-  let statsMode = if statsM == Just "true" then Endpoints.WithStats else Endpoints.ShellOnly
-      skip = fromMaybe 0 skipM
+  -- The host list is a cheap Postgres read, so it is always fresh; the traffic scans a full
+  -- window of spans and can take tens of seconds. One scan answers every tab and sort.
+  let skip = fromMaybe 0 skipM
       hostQuery = Endpoints.HostQuery{direction = outgoingM, archived = showArchived, sort = sortV, skip, since = filterV, period, service = session.service}
-  -- Bump the tag when HostEvents' JSON changes: the shared table outlives a deploy (v2: direction).
-  hostsAndEvents <- withStatsCache appCtx.hostStatsCache "hostStats:v2:" (pid, hostQuery) statsMode \mode -> Endpoints.dependenciesAndEventsCount mode pid hostQuery
+  -- Bump the tag when HostTelRow's JSON changes: the shared table outlives a deploy.
+  traffic <- cachedStats appCtx.hostStatsCache "hostTraffic:" (pid, filterV, period, session.service) (statsM == Just "true") $ Endpoints.hostTraffic pid filterV period session.service
+  hostsAndEvents <- Endpoints.dependenciesAndEventsCount traffic pid hostQuery
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
   currTime <- Time.currentTime
@@ -74,6 +71,7 @@ apiCatalogH pid sortM timeFilter currentTabM periodM skipM filterTabM statsM = d
           then BulkAction{icon = Just "rotate-left", title = "Unarchive", uri = urls.apiCatalogBulkAction pid BAUnarchive Nothing, choices = []}
           else BulkAction{icon = Just "archive", title = "Archive", uri = urls.apiCatalogBulkAction pid BAArchive (Just currentTabT), choices = []}
       hostsVM = V.fromList $ map (\events -> HostEventsVM{events, currTime, statsMode}) hostsAndEvents
+      statsMode = maybe Endpoints.ShellOnly (const Endpoints.WithStats) traffic
       cols = catalogColumns pid baseUrl periodT
       hostRowId = Just \(vm :: HostEventsVM) -> vm.events.host
       hostRowAttrs = Just $ const [class_ "group/row hover:bg-fillWeaker"]
@@ -150,13 +148,15 @@ catalogColumns pid baseUrl period =
   ]
 
 
--- | Shell renders skip the stats scan. Stats are memoised in memory first, then in the
--- fleet-shared table, so a cold replica doesn't re-pay the multi-second span scan another
--- replica already ran this TTL (same layering as RUM).
-withStatsCache :: (AE.FromJSON v, AE.ToJSON v, Hashable k, Show k) => Cache.Cache k v -> Text -> k -> Endpoints.StatsMode -> (Endpoints.StatsMode -> ATAuthCtx v) -> ATAuthCtx v
-withStatsCache cache tag key mode fetch = case mode of
-  Endpoints.ShellOnly -> fetch Endpoints.ShellOnly
-  Endpoints.WithStats -> Cache.fetchWithCache cache key \_ -> QueryCache.withSharedCache (tag <> show key) 300 (fetch Endpoints.WithStats)
+-- | Stats already counted (in memory, or by another replica in the shared table) answer any
+-- request. On a miss only a request that @wants@ them pays for the scan; the rest get 'Nothing'
+-- and render a shell that fetches them.
+cachedStats :: (AE.FromJSON v, AE.ToJSON v, Hashable k, Show k) => Cache.Cache k v -> Text -> k -> Bool -> ATAuthCtx v -> ATAuthCtx (Maybe v)
+cachedStats cache tag key wants scan
+  | wants = Just <$> Cache.fetchWithCache cache key \_ -> QueryCache.withSharedCache rawKey 300 scan
+  | otherwise = liftIO (Cache.lookup cache key) >>= maybe (QueryCache.sharedCached rawKey) (pure . Just)
+  where
+    rawKey = tag <> show key
 
 
 -- | Parse a query param, falling back on anything unrecognised. Query params here
@@ -295,11 +295,14 @@ endpointListGetH pid pageM perPageM _layoutM filterTM hostM currentTabM sortM pe
       sortV = bool Endpoints.SortEvents Endpoints.SortName (currentSort `elem` ["-name", "+name"])
   appCtx <- ask @AuthContext
   let endpointQuery = Endpoints.EndpointQuery{direction, archived, host = hostParam, search = searchM, sort = sortV, page, perPage, period, service = session.service}
-      -- Same shell/deferred/memoise dance as apiCatalogH: the telemetry aggregate takes
-      -- seconds, so the first paint renders skeletons and HTMX re-fetches with stats=true.
+      -- As in apiCatalogH: until someone has paid for the seconds-long aggregate, the first
+      -- paint renders skeletons and HTMX re-fetches with stats=true.
       -- Row-only responses (load-more, search) can't defer, so they always carry stats.
-      statsMode = if statsM == Just "true" || isJust loadMoreM || isJust searchM then Endpoints.WithStats else Endpoints.ShellOnly
-  (endpointStats, totalCount) <- withStatsCache appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) statsMode \mode -> Endpoints.endpointRequestStatsPageByProject mode pid endpointQuery
+      wantsStats = statsM == Just "true" || isJust loadMoreM || isJust searchM
+      pageOf mode = Endpoints.endpointRequestStatsPageByProject mode pid endpointQuery
+  counted <- cachedStats appCtx.endpointStatsCache "endpointStats:" (pid, endpointQuery) wantsStats $ pageOf Endpoints.WithStats
+  let statsMode = maybe Endpoints.ShellOnly (const Endpoints.WithStats) counted
+  (endpointStats, totalCount) <- maybe (pageOf Endpoints.ShellOnly) pure counted
   freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
 
   let endpointsUrl pageM' perPageM' = urls.endpointListGet pid pageM' perPageM' Nothing (Just currentFilterTab) (Just host) (Just currentTabT) (Just currentSort) (Just periodT) Nothing Nothing
