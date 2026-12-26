@@ -38,7 +38,7 @@ data Dataset = Dataset {id :: UUIDId "llm_dataset", name :: Text, cases :: Int64
   deriving anyclass (HI.DecodeRow)
 
 
-data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text}
+data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text, savedAt :: UTCTime}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -58,14 +58,14 @@ datasetByName :: DB es => Projects.ProjectId -> Text -> Eff es (Maybe Dataset)
 datasetByName pid name = listToMaybe <$> datasets pid (Just name)
 
 
--- | Oldest first. Comparing two runs matches cases by name, so a name depends on its input alone: one
+-- | Least recently saved first. Comparing two runs matches cases by name, so a name depends on its input alone: one
 -- that is not the whole input ends in the input's hash, and deleting a case renames no other. @clip@
 -- cuts the texts to that many characters, for a page that shows only their start.
 datasetCases :: DB es => Maybe Int32 -> UUIDId "llm_dataset" -> Eff es [DatasetCase]
 datasetCases clip did =
   Hasql.interp
     [HI.sql| SELECT id, CASE WHEN title = input THEN title ELSE title || ' (' || left(md5(input), 6) || ')' END,
-        left(input, COALESCE(#{clip}::int, 2147483647)), left(expected, COALESCE(#{clip}::int, 2147483647)), conversation_key
+        left(input, COALESCE(#{clip}::int, 2147483647)), left(expected, COALESCE(#{clip}::int, 2147483647)), conversation_key, created_at
       FROM (SELECT *, left(regexp_replace(btrim(input), '\s+', ' ', 'g'), 60) title FROM apis.llm_dataset_cases WHERE dataset_id = #{did}) titled
       ORDER BY created_at, id |]
 
@@ -85,7 +85,7 @@ saveCase pid dataset input expected conversation =
         INSERT INTO apis.llm_dataset_cases (dataset_id, input, expected, conversation_key) SELECT id, #{input}, #{expected}, #{conversation} FROM d
           WHERE (SELECT count(*) FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id) < #{maxCases}
             OR EXISTS (SELECT 1 FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id AND md5(c.input) = md5(#{input}))
-        ON CONFLICT (dataset_id, md5(input)) DO UPDATE SET expected = EXCLUDED.expected, conversation_key = COALESCE(EXCLUDED.conversation_key, llm_dataset_cases.conversation_key) |]
+        ON CONFLICT (dataset_id, md5(input)) DO UPDATE SET expected = EXCLUDED.expected, created_at = now(), conversation_key = COALESCE(EXCLUDED.conversation_key, llm_dataset_cases.conversation_key) |]
 
 
 deleteCase :: DB es => Projects.ProjectId -> UUIDId "llm_dataset_case" -> Eff es Bool

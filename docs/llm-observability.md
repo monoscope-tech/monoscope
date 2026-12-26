@@ -81,8 +81,10 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
 ### LLM & Agents page (`/p/:pid/llm`, `/llm/conversations/:key`, `/llm/dashboard`)
 - **Overview:** the first widgets of `llm-observability.yaml` (model calls, cost, error rate,
   tokens), rendered by the shared `Widget`, so the page and the dashboard cannot disagree.
-- **Tabs.** *Conversations*; *Topics* (opening messages clustered with `Pkg.Drain`);
-  *Evals*, *Experiments*, *Datasets* and *Prompts* (below); *LLM calls* is the Log Explorer with
+- **Four tabs**, one per thing people work on: *Conversations*, *Evals*, *Datasets*, *Prompts*. A view
+  that is another way to see one of them is a switch inside it (`tabOf`): *By topic* groups
+  conversations by opening message (`Pkg.Drain`), and *Experiments* lists every run of the datasets.
+  *LLM calls* and *Dashboard* are buttons that leave the page; the first is the Log Explorer with
   `attributes.gen_ai.operation.name != null`, so calls get every Explorer feature for free.
 - **Promoted columns.** `gen_ai.operation.name`, `request.model`, `conversation.id`,
   `agent.name`, `tool.name`, `usage.input_tokens`, `usage.output_tokens` and `usage.cost` are
@@ -183,7 +185,8 @@ time range applies.
 A **dataset** holds up to 1,000 test cases. "Save as test case" on a conversation fills in its last
 question and answer, to correct before saving; saving the same input again replaces the expected
 answer. `GET /api/v1/llm_datasets/{name}` returns its cases to run.
-A run of it appears under Experiments and on the dataset, matched by dataset name.
+Runs are matched by dataset name, so a dataset that lives only in code is listed from its runs of the
+last 30 days (`selectDatasetRows`). On a run, a case saved from a conversation links back to it.
 
 A **prompt** is a template with numbered versions that never change. The first goes live by itself;
 later ones when someone presses Make live. `GET /api/v1/llm_prompts/{name}` returns the live version,

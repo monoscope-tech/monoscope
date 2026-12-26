@@ -1671,7 +1671,7 @@ drawerRowAttrs_ url =
   [ role_ "button"
   , tabindex_ "0"
   , style_ "cursor:pointer"
-  , onkeydown_ "if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}"
+  , onkeydown_ "if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();this.click()}"
   ]
     <> drawerLoadAttrs_ url
 

@@ -276,7 +276,7 @@ test('elements that render themselves survive a swap to the page they are on', a
 // Regression: a tab answered with a skeleton and a second request. Caching the data hid that only when the
 // same server answered again, so two switches in three still flashed.
 for (const [section, tabs] of Object.entries({
-  llm: ["/llm?view=topics", "/llm?view=evals", "/llm?view=conversations"],
+  llm: ["/llm?view=datasets", "/llm?view=evals", "/llm?view=conversations"],
   "infrastructure/hosts": ["containers", "images", "kubernetes", "host-map", "hosts"].map((tab) => `/infrastructure/${tab}`),
 })) {
   test(`a ${section} tab stays on screen until the next one is ready`, async ({ page }) => {

@@ -1,6 +1,8 @@
 -- | Datasets and prompts on the LLM pages: test cases saved from production conversations, and prompt
 -- versions compared by the telemetry of the calls that used them.
 module Pages.LLMLibrary (
+  DatasetRow (..),
+  selectDatasetRows,
   datasetColumns,
   promptColumns,
   saveCaseCard_,
@@ -36,14 +38,19 @@ import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Map.Strict qualified as M
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
-import Effectful (Eff, (:>))
+import Effectful (Eff, IOE, (:>))
+import Effectful.Concurrent (Concurrent)
 import Effectful.Concurrent.Async (concurrently)
 import Effectful.Error.Static (throwError)
 import Effectful.Labeled (Labeled)
+import Effectful.Log (Log)
+import Effectful.Log qualified as Log
 import Effectful.Reader.Static (ask)
+import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
@@ -66,7 +73,8 @@ import Relude hiding (ask)
 import Servant (Headers, addHeader, err404)
 import Servant.API (Header)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, successToast)
+import System.Types (ATAuthCtx, ActionResult, DB, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, successToast)
+import UnliftIO.Exception (tryAny)
 import Utils (countNoun, encodeText, faSprite_, getDurationNSMS, hostPath, nonEmptyT, prettyPrintCount, toUriStr, truncateText)
 import Web.ApiTypes (DatasetExport, exportDataset)
 import Web.FormUrlEncoded (FromForm)
@@ -76,12 +84,47 @@ import Web.Links
 -- * Datasets
 
 
-datasetColumns :: [Column Library.Dataset]
+-- | A dataset saved here, or one only known from the experiments that name it, with how often it ran and its last two runs, newest first.
+-- @ran@ is Nothing when the runs could not be read.
+data DatasetRow = DatasetRow {name :: Text, saved :: Maybe Library.Dataset, ran :: Maybe Int64, runs :: [Evals.Experiment]}
+
+
+-- | Datasets in the order they last changed or ran, with the runs of the last 30 days. False when the
+-- runs could not be read: the saved datasets live in another store, and still list.
+selectDatasetRows :: (Concurrent :> es, DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> Eff es (Bool, [DatasetRow])
+selectDatasetRows pid = do
+  window <- mkWindow Nothing Nothing (Just "30D")
+  (saved, read') <- concurrently (Library.datasets pid Nothing) $ tryAny do
+    (counts, runs) <- concurrently (Evals.countRuns pid window.fromTime window.toTime) $ Evals.selectExperiments pid window.fromTime window.toTime Evals.LastTwo
+    totalled <- Evals.withTotals pid runs runs
+    pure (counts, M.fromListWith (flip (<>)) [(name, [r]) | r <- totalled, Just name <- [r.dataset]])
+  whenLeft_ read' \e -> Log.logAttention "LLM datasets listed without their runs" (pid, displayException e)
+  let (counts, runs) = fromRight mempty read'
+      stored = M.fromList [(d.name, d) | d <- saved]
+      active d = max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs)
+  -- A browser resolves "." and ".." away as path segments, so such a dataset has no page to open.
+  pure (isRight read', sortWith (Down . active) [DatasetRow{name, saved = M.lookup name stored, ran = M.findWithDefault 0 name counts <$ rightToMaybe read', runs = M.findWithDefault [] name runs} | name <- S.toList $ M.keysSet stored <> M.keysSet counts, name `notElem` [".", ".."]])
+
+
+datasetColumns :: [Column DatasetRow]
 datasetColumns =
   [ col "Dataset" (span_ [class_ "font-medium text-textStrong"] . toHtml . (.name)) & fillCol
-  , col "Cases" (number_ . prettyPrintCount . fromIntegral . (.cases)) & withAttrs [class_ "w-24 text-right"]
-  , col "Last added" (localTimeFmt_ "MMM dd, HH:mm" . (.updatedAt)) & withAttrs [class_ "w-32 whitespace-nowrap"]
+  , col "Cases" (\d -> maybe dash_ number_ $ (prettyPrintCount . fromIntegral . (.cases) <$> d.saved) <|> (prettyPrintCount . round <$> (listToMaybe d.runs >>= (.cases)))) & withAttrs [class_ "w-20 text-right"]
+  , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "min-w-44"]
+  , col "Change" (maybe dash_ change_ . change) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
+  , col "Runs" (maybe dash_ (number_ . prettyPrintCount . fromIntegral) . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+  , col "Last activity" (maybe dash_ (localTimeFmt_ "MMM dd, HH:mm") . (\d -> max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs))) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
+  where
+    -- In points of the pass rate, against the run before. SDKs leave crashed cases out of the rate, so a run with any does not compare.
+    change :: DatasetRow -> Maybe Int
+    change d = case d.runs of
+      now : before : _ | all (\(r :: Evals.Experiment) -> r.crashed == 0 && not r.failed) [now, before] -> (\a b -> round $ 100 * (a - b)) <$> now.passRate <*> before.passRate
+      _ -> Nothing
+    change_ n
+      | n > 0 = span_ [class_ "text-xs tabular-nums text-textSuccess"] $ toHtml $ "+" <> show @Text n <> " pts"
+      | n < 0 = span_ [class_ "text-xs tabular-nums text-textError"] $ toHtml $ "−" <> show @Text (abs n) <> " pts"
+      | otherwise = span_ [class_ "text-xs text-textWeak"] "No change"
 
 
 -- | What a conversation's last model call was asked and answered: the draft of a test case.
@@ -174,7 +217,7 @@ datasetDeleteH pid name = act do
   bool (Left NotThere) (Right $ DatasetDeleted pid) <$> Library.deleteDataset pid name
 
 
-data DatasetDetail = DatasetDetail {pid :: Projects.ProjectId, host :: Text, dataset :: Library.Dataset, cases :: [Library.DatasetCase], runs :: [Evals.Experiment]}
+data DatasetDetail = DatasetDetail {pid :: Projects.ProjectId, host :: Text, name :: Text, saved :: Maybe Library.Dataset, cases :: [Library.DatasetCase], runs :: [Evals.Experiment]}
 
 
 newtype DatasetGet = DatasetPage (PageCtx DatasetDetail)
@@ -195,13 +238,13 @@ datasetGetH :: Projects.ProjectId -> Text -> ATAuthCtx (RespHeaders DatasetGet)
 datasetGetH pid name = do
   (_, _, bw) <- mkPageCtx pid
   ctx <- ask @AuthContext
-  dataset <- maybe (throwError err404) pure =<< Library.datasetByName pid name
+  saved <- Library.datasetByName pid name
   window <- mkWindow Nothing Nothing (Just "30D")
   (cases, runs) <-
-    concurrently (Library.datasetCases (Just $ fromIntegral shownText + 1) dataset.id)
+    concurrently (maybe (pure []) (Library.datasetCases (Just $ fromIntegral shownText + 1) . (.id)) saved)
       $ (\rs -> Evals.withTotals pid rs $ take 10 rs)
-      =<< Evals.selectExperiments pid window.fromTime window.toTime (Just name)
-  addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", dataset, cases, runs}
+      =<< Evals.selectExperiments pid window.fromTime window.toTime (Evals.RunsOf name)
+  addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", name, saved, cases, runs}
 
 
 datasetExportGetH :: Projects.ProjectId -> Text -> ATAuthCtx (Headers '[Header "Content-Disposition" Text] DatasetExport)
@@ -236,20 +279,21 @@ snippet_ code = div_ [class_ "relative mt-2"] do
 
 datasetDetail_ :: DatasetDetail -> Html ()
 datasetDetail_ d = page_ do
-  heading_ d.dataset.name (countNoun (length d.cases) "case") do
-    a_ [class_ "btn btn-sm", href_ $ (urls.traces d.pid).llmDatasetExportGetH d.dataset.name, download_ $ d.dataset.name <> ".json"] $ faSprite_ "download" "regular" "h-3.5 w-3.5" >> "Download JSON"
-    button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmDatasetDelete d.dataset.name, hxConfirm_ $ "Delete “" <> d.dataset.name <> "” and its " <> countNoun (length d.cases) "case" <> "?", hxSwap_ "none"] "Delete dataset"
-  disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Run it against your agent"
+  heading_ d.name (maybe (bool "No cases saved here. Listed from the experiments that name it." "No cases saved here, and no experiments in the last 30 days." $ null d.runs) (const $ countNoun (length d.cases) "case") d.saved) $ when (isJust d.saved) do
+    a_ [class_ "btn btn-sm", href_ $ (urls.traces d.pid).llmDatasetExportGetH d.name, download_ $ d.name <> ".json"] $ faSprite_ "download" "regular" "h-3.5 w-3.5" >> "Download JSON"
+    button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmDatasetDelete d.name, hxConfirm_ $ "Delete “" <> d.name <> "” and its " <> countNoun (length d.cases) "case" <> "? Its experiments stay listed.", hxSwap_ "none"] "Delete dataset"
+  when (isJust d.saved)
+    $ disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Run it against your agent"
     $ snippet_
     $ unlines
       [ "import json, os, httpx"
       , "from opentelemetry import trace  # set up to export to Monoscope"
       , ""
-      , "r = httpx.get(\"" <> d.host <> "api/v1/llm_datasets/" <> toUriStr d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
+      , "r = httpx.get(\"" <> d.host <> "api/v1/llm_datasets/" <> toUriStr d.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
       , "cases, passed = r.raise_for_status().json()[\"cases\"], 0"
       , "tracer = trace.get_tracer(\"experiments\")"
       , "with tracer.start_as_current_span(\"experiment\") as run:"
-      , "    run.set_attributes({\"gen_ai.operation.name\": \"experiment\", \"name\": \"prompt v2\", \"dataset_name\": " <> decodeUtf8 (AE.encode d.dataset.name) <> ", \"n_cases\": len(cases)})"
+      , "    run.set_attributes({\"gen_ai.operation.name\": \"experiment\", \"name\": \"prompt v2\", \"dataset_name\": " <> decodeUtf8 (AE.encode d.name) <> ", \"n_cases\": len(cases)})"
       , "    for case in cases:"
       , "        with tracer.start_as_current_span(\"case\") as span:"
       , "            span.set_attributes({\"case_name\": case[\"name\"], \"inputs\": case[\"inputs\"], \"expected_output\": case[\"expected_output\"] or \"\"})"
@@ -268,15 +312,15 @@ datasetDetail_ d = page_ do
         , features = def{rowLink = Just \r -> (urls.traces d.pid).llmExperimentGetH r.spanId Nothing Nothing Nothing (Just "30D")}
         , config = def{renderAsTable = True}
         }
-  section_ [class_ "flex flex-col gap-2"] do
+  when (isJust d.saved) $ section_ [class_ "flex flex-col gap-2"] do
     h2_ [class_ "text-sm font-semibold text-textStrong"] "Cases"
     toHtml Table{columns = caseColumns, rows = V.fromList d.cases, features = def{rowAttrs = Just $ const [class_ "group/row align-top"]}, config = def{renderAsTable = True}}
   where
     caseColumns =
       [ col "Input" (clamp_ . (.input)) & withAttrs [class_ "min-w-48"]
       , col "Expected answer" (maybe dash_ clamp_ . (.expected)) & withAttrs [class_ "min-w-48"]
-      , col "From" (maybe dash_ (\k -> a_ [class_ "text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmConversationGetH k Nothing Nothing (Just "30D")] "Conversation") . (.conversation)) & withAttrs [class_ "w-32"]
-      , col "" (\c -> trashButton_ ("Delete case " <> c.name) ((urls.traces d.pid).llmDatasetCaseDelete d.dataset.name c.id) "Delete this case?") & withAttrs [class_ "w-12 text-right"]
+      , col "From" (maybe dash_ (\url -> a_ [class_ "text-textBrand hover:underline", href_ url] "Conversation") . Evals.originUrl d.pid) & withAttrs [class_ "w-32"]
+      , col "" (\c -> trashButton_ ("Delete case " <> c.name) ((urls.traces d.pid).llmDatasetCaseDelete d.name c.id) "Delete this case?") & withAttrs [class_ "w-12 text-right"]
       ]
 
 
