@@ -7,6 +7,7 @@ on:
       - '*.cabal'
       - 'cabal.project*'
       - 'Dockerfile.deps'
+      - 'scripts/ci/dep-manifests.awk'
       - 'package*.json'
       - 'web-components/package*.json'
       - 'e2e/package*.json'
