@@ -723,7 +723,9 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
           div_ [class_ "tabs tabs-box w-max"] $ forM_ ([(Decisions.KindSignal, "Happens"), (Decisions.KindJudge, "Is not true")] :: [(Decisions.SignalKind, Html ())]) \(kind, label) ->
             label_ [class_ "tab has-[:checked]:tab-active"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, id_ $ "flag-" <> toUrlPiece kind, class_ "sr-only"] <> [checked_ | kind == Decisions.KindSignal]) >> label
           textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ "The user repeats a request, says the answer is wrong, or gives up.", class_ "textarea textarea-sm w-full text-base sm:text-xs"] ""
-        primaryButton_ [type_ "submit", class_ "self-start"] "Create eval"
+        div_ [class_ "flex items-center gap-2"] do
+          primaryButton_ [type_ "submit"] "Create eval"
+          infoTip_ "eval-usage" "eval usage" "Each result counts as one event towards your plan."
 
     examples :: [(Decisions.SignalKind, Text, Text)]
     examples =

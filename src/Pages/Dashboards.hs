@@ -909,7 +909,7 @@ processEagerWidget pid now pageRange allParams widget = case widget.wType of
     tableWidget = do
       let (query, sql) = Widget.tableQuery widget (join $ lookup "table-sort" allParams)
       tableData <- Charts.queryMetrics widget.dbSource (Just Charts.DTText) (Just pid) query sql sinceStr fromDStr toDStr Nothing Nothing allParams
-      pure $ widget & #html ?~ renderText (Widget.renderTableWithDataAndParams widget tableData.headers tableData.dataText allParams)
+      pure $ widget & #html ?~ renderText (maybe (Widget.renderTableWithDataAndParams widget tableData.headers tableData.dataText allParams) (Widget.tableError_ widget) tableData.error)
 
 
 -- | 'WidgetAdded' carries the dashboard it landed on (title, url), so the toast can name and open it.
