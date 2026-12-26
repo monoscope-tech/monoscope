@@ -365,7 +365,8 @@ extra-source-files:
     static/migrations/0357_agent_coverage.sql
     static/migrations/0358_first_quiet_window.sql
     static/migrations/0359_generated_pr_access.sql
-    static/migrations/0360_issue_trackers.sql
+    static/migrations/0360_everyone_team_first_member.sql
+    static/migrations/0361_issue_trackers.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

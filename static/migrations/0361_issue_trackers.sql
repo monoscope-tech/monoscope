@@ -14,7 +14,7 @@ CREATE TABLE projects.issue_trackers (
 -- second click cannot open another; url is null until the tracker answers.
 CREATE TABLE apis.issue_tickets (
   issue_id    uuid PRIMARY KEY REFERENCES apis.issues(id) ON DELETE CASCADE,
-  provider    text NOT NULL CHECK (provider IN ('linear', 'github')),
+  opened_in   uuid NOT NULL, -- the tracker's linear_team_id or repository_id, which may change after
   external_id text,
   url         text,
   claimed_at  timestamptz NOT NULL,

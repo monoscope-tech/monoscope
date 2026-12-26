@@ -11,6 +11,7 @@ import Data.UUID qualified as DataUUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Effectful.Reader.Static qualified as Reader
 import Hasql.Interpolate qualified as HI
 import Lucid (toHtml)
 import Models.Apis.ApiChanges qualified as ApiChanges
@@ -37,6 +38,7 @@ import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.API (ResponseHeader (..), lookupResponseHeader)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
 import System.Types (ATBackgroundCtx)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
@@ -107,6 +109,7 @@ spec = around withTestResources $ describe "Issues" do
   it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
     [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
     linearUp <- newIORef True
+    issuesPermission <- newIORef ("read" :: Text)
     githubVisibility <- newIORef ("private" :: Text)
     let secret = "lin_api_fixture" :: Text
         prUrl = "https://github.com/acme/shop/pull/7" :: Text
@@ -117,6 +120,8 @@ spec = around withTestResources $ describe "Issues" do
           | otherwise = [aesonQQ|{"errors": [{"message": "Authentication required", "extensions": {"code": "AUTHENTICATION_ERROR"}}]}|]
         reply url
           | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearUp
+          | "/access_tokens" `T.isSuffixOf` url = pure [aesonQQ|{"token": "fixture-token", "expires_at": "2030-01-01T00:00:00Z"}|]
+          | "/app/installations/" `T.isInfixOf` url = readIORef issuesPermission <&> \level -> [aesonQQ|{"events": [], "permissions": {"issues": #{level}}}|]
           | "/issues" `T.isSuffixOf` url = pure [aesonQQ|{"number": 42, "html_url": "https://github.com/acme/shop/issues/42"}|]
           | "/comments" `T.isSuffixOf` url = pure [aesonQQ|{"id": 9}|]
           | otherwise = readIORef githubVisibility <&> \visibility -> [aesonQQ|{"full_name": "acme/shop", "visibility": #{visibility}, "permissions": {"push": true}}|]
@@ -161,7 +166,7 @@ spec = around withTestResources $ describe "Issues" do
     linked b `shouldReturn` 1
 
     -- A claim another worker holds is refused, until it is old enough that the worker must have died.
-    let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, provider, claimed_at) VALUES (?, 'linear', ?) |] (iid, addUTCTime (negate age) frozenTime)
+    let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (?, gen_random_uuid(), ?) |] (iid, addUTCTime (negate age) frozenTime)
     claim c 30
     sending (file c) `shouldReturn` ([], Left Tickets.FilingInProgress)
     dbExec tr [sql| DELETE FROM apis.issue_tickets WHERE issue_id = ? |] (Only c)
@@ -181,8 +186,17 @@ spec = around withTestResources $ describe "Issues" do
     githubTicket `shouldBe` Right "https://github.com/acme/shop/issues/42"
     (commented, _) <- fixed d
     [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies
-    -- A ticket from the tracker before this one is left alone.
+    -- movedTracker_commentedOnAnotherReposIssue: the same number in a different repository is a different issue.
     fst <$> fixed a `shouldReturn` []
+    dbExec tr [sql| UPDATE apis.issue_tickets SET opened_in = gen_random_uuid() WHERE issue_id = ? |] (Only d)
+    fst <$> fixed d `shouldReturn` []
+
+    -- A GitHub App installation must have been granted issue writes.
+    app <- githubApp tr
+    dbExec tr [sql| UPDATE projects.git_credentials SET installation_id = 42, access_token = NULL WHERE id = ? |] (Only ((.id) <$> credential))
+    for_ ([("read", Left Tickets.IssuesPermissionMissing), ("write", Right ())] :: [(Text, Either Tickets.TicketError ())]) \(granted, expected) -> do
+      writeIORef issuesPermission granted
+      snd <$> sending (Reader.local (\ctx -> ctx{Config.config = app}) $ void <$> Tickets.connectGitHub testPid (Tickets.GitHubForm repository)) `shouldReturn` expected
 
   it "detail renders each issue type from its typed view" \tr -> do
     let errorIssue :: Text -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Issues.IssueId
@@ -505,9 +519,10 @@ spec = around withTestResources $ describe "Issues" do
       , void $ IssuesPage.saveViewPostH pid (IssuesPage.SaveViewForm "Mine" "q")
       , void $ IssuesPage.deleteViewPostH pid vid
       , void $ IssuesPage.commentPostH pid iid (IssuesPage.CommentForm "viewer note")
+      , void $ IssuesPage.ticketPostH pid iid
       , void $ IssuesPage.linkPostH pid iid (IssuesPage.LinkForm "https://github.com/acme/shop/issues/1" Nothing)
       ]
-      `shouldReturn` replicate 9 403
+      `shouldReturn` replicate 10 403
     -- Unassigned, the viewer's resolve is refused by the assignee rule.
     void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
     snapshot `shouldReturn` before

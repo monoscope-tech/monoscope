@@ -24,7 +24,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.GitSync qualified as GitSync
 import Network.Wreq (checkResponse)
-import Pkg.DeriveUtils (DB, WrappedEnumSC (..))
+import Pkg.DeriveUtils (DB, UUIDId (..))
 import Pkg.Git qualified as Git
 import Relude hiding (Reader, ask, fix)
 import System.Config (AuthContext (..), EnvConfig (..))
@@ -35,8 +35,7 @@ import Web.Links
 
 
 data Provider = Linear | Github
-  deriving stock (Eq, Generic, Read, Show)
-  deriving (HI.DecodeValue, HI.EncodeValue) via WrappedEnumSC 'Nothing "" Provider
+  deriving stock (Eq, Show)
 
 
 data Target = LinearTeam {teamId :: UUID.UUID, sealedKey :: Text} | GitHubRepository GitSync.RepositoryId
@@ -50,11 +49,17 @@ trackerProvider :: Tracker -> Provider
 trackerProvider t = case t.target of LinearTeam{} -> Linear; GitHubRepository{} -> Github
 
 
+-- | The team or repository itself, whatever it is called now.
+targetId :: Target -> UUID.UUID
+targetId = \case LinearTeam{teamId} -> teamId; GitHubRepository rid -> rid.unUUIDId
+
+
 providerLabel :: Provider -> Text
 providerLabel = \case Linear -> "Linear"; Github -> "GitHub Issues"
 
 
-data Ticket = Ticket {provider :: Provider, externalId :: Text, url :: Text}
+-- | @openedIn@ is the 'targetId' of the tracker it was opened in.
+data Ticket = Ticket {openedIn :: UUID.UUID, externalId :: Text, url :: Text}
   deriving stock (Eq, Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -169,7 +174,7 @@ openRepository pid rid = runExceptT do
 
 
 issueTicket :: DB es => Issues.IssueId -> Eff es (Maybe Ticket)
-issueTicket iid = Hasql.interpOne [HI.sql| SELECT provider, external_id, url FROM apis.issue_tickets WHERE issue_id = #{iid} AND url IS NOT NULL |]
+issueTicket iid = Hasql.interpOne [HI.sql| SELECT opened_in, external_id, url FROM apis.issue_tickets WHERE issue_id = #{iid} AND url IS NOT NULL |]
 
 
 -- | A draft pull request to show on the ticket.
@@ -213,7 +218,7 @@ fileFixTicket pid iid title url =
       getTracker pid >>= \case
         Nothing -> pure $ Right ()
         -- The tracker changed since the ticket was opened: the fix stays recorded on the Monoscope issue alone.
-        Just tracker | trackerProvider tracker /= ticket.provider -> pure $ Right ()
+        Just tracker | targetId tracker.target /= ticket.openedIn -> pure $ Right ()
         Just tracker -> case (tracker.target, filed) of
           -- Linear keys attachments by URL, so a repeat updates the same one.
           (LinearTeam{sealedKey}, _) -> runExceptT do
@@ -241,8 +246,8 @@ openTicket pid iid by fixM = runExceptT do
   claimed <-
     lift
       $ Hasql.interpExecute
-        [HI.sql| INSERT INTO apis.issue_tickets (issue_id, provider, claimed_at) VALUES (#{iid}, #{trackerProvider tracker}, #{now})
-                 ON CONFLICT (issue_id) DO UPDATE SET provider = EXCLUDED.provider, claimed_at = EXCLUDED.claimed_at
+        [HI.sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (#{iid}, #{targetId tracker.target}, #{now})
+                 ON CONFLICT (issue_id) DO UPDATE SET opened_in = EXCLUDED.opened_in, claimed_at = EXCLUDED.claimed_at
                    WHERE issue_tickets.url IS NULL AND issue_tickets.claimed_at < #{now}::timestamptz - interval '2 minutes' |]
   if claimed == 0
     then maybe (throwE FilingInProgress) (pure . Existing) =<< lift (issueTicket iid)
@@ -261,13 +266,13 @@ openTicket pid iid by fixM = runExceptT do
       GitHubRepository rid -> runExceptT do
         (conn, ref) <- ExceptT $ openRepository pid rid
         (number, url) <- ExceptT $ first (ProviderFailed Github) <$> Git.createIssue conn ref (ticketTitle issue) body
-        pure Ticket{provider = Github, externalId = show number, url}
+        pure Ticket{openedIn = targetId tracker.target, externalId = show number, url}
       LinearTeam{teamId, sealedKey} -> runExceptT do
         apiKey <- ExceptT $ openKey sealedKey
         -- The issue's own id is the ticket's, so a create whose answer was lost is found again, not repeated.
         let input = AE.object ["id" AE..= iid, "teamId" AE..= teamId, "title" AE..= ticketTitle issue, "description" AE..= body]
             fields = " { id url } "
-            ticketAt k d = d AE..: k >>= \t -> Ticket Linear <$> t AE..: "id" <*> t AE..: "url"
+            ticketAt k d = d AE..: k >>= \t -> Ticket teamId <$> t AE..: "id" <*> t AE..: "url"
         ExceptT
           $ linear apiKey ("mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue" <> fields <> "} }") ["input" AE..= input] (\d -> d AE..: "issueCreate" >>= ticketAt "issue")
           >>= \case
