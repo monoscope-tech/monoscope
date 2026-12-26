@@ -92,14 +92,14 @@ jobs:
     # luck, not of what changed. Now that `deploy` gates on this job, truncation blocks the
     # deploy rather than silently waving it through.
     timeout-minutes: 60
-    container:
+    container: &hs-container
       image: ${{ needs.deps.outputs.image }}
       credentials:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GH_TOKEN }}
       env:
         CABAL_DIR: /root/.cabal
-    services:
+    services: &hs-services
       postgres:
         image: timescale/timescaledb-ha:pg16-all
         env:
@@ -163,7 +163,7 @@ jobs:
           TIMEFUSION_FOYER_DISABLED: 'true'
           TIMEFUSION_BUFFER_MAX_MEMORY_MB: '512'
           OTEL_TRACES_EXPORTER: none
-    env:
+    env: &hs-env
       # Every step below runs through scripts/ci/ci.sh, which reads these both to
       # decide the environment's capabilities and to point the suite at the services.
       USE_EXTERNAL_DB: 'true'
@@ -178,7 +178,8 @@ jobs:
       CI_SHARDS: '4'
       CI_FINGERPRINTS: .ci/fingerprints.tsv
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
 
       - name: Cache dist-newstyle
         uses: actions/cache@v6
@@ -189,13 +190,15 @@ jobs:
             ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
             ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
 
-      - name: Download frontend artifacts
+      - &download-frontend
+        name: Download frontend artifacts
         uses: actions/download-artifact@v8
         with:
           name: frontend-assets
           path: static/public/assets
 
-      - name: Setup static directories
+      - &setup-static
+        name: Setup static directories
         run: |
           mkdir -p static/public/assets/css
           mkdir -p static/public/assets/web-components/dist/js
@@ -203,7 +206,8 @@ jobs:
 
       # Attest the fingerprints the gate looked up: recomputing after the steps below
       # rewrite the tree would attest a fingerprint no gate will ever ask for.
-      - name: Pin fingerprints from gate
+      - &pin-fingerprints
+        name: Pin fingerprints from gate
         env:
           FINGERPRINTS: ${{ needs.gate.outputs.fingerprints }}
         run: mkdir -p .ci && printf '%s\n' "$FINGERPRINTS" > .ci/fingerprints.tsv
@@ -219,12 +223,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/ci/ci.sh publish .ci/attest.tsv
 
-      # Same job as integration-tests: it is the one with ghc, node and postgres all
-      # present, which is what the e2e check declares it requires.
-      - name: Run e2e
-        if: needs.gate.outputs.skip_e2e != 'true'
-        run: scripts/ci/ci.sh run e2e
-
       # The step above prints the failures; this keeps the surrounding output
       # (setup, per-example progress, the app's own logs) for anything the summary
       # can't explain.
@@ -235,6 +233,33 @@ jobs:
           name: integration-shard-logs
           path: build-shard-*.log
           retention-days: 14
+
+  # Beside build-and-test, not after it: the server is built twice, but a deploy waits for the longer job
+  # rather than both. It only restores the compile cache; build-and-test saves it.
+  e2e:
+    name: E2E
+    needs: [gate, frontend, deps]
+    if: needs.gate.outputs.skip_e2e != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: *hs-container
+    services: *hs-services
+    env: *hs-env
+    steps:
+      - *checkout
+      - name: Restore dist-newstyle
+        uses: actions/cache/restore@v6
+        with:
+          path: dist-newstyle
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
+      - *download-frontend
+      - *setup-static
+      - *pin-fingerprints
+      - name: Run e2e
+        run: scripts/ci/ci.sh run e2e
 
   # Building and pushing the image is harmless whatever the tests say — nothing
   # runs it until `deploy` says so — so it stays parallel with the test job and
@@ -252,21 +277,23 @@ jobs:
       revision: ${{ github.sha }}
 
   # The gate. `if` is what enforces it, and it is deliberately spelled out rather
-  # than left to `needs`: build-and-test is now allowed to be SKIPPED, but only
-  # when the gate job says every Haskell check was already proven for this exact
+  # than left to `needs`: build-and-test and e2e are allowed to be SKIPPED, but only
+  # when the gate job says their checks were already proven for this exact
   # tree. Any other skip — a failure, a cancellation, a timeout, a gate job that
   # itself failed and so has an empty output — leaves this condition false and the
   # image sits in the registry unused. Do NOT relax this to a bare `always()`;
   # that is exactly what let untested builds reach prod for months.
   deploy:
     name: Deploy to CapRover
-    needs: [gate, build-image, build-and-test, release-tests]
+    needs: [gate, build-image, build-and-test, e2e, release-tests]
     if: >-
       always()
       && needs.build-image.result == 'success'
       && needs.release-tests.result == 'success'
       && (needs.build-and-test.result == 'success'
           || (needs.build-and-test.result == 'skipped' && needs.gate.outputs.skip_haskell == 'true'))
+      && (needs.e2e.result == 'success'
+          || (needs.e2e.result == 'skipped' && needs.gate.outputs.skip_e2e == 'true'))
     runs-on: ubuntu-24.04
     concurrency:
       group: monoscope-production-deploy
@@ -295,6 +322,7 @@ jobs:
         run: |
           {
             echo "build-and-test: ${{ needs.build-and-test.result }} (all Haskell checks pre-proven: ${{ needs.gate.outputs.skip_haskell }})"
+            echo "e2e: ${{ needs.e2e.result }} (pre-proven: ${{ needs.gate.outputs.skip_e2e }})"
             # Never fatal: this is a note about the deploy, not a condition of it.
             # A provenance lookup that cannot reach the remote must not be the
             # reason a green, gated build fails to reach production.
