@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.AIThreads (AIPage (..), PolicySaved (..), PromptError (..), NewThreadError (..), TurnError (..), EmptyTitle (..), UnknownTemplate (..), NoReviewClasses (..), EmailOnlyForReports (..), OperationReviewed (..), AIChatForm (..), RoutineForm (..), RoutineTemplateForm (..), RoutineDestinationForm (..), RoutinePolicyForm (..), OperationReviewForm (..), operationReviewPostH, operationGetH, RoutineInstructionsForm (..), TitleForm (..), threadsGetH, threadGetH, routinesGetH, routineRunGetH, routineInstructionsPostH, routineInstallPostH, startThreadPostHWithTools, threadPostHWithTools, threadTitlePostH, threadDeleteH, routinePostH, routinePausePostH, routineCancelPostH, routineResumePostH, routineDestinationPostH, routinePolicyPostH, routineDeleteH, aiSearchH, CopilotForm, CopilotDock (..), RunNow, BrowserAnswer, copilotDockGetH, copilotPostH, copilotBrowserPostH, copilotVisibilityPostH, promptField_, threadUrl) where
 
 import BackgroundJobs qualified
@@ -1108,8 +1106,7 @@ instance Outcome OperationReviewed where
   outcomeToast r = case r.response of
     Investigations.ReviewSaved{} -> Just "Decision saved."
     Investigations.ReviewAlreadyDecided{} -> Just "This action already has a decision."
-    Investigations.ReviewExpired -> Nothing
-    Investigations.ReviewUnavailable -> Nothing
+    Investigations.ReviewExpired; Investigations.ReviewUnavailable -> Nothing
 
 
 operationReviewPostH :: Projects.ProjectId -> UUIDId "agent_operation" -> OperationReviewForm -> ATAuthCtx (RespHeaders (Done OperationReviewed))

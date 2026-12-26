@@ -764,8 +764,7 @@ freeTierUsageBanner :: Text -> FreeTierStatus -> Html ()
 freeTierUsageBanner billingHref = \case
   FreeTierSampled oneIn limit -> banner "bg-fillWarning-weak text-textWarning" ("Free tier: today\x2019s events are sampled, about 1 in " <> toHtml (fmtInt oneIn) <> " kept, to stay within " <> toHtml (fmtInt limit) <> " a day.") "Upgrade to keep every event \x2192"
   FreeTierExceeded{} -> banner "bg-fillError-weak text-textError" "Daily cap reached \x2014 new events are dropped until 00:00 UTC." "Upgrade to keep sending events \x2192"
-  NotFreeTier -> pass
-  FreeTierOk -> pass
+  NotFreeTier; FreeTierOk -> pass
   where
     banner :: Text -> Html () -> Html () -> Html ()
     banner tone msg cta = div_ [class_ $ "flex w-full text-center items-center px-4 gap-4 py-1 rounded-lg justify-center " <> tone] do
@@ -1823,9 +1822,7 @@ summaryFilterPath = \case
   -- B3: accept the dotted OTel-style form the schema endpoint advertises so
   -- @severity.text == "ERROR"@ and @severity_text == "ERROR"@ both resolve
   -- to the actual column. Previously only the underscore form mapped.
-  "severity.text" -> Just "severity.severity_text"
-  "severity.severity_text" -> Just "severity.severity_text"
-  "level" -> Just "severity.severity_text"
+  "severity.text"; "severity.severity_text"; "level" -> Just "severity.severity_text"
   "name" -> Just "name"
   "db.system" -> Just "attributes.db.system.name"
   "db.query.text" -> Just "attributes.db.query.text"

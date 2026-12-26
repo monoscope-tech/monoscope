@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | The source behind one stack frame.
 --
 -- Its own module rather than a function in "Pages.LogExplorer.LogItem", because the model it
@@ -808,8 +806,7 @@ repositoriesPageH pid selection = do
               ImpactReviews.Queued -> "This review is queued."
               ImpactReviews.Reviewing -> "This review is in progress."
               ImpactReviews.Superseded -> "A newer revision replaced this review."
-              ImpactReviews.Completed -> "No review result is available."
-              ImpactReviews.Incomplete -> "No review result is available."
+              ImpactReviews.Completed; ImpactReviews.Incomplete -> "No review result is available."
             Just value -> case AE.fromJSON value of
               AE.Error _ -> p_ [class_ "text-sm text-textWeak"] "The saved review could not be displayed. Rerun the review."
               AE.Success result -> do
@@ -1930,8 +1927,7 @@ instance Refusal MappingRejection where
   refusalMessage = \case
     NoAccount -> "Choose a repository account"
     NoRepository -> "Pick a repository"
-    RepositoryUnreadable{} -> "Could not work out the mapping"
-    NoFileMatches{} -> "Could not work out the mapping"
+    RepositoryUnreadable{}; NoFileMatches{} -> "Could not work out the mapping"
   refusalDetail = \case
     NoAccount -> Just "Select an account connected to this project, or connect another account."
     NoRepository -> Nothing

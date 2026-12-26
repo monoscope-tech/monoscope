@@ -109,8 +109,7 @@ runCircuitBreaker (CircuitBreaker cb) action = mask \restore -> do
                 CircuitOpen _ -> unchanged
                 CircuitHalfOpen -> case completion of
                   CircuitSuccess -> (False, (generation + 1, CircuitClosed 0))
-                  CircuitFailure -> opened
-                  CircuitCancelled -> opened
+                  CircuitFailure; CircuitCancelled -> opened
 
 
 -- | Intake opens after startup and closes before draining.

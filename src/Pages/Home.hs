@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | A project's Home: the first page after login. It answers "what needs me today?" from across
 -- the platform — an AI ask box, the golden signals, today's new issues beside today's
 -- improvements, what AI routines flagged, charts from starred dashboards, and a direct line to

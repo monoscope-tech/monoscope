@@ -110,8 +110,7 @@ ask key question reading = Ask $ Compose (one (key, question), Compose (Map.look
 probability :: Text -> ELLM.Question -> Ask Double
 probability key question = ask key question \case
   ELLM.AnswerNoul p -> Just p
-  ELLM.AnswerChoice _ -> Nothing
-  ELLM.AnswerScore _ -> Nothing
+  ELLM.AnswerChoice _; ELLM.AnswerScore _ -> Nothing
 
 
 settled :: Text -> ELLM.Question -> Ask Settled

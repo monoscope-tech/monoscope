@@ -222,8 +222,7 @@ encodeDefinition :: Definition -> ByteString
 encodeDefinition = \case
   DashboardDefinition schema -> Yaml.encode schema
   QueryDefinition input -> encodeMonitorConfig (monitorConfig input)
-  value@UptimeDefinitionConfig{} -> Yaml.encode value
-  value@CronDefinitionConfig{} -> Yaml.encode value
+  value@(UptimeDefinitionConfig{}; CronDefinitionConfig{}) -> Yaml.encode value
 
 
 localDefinition :: DB es => Resource -> Eff es (Maybe Definition)

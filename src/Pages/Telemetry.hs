@@ -168,8 +168,7 @@ instance ToHtml MetricFragment where
     (Breakdown, Just metric) -> toHtml $ metricDetailChart f.projectId metric f.source (mfilter (`elem` metric.metricLabels) f.label)
     (Related candidates, Just metric) -> toHtml $ relatedMetrics f.projectId f.source metric candidates
     (Related _, Nothing) -> "Metric not found"
-    (Card, Nothing) -> mempty
-    (Breakdown, Nothing) -> mempty
+    (Card, Nothing); (Breakdown, Nothing) -> mempty
   toHtmlRaw = toHtml
 
 

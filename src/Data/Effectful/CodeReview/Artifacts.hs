@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, checkFixDiff, conventionalTestFile, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
 
 import Data.Aeson qualified as AE

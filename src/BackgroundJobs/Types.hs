@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, queuePlanChange, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
 
 import Data.Aeson qualified as AE
@@ -308,12 +306,12 @@ data JobTiming = WakeNow | DeferUntil UTCTime
 -- sandbox. Every other job is short, so a new constructor defaults to the main queue.
 longJob :: BgJobs -> Bool
 longJob = \case
-  ReviewPullRequest{} -> True
-  PrepareReviewWorkspace{} -> True
-  PrepareBaseWorkspace{} -> True
-  FixIssue{} -> True
-  PrepareFixWorkspace{} -> True
-  PublishFix{} -> True
+  ReviewPullRequest{}
+  PrepareReviewWorkspace{}
+  PrepareBaseWorkspace{}
+  FixIssue{}
+  PrepareFixWorkspace{}
+  PublishFix{}
   AutofixIssues{} -> True
   _ -> False
 

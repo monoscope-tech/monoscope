@@ -280,8 +280,7 @@ cmdAttrs search kind =
       CKCategory -> (fuzzyMiss, True)
       CKChild -> ("(c ? d.cmdCategory != c : !s) || !t.includes(s)", False)
       CKRecent -> ("!!(c || s)", False)
-      CKLogShortcut -> ("!!c", False)
-      CKAiAction -> ("!!c", False)
+      CKLogShortcut; CKAiAction -> ("!!c", False)
 
 
 -- | Every palette row; its visibility is derived from the current category (@c@) and query (@s@),

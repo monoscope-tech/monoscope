@@ -538,8 +538,7 @@ encPath = T.intercalate "/" . map enc . T.splitOn "/"
 -- "projects/acme%2Fplatform%2Fcheckout"
 repoSegment :: GitHost -> RepoRef -> Text
 repoSegment h r = case h of
-  GitHub -> "repos/" <> enc r.owner <> "/" <> enc r.repo
-  Gitea -> "repos/" <> enc r.owner <> "/" <> enc r.repo
+  GitHub; Gitea -> "repos/" <> enc r.owner <> "/" <> enc r.repo
   Bitbucket -> "repositories/" <> enc r.owner <> "/" <> enc r.repo
   GitLab -> "projects/" <> enc (r.owner <> "/" <> r.repo)
 
@@ -842,8 +841,7 @@ instance AE.FromJSON BranchComparison where
   parseJSON = AE.withObject "Branch comparison" \o -> do
     status <- o AE..: "status"
     case status :: Text of
-      "ahead" -> pure Forward
-      "identical" -> pure Forward
+      "ahead"; "identical" -> pure Forward
       "diverged" -> siblings o <|> pure OtherHistory
       _ -> pure OtherHistory
     where
@@ -1235,8 +1233,7 @@ fetchTree conn r prefix = runExceptT do
 -- the source that threw and the source as it is today.
 fetchFile :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Eff es (Either Text ByteString)
 fetchFile conn r path = case conn.host of
-  GitHub -> contents
-  Gitea -> contents
+  GitHub; Gitea -> contents
   GitLab -> raw <$> get_ conn (repoUrl conn r ("/repository/files/" <> enc path <> "/raw?ref=" <> enc r.ref))
   Bitbucket -> raw <$> get_ conn (repoUrl conn r ("/src/" <> enc r.ref <> "/" <> encPath path))
   where
@@ -1260,8 +1257,7 @@ fetchFile conn r path = case conn.host of
 pushFile :: W.HTTP :> es => GitConn -> RepoRef -> Text -> ByteString -> Maybe Text -> Text -> Eff es (Either Text (Text, Text))
 pushFile conn r path content existingSha message = runExceptT do
   shaM <- ExceptT $ case conn.host of
-    GitHub -> contentsPut
-    Gitea -> contentsPut
+    GitHub; Gitea -> contentsPut
     GitLab ->
       noSha
         $ maybe W.postWith (const W.putWith) existingSha (gitOpts conn) (toString $ repoUrl conn r ("/repository/files/" <> enc path))
@@ -1295,9 +1291,7 @@ listRepos conn = case conn.host of
 listTokenRepos :: W.HTTP :> es => GitConn -> Eff es (Either Text [GitRepo])
 listTokenRepos conn = case conn.host of
   GitHub -> pagedJson conn 100 (toListOf values) (parseRepository conn.host) \p -> url conn ("user/repos?per_page=100&page=" <> show p)
-  GitLab -> listRepos conn
-  Gitea -> listRepos conn
-  Bitbucket -> listRepos conn
+  GitLab; Gitea; Bitbucket -> listRepos conn
 
 
 fetchRepository :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text GitRepo)
@@ -1312,8 +1306,7 @@ parseRepository host v = do
   let private = case host of
         GitLab -> v ^? key "visibility" . _String /= Just "public"
         Bitbucket -> v ^? key "is_private" . _Bool == Just True
-        GitHub -> v ^? key "private" . _Bool == Just True
-        Gitea -> v ^? key "private" . _Bool == Just True
+        GitHub; Gitea -> v ^? key "private" . _Bool == Just True
   pure $ GitRepo full name private (fromMaybe "main" $ branchOf host v)
 
 
@@ -1330,9 +1323,7 @@ fetchDefaultBranch conn r = get_ conn (repoUrl conn r "") <&> (>>= maybeToRight 
 branchOf :: AsValue v => GitHost -> v -> Maybe Text
 branchOf h v = case h of
   Bitbucket -> v ^? key "mainbranch" . key "name" . _String
-  GitHub -> dflt
-  Gitea -> dflt
-  GitLab -> dflt
+  GitHub; Gitea; GitLab -> dflt
   where
     dflt = v ^? key "default_branch" . _String
 
@@ -1380,8 +1371,7 @@ isPushEvent :: GitHost -> Maybe Text -> Bool
 isPushEvent h = (== Just expected)
   where
     expected = case h of
-      GitHub -> "push"
-      Gitea -> "push"
+      GitHub; Gitea -> "push"
       GitLab -> "Push Hook"
       Bitbucket -> "repo:push"
 
@@ -1403,9 +1393,7 @@ isPushEvent h = (== Just expected)
 parseWebhookRepo :: GitHost -> ByteString -> Maybe Text
 parseWebhookRepo h raw = case h of
   GitLab -> raw ^? key "project" . key "path_with_namespace" . _String
-  GitHub -> full
-  Gitea -> full
-  Bitbucket -> full
+  GitHub; Gitea; Bitbucket -> full
   where
     full = raw ^? key "repository" . key "full_name" . _String
 
@@ -1437,8 +1425,7 @@ parseWebhookRepo h raw = case h of
 -- Nothing
 parseWebhookRevision :: GitHost -> ByteString -> Maybe Text
 parseWebhookRevision h raw = mfilter (T.any (/= '0')) $ case h of
-  GitHub -> after
-  Gitea -> after
+  GitHub; Gitea -> after
   GitLab -> raw ^? key "checkout_sha" . _String
   Bitbucket -> raw ^? key "push" . key "changes" . values . key "new" . key "target" . key "hash" . _String
   where
@@ -1453,9 +1440,7 @@ parseWebhookRevision h raw = mfilter (T.any (/= '0')) $ case h of
 -- True
 webhookTargetsBranch :: GitHost -> Text -> ByteString -> Bool
 webhookTargetsBranch host branch body = case host of
-  GitHub -> ref == Just ("refs/heads/" <> branch)
-  Gitea -> ref == Just ("refs/heads/" <> branch)
-  GitLab -> ref == Just ("refs/heads/" <> branch)
+  GitHub; Gitea; GitLab -> ref == Just ("refs/heads/" <> branch)
   Bitbucket -> branch `elem` (body ^.. key "push" . key "changes" . values . key "new" . key "name" . _String)
   where
     ref = body ^? key "ref" . _String
@@ -1523,8 +1508,7 @@ webhookTargetsBranch host branch body = case host of
 verifyWebhook :: GitHost -> Maybe Text -> WebhookReq -> Either WebhookRejection ()
 verifyWebhook _ Nothing _ = Right ()
 verifyWebhook h (Just secret) req = case h of
-  GitHub -> hmacOf "sha256="
-  Bitbucket -> hmacOf "sha256="
+  GitHub; Bitbucket -> hmacOf "sha256="
   Gitea -> hmacOf ""
   GitLab -> gitlab
   where

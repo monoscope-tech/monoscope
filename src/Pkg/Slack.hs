@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pkg.Slack (
   -- * OAuth
   SlackUserGrant (..),

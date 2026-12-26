@@ -120,8 +120,7 @@ parseStackTrace runtime = mapMaybe parseFrame . filter (not . T.null) . map T.st
   where
     parseFrame = case runtime of
       RGo -> parseGoFrame
-      RNodejs -> parseJsFrame
-      RWebjs -> parseJsFrame
+      RNodejs; RWebjs -> parseJsFrame
       RPython -> parsePythonFrame
       RJava -> parseJavaFrame
       RPhp -> parsePhpFrame

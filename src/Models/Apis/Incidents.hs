@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Models.Apis.Incidents (
   EpisodeId,
   IncidentEventId,
@@ -565,8 +563,7 @@ recordIncidentEventTx update = do
         <$> queryTx @[Bool]
           [HI.sql|SELECT (state <> 'resolved' AND canonical_id IS NULL) OR #{nextPhase}::text <> 'active'
           FROM apis.error_patterns WHERE id = #{eid} AND project_id = #{pid} FOR UPDATE|]
-    MonitorIncident _ -> pure True
-    IssueIncident _ -> pure True
+    MonitorIncident _; IssueIncident _ -> pure True
   -- Hash collisions only serialize unrelated sources. The exact project/source
   -- fields below still determine identity and authorization.
   void
@@ -890,8 +887,7 @@ correlateSlackDelivery delivery (SlackPayload payload) =
   let eventType = case delivery.operation of
         PostRoot -> "monoscope_incident_root"
         -- Not a root: a Slack event carrying it must not claim the root's timestamp.
-        PostStandalone -> "monoscope_incident_delivery"
-        (PostReply _; PostAnalysis _ _; PostActivity _ _) -> "monoscope_incident_delivery"
+        PostStandalone; PostReply _; PostAnalysis _ _; PostActivity _ _ -> "monoscope_incident_delivery"
         UpdateRoot _ -> "monoscope_incident_root"
    in SlackPayload
         $ KM.insert

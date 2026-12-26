@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | Durable state for autonomous onboarding instrumentation runs.
 -- Each run tracks the Setup agent lifecycle from repository inspection through
 -- ephemeral-key live ingestion verification and secret-free PR creation.

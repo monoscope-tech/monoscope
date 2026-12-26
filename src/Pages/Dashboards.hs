@@ -877,8 +877,7 @@ processEagerWidget pid now pageRange allParams widget = case widget.wType of
       & #html
         ?~ renderText
           (div_ [class_ "flex flex-col gap-3 h-full w-full overflow-hidden"] $ forM_ issues $ IssuesPage.issueCardCompact_ pid now)
-  Widget.WTTable -> tableWidget
-  Widget.WTTopList -> tableWidget
+  Widget.WTTable; Widget.WTTopList -> tableWidget
   Widget.WTServiceMap -> do
     let (fromM, toM, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
         endpointM = join $ lookup "var-endpointHash" allParams
@@ -1349,8 +1348,7 @@ instance ToHtml WidgetEditor where
     -- drawer width.
     let widgetTypeAttr = case widgetToUse.wType of
           Widget.WTTable -> "table"
-          Widget.WTStat -> "stat"
-          Widget.WTTimeseriesStat -> "stat"
+          Widget.WTStat; Widget.WTTimeseriesStat -> "stat"
           _ -> "chart"
     div_
       [class_ "widget-editor-header sticky top-0 z-20 -mx-8 border-b border-strokeWeak bg-bgRaised px-8 py-2.5 shadow-xs max-lg:-mx-6 max-lg:px-6 max-md:-mx-4 max-md:px-4 [@media(max-height:48rem)]:py-2"]
@@ -1628,12 +1626,7 @@ instance Refusal WidgetMonitorRejection where
     ReadOnlyDashboard -> refusalMessage ReadOnly
   refusalDetail = \case
     MonitorQueryInvalid err -> Just err
-    RawSqlWidget -> Nothing
-    MissingThreshold -> Nothing
-    InvalidWarningThreshold -> Nothing
-    MonitorNeedsThreshold -> Nothing
-    WidgetNotFound -> Nothing
-    ReadOnlyDashboard -> Nothing
+    RawSqlWidget; MissingThreshold; InvalidWarningThreshold; MonitorNeedsThreshold; WidgetNotFound; ReadOnlyDashboard -> Nothing
 
 
 newtype WidgetMonitorSaved = WidgetMonitorSaved (Maybe Widget.Widget)
@@ -2284,10 +2277,8 @@ entrypointRedirectGetH baseTemplate pid qparams = do
 -- page (@/rum?tab=sessions&session=…@) land on the same view, narrowed to that session.
 rumRedirectH :: Projects.ProjectId -> [Text] -> [(Text, Maybe Text)] -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 rumRedirectH pid segments params = case (filter (not . T.null) segments, param "tab") of
-  (["sessions"], _) -> sessions
-  ([], Just "sessions") -> sessions
-  ([], _) -> dashboard
-  (["dashboard"], _) -> dashboard
+  (["sessions"], _); ([], Just "sessions") -> sessions
+  ([], _); (["dashboard"], _) -> dashboard
   _ -> throwError err404
   where
     param k = join $ lookup k params
@@ -3074,12 +3065,10 @@ instance Outcome YamlSave where
         whenJust dashboard.constants \cs -> li_ $ toHtml $ countNoun (length cs) "constant"
   outcomeRedirect = \case
     YamlSaved pid dashId _ -> Just $ dashboardUrl pid dashId Nothing []
-    YamlRejected _ -> Nothing
-    YamlReadOnly -> Nothing
+    YamlRejected _; YamlReadOnly -> Nothing
   outcomeToast = \case
     YamlSaved{} -> Just "Dashboard schema updated"
-    YamlRejected _ -> Nothing
-    YamlReadOnly -> Nothing
+    YamlRejected _; YamlReadOnly -> Nothing
 
 
 dashboardUrl :: Projects.ProjectId -> Dashboards.DashboardId -> Maybe Text -> [(Text, Maybe Text)] -> Text

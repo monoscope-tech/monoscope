@@ -1,0 +1,28 @@
+name: Prune build caches
+
+# Every push saves an ~800MB dist-newstyle that only its own branch can read. Left alone they fill the
+# repository's 10GB quota and evict master's, the one new PRs start from, so those compile from scratch.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  pull-requests: read
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    steps:
+      # Each branch keeps its newest dist-newstyle; a closed PR keeps nothing.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          open=$(gh pr list --limit 500 --json number --jq '[.[] | "refs/pull/\(.number)/merge"]')
+          gh cache list --limit 1000 --json id,ref,key,createdAt | jq -r --argjson open "$open" '
+            (.[] | select((.ref | startswith("refs/pull/")) and (.ref | IN($open[]) | not))),
+            (map(select((.key | startswith("Linux-cabal-")) and (.ref | (startswith("refs/pull/") | not) or IN($open[]))))
+              | group_by(.ref)[] | sort_by(.createdAt)[:-1][]) | .id' |
+            xargs -r -n1 gh cache delete

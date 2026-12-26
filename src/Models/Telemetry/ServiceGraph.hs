@@ -85,12 +85,8 @@ data NodeKind = NKEntry | NKService | NKDatabase | NKQueue | NKExternal | NKUnkn
 -- service calls; only 'NKService' nodes run our instrumentation.
 inferredKind :: NodeKind -> Bool
 inferredKind = \case
-  NKEntry -> False
-  NKService -> False
-  NKDatabase -> True
-  NKQueue -> True
-  NKExternal -> True
-  NKUnknown -> True
+  NKEntry; NKService -> False
+  NKDatabase; NKQueue; NKExternal; NKUnknown -> True
 
 
 -- | Sparse log-scale latency histogram, 4 buckets per octave over microseconds. Exactly

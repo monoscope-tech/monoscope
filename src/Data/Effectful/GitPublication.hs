@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.GitPublication (GitPublication (..), Request, requestFor, publication, Credential (..), credentialToken, personalCredential, Visibility (..), Stage (..), Failure (..), Authorization (..), PullState (..), Receipt (..), PublishedFix, publicationReceipt, publishFix, runGitPublicationReal, runGitPublicationTest) where
 
 import Data.Aeson qualified as AE

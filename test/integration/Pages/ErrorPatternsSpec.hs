@@ -490,9 +490,7 @@ spec = around withTestResources $ describe "Error patterns" do
     bg tr = runTestBg frozenTime tr
     -- LLM-backed jobs read cached responses keyed by their inputs; only the grouping lifecycle runs them.
     quiet = \case
-      BackgroundJobs.PatternEmbeddingAndMerge{} -> False
-      BackgroundJobs.EnhanceIssuesWithLLM{} -> False
-      BackgroundJobs.ErrorGroupReview{} -> False
+      BackgroundJobs.PatternEmbeddingAndMerge{}; BackgroundJobs.EnhanceIssuesWithLLM{}; BackgroundJobs.ErrorGroupReview{} -> False
       _ -> True
     extract tr = drainExtractionWorker tr >> void (runBackgroundJobsWhere frozenTime tr.trATCtx quiet)
     patterns tr pid = bg tr $ ErrorPatterns.getErrorPatterns pid Nothing 200 0

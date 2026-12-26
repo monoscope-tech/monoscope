@@ -104,7 +104,7 @@ live-reload: kill-live-reload
 	@GHCI_MAX=$${GHCI_MAX:-6} $(REAP_GHCI)
 	@trap 'exit 130' INT TERM; while :; do \
 	  $(REAP_GHCI); \
-	  ghcid --command 'cabal repl monoscope --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --repl-options="+RTS $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' --test ':! $(REAP_GHCI)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings; \
+	  ghcid --command 'cabal repl monoscope:lib:monoscope monoscope-shared:lib:monoscope-shared --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --repl-options="+RTS $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' --test ':! $(REAP_GHCI)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings; \
 	  $(GHCID_RESTART); \
 	done
 

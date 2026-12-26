@@ -1278,8 +1278,7 @@ callout_ tone titleM body = div_ [class_ $ unwords ["flex items-start gap-2.5 ro
       SuccessBadge -> "circle-check"
       WarningBadge -> "triangle-exclamation"
       ErrorBadge -> "circle-exclamation"
-      BrandBadge -> "circle-info"
-      NeutralBadge -> "circle-info"
+      BrandBadge; NeutralBadge -> "circle-info"
 
 
 -- | Read-only monospace value with a copy button; @elId@ names the value element.

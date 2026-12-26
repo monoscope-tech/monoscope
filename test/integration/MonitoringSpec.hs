@@ -1438,10 +1438,8 @@ spec = describe "Monitoring" do
             (method, expectedTs, expectedCursor) <- case delivery.operation of
               I.PostReply _ -> pure ("conversations.replies", "1788900000.000002", Just "next")
               I.UpdateRoot _ -> pure ("conversations.history", "1788900000.000001", Nothing)
-              I.PostRoot -> fail "Expected a lifecycle delivery"
-              I.PostStandalone -> fail "Expected a lifecycle delivery"
-              I.PostAnalysis{} -> fail "Expected an incident fact delivery"
-              I.PostActivity{} -> fail "Expected an incident fact delivery"
+              I.PostRoot; I.PostStandalone -> fail "Expected a lifecycle delivery"
+              I.PostAnalysis{}; I.PostActivity{} -> fail "Expected an incident fact delivery"
             Just metadata <- pure $ AE.toJSON (I.correlateSlackDelivery delivery delivery.payload) ^? key "metadata"
             let message = AE.object ["ts" AE..= (expectedTs :: Text), "thread_ts" AE..= I.slackTimestampText parent, "app_id" AE..= ("A_TEST" :: Text), "bot_id" AE..= ("B_TEST" :: Text), "metadata" AE..= metadata]
                 wrong = message & key "metadata" . key "event_payload" . key "delivery_id" . _String .~ "00000000-0000-0000-0000-000000000000"
@@ -1455,10 +1453,8 @@ spec = describe "Monitoring" do
                   case delivery.operation of
                     I.PostReply _ -> opts ^. Wreq.param "ts" `shouldBe` [I.slackTimestampText parent]
                     I.UpdateRoot _ -> map (\p -> opts ^. Wreq.param p) ["oldest", "latest", "inclusive"] `shouldBe` [[I.slackTimestampText parent], [I.slackTimestampText parent], ["true"]]
-                    I.PostRoot -> fail "Unexpected root search"
-                    I.PostStandalone -> fail "Unexpected root search"
-                    I.PostAnalysis{} -> fail "Expected an incident fact delivery"
-                    I.PostActivity{} -> fail "Expected an incident fact delivery"
+                    I.PostRoot; I.PostStandalone -> fail "Unexpected root search"
+                    I.PostAnalysis{}; I.PostActivity{} -> fail "Expected an incident fact delivery"
             advanceMinutes tr 3
             work `shouldReturn` [endpointUrl]
             found <- timestamp expectedTs

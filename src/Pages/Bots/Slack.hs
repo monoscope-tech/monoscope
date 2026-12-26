@@ -1,4 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE PackageImports #-}
 
 module Pages.Bots.Slack (slackFormPostH, linkIdentityGetH, linkIdentityVerifyGetH, linkIdentityCallbackGetH, startInstallGetH, startEvidenceGetH, disconnectEvidencePostH, processSlackEvent, processSlackEventWithTools, runCommandWithTools, refreshSlackProgress, resetSlackSession, reconcileIncidentDeliveries, linkProjectGetH, slackActionsH, SlackEventPayload, slackEventsPostH, getSlackChannels, getSlackChannelInfo, SlackChannelsResponse (..), SlackActionForm (..), externalOptionsH, slackInteractionsH, slackInteractionsHWithTools, SlackInteraction (..), sendSlackWelcomeMessage, sendSlackWelcomeViaWebhook, logWelcomeMessageFailure, sendRecoveryNotice) where
@@ -942,8 +941,7 @@ classifySlackEvent workspaceId wire = do
       title <- checked @SlackTitleEvent "title" (\v -> [v.event_ts, v.thread_ts]) (\v -> [v.user, v.channel, v.team_id]) Relude.id
       unless (title.team_id == workspaceId) $ fail "Slack title workspace mismatch"
       pure $ AgentSessionTitleChanged title
-    ("assistant_thread_started", _) -> assistant AssistantSession
-    ("assistant_thread_context_changed", _) -> assistant AssistantSession
+    ("assistant_thread_started", _); ("assistant_thread_context_changed", _) -> assistant AssistantSession
     ("tokens_revoked", _) -> do
       value <- AE.parseJSON @AE.Object $ AE.toJSON wire
       tokens <- value AE..: "tokens"
@@ -1625,8 +1623,7 @@ reconcileIncidentDeliveries = do
               (Just _, Just slackData) | slackData.teamId == search.teamId -> pure slackData
               _ -> throwIO AI.AgentAccessDenied
           (method, scope) = case search.operation of
-            Incidents.PostRoot -> ("conversations.history", [("limit", "15")])
-            Incidents.PostStandalone -> ("conversations.history", [("limit", "15")])
+            Incidents.PostRoot; Incidents.PostStandalone -> ("conversations.history", [("limit", "15")])
             Incidents.PostReply root -> ("conversations.replies", [("ts", Incidents.slackTimestampText root), ("limit", "15")])
             Incidents.PostAnalysis root _ -> ("conversations.replies", [("ts", Incidents.slackTimestampText root), ("limit", "15")])
             Incidents.PostActivity root _ -> ("conversations.replies", [("ts", Incidents.slackTimestampText root), ("limit", "15")])

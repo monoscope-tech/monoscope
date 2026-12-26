@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.CodeReview.Outbox (Scope (..), Receipt (..), ProofDecision (..), reviewDecision, Outbox, outboxPath, checksPath, privateDirectory, withOutbox, replay, acknowledge, retain, deliver, deliverPhase) where
 
 import Control.Monad (foldM)

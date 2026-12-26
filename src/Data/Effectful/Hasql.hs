@@ -194,9 +194,7 @@ instance Exception HasqlException where
 -- True
 isTransientUsageError :: UsageError -> Bool
 isTransientUsageError = \case
-  AcquisitionTimeoutUsageError -> True
-  ConnectionUsageError _ -> True
-  SessionUsageError DriverSessionError{} -> True
+  AcquisitionTimeoutUsageError; ConnectionUsageError _; SessionUsageError DriverSessionError{} -> True
   SessionUsageError e -> isTransient e || emptySqlState e
   where
     -- A real PG/TimescaleDB execution error always carries a 5-char SQLSTATE.

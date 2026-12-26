@@ -239,8 +239,7 @@ runConfigSet opts mode = case parseConfigKey opts.key of
     setConfigValue ck opts.value
     let displayed = case ck of
           CKApiKey -> "********"
-          CKApiUrl -> opts.value
-          CKProject -> opts.value
+          CKApiUrl; CKProject -> opts.value
     renderWith mode (AE.toJSON (one (opts.key, displayed) :: Map Text Text)) (putTextLn $ opts.key <> " = " <> displayed)
   Nothing -> dieWith $ "Unknown key: " <> opts.key <> "; valid keys: " <> T.intercalate ", " (map configKeyText allConfigKeys)
 

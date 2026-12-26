@@ -161,8 +161,7 @@ onboardingWithAccountH pid stepM preferred = do
         | show QuickStart `elem` project.onboardingStepsCompleted = AutoInstrument
         | otherwise = QuickStart
   stepData <- case fromMaybe resume stepM of
-    QuickStart -> quickStart
-    MonitorUrl -> quickStart
+    QuickStart; MonitorUrl -> quickStart
     Instrument -> loadInstrumentData TabAI
     AutoInstrument -> when (Projects.isOnboarding project.paymentPlan) (Activation.recordActivationMilestone pid Activation.SetupReached) >> loadInstrumentData TabGitHub
     Alerts -> do
@@ -693,10 +692,7 @@ instance Outcome IntegrationCheck where
   outcomeBody = toHtml
   outcomeRedirect = \case
     ProceedToPricing pid -> Just $ stepUrl pid Pricing
-    AwaitingEvents{} -> Nothing
-    Verified -> Nothing
-    AppActivity{} -> Nothing
-    EarlierActivity{} -> Nothing
+    AwaitingEvents{}; Verified; AppActivity{}; EarlierActivity{} -> Nothing
 
 
 data InvalidAlertPhone = InvalidAlertPhone

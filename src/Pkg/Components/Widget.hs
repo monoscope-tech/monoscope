@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetBinDensity, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
@@ -168,8 +166,7 @@ vizWidget = \case
   VizFunnel -> Just WTFunnel
   VizRetention -> Just WTRetention
   VizSankey -> Just WTSankey
-  VizPatterns -> Nothing
-  VizSessions -> Nothing
+  VizPatterns; VizSessions -> Nothing
 
 
 -- | Drawn by the widget container rather than the explorer's own log list or regions.
@@ -183,16 +180,13 @@ vizIsChart = maybe False (/= WTLogs) . vizWidget
 -- is not refused; this only decides which view a query opens on.
 vizDraws :: VizType -> ResultShape -> Bool
 vizDraws = \case
-  VizTimeseries -> (`elem` timeShapes)
-  VizTimeseriesLine -> (`elem` timeShapes)
+  VizTimeseries; VizTimeseriesLine -> (`elem` timeShapes)
   VizTopList -> (== Categories)
   VizHeatmap -> (`elem` timeShapes)
   VizFunnel -> (== FunnelSteps)
   VizRetention -> (== RetentionGrid)
   VizSankey -> (== PathEdges)
-  VizLogs -> (== Events)
-  VizPatterns -> (== Events)
-  VizSessions -> (== Events)
+  VizLogs; VizPatterns; VizSessions -> (== Events)
   where
     timeShapes = [Events, Scalar, Row, TimeSeries] :: [ResultShape]
 
@@ -213,9 +207,7 @@ vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
   where
     byShape = case shape of
       Events -> VizLogs
-      Scalar -> VizTimeseries
-      Row -> VizTimeseries
-      TimeSeries -> VizTimeseries
+      Scalar; Row; TimeSeries -> VizTimeseries
       Categories -> VizTopList
       FunnelSteps -> VizFunnel
       RetentionGrid -> VizRetention
@@ -846,8 +838,7 @@ embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (conca
           then "h-28"
           else case w.wType of
             WTDayBars -> "h-32"
-            WTLogs -> "h-96"
-            WTTable -> "h-96"
+            WTLogs; WTTable -> "h-96"
             _ -> "h-72"
     ]
     $ widget_ w{_projectId = Just pid, standalone = Just True}
@@ -881,8 +872,7 @@ widgetWith_ actions w'
             Utils.faSprite_ "chevron-up" "regular" "w-5 h-5 transition-transform peer-checked:rotate-180"
         -- Nested grid: flex-1 fills remaining space
         div_ (class_ "grid-stack grid-stack-preloaded nested-grid flex-1 group-has-[.wgt-collapse:checked]/wgt:hidden" : [data_ "stat-grid" (bool "" "plain" (all ((== WTStat) . (.wType)) normalizedChildren)) | not (null normalizedChildren) && all isStatWidget normalizedChildren] <> gridStackAttrs normalizedChildren) $ forM_ normalizedChildren (\wChild -> widget_ (wChild{_isNested = Just True}))
-      WTTable -> wgtCard_ $ renderTable w
-      WTTopList -> wgtCard_ $ renderTable w
+      WTTable; WTTopList -> wgtCard_ $ renderTable w
       WTLogs -> wgtCard_ $ renderLogsWidget w
       WTServiceMap -> wgtCard_ $ withCardFrame True w (ctaAction w) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
       WTFlamegraph -> gridItem_ $ div_ [class_ "h-full "] $ div_ [class_ "p-3"] "Flamegraph widget coming soon"
@@ -1251,8 +1241,7 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
       $ let (iconColor, iconType, tooltip, visibilityClass) = case widget.alertStatus of
               Just Monitors.MSAlerting -> ("text-fillError-strong", "bell-exclamation", "Monitor triggered", "")
               Just Monitors.MSWarning -> ("text-fillWarning-strong", "bell", "Warning threshold exceeded", "")
-              Just Monitors.MSNormal -> configured
-              Nothing -> configured
+              Just Monitors.MSNormal; Nothing -> configured
          in span_
               [ class_ $ "p-1 transition-opacity " <> visibilityClass
               , data_ "tippy-content" tooltip
@@ -1782,8 +1771,7 @@ renderChart actions widget = do
             $ "h-full w-full flex flex-col "
             <> case widget.wType of
               -- Top-aligned like the sparkline stats, so a row of mixed stat tiles shares a baseline.
-              WTStat -> "justify-start "
-              WTTimeseriesStat -> "justify-start "
+              WTStat; WTTimeseriesStat -> "justify-start "
               _ -> "justify-end "
             <> bool "min-h-0 " "" isStat
             <> if or widget.naked then "" else "surface-raised rounded-2xl relative"

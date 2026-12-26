@@ -158,8 +158,7 @@ instance ToHtml ShareView where
     style_ ".share-view .detail-close-btn,.share-view [data-share-hide]{display:none!important}.share-view .urlPath{user-select:text}"
     shareTopBar case v of
       ShareLive{hoursLeft} -> Just hoursLeft
-      ShareExpired -> Nothing
-      ShareMissing -> Nothing
+      ShareExpired; ShareMissing -> Nothing
     section_ [class_ "share-view max-w-6xl mx-auto w-full px-4 pt-6 flex flex-col gap-6"] $ case v of
       ShareLive{breakdown, detail, replay} -> do
         whenJust breakdown $ div_ [class_ "border border-strokeWeak rounded-lg bg-bgBase"]

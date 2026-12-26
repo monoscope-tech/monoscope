@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
@@ -2409,10 +2407,7 @@ requestEvidence pid currentServices windowStart windowEnd request = do
 requestMemory :: (DB es, HTTP.HTTP :> es, IOE :> es, Time.Time :> es) => Issues.RunContext -> UUIDId "agent_attempt" -> Eff es Bool -> Agent.KnowledgeRequest -> Eff es (Either Text AE.Value)
 requestMemory context attempt authorized = \case
   Agent.ProjectMemory request -> projectMemory context attempt authorized request
-  Agent.Recall _ -> pure $ Left "This agent role can use project memory tools"
-  Agent.Remember _ -> pure $ Left "This agent role can use project memory tools"
-  Agent.OpenIssues -> pure $ Left "This agent role can use project memory tools"
-  Agent.ServiceMonitors -> pure $ Left "This agent role can use project memory tools"
+  Agent.Recall _; Agent.Remember _; Agent.OpenIssues; Agent.ServiceMonitors -> pure $ Left "This agent role can use project memory tools"
 
 
 projectMemory :: (DB es, HTTP.HTTP :> es, IOE :> es, Time.Time :> es) => Issues.RunContext -> UUIDId "agent_attempt" -> Eff es Bool -> Memory.Request -> Eff es (Either Text AE.Value)
@@ -2485,8 +2480,7 @@ requestKnowledge context attempt ref currentServices initial = \case
 
 agentThinking :: Maybe OpenAI.ReasoningEffort -> Agent.ThinkingLevel
 agentThinking = \case
-  Nothing -> Agent.Off
-  Just OpenAI.ReasoningEffort_None -> Agent.Off
+  Nothing; Just OpenAI.ReasoningEffort_None -> Agent.Off
   Just OpenAI.ReasoningEffort_Minimal -> Agent.Minimal
   Just OpenAI.ReasoningEffort_Low -> Agent.Low
   Just OpenAI.ReasoningEffort_Medium -> Agent.Medium
@@ -3048,8 +3042,7 @@ runFix pid fid = bracket (Fixes.claimJob pid fid) (traverse_ Fixes.releaseJob) \
             own <- Usage.ownsAttempt pid target delivery.attemptId
             witnessed <- case delivery.step of
               Fixes.Observe check -> if check.attemptId /= delivery.attemptId then pure False else Usage.hasCheck pid target check
-              Fixes.ProposeCandidate{} -> pure True
-              Fixes.RestartReproduction -> pure True
+              Fixes.ProposeCandidate{}; Fixes.RestartReproduction -> pure True
             if not (permitted && own && witnessed)
               then pure $ Left "Fix phase lacks current authorization or its recorded execution"
               else do

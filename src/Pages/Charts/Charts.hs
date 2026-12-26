@@ -1,4 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
 {-# LANGUAGE NoFieldSelectors #-}
 
 module Pages.Charts.Charts (queryMetrics, queryProjectMetrics, queryMetricsStream, queryMetricsWithCacheUsing, ChartStream, streamQuery_, StreamDesynced (..), MetricsData (..), MetricsStats (..), DataType (..), convertTimestampsToMs) where
@@ -303,9 +302,7 @@ decoderFor requested queryAST = case (requested, resultShape queryAST) of
   (DTFloat, TimeSeries) -> DTMetric
   (DTMetric, Scalar) -> DTFloat
   (DTMetric, TimeSeries) -> DTMetric
-  (DTMetric, Events) -> DTText
-  (DTMetric, Categories) -> DTText
-  (DTMetric, Row) -> DTText
+  (DTMetric, Events); (DTMetric, Categories); (DTMetric, Row) -> DTText
   (_, s) | s `elem` analysisShapes -> DTText
   (r, _) -> r
 
@@ -862,8 +859,7 @@ chunkableChart sections = case reverse sections of
       == 1
       && any
         ( \case
-            ByBinFunc (BinAuto (Subject "timestamp" _ [])) -> True
-            ByBinFunc (Bin (Subject "timestamp" _ []) _) -> True
+            ByBinFunc (BinAuto (Subject "timestamp" _ [])); ByBinFunc (Bin (Subject "timestamp" _ []) _) -> True
             _ -> False
         )
         items

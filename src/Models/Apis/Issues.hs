@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | An issue is the one thing a user triages, and the only object any of this is
 -- read from. Everything else in this area is either a detector feeding issues or
 -- machinery delivering notifications about them:
@@ -527,16 +525,12 @@ data PerformanceData = PerformanceData
 -- | Hash prefix used in otel_logs_and_spans hashes column
 hashPrefix :: IssueType -> Maybe Text
 hashPrefix = \case
-  LogPattern -> Just LogQueries.patHashPrefix
-  LogPatternRateChange -> Just LogQueries.patHashPrefix
+  LogPattern; LogPatternRateChange -> Just LogQueries.patHashPrefix
   RuntimeException -> Just LogQueries.errHashPrefix
   ApiChange -> Just "" -- endpoint hash is stored unprefixed on span hashes
   QueryAlert -> Nothing
   Performance -> Nothing -- detected over span shapes; spans carry no issue hash
-  Frontend -> Nothing
-  Uptime -> Nothing
-  Cron -> Nothing
-  Feedback -> Nothing
+  Frontend; Uptime; Cron; Feedback -> Nothing
 
 
 defaultRecommendedAction :: Text
@@ -2177,8 +2171,7 @@ readRunAuthority query = (accessAuthority =<<) <$> Hasql.interpOne query
 accessAuthority :: (RunAccess, ProjectMembers.Permissions) -> Maybe RunAuthority
 accessAuthority = \case
   (Allowed policy, permission) -> Just RunAuthority{policy, permission}
-  (Unavailable, _) -> Nothing
-  (Stopped, _) -> Nothing
+  (Unavailable, _); (Stopped, _) -> Nothing
 
 
 runContextPolicy :: DB es => RunContext -> Eff es (Maybe ExecutionPolicy)
@@ -3250,8 +3243,7 @@ startConversationRunWith grant enqueue pageContext pid conversation user runId i
   let source = case grant of SessionConversation -> InteractiveRun origin; MemberConversation -> ConversationRun origin
       initialConversation = case origin of
         WebMessage -> Nothing
-        WebConversation -> Just (CTWeb, AE.object [])
-        WebRoutine{} -> Just (CTWeb, AE.object [])
+        WebConversation; WebRoutine{} -> Just (CTWeb, AE.object [])
         WebIssue issue -> Just (CTAnomaly, AE.object ["issue_id" AE..= issue])
   Hasql.transaction TxS.ReadCommitted TxS.Write do
     inserted <-

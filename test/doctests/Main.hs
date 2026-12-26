@@ -78,6 +78,7 @@ main = do
         , "-XLambdaCase"
         , "-XMultiWayIf"
         , "-XNoImplicitPrelude"
+        , "-XOrPatterns"
         , "-XOverloadedLabels"
         , "-XOverloadedLists"
         , "-XOverloadedRecordDot"
