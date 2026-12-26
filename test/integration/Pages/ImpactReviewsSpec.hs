@@ -3666,7 +3666,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
             colored sent = [body ^? AEL.key "color" . AEL._String | (url, body) <- sent, "/checkout/labels/" `T.isInfixOf` url, isJust $ body ^? AEL.key "color"]
         added calls `shouldBe` [AE.encode $ AE.object ["labels" AE..= ([outcomeLabel] :: [Text])] | relabels]
         -- With the check off, a push lands while the label is added: the review labels are taken off again.
-        removed calls `shouldBe` concat [["proof%3A%20incomplete" | relabels], ["proof%3A%20incomplete" | mode == Reviews.CheckOff]]
+        removed calls `shouldBe` ["proof%3A%20incomplete" | True <- [relabels, mode == Reviews.CheckOff]]
         colored calls `shouldBe` [Just $ if verdict == Impact.Matches then "0e8a16" else "b60205" | relabels]
         -- staleProofLabel_removedByAPush: the recording says nothing about new commits.
         when (verdict == Impact.Matches && relabels) do
