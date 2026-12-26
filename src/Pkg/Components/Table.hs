@@ -660,12 +660,14 @@ renderTable tbl =
             do
               span_ [class_ "block px-2 pb-1 text-xs font-semibold text-textStrong"] "Visible columns"
               forM_ tbl.columns $ \column -> label_ [class_ "flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-fillWeak"] do
+                let storageKey = "table-columns:" <> tbl.config.elemID <> ":" <> column.name
                 input_
                   [ type_ "checkbox"
                   , checked_
                   , class_ "checkbox checkbox-xs"
+                  , id_ storageKey -- a morph pairs unnamed checkboxes by position, moving a choice to another column
                   , data_ "column-toggle" column.name
-                  , data_ "column-storage" $ "table-columns:" <> tbl.config.elemID <> ":" <> column.name
+                  , data_ "column-storage" storageKey
                   , [__|init set saved to localStorage.getItem(@data-column-storage) if saved is not null set @data-forced to 'true' then set my.checked to saved is 'true' end
                     on syncColumn if not @data-forced
                       set cell to (closest <[data-table-columns]/>).querySelector('[data-column-key="' + @data-column-toggle + '"]')

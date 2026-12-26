@@ -1758,7 +1758,8 @@ createProjectBody pid isAdmin cp = do
         -- Project details
         div_ [class_ "space-y-4"] do
           formField_ FieldSm def{value = cp.title, placeholder = "My Project"} "Project Name" "title" True Nothing
-          formSelectField_ FieldSm "Timezone" "timeZone" False do
+          -- The browser fills this list once, so a morph must leave it alone.
+          div_ [id_ "timeZoneField", term "hx-morph-skip-children" ""] $ formSelectField_ FieldSm "Timezone" "timeZone" False do
             option_ [value_ cp.timeZone, [__|init repeat for tz in Intl.supportedValuesOf('timeZone') make an Option from tz, tz then call my parentElement.add(it) end|]] $ toHtml cp.timeZone
           formField_ FieldSm def{inputType = "textarea", value = cp.description, placeholder = "What is this project about?", extraAttrs = [rows_ "3"]} "Description" "description" False Nothing
 

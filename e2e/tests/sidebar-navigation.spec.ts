@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { DEMO_PROJECT, makeDashboard, deleteDashboard } from './helpers';
+import { DEMO_PROJECT, makeDashboard, deleteDashboard, mirrorToTf, sql } from './helpers';
 
 const project = `/p/${DEMO_PROJECT}`;
 const cases = [
@@ -270,6 +270,14 @@ test('elements that render themselves survive a swap to the page they are on', a
 // Regression: every view is a projection of one cached snapshot, but each tab still answered with a
 // skeleton and a second request, and the two asked for differently spelled windows, so neither reused it.
 test("switching views shows the loaded inventory without a skeleton between them", async ({ page }) => {
+  test.skip(!process.env.E2E_BASE_URL, "Requires a disposable fixture database");
+  // An empty inventory is never cached, so this needs a container reporting right now.
+  const name = `e2e-warm-tabs-${Date.now()}`;
+  const row = `project_id='${DEMO_PROJECT}' AND series_id='${name}'`;
+  sql(`INSERT INTO otel_metrics (project_id,id,series_id,timestamp,metric_name,metric_type,value,resource___k8s___container___name,resource)
+    VALUES ('${DEMO_PROJECT}',gen_random_uuid(),'${name}',now(),'container.cpu.usage','GAUGE',1,'${name}','${JSON.stringify({ k8s: { container: { name }, node: { name } }, container: { image: { name } } })}');`);
+  mirrorToTf("otel_metrics", row);
+  sql(`DELETE FROM otel_metrics WHERE ${row}`);
   await page.goto(`/p/${DEMO_PROJECT}/infrastructure/hosts`);
   await expect(page.locator("#hostsContainer:not([data-deferred-shell])")).toBeVisible();
   const requests: string[] = [];
@@ -279,4 +287,29 @@ test("switching views shows the loaded inventory without a skeleton between them
   await page.waitForTimeout(500);
   expect(requests.filter((url) => url.includes("deferred=1"))).toEqual([]);
   await expect(page.locator("[data-deferred-shell]")).toHaveCount(0);
+});
+
+// Regression: a morph drops what a script added on load, and that script does not run again.
+test("a swap onto the same page keeps the time zone list and hidden columns", async ({ page }) => {
+  await page.goto(`${project}/settings`);
+  const zones = page.locator('select[name="timeZone"] option');
+  await expect.poll(() => zones.count()).toBeGreaterThan(100);
+  await page.evaluate(() => { (window as any).__swapped = false; document.addEventListener("htmx:after:swap", () => { (window as any).__swapped = true; }); });
+  await page.locator('#main-sidenav a.main-nav-link[aria-label="Settings"]').click();
+  await page.waitForFunction(() => (window as any).__swapped);
+  expect(await zones.count()).toBeGreaterThan(100);
+
+  await page.goto(`${project}/infrastructure/hosts`);
+  const toggle = page.locator('[data-column-toggle]').nth(2);
+  await page.getByRole("button", { name: "Customize", exact: true }).click();
+  await toggle.uncheck();
+  await expect(toggle).toHaveAttribute("data-forced", "true");
+  const refreshed = page.waitForResponse((r) => r.url().includes("deferred=1"));
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("update-query", { detail: { source: "auto-refresh" } })));
+  await refreshed;
+  await page.waitForTimeout(500);
+  await expect(toggle).toHaveAttribute("data-forced", "true");
+  await page.locator('#main-navbar a[href*="/infrastructure/containers"]').click();
+  await expect(page.locator("#containersContainer:not([data-deferred-shell])")).toBeVisible();
+  await expect(page.locator("[data-column-toggle][data-forced]"), "a choice made on Hosts moved to a Containers column").toHaveCount(0);
 });
