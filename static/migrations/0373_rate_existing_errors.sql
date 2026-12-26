@@ -1,5 +1,5 @@
 -- Rate the runtime errors already filed as critical, once, by the same rule as Issues.raiseErrorSeverity.
--- Apart from 0369, so its table lock is not held while this reads the stats.
+-- Apart from 0372, so its table lock is not held while this reads the stats.
 WITH stats AS (
   SELECT error_id, sum(event_count) AS events, count(*) FILTER (WHERE event_count > 0) AS hours
   FROM apis.error_hourly_stats GROUP BY error_id
