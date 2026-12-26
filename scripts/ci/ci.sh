@@ -1182,7 +1182,7 @@ cmd_deploy_worker() { # [sha]
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh worker "$sha"
   # The host's copy follows this checkout's, so a change to how workers are gated reaches the next deploy.
   git show "$sha:scripts/ci/worker-follow.sh" | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow.new && chmod 755 /usr/local/bin/monoscope-worker-follow.new && mv /usr/local/bin/monoscope-worker-follow.new /usr/local/bin/monoscope-worker-follow'"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow now
   refresh_guest "$sha"
 }
 
