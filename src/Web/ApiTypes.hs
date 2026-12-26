@@ -20,6 +20,13 @@ module Web.ApiTypes (
   -- Monitor types
   MonitorInput (..),
   MonitorPatch (..),
+  -- LLM datasets and prompts
+  DatasetSummary (..),
+  DatasetExport (..),
+  ExportCase (..),
+  exportDataset,
+  PromptSummary (..),
+  PromptTemplate (..),
   -- Dashboard types
   DashboardInput (..),
   DashboardPatch (..),
@@ -89,6 +96,7 @@ import GHC.Generics (Rep)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (MonitorInput (..))
 import Models.Apis.Monitors qualified as Monitors
@@ -122,7 +130,7 @@ problem :: ServerError -> ApiProblem -> ServerError
 problem status p = status{errBody = AE.encode (ApiProblemBody p), errHeaders = [("Content-Type", "application/json")]}
 
 
-data Resource = RMonitor | RDashboard | RApiKey | REvent | RProject | REndpoint | RLogPattern | RIncident | RIssue | RTeam | RMember | RUser
+data Resource = RMonitor | RDashboard | RApiKey | REvent | RProject | REndpoint | RLogPattern | RIncident | RIssue | RDataset | RPrompt | RTeam | RMember | RUser
   deriving stock (Eq, Show)
 
 
@@ -195,6 +203,8 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       RLogPattern -> "Log pattern"
       RIncident -> "Incident"
       RIssue -> "Issue"
+      RDataset -> "Dataset"
+      RPrompt -> "Prompt"
       RTeam -> "Team"
       RMember -> "Member"
       RUser -> "User"
@@ -695,6 +705,36 @@ data TeamFull = TeamFull
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema TeamFull
+
+
+data DatasetSummary = DatasetSummary {name :: Text, cases :: Int64, updatedAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetSummary
+
+
+-- | A dataset as Pydantic Evals reads it: @Dataset[str, str, dict].from_dict(...)@.
+data DatasetExport = DatasetExport {name :: Text, cases :: [ExportCase]}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetExport
+
+
+data ExportCase = ExportCase {name :: Text, inputs :: Text, expectedOutput :: Maybe Text, metadata :: Maybe (Map Text Text)}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ExportCase
+
+
+exportDataset :: Text -> [Library.DatasetCase] -> DatasetExport
+exportDataset name cases = DatasetExport{name, cases = [ExportCase{name = c.name, inputs = c.input, expectedOutput = c.expected, metadata = one . ("conversation",) <$> c.conversation} | c <- cases]}
+
+
+data PromptSummary = PromptSummary {name :: Text, liveVersion :: Int32, latestVersion :: Int32, updatedAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema PromptSummary
+
+
+data PromptTemplate = PromptTemplate {name :: Text, version :: Int32, live :: Bool, template :: Text, variables :: [Text], note :: Maybe Text, createdAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema PromptTemplate
 
 
 data TeamInput = TeamInput

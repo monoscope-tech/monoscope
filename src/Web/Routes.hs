@@ -58,6 +58,7 @@ import Pages.Infrastructure qualified as Infrastructure
 import Pages.Issues qualified as IssuesPage
 import Pages.LLM qualified as LLM
 import Pages.LLMEvals qualified as LLMEvals
+import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LiveTail qualified as LiveTail
 import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
@@ -645,6 +646,15 @@ telemetryServer pid =
     , llmSignalRunPost = LLM.llmSignalRunPostH pid
     , llmConversationRatePost = LLMEvals.conversationRatePostH pid
     , llmExperimentGetH = LLMEvals.experimentGetH pid
+    , llmDatasetGetH = LLMLibrary.datasetGetH pid
+    , llmDatasetExportGetH = LLMLibrary.datasetExportGetH pid
+    , llmDatasetDelete = LLMLibrary.datasetDeleteH pid
+    , llmDatasetCasePost = LLMLibrary.datasetCasePostH pid
+    , llmDatasetCaseDelete = LLMLibrary.datasetCaseDeleteH pid
+    , llmPromptGetH = LLMLibrary.promptGetH pid
+    , llmPromptPost = LLMLibrary.promptPostH pid
+    , llmPromptLivePost = LLMLibrary.promptLivePostH pid
+    , llmPromptDelete = LLMLibrary.promptDeleteH pid
     , llmConversationGetH = LLM.conversationGetH pid
     , hostsGetH = Infrastructure.hostsGetH pid
     , hostDetailGetH = Infrastructure.hostDetailGetH pid
@@ -1224,6 +1234,14 @@ type instance Opaque "LLMEvals.ExperimentGet" = LLMEvals.ExperimentGet
 type instance Opaque "LLMEvals.Rated" = LLMEvals.Rated
 type instance Opaque "LLMEvals.RatingForm" = LLMEvals.RatingForm
 type instance Opaque "LLMEvals.RatingRejection" = LLMEvals.RatingRejection
+type instance Opaque "LLMLibrary.DatasetExport" = ApiT.DatasetExport
+type instance Opaque "LLMLibrary.CaseForm" = LLMLibrary.CaseForm
+type instance Opaque "LLMLibrary.DatasetGet" = LLMLibrary.DatasetGet
+type instance Opaque "LLMLibrary.LibraryRejection" = LLMLibrary.LibraryRejection
+type instance Opaque "LLMLibrary.LiveForm" = LLMLibrary.LiveForm
+type instance Opaque "LLMLibrary.PromptForm" = LLMLibrary.PromptForm
+type instance Opaque "LLMLibrary.PromptGet" = LLMLibrary.PromptGet
+type instance Opaque "LLMLibrary.Saved" = LLMLibrary.Saved
 type instance Opaque "LLM.LLMGet" = LLM.LLMGet
 type instance Opaque "LLM.ConversationGet" = LLM.ConversationGet
 type instance Opaque "LLM.SignalForm" = LLM.SignalForm

@@ -18,12 +18,14 @@ import Data.Vector qualified as V
 import Effectful.Dispatch.Dynamic (interpose)
 import Langchain.LLM.Core qualified as Chat
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Bots.Utils qualified as Bot
 import Pages.Components (Deferred (..))
 import Pages.LLM qualified as LLM
 import Pages.LLMEvals qualified as Evals
+import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Telemetry qualified as TelemetryPage
@@ -36,6 +38,8 @@ import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import System.Config (AuthContext (..), EnvConfig (..))
+import Web.ApiHandlers qualified as Api
+import Web.ApiTypes qualified as ApiT
 
 
 spec :: Spec
@@ -251,6 +255,69 @@ spec = around withTestResources do
         ingestSpanLinked tr apiKey trId root Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("task_name", task), ("n_cases", "unknown")] (addUTCTime at now)
       undatasetted <- open (pad "c5") Nothing
       ((.cases) <$> undatasetted.run, (.name) . fst <$> undatasetted.baseline) `shouldBe` (Just Nothing, Nothing)
+
+    it "saves conversations as test cases and exports them for Pydantic Evals" \tr -> do
+      pid <- createTestProject tr "LLM datasets"
+      other <- createTestProject tr "LLM datasets, another project"
+      apiKey <- createTestAPIKey tr pid "datasets"
+      now <- getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
+          save dataset input expected = call tr $ LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm dataset input (Just expected) (Just "conv-1")
+      ingestSpanLinked tr apiKey "d1" "e1" Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-1"), ("gen_ai.input.messages", said "user" "Where is order 12?"), ("gen_ai.output.messages", said "assistant" "Order 12 was lost.")] now
+      -- The conversation's own question and answer fill the form.
+      renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Save as test case", "Where is order 12?", "Order 12 was lost.</textarea>"])
+      forM_ ([("Where is order 12?", "wrong"), ("Where is order 12?", "It ships Monday."), ("Where  is order 12?", "It ships Monday.")] :: [(Text, Text)]) \(input, expected) ->
+        save " refunds " input expected >>= (`shouldBe` Right ()) . void
+      forM_ ([(("", "q"), LLMLibrary.NameInvalid), (("a/b", "q"), LLMLibrary.NameInvalid), (("refunds", " "), LLMLibrary.TextInvalid)] :: [((Text, Text), LLMLibrary.LibraryRejection)]) \((dataset, input), rejection) ->
+        save dataset input "" >>= (`shouldBe` Just rejection) . leftToMaybe
+      -- Saving the same input again corrected its answer; inputs that start alike get names of their own.
+      let source = Just $ one ("conversation", "conv-1")
+          expectedCases = [ApiT.ExportCase "Where is order 12?" "Where is order 12?" (Just "It ships Monday.") source, ApiT.ExportCase "Where is order 12? (2)" "Where  is order 12?" (Just "It ships Monday.") source]
+      exported <- toBaseServantResponse tr $ Api.apiDatasetGet pid "refunds"
+      exported `shouldBe` ApiT.DatasetExport "refunds" expectedCases
+      call tr (LLMLibrary.datasetExportGetH pid "refunds") `shouldReturn` exported
+      AE.toJSON exported ^.. key "cases" . values . key "expected_output" . _String `shouldBe` ["It ships Monday.", "It ships Monday."]
+      toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
+      map (\(d :: Library.Dataset) -> (d.name, d.cases)) (toList listed.rows) `shouldBe` [("refunds", 2)]
+      page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
+      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm/datasets/refunds"]
+      caseId <- maybe (fail "no case") (pure . (.id)) $ viaNonEmpty head detail.cases
+      call tr (LLMLibrary.datasetCaseDeleteH other "refunds" caseId) >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
+      call tr (LLMLibrary.datasetCaseDeleteH pid "refunds" caseId) >>= (`shouldSatisfy` isRight)
+      call tr (LLMLibrary.datasetDeleteH pid "refunds") >>= (`shouldSatisfy` isRight)
+      toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
+
+    it "versions prompts, serves the live one and counts each version's calls" \tr -> do
+      pid <- createTestProject tr "LLM prompts"
+      apiKey <- createTestAPIKey tr pid "prompts"
+      now <- getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          save template note = call tr $ LLMLibrary.promptPostH pid $ LLMLibrary.PromptForm "support" template note
+          live v = call tr $ LLMLibrary.promptLivePostH pid "support" $ LLMLibrary.LiveForm v
+          fetch v = (\p -> (p.version, p.live, p.template, p.variables)) <$> toBaseServantResponse tr (Api.apiPromptGet pid "support" v)
+          prompted n attrs = ingestSpanLinked tr apiKey "f1" ("c" <> show @Text (n :: Int)) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.usage.cost", "0.5")] <> attrs) now
+      save "Help customers of {{company}}." Nothing >>= (`shouldSatisfy` isRight)
+      save "Help {{company}}, briefly." (Just "Shorter") >>= (`shouldSatisfy` isRight)
+      -- A new version waits until someone makes it live.
+      fetch Nothing `shouldReturn` (1, True, "Help customers of {{company}}.", ["company"])
+      fetch (Just 2) `shouldReturn` (2, False, "Help {{company}}, briefly.", ["company"])
+      live 3 >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
+      live 2 >>= (`shouldSatisfy` isRight)
+      fetch Nothing `shouldReturn` (2, True, "Help {{company}}, briefly.", ["company"])
+      prompted 1 [("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "1")]
+      prompted 2 [("gen_ai.prompt.name", "support"), ("gen_ai.prompt.version", "2")]
+      -- Langfuse's SDK names the prompt its own way.
+      prompted 3 [("langfuse.observation.prompt.name", "support"), ("langfuse.observation.prompt.version", "2")]
+      prompted 4 [("gen_ai.prompt.name", "another"), ("gen_ai.prompt.version", "2")]
+      page@(LLMLibrary.PromptPage (PageCtx _ detail)) <- call tr $ LLMLibrary.promptGetH pid "support" from to Nothing
+      fmap (\u -> (u.calls, u.cost)) detail.uses `shouldBe` fromList [("1", (1, Just 0.5)), ("2", (2, Just 1))]
+      renderT page `shouldContainAll` ["Shorter", "Live", "Make live", "$0.5", "gen_ai.prompt.version"]
+      call tr (LLMLibrary.promptDeleteH pid "support") >>= (`shouldSatisfy` isRight)
+      toBaseServantResponse tr (Api.apiPromptsList pid) >>= (`shouldBe` 0) . length
 
     it "bills the assistant from the provider's reported usage, not an estimate" \tr -> do
       let provider = interpose @ELLM.LLM \_ -> \case
