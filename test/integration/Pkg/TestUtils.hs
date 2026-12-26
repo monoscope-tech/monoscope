@@ -1921,7 +1921,11 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 
 -- | Flush TimeFusion's write buffer: a scan without a project filter sees only flushed rows.
 flushTelemetry :: TestResources -> IO ()
-flushTelemetry tr = telemetryDbExec tr "FLUSH" ()
+flushTelemetry tr =
+  try @SomeException (telemetryDbExec tr "FLUSH" ()) >>= \case
+    -- Shards share one TimeFusion, which refuses a flush within ten seconds of another.
+    Left e | "rate-limited" `T.isInfixOf` show e -> threadDelay 10_000_000 >> flushTelemetry tr
+    result -> either throwIO pure result
 
 
 telemetryDbQuery :: forall q r. (PGS.FromRow r, PGS.ToRow q) => TestResources -> PGS.Query -> q -> IO [r]

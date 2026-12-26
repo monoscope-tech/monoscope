@@ -61,6 +61,7 @@ module Models.Apis.Issues (
   selectIssues,
   Signals (..),
   Signal (..),
+  Deployment (..),
   SignalEvidence (..),
   SignalVerdict (..),
   signalVerdict,
@@ -1234,8 +1235,22 @@ signalVerdict issueType firing recoveries longestSecs spam
   | otherwise = SignalIssue
 
 
+-- | Services that began reporting a version, and the open issues first seen on them within the hour after.
+data Deployment = Deployment
+  { version :: Text
+  , environment :: Text
+  , services :: V.Vector Text
+  , deployedAt :: UTCTime
+  , issueIds :: V.Vector IssueId
+  , issueNumbers :: V.Vector Int
+  }
+  deriving stock (Generic, Show)
+  deriving anyclass (HI.DecodeRow)
+
+
 data Signals = Signals
   { signals :: [Signal]
+  , deployments :: [Deployment]
   , filtered :: [(Text, Int)]
   -- ^ Endpoint changes acknowledged automatically, by reason.
   }
@@ -1284,8 +1299,25 @@ selectSignals pid scope since limit = do
                WHERE i.project_id = #{pid} AND a.event = #{IEAcknowledged} AND a.created_by IS NULL
                  AND a.metadata->>'reason' IS NOT NULL AND a.created_at >= #{since}
                GROUP BY 1 ORDER BY 2 DESC |]
+  deployments <-
+    Hasql.interp
+      [HI.sql|
+      WITH deployed AS (
+        SELECT d.version, d.environment, array_agg(d.service ORDER BY d.service) AS services, min(d.first_seen_at) AS at
+        FROM apis.deployments d
+        WHERE d.project_id = #{pid} AND d.first_seen_at >= #{since}
+          AND (#{scope.service}::text IS NULL OR d.service = #{scope.service})
+          AND (#{scope.environment}::text IS NULL OR d.environment = #{scope.environment})
+          AND EXISTS (SELECT 1 FROM apis.deployments b WHERE (b.project_id, b.service, b.environment) = (d.project_id, d.service, d.environment) AND b.first_seen_at < d.first_seen_at)
+        GROUP BY 1, 2
+      )
+      SELECT d.version, d.environment, d.services, d.at, COALESCE(array_agg(i.id ORDER BY i.seq_num) FILTER (WHERE i.id IS NOT NULL), '{}'), COALESCE(array_agg(i.seq_num::bigint ORDER BY i.seq_num) FILTER (WHERE i.id IS NOT NULL), '{}')
+      FROM deployed d LEFT JOIN apis.issues i ON i.project_id = #{pid} AND i.service = ANY(d.services) AND i.issue_type <> ^{enumLit ApiChange}
+        AND i.created_at BETWEEN d.at AND d.at + interval '1 hour' AND i.archived_at IS NULL AND i.spam_at IS NULL
+        AND (d.environment = '' OR i.environment IS NULL OR i.environment = d.environment)
+      GROUP BY 1, 2, 3, 4 ORDER BY d.at DESC LIMIT #{limit} |]
   let byId = Map.fromList [(i.id, i) | i <- issues]
-  pure Signals{signals = [Signal{issue, evidence = e} | e <- evidence, Just issue <- [Map.lookup e.issueId byId]], filtered}
+  pure Signals{deployments, signals = [Signal{issue, evidence = e} | e <- evidence, Just issue <- [Map.lookup e.issueId byId]], filtered}
 
 
 -- | Fold observed schema drift into an open issue without inferring consumer compatibility.

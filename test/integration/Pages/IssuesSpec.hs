@@ -128,6 +128,28 @@ spec = around withTestResources $ describe "Issues" do
     order <- filter (`elem` [outage, slow, kept.id]) . map issueIdOf <$> listRows tr "Inbox" []
     order `shouldBe` [outage, kept.id, slow]
 
+  it "signals: a new service version is a deployment, linked to the issues first seen after it" \tr -> do
+    pid <- createTestProject tr "deploy-signals"
+    apiKey <- createTestAPIKey tr pid "deploy-key"
+    let ago mins = addUTCTime (negate $ mins * 60) frozenTime
+        report service version mins = ingestTraceWithExceptionAttrs tr apiKey ([], [("service.name", service), ("service.version", version), ("deployment.environment.name", "production")], []) "GET /pay" "E" "m" "s" (ago mins)
+        sha = T.replicate 40 "a"
+        deployedBy runAt = do
+          runTestBg frozenTime tr $ BackgroundJobs.recordDeployments runAt
+          PageCtx _ page <- call tr $ IssuesPage.issueSignalsGetH pid Nothing
+          pure (page, [(d.version, V.toList d.services, V.toList d.issueIds) | d <- page.found.deployments])
+    for_ ["pay", "cart"] \service -> report service "v1" 100 >> report service sha 50
+    for_ ["b1", "b2", "b3", "b4", "b5", "b6"] \build -> report "mobile" build 40
+    let failing h service mins = seedIssue tr (issueSeed Issues.RuntimeException h){pid, service = Just service, at = ago mins}
+    linked <- failing "dep-after" "pay" 38
+    failing "dep-before" "pay" 70 >> void (failing "dep-other" "ads" 38)
+    flushTelemetry tr
+    -- The first version of a service is where recording began, not a deployment.
+    snd <$> deployedBy (ago 60) `shouldReturn` []
+    (page, shipped) <- deployedBy frozenTime
+    shipped `shouldBe` [(sha, ["cart", "pay"], [linked])]
+    renderT page `shouldContainAll` ["Deployed aaaaaaa<", "cart, pay · production", "New within an hour", "12.0 min after aaaaaaa deployed", "1 deployment"]
+
   it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
     [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
     linearUp <- newIORef True

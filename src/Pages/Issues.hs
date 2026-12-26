@@ -85,6 +85,7 @@ import Control.Lens (preview, (%~))
 import Data.Aeson qualified as AE
 import Data.Aeson.Types (Pair, Parser, parseMaybe)
 import Data.CaseInsensitive qualified as CI
+import Data.Char (isHexDigit)
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
@@ -2544,22 +2545,23 @@ issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
   div_ [class_ "flex flex-wrap items-center justify-between gap-3"] do
     p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [Just summary, guarded (not . T.null) filteredText, guard (length s.found.signals >= signalsLimit) $> ("showing the latest " <> show signalsLimit <> " findings")]
     navTabStrip_ ViewTabs "Period" "tabs-xs" [(toHtml label, (urls.issues s.projectId).signalsGet $ Just p, s.period == p) | (label, p) <- [("24 hours", "24h"), ("7 days", "7d")] :: [(Text, Text)]]
-  if null s.found.signals
-    then emptyState_ def "No signals in this period" "Errors, alerts, log patterns and slow operations show up here as they are detected."
+  if null s.found.signals && null s.found.deployments
+    then emptyState_ def "No signals in this period" "Errors, alerts, log patterns, slow operations and deployments show up here as they are detected."
     else table_ [class_ "table w-full table-fixed border border-strokeWeak"] do
       thead_ $ tr_ [class_ "text-left text-xs text-textWeak"] do
         th_ [class_ "w-24 max-md:hidden"] "Last signal"
         th_ [class_ "w-40 max-md:hidden"] "Source"
         th_ "Event"
         th_ [class_ "w-28 sm:w-40"] "Finding"
-      tbody_ $ forM_ s.found.signals signalRow
+      tbody_ $ mapM_ snd $ sortWith (Down . fst) $ [(x.evidence.latestAt, signalRow x) | x <- s.found.signals] <> [(d.deployedAt, deploymentRow d) | d <- s.found.deployments]
   where
     verdictOf Issues.Signal{issue, evidence = e} = Issues.signalVerdict issue.issueType e.firing e.recoveries e.longestAlertSecs e.markedSpam
     isNoise verdict = verdict `elem` [Issues.SignalSpam, Issues.SignalFlapping]
     summary =
       let verdicts = verdictOf <$> s.found.signals
           tally = [countNoun n noun | (noun, is) <- [("issue", (== Issues.SignalIssue)), ("improvement", (== Issues.SignalImprovement))], let { n = length $ filter is verdicts }, n > 0] <> [show n <> " noise" | let n = length $ filter isNoise verdicts, n > 0]
-       in countNoun (sum $ (.evidence.events) <$> s.found.signals) "signal" <> bool (": " <> T.intercalate ", " tally) "" (null tally)
+          deployed = if null s.found.deployments then "" else " · " <> countNoun (length s.found.deployments) "deployment"
+       in countNoun (sum $ (.evidence.events) <$> s.found.signals) "signal" <> bool (": " <> T.intercalate ", " tally) "" (null tally) <> deployed
     filteredText = case s.found.filtered of
       [] -> ""
       [(reason, n)] -> countNoun n "endpoint change" <> " filtered automatically (" <> reasonText reason <> ")"
@@ -2568,6 +2570,20 @@ issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
       "endpoint_proven_by_traffic" -> "confirmed by traffic"
       "scanner_probe" -> "from scanners"
       other -> T.replace "_" " " other
+    -- A commit reads as its short form; a release name stays whole.
+    versionText v = if T.length v == 40 && T.all isHexDigit v then T.take 7 v else v
+    deploymentRow d = tr_ [class_ "align-top border-t border-strokeWeak"] do
+      td_ [class_ "max-md:hidden"] $ lastSeenCell_ s.now $ Just d.deployedAt
+      td_ [class_ "max-md:hidden text-xs"] "Deployment"
+      td_ [class_ "min-w-0"] do
+        span_ [class_ "block truncate text-sm font-medium text-textStrong"] $ toHtml $ "Deployed " <> versionText d.version
+        span_ [class_ "block truncate text-xs text-textWeak"] $ toHtml $ T.intercalate " · " $ filter (not . T.null) [T.intercalate ", " $ V.toList d.services, d.environment]
+      td_ [class_ "text-xs"] case V.toList $ V.zip d.issueIds d.issueNumbers of
+        [] -> span_ [class_ "text-textWeak"] "No new issues"
+        started -> do
+          span_ [class_ "block text-textWeak"] "New within an hour"
+          forM_ (take 3 started) \(iid, n) -> a_ ([href_ $ issueDetailUrl s.projectId iid, class_ "mr-1.5 font-medium text-textBrand"] <> navTabAttrs) $ toHtml $ "#" <> show @Text n
+          when (length started > 3) $ toHtml $ "+" <> show @Text (length started - 3)
     signalRow signal@Issues.Signal{issue, evidence = e} = do
       let verdict = verdictOf signal
           noise = isNoise verdict
@@ -2575,6 +2591,7 @@ issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
             T.intercalate " · "
               $ catMaybes
                 [ issue.service
+                , listToMaybe [getDurationNSMS (round $ diffUTCTime (zonedTimeToUTC issue.createdAt) d.deployedAt * 1e9) <> " after " <> versionText d.version <> " deployed" | d <- s.found.deployments, issue.id `V.elem` d.issueIds]
                 , Just $ if e.events == 1 then "1 signal" else countNoun e.events "related signal"
                 , guard (e.issues > 1) $> (show e.issues <> " issues merged")
                 , guard (e.recoveries > 0) $> ("Recovered by itself " <> bool (fmtInt e.recoveries <> " times") "once" (e.recoveries == 1) <> foldMap (\secs -> ", longest " <> getDurationNSMS (round $ secs * 1e9)) e.longestAlertSecs)
