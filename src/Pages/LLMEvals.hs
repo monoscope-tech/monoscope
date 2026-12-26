@@ -36,7 +36,6 @@ module Pages.LLMEvals (
 ) where
 
 import Data.Aeson qualified as AE
-import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
@@ -144,11 +143,8 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
 
 
 recordEvaluations :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
-recordEvaluations ctx pid evals = do
-  saved <- Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
-  -- The LLM tabs would otherwise show the scores from before these.
-  liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< Cache.keys ctx.llmReadsCache
-  pure saved
+recordEvaluations ctx pid evals =
+  Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
 
 
 evaluationCap, runCap, caseCap :: Int64
