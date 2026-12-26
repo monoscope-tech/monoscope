@@ -404,8 +404,7 @@ data SpanEvent = SpanEvent
 
 
 data MetricRecord = MetricRecord
-  { id :: Maybe UUID.UUID
-  , projectId :: UUID.UUID
+  { projectId :: UUID.UUID
   , metricName :: Text
   , metricType :: MetricType
   , metricUnit :: Text
@@ -3172,21 +3171,15 @@ methodStyle = \case
   _ -> "badge-neutral"
 
 
--- | Deterministic point ids make retry and DLQ replay safe on both stores.
--- The series hash intentionally excludes timestamps; the point id includes them.
-metricIdNamespace :: UUID.UUID
-metricIdNamespace = [uuid|5a5e99db-2f4d-58c6-9f8a-b9db1f6139aa|]
-
-
--- | v5 id over 0x1F-joined key parts, in 'metricIdNamespace'.
-metricUuid :: [Text] -> UUID.UUID
-metricUuid = generateNamedV5 metricIdNamespace . encodeUtf8 . T.intercalate "\x1f"
-
-
+-- | One timeseries. With its timestamp it identifies a point: TimeFusion dedups on that
+-- pair, so retries and DLQ replays collapse without a stored point id.
 metricSeriesId :: MetricRecord -> Text
 metricSeriesId MetricRecord{projectId, metricName, metricType, metricUnit, resource, attributes, instrumentationScope} =
   UUID.toText
-    $ metricUuid
+    $ generateNamedV5 [uuid|5a5e99db-2f4d-58c6-9f8a-b9db1f6139aa|]
+    $ encodeUtf8
+    $ T.intercalate
+      "\x1f"
       [ "series"
       , UUID.toText projectId
       , metricName
@@ -3198,36 +3191,20 @@ metricSeriesId MetricRecord{projectId, metricName, metricType, metricUnit, resou
       ]
 
 
-metricId :: MetricRecord -> UUID.UUID
-metricId r@MetricRecord{metricTime, startTimestamp, metricValue} =
-  metricUuid
-    [ "point"
-    , metricSeriesId r
-    , toText $ iso8601Show metricTime
-    , maybe "" (toText . iso8601Show) startTimestamp
-    , encodeText $ AE.toJSON metricValue
-    ]
-
-
-mintMetricIds :: V.Vector MetricRecord -> V.Vector MetricRecord
-mintMetricIds = V.map $ \r -> r{id = Just $ fromMaybe (metricId r) r.id}
-
-
 -- | Write raw metrics to TimeFusion, as 'bulkInsertOtelLogsAndSpansTF' does logs and
--- spans. Mints the deterministic id of any record without one, so a replay keeps its ids.
+-- spans.
 bulkInsertOtelMetrics
   :: (Concurrent :> es, Hasql :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
   => MetricCatalogBuffer
   -> Bool
   -> V.Vector MetricRecord
   -> Eff es (Either WriteFailure ())
-bulkInsertOtelMetrics catalogBuffer tfPgTypes records0 = do
-  let records = mintMetricIds records0
+bulkInsertOtelMetrics catalogBuffer tfPgTypes records = do
   (result, rawPersisted) <-
     if V.null records
       then pure (Right (), False)
       else
-        withWriteBatch "otel_metrics" ((\r -> (UUID.toText r.projectId, r.metricTime, UUID.toText $ fromMaybe (metricId r) r.id)) <$> records)
+        withWriteBatch "otel_metrics" ((\r -> (UUID.toText r.projectId, r.metricTime, metricSeriesId r)) <$> records)
           $ persist (V.length records) (labeled @"timefusion" @Hasql $ insertOtelMetrics tfPgTypes records)
   -- Raw storage is authoritative. Catalog work is buffered and only a full
   -- threshold batch is flushed on the ingestion path.
@@ -3264,7 +3241,6 @@ metricColumns =
       , dateColumn "date" (Just . toText . iso8601Show . utctDay . (.metricTime) . (.rec))
       , tsColumn "start_timestamp" ((.startTimestamp) . (.rec))
       , tsColumn "ingested_at" (Just . (.timestamp) . (.rec))
-      , castColumn "id" "uuid" (\r -> Just (UUID.toText (fromMaybe (metricId r.rec) r.rec.id)))
       , fld "series_id" (Just . metricSeriesId)
       , fld "metric_name" (Just . (.metricName))
       , fld "metric_description" (Just . (.metricDescription))
@@ -3331,30 +3307,12 @@ metricColumns =
 
 -- | Insert metrics into a single store as ONE statement whose text does not
 -- depend on the batch size. See 'unnestInsert' for why that matters.
--- Reports the SUBMITTED count, not @rowsAffected@, and that is load-bearing:
--- the PG leg carries @ON CONFLICT (project_id, timestamp, id) DO NOTHING@, so a
--- replayed export legitimately affects ZERO rows while losing nothing — the
--- conflicting row is already durable. 'unaccountedRows' cannot tell a skipped
--- duplicate from a dropped row, so feeding it @rowsAffected@ makes every replay
--- look like silent under-persistence: it raises 'SilentUnderPersistError', which
--- becomes @Left WriteFailure@, which the gRPC handler reports as
--- @"OTLP write failed: pg-failed"@ and the batch goes to the DLQ.
---
--- The VALUES implementation this replaced used @interpExecute_@ and hard-coded
--- @V.length records@ for exactly this reason, with the same comment ("a chunk
--- either lands whole or throws"); switching to a statement that returns
--- @rowsAffected@ silently changed that contract.
---
--- 'bulkInsertOtelLogsAndSpans' is deliberately NOT changed: it has no
--- @ON CONFLICT@, so affected and submitted are the same number there.
---
--- The statement still throws on a real failure, so a genuinely lost batch is
--- caught by the exception path rather than by row accounting.
+-- Reports the SUBMITTED count, not @rowsAffected@: a chunk lands whole or throws.
 insertOtelMetrics :: DB es => Bool -> V.Vector MetricRecord -> Eff es BulkInsertResult
 insertOtelMetrics usePgTypes records
   | V.null records = pure mempty
   | otherwise = do
-      _affected <- Hasql.use $ HSession.statement () (unnestInsert "otel_metrics" metricColumns " ON CONFLICT (project_id, timestamp, id) DO NOTHING" usePgTypes (V.map (\r -> MetricRow r (jsonToMap r.attributes) (jsonToMap r.resource) (metricValueToNative r.metricValue)) records))
+      _affected <- Hasql.use $ HSession.statement () (unnestInsert "otel_metrics" metricColumns "" usePgTypes (V.map (\r -> MetricRow r (jsonToMap r.attributes) (jsonToMap r.resource) (metricValueToNative r.metricValue)) records))
       pure (BulkInsertResult (fromIntegral (V.length records)))
 
 

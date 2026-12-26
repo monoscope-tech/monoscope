@@ -372,6 +372,8 @@ spec = do
       counted <- metricsQuery tr mpid (Just Charts.DTMetric) "metrics" "metrics | summarize count(*) by bin_auto(timestamp)"
       V.null counted.dataset `shouldBe` False
       tf tr [HI.sql| SELECT count(*)::bigint FROM otel_metrics WHERE project_id = #{mpid.toText} |] `shouldReturn` V.singleton (4 :: Int)
+      -- No point stores an id; the explorer names each by its series and time.
+      tf tr [HI.sql| SELECT count(id)::bigint FROM otel_metrics WHERE project_id = #{mpid.toText} |] `shouldReturn` V.singleton (0 :: Int)
       dbOne tr [sql| SELECT count(*)::int FROM otel_metrics_meta WHERE project_id = ? |] (Only mpid) `shouldReturn` (4 :: Int)
       dbOne tr [sql| SELECT array_to_string(metric_labels, ',') FROM otel_metrics_meta WHERE project_id = ? AND metric_name = 'cpu.usage' |] (Only mpid) >>= (`shouldSatisfy` T.isInfixOf "resource.service.name")
       -- Metric cards query the native scalar column, not the removed telemetry.metrics JSON payload.

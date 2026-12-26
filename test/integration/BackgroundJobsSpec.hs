@@ -392,6 +392,15 @@ spec = around withTestResources do
     expireAfter 2 `shouldReturn` (1, 0)
     expireAfter 2 `shouldReturn` (0, 0)
 
+  it "telemetry expires only for plans that advertise 30 days, never for a project on its own bucket" \tr -> do
+    pids <- forM @[] [("free", False), ("GraduatedPricing", False), ("Bring nothing", False), ("Free", True), ("SystemsPricing", False), ("Open Source", False), ("Some future plan", False)] \(plan, ownBucket) -> do
+      pid <- createTestProject tr $ "retention-" <> plan <> show ownBucket
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = ?, s3_bucket = CASE WHEN ? THEN '{}'::jsonb END WHERE id = ?|] (plan :: Text, ownBucket, pid)
+      dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 1, ?)|] (pid, frozenTime)
+      pure pid
+    expiring <- runTestBg frozenTime tr Projects.thirtyDayRetentionProjects
+    filter (`elem` expiring) pids `shouldBe` take 3 pids
+
   it "auto-provision creates a dashboard per detected namespace once, adopts a manual one, and respects deletion" \tr -> do
     let seedMetric name = dbExec tr [sql|INSERT INTO otel_metrics_meta (project_id, metric_name, metric_type, first_seen_at, last_seen_at, first_timestamp, last_timestamp) VALUES (?, ?, 'SUM', now(), now(), now(), now()) ON CONFLICT DO NOTHING|] (testPid, name :: Text)
         provision = void $ runTestBg frozenTime tr $ BackgroundJobs.processBackgroundJob tr.trATCtx (BackgroundJobs.DashboardsAutoProvision frozenTime)

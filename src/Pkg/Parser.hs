@@ -1083,7 +1083,8 @@ timestampLogFmt colName = [fmt|to_char({colName} at time zone 'UTC', 'YYYY-MM-DD
 
 
 defaultSelectSqlQuery :: Maybe Sources -> [Text]
-defaultSelectSqlQuery (Just SMetrics) = ["id"]
+-- Points store no id: a series and a time name one.
+defaultSelectSqlQuery (Just SMetrics) = ["concat(series_id, '@', timestamp::text) as id"]
 defaultSelectSqlQuery Nothing = defaultSelectSqlQuery (Just SSpans)
 defaultSelectSqlQuery (Just SSpans) =
   [ "id"

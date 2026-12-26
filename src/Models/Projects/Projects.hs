@@ -105,6 +105,7 @@ module Models.Projects.Projects (
   isPaidPlan,
   isFreeTier,
   isByosPlan,
+  thirtyDayRetentionProjects,
   isOnboarding,
   LemonSub (..),
   LemonSubId,
@@ -1616,6 +1617,16 @@ isOnboarding = (== "onboarding") . T.toLower
 -- [True,True,False,False]
 isByosPlan :: Text -> Bool
 isByosPlan = (== "bring your own storage") . T.toLower
+
+
+-- | Projects whose plan advertises 30 days of retention and whose telemetry sits in our bucket.
+-- Plans are listed rather than excluded, so an unlimited, self-hosted or unrecognised plan keeps its data.
+thirtyDayRetentionProjects :: DB es => Eff es [ProjectId]
+thirtyDayRetentionProjects =
+  EHasql.interp
+    [HI.sql|SELECT p.id FROM projects.projects p
+           WHERE lower(p.payment_plan) IN ('free', 'onboarding', 'graduatedpricing', 'bring nothing') AND p.s3_bucket IS NULL
+             AND EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id)|]
 
 
 -- | Payment provider for a project. Stored authoritatively in the

@@ -361,8 +361,7 @@ ingestScrapedBody cfg now body = do
 sampleToMetricRecord :: PrometheusScrapeConfig -> UTCTime -> Prom.Sample -> Telemetry.MetricRecord
 sampleToMetricRecord cfg now s =
   Telemetry.MetricRecord
-    { id = Nothing
-    , projectId = unUUIDId cfg.projectId
+    { projectId = unUUIDId cfg.projectId
     , metricName = s.name
     , metricType = mtype
     , metricUnit = ""

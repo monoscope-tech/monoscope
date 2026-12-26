@@ -5,6 +5,7 @@ module Pages.LLMLibrary (
   promptColumns,
   saveCaseCard_,
   newPrompt_,
+  trashButton_,
   caseDraft,
   datasetGetH,
   datasetExportGetH,
@@ -267,8 +268,12 @@ datasetDetail_ d = page_ do
       [ col "Input" (clamp_ . (.input)) & withAttrs [class_ "min-w-48"]
       , col "Expected answer" (maybe dash_ clamp_ . (.expected)) & withAttrs [class_ "min-w-48"]
       , col "From" (maybe dash_ (\k -> a_ [class_ "text-textBrand hover:underline", href_ $ (urls.traces d.pid).llmConversationGetH k Nothing Nothing (Just "30D")] "Conversation") . (.conversation)) & withAttrs [class_ "w-32"]
-      , col "" (\c -> button_ [type_ "button", class_ "btn btn-xs btn-ghost", Aria.label_ $ "Delete case " <> c.name, hxDelete_ $ (urls.traces d.pid).llmDatasetCaseDelete d.dataset.name c.id, hxConfirm_ "Delete this case?", hxSwap_ "none"] $ faSprite_ "trash" "regular" "h-3.5 w-3.5") & withAttrs [class_ "w-12 text-right"]
+      , col "" (\c -> trashButton_ ("Delete case " <> c.name) ((urls.traces d.pid).llmDatasetCaseDelete d.dataset.name c.id) "Delete this case?") & withAttrs [class_ "w-12 text-right"]
       ]
+
+
+trashButton_ :: Text -> Text -> Text -> Html ()
+trashButton_ label url confirm = button_ [type_ "button", class_ "btn btn-xs btn-ghost", Aria.label_ label, hxDelete_ url, hxConfirm_ confirm, hxSwap_ "none"] $ faSprite_ "trash" "regular" "h-3.5 w-3.5"
 
 
 -- | How much of a case's text its page shows.
