@@ -2371,7 +2371,7 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
                 }
         _ -> row
   let listQuery types = "filter=" <> currentFilterTab <> "&sort=" <> currentSort <> "&period=" <> period <> foldMap ("&service=" <>) serviceFilters <> foldMap ("&type=" <>) types
-      listUrl = (urls.issues pid).listGet (Just currentFilterTab) (Just currentSort) Nothing Nothing Nothing Nothing (Just period) serviceFilters
+      listUrl = (urls.issues pid).listGet (Just currentFilterTab) sortM Nothing Nothing Nothing Nothing (Just period) serviceFilters
       baseUrl = listUrl typeFilters
       paginationConfig =
         Pagination

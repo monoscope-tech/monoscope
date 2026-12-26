@@ -118,16 +118,15 @@ spec = around withTestResources $ describe "Issues" do
     for_ [600, 500, 400] \m -> episode flappy flapSource (ago m) (Just $ ago $ m - 6)
     episode outage outageSource (ago 300) (Just $ ago 100)
     episode outage outageSource (ago 30) Nothing
-    mergedIssues <- runQueryEffect tr $ mapMaybeM (Issues.selectIssueById testPid) [err, dup]
-    length mergedIssues `shouldBe` 2
-    dbExec tr [sql| INSERT INTO apis.issue_activity_log (issue_id, event, created_at, metadata) VALUES (?, 'merged', ?, jsonb_build_object('into', ?::text)), (?, 'acknowledged', ?, '{"reason": "scanner_probe"}') |] (dup, ago 5, err, change, ago 5)
+    Just (kept, [folded]) <- runQueryEffect tr $ mapMaybeM (Issues.selectIssueById testPid) [err, dup] >>= Issues.mergeIssues testPid Nothing Nothing
+    dbExec tr [sql| INSERT INTO apis.issue_activity_log (issue_id, event, created_at, metadata) VALUES (?, 'acknowledged', ?, '{"reason": "scanner_probe"}') |] (change, ago 5)
     (page, became) <- verdicts Nothing
-    [snd <$> find ((== i) . fst) became | i <- [flappy, outage, slow, err, dup, change]] `shouldBe` [Just (Issues.SignalFlapping, 3), Just (Issues.SignalIssue, 2), Just (Issues.SignalImprovement, 1), Just (Issues.SignalIssue, 2), Nothing, Nothing]
+    [snd <$> find ((== i) . fst) became | i <- [flappy, outage, slow, kept.id, folded, change]] `shouldBe` [Just (Issues.SignalFlapping, 3), Just (Issues.SignalIssue, 2), Just (Issues.SignalImprovement, 1), Just (Issues.SignalIssue, 2), Nothing, Nothing]
     renderT page `shouldContainAll` ["Noise: flapping", "Recovered by itself 3 times, longest 6.0 min", "Firing now", "2 issues merged", "Improvement #", "8 signals: 2 issues, 1 improvement, 1 noise", "1 endpoint change filtered automatically (from scanners)"]
     -- A stale critical issue ranks below a firing monitor and anything active today.
     dbExec tr [sql| UPDATE apis.issues SET critical = TRUE, severity = 'critical', created_at = ?, updated_at = ? WHERE id = ? |] (ago 100000, ago 100000, slow)
-    order <- filter (`elem` [outage, slow, err]) . map issueIdOf <$> listRows tr "Inbox" []
-    order `shouldBe` [outage, err, slow]
+    order <- filter (`elem` [outage, slow, kept.id]) . map issueIdOf <$> listRows tr "Inbox" []
+    order `shouldBe` [outage, kept.id, slow]
 
   it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
     [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
