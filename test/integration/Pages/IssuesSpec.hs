@@ -106,6 +106,29 @@ spec = around withTestResources $ describe "Issues" do
     unavailable <- detail tr i2.id
     goldenHtml "issue-api-change-evidence" do toHtml current; toHtml legacy; toHtml unavailable
 
+  it "signals: grouped by the finding they became, noise set apart; the Inbox leads with what is happening now" \tr -> do
+    let ago mins = addUTCTime (negate $ mins * 60) frozenTime
+        seed ty h = seedIssue tr (issueSeed ty h)
+        episode iid source start endM = dbExec tr [sql| INSERT INTO apis.incident_episodes (project_id, source_kind, source_id, issue_id, phase, started_at, last_event_at, closed_at) VALUES (?, 'monitor', ?, ?, ?, ?, ?, ?) |] (testPid, source :: DataUUID.UUID, iid, maybe "active" (const "recovered") endM :: Text, start, fromMaybe start endM, endM)
+        verdicts since = do
+          PageCtx _ page <- call tr $ IssuesPage.issueSignalsGetH testPid since
+          pure (page, [(s.issue.id, (Issues.signalVerdict s.issue.issueType s.evidence.firing s.evidence.recoveries s.evidence.longestAlertSecs s.evidence.markedSpam, s.evidence.events)) | s <- page.found.signals])
+    [flappy, outage, slow, err, dup, change] <- zipWithM seed [Issues.QueryAlert, Issues.QueryAlert, Issues.Performance, Issues.RuntimeException, Issues.RuntimeException, Issues.ApiChange] ["sig-flap", "sig-outage", "sig-slow", "sig-err", "sig-dup", "sig-change"]
+    [flapSource, outageSource] <- replicateM 2 UUID.nextRandom
+    for_ [600, 500, 400] \m -> episode flappy flapSource (ago m) (Just $ ago $ m - 6)
+    episode outage outageSource (ago 300) (Just $ ago 100)
+    episode outage outageSource (ago 30) Nothing
+    mergedIssues <- runQueryEffect tr $ mapMaybeM (Issues.selectIssueById testPid) [err, dup]
+    length mergedIssues `shouldBe` 2
+    dbExec tr [sql| INSERT INTO apis.issue_activity_log (issue_id, event, created_at, metadata) VALUES (?, 'merged', ?, jsonb_build_object('into', ?::text)), (?, 'acknowledged', ?, '{"reason": "scanner_probe"}') |] (dup, ago 5, err, change, ago 5)
+    (page, became) <- verdicts Nothing
+    [snd <$> find ((== i) . fst) became | i <- [flappy, outage, slow, err, dup, change]] `shouldBe` [Just (Issues.SignalFlapping, 3), Just (Issues.SignalIssue, 2), Just (Issues.SignalImprovement, 1), Just (Issues.SignalIssue, 2), Nothing, Nothing]
+    renderT page `shouldContainAll` ["Noise: flapping", "Recovered by itself 3 times, longest 6 minutes", "Firing now", "2 issues merged", "Improvement #", "1 endpoint change filtered automatically (1 from scanners)"]
+    -- A stale critical issue ranks below a firing monitor and anything active today.
+    dbExec tr [sql| UPDATE apis.issues SET critical = TRUE, severity = 'critical', created_at = ?, updated_at = ? WHERE id = ? |] (ago 100000, ago 100000, slow)
+    order <- filter (`elem` [outage, slow, err]) . map issueIdOf <$> listRows tr "Inbox" []
+    order `shouldBe` [outage, err, slow]
+
   it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
     [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
     linearUp <- newIORef True

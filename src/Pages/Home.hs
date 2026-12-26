@@ -365,7 +365,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       cardMeta_ (Just $ fromMaybe NeutralBadge $ severityTone i.base.severity) label ("#" <> show i.base.seqNum) do
         span_ [class_ "font-medium text-textStrong"] $ toHtml label
         span_ [class_ "ml-auto shrink-0"] $ toHtml $ agoText d.now $ zonedTimeToUTC i.base.createdAt
-      p_ [class_ "text-[15px] leading-snug font-medium text-textStrong line-clamp-2 break-words"] $ renderIssueTitle_ i
+      p_ [class_ "text-[15px] leading-snug font-medium text-textStrong line-clamp-2 break-words"] $ renderIssueTitle_ i.base
       issuePreview_ Nothing i
       let buckets = toList i.activityBuckets
           peak = foldr max 1 buckets
