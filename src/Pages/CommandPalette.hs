@@ -219,7 +219,7 @@ renderDynamicItems pid recents issues monitors dashboards =
         "Dashboard"
         [cmdItem pid CKChild (urls.dashboardsGetList pid Nothing Nothing Nothing Nothing Nothing Nothing def) [data_ "cmd-category" "dashboards", hidden_ ""] "dashboard" "All Dashboards" "Page"]
         [(urls.dashboardsGet pid (UUIDId d.id) Nothing Nothing Nothing Nothing [], if T.null d.title then "Untitled Dashboard" else d.title) | d <- dashboards]
-      section "issues" "bug" "Issues" "Issue" [] [((urls.issues pid).detailGet (UUIDId i.id) Nothing Nothing Nothing Nothing Nothing, i.title) | i <- issues]
+      section "issues" "bug" "Issues" "Issue" [] [((urls.issues pid).detailGet (UUIDId i.id) Nothing Nothing Nothing Nothing Nothing Nothing, i.title) | i <- issues]
       section "monitors" "list-check" "Monitors" "Monitor" [] [((urls.monitors pid).listGet Nothing Nothing <> "?highlight=" <> show m.id, m.title) | m <- monitors]
   where
     section category icon label badge extras items = do

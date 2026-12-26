@@ -102,7 +102,7 @@ spec = around withTestResources $ describe "Issues" do
     hashed.tp.since `shouldBe` Just "14D"
     let (from, to) = ("2026-09-02T06:04:43Z", "2026-09-02T10:04:43Z")
     absolute <-
-      forM [IssuesPage.issueDetailGetH testPid i0.id, IssuesPage.issueDetailHashGetH testPid i0.targetHash] \h ->
+      forM [\a b c d e -> IssuesPage.issueDetailGetH testPid i0.id a b c d e Nothing, IssuesPage.issueDetailHashGetH testPid i0.targetHash] \h ->
         viewOf tr (h Nothing Nothing (Just from) (Just to) Nothing)
     map (\v -> (v.tp.from, v.tp.to, v.isFirst)) absolute `shouldBe` replicate 2 (Just from, Just to, False)
     dbExec tr [sql| UPDATE apis.anomalies SET field_evidence='null'::jsonb WHERE project_id=? |] (Only testPid)
@@ -307,7 +307,7 @@ spec = around withTestResources $ describe "Issues" do
     let spanTrace = "5d0e0000000000000000000000000001"
     ingestSpanLinked tr apiKey spanTrace "5d0e000000000001" Nothing "GET /checkout" [] frozenTime
     traced <- errorIssue "SyntaxError" "JSON parse failed" "at parse (a.js:1)" Nothing (Just spanTrace) (Just "checkout") Nothing
-    fmap fst . (.traceRef) <$> viewOf tr (IssuesPage.issueDetailGetH testPid traced (Just "true") Nothing Nothing Nothing Nothing) `shouldReturn` Just spanTrace
+    fmap fst . (.traceRef) <$> viewOf tr (IssuesPage.issueDetailGetH testPid traced (Just "true") Nothing Nothing Nothing Nothing Nothing) `shouldReturn` Just spanTrace
     let fetchTrace tr' t = call tr' $ Trace.traceH testPid t (Just frozenTime) Nothing Nothing (Just "true") Nothing
         starved = tr{trATCtx = (tr.trATCtx){config = (tr.trATCtx.config){traceViewTimeoutSecs = 0}}}
     fetchTrace tr spanTrace >>= \case Trace.TraceDetails{} -> pass; _ -> expectationFailure "default budget renders the trace"
@@ -499,14 +499,18 @@ spec = around withTestResources $ describe "Issues" do
             Header loc -> pure loc
             _ -> fail "no Location"
     void $ eventually (stepTo Telemetry.Older (IssuesPage.EventRef tc (at 0))) (T.isInfixOf tb)
-    stepTo Telemetry.Older (IssuesPage.EventRef ta (at (-600))) >>= (`shouldSatisfy` T.isInfixOf ta)
+    stepTo Telemetry.Older (IssuesPage.EventRef ta (at (-600))) >>= (`shouldSatisfy` \loc -> all (`T.isInfixOf` loc) [ta, "end=older"])
+    stepTo Telemetry.Newer (IssuesPage.EventRef ta (at (-600))) >>= (`shouldNotSatisfy` T.isInfixOf "end=")
+    -- issueStep_deadEndSaysSo: that click took 2s, changed nothing and said nothing.
+    oldest <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef ta (at (-600))) (Just Telemetry.Older))
+    map (`T.isInfixOf` oldest) ["No earlier event in the day before this one", "step?dir=older", "step?dir=newer"] `shouldBe` [True, False, True]
     -- A triage edit must not move a chosen event's window off the event.
     dbExec tr [sql| UPDATE apis.issues SET updated_at=? WHERE id=? |] (at 86400, iid)
-    chosen <- viewOf tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300)))
+    chosen <- viewOf tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))) Nothing
     (chosen.traceRef, chosen.tp.from, chosen.tp.to) `shouldBe` (Just (tb, at (-300)), Just "2024-12-31T21:55:00Z", Just "2025-01-01T01:55:00Z")
     -- issueActivity_timelineDoesNotWaitOnTheTrace: the journey reads the issue's trace, which took
     -- 42s on prod, and the comments and timeline sat behind it.
-    page <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))))
+    page <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))) Nothing)
     let tagWith marker = find (T.isInfixOf marker) (T.splitOn "<" page)
     (T.isInfixOf "trace_id" <$> tagWith "id=\"issue-activity\"", T.isInfixOf "trace_id" <$> tagWith "hx-select=\"#issue-journey\"") `shouldBe` (Just False, Just True)
 
@@ -678,7 +682,7 @@ spec = around withTestResources $ describe "Issues" do
     apiChangeIds tr = map fromOnly <$> dbQuery tr [sql| SELECT id FROM apis.issues WHERE project_id=? AND issue_type='api_change' ORDER BY created_at |] (Only testPid)
     issuesOfType tr ty = dbQuery @_ @(Issues.IssueId, Text) tr [sql| SELECT id, title FROM apis.issues WHERE project_id = ? AND issue_type = ? ORDER BY title |] (testPid, ty)
     inner = fmap \(PageCtx _ x) -> x
-    detail tr iid = inner $ call tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing Nothing
+    detail tr iid = inner $ call tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing Nothing Nothing
     detailView tr = found . detail tr
     viewOf tr = found . inner . call tr
     found act =

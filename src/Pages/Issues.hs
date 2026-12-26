@@ -417,16 +417,16 @@ issueBulkActionsPostH pid action durationM valueM items = do
       addRespHeaders Bulk
 
 
-issueDetailGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueById pid issueId
+issueDetailGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> Maybe Telemetry.EventStep -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
+issueDetailGetH pid issueId firstM sinceM fromM toM eventM endM = issueDetailCore pid firstM eventM endM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueById pid issueId
 
 
 issueDetailHashGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailHashGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueByHash pid issueId Issues.AnyIssue
+issueDetailHashGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM Nothing (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueByHash pid issueId Issues.AnyIssue
 
 
-issueDetailCore :: Projects.ProjectId -> Maybe Text -> Maybe EventRef -> TimePicker.TimePicker -> ATAuthCtx (Maybe Issues.Issue) -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailCore pid firstM eventM requestedRange fetchIssue = do
+issueDetailCore :: Projects.ProjectId -> Maybe Text -> Maybe EventRef -> Maybe Telemetry.EventStep -> TimePicker.TimePicker -> ATAuthCtx (Maybe Issues.Issue) -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
+issueDetailCore pid firstM eventM endM requestedRange fetchIssue = do
   (sess, project, bw) <- mkPageCtx pid
   issueM <- fetchIssue
   now <- Time.currentTime
@@ -576,7 +576,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
       addRespHeaders
         $ PageCtx bwconf
         $ IssueFound
-        $ let view = IssueView{pid, issue, requestId, apiEvidence, traceRef = mTraceRef, selectedAt, replaySession, errM = errorM, patternM, now, isFirst, tp, stateEvent, canResolve, members, tagCounts, errHourlyFrom, rollupSqlSig = Nothing}
+        $ let view = IssueView{pid, issue, requestId, apiEvidence, traceRef = mTraceRef, selectedAt, endM, replaySession, errM = errorM, patternM, now, isFirst, tp, stateEvent, canResolve, members, tagCounts, errHourlyFrom, rollupSqlSig = Nothing}
            in view{rollupSqlSig = issueRollupSql view <&> \(sql, _) -> Widget.sqlSignature secret pid [] def{Widget.rollupSql = Just sql}}
   where
     -- A lookup that only decides whether an optional panel renders: a throw or a 10s stall
@@ -588,17 +588,17 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
 
 -- | ‹ › stepping (and Recommended): the matching event carrying the issue's hash within a day of
 -- @current@ (the hash predicate is an unindexed array scan, so the window is the cost bound). With
--- none the reader stays on @current@: a redirect cannot carry a toast, and the default event would
--- lose their place.
+-- none the reader stays on @current@, and @end@ turns that arrow off. A lookup that failed or timed
+-- out is not an end.
 issueStepGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Telemetry.EventStep -> Maybe EventRef -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 issueStepGetH pid issueId dirM current = do
   _ <- Projects.sessionAndProject pid
   issueM <- Issues.selectIssueById pid issueId
   from <- maybe Time.currentTime (pure . (.at)) current
   nextM <-
-    join . join <$> forM (issueHashKey =<< issueM) \key ->
+    join <$> forM (issueHashKey =<< issueM) \key ->
       tryWithin (Just 5_000_000) "ISSUE_STEP" ["issue_id" AE..= issueId] $ Hasql.withHasqlTimefusion $ Telemetry.adjacentHashEvent pid key (fromMaybe Telemetry.Older dirM) from
-  pure $ addHeader ((urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing (uncurry EventRef <$> nextM <|> current)) NoContent
+  pure $ addHeader ((urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing (uncurry EventRef <$> join nextM <|> current) (dirM <* guard (nextM == Just Nothing))) NoContent
 
 
 -- | @secs@ either side of @t@.
@@ -607,7 +607,7 @@ windowAround secs t = TimePicker.TimePicker Nothing (Just $ isoT $ addUTCTime (-
 
 
 issueDetailUrl :: Projects.ProjectId -> Issues.IssueId -> Text
-issueDetailUrl pid iid = (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+issueDetailUrl pid iid = (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing Nothing
 
 
 issuesListUrl :: Projects.ProjectId -> Text
@@ -973,6 +973,8 @@ data IssueView = IssueView
   , apiEvidence :: Maybe ([ApiChanges.AnomalyVM], Maybe SchemaLearning.CatalogEntry)
   , traceRef :: Maybe (Text, UTCTime)
   , selectedAt :: UTCTime
+  , endM :: Maybe Telemetry.EventStep
+  -- ^ The direction stepping found no further event in.
   , replaySession :: Maybe (Text, Replay.SessionMeta)
   , errM :: Maybe ErrorPatterns.ErrorPatternL
   , patternM :: Maybe LogPatterns.LogPattern
@@ -1360,7 +1362,7 @@ eventCard_ :: IssueView -> Html ()
 -- @--event-nav-h@ is the navigator's height (h-10 + h-9 + its 1px border); the trace
 -- waterfall's sticky rows and the jump-link landing offset read it.
 eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflow-clip [--event-nav-h:77px]"] do
-  let occurrenceUrl useFirst = (urls.issues pid).detailGet issue.id (guard useFirst $> "true") (nonEmptyT tp.since) (nonEmptyT tp.from) (nonEmptyT tp.to) Nothing
+  let occurrenceUrl useFirst = (urls.issues pid).detailGet issue.id (guard useFirst $> "true") (nonEmptyT tp.since) (nonEmptyT tp.from) (nonEmptyT tp.to) Nothing Nothing
       -- Only issues keyed by an event hash have a stream of occurrences to step through.
       hasOccurrences = isJust (Issues.hashPrefix issue.issueType) && not isLogPatternIssue && issue.issueType /= Issues.ApiChange
   nav_ [id_ "issue-event-nav", class_ "sticky top-0 z-20 bg-bgRaised border-b border-strokeWeak", Aria.label_ "Issue evidence"] do
@@ -1372,9 +1374,11 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
       div_ [class_ "ml-auto flex items-center gap-1 text-xs"] do
         when hasOccurrences do
           span_ [class_ "text-textWeak mr-1 max-md:hidden"] "Occurrence"
-          whenJust traceRef \(tid, at) -> forM_ ([(Telemetry.Older, "chevron-left", "Earlier event"), (Telemetry.Newer, "chevron-right", "Later event")] :: [(Telemetry.EventStep, Text, Text)]) \(dir, icon, tip) ->
-            a_ [href_ $ (urls.issues pid).stepGet issue.id (Just dir) (Just $ EventRef tid at), class_ "px-1.5 py-1 rounded text-textWeak hover:text-textStrong hover:bg-fillWeaker", Aria.label_ tip, term "data-tippy-content" tip]
-              $ faSprite_ icon "regular" "w-3 h-3"
+          whenJust traceRef \(tid, at) -> forM_ ([(Telemetry.Older, "chevron-left", "Earlier event", "No earlier event in the day before this one"), (Telemetry.Newer, "chevron-right", "Later event", "No later event in the day after this one")] :: [(Telemetry.EventStep, Text, Text, Text)]) \(dir, icon, tip, endTip) ->
+            let arrow_ attrs tip' cls = a_ (attrs <> [class_ $ "px-1.5 py-1 rounded " <> cls, Aria.label_ tip', term "data-tippy-content" tip']) $ faSprite_ icon "regular" "w-3 h-3"
+             in if endM == Just dir
+                  then arrow_ [role_ "link", Aria.disabled_ "true", tabindex_ "0"] endTip "text-textDisabled cursor-not-allowed"
+                  else arrow_ [href_ $ (urls.issues pid).stepGet issue.id (Just dir) (Just $ EventRef tid at)] tip "text-textWeak hover:text-textStrong hover:bg-fillWeaker"
           forM_ ([(True, isFirst, "Show the first occurrence", "First"), (False, not isFirst, "Show the most recent occurrence", "Recent")] :: [(Bool, Bool, Text, Text)]) \(useFirst, active, tip, lbl) ->
             a_ [href_ $ occurrenceUrl useFirst, class_ $ "px-2 py-1 rounded " <> bool "text-textWeak hover:text-textStrong hover:bg-fillWeaker" "bg-fillBrand-weak text-textBrand font-medium" active, term "data-tippy-content" tip] $ toHtml lbl
           a_ [href_ $ (urls.issues pid).stepGet issue.id (Just Telemetry.Recommended) Nothing, class_ "px-2 py-1 rounded text-textWeak hover:text-textStrong hover:bg-fillWeaker", term "data-tippy-content" "The last day's event with the most context: a replay, then a user, then a URL"] "Recommended"

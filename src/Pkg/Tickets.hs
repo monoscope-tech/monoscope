@@ -368,7 +368,7 @@ openTicket pid iid by fixM = runExceptT do
   if claimed == 0
     then maybe (throwE FilingInProgress) (pure . Existing) =<< lift (issueTicket iid)
     else do
-      let issueUrl = hostPath cfg.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+      let issueUrl = hostPath cfg.hostUrl $ (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing Nothing
           body = ticketBody issue issueUrl published
       ticket <-
         ExceptT
