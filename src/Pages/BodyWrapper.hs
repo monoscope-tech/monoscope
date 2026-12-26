@@ -136,7 +136,7 @@ menu lang pid =
   , ("Real User Monitoring", urls.rumRedirect pid [] [], "web")
   , ("Product Analytics", urls.productRedirect pid [], "users")
   , (I18n.t lang "nav.infrastructure", (urls.traces pid).hostsGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "server")
-  , ("LLM & Agents", (urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "sparkles")
+  , ("LLM & Agents", (urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "sparkles")
   , (I18n.t lang "nav.api_catalog", apiCatalogUrl pid Nothing, "swap")
   , ("Repositories", urls.repositoriesGet pid Nothing Nothing, "code-branch")
   ]
@@ -1488,7 +1488,7 @@ navFlyoutItems pid = \case
   "Infrastructure" -> [(label, link pid Nothing Nothing Nothing) | (label, link) <- Components.infrastructureTabs]
   "Real User Monitoring" -> [("Dashboard", urls.rumRedirect pid [] []), ("Sessions", urls.rumRedirect pid ["sessions"] [])]
   "Product Analytics" -> [("Dashboard", urls.productRedirect pid []), ("People", urls.productRedirect pid [("activeTabSlug", Just "persons")]), ("Cohorts", urls.cohortsGet pid)]
-  "LLM & Agents" -> [(label, (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) | (label, view) <- [("Conversations", "conversations"), ("Topics", "topics"), ("Evals", "evals"), ("Experiments", "experiments"), ("Datasets", "datasets"), ("Prompts", "prompts")]] <> [("LLM calls", llmCallsUrl pid Nothing Nothing Nothing), ("Dashboard", urls.llmDashboardRedirect pid [])]
+  "LLM & Agents" -> [(label, (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) | (label, view) <- [("Conversations", "conversations"), ("Topics", "topics"), ("Evals", "evals"), ("Experiments", "experiments"), ("Datasets", "datasets"), ("Prompts", "prompts")]] <> [("LLM calls", llmCallsUrl pid Nothing Nothing Nothing), ("Dashboard", urls.llmDashboardRedirect pid [])]
   -- API Docs carries no host: it is the whole project's learned spec. The
   -- per-host and per-endpoint scopes are reached from the catalog rows.
   "API Catalog" -> [("Incoming", apiCatalogUrl pid (Just "Incoming")), ("Outgoing", apiCatalogUrl pid (Just "Outgoing")), ("API Docs", urls.apiCatalogDocs pid Nothing (Just "Incoming") Nothing)]

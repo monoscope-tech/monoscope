@@ -656,18 +656,18 @@
 </div>
 </form>
 </div>
-<div class="flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3">
+<div class="flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3" _="on click from &lt;button[data-hx-get]/&gt; in me set list to closest &lt;[id$=&quot;_page&quot;]/&gt; then if list call list.scrollIntoView()">
 <div class="flex items-center gap-4">
 <span class="text-sm text-textWeak tabular-nums">1-3 of 3</span>
 <div class="flex gap-1">
-<button class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button">
+<button aria-label="Previous page" class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button" disabled>
 <svg class="icon w-4 h-4" width="1em" height="1em" viewBox="0 0 320 512">
 <g>
 <path d="M15 239c-9.4 9.4-9.4 24.6 0 33.9L207 465c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9L65.9 256 241 81c9.4-9.4 9.4-24.6 0-33.9s-24.6-9.4-33.9 0L15 239z" stroke="currentColor" />
 </g>
 </svg>
 </button>
-<button class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button">
+<button aria-label="Next page" class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button" disabled>
 <svg class="icon w-4 h-4" width="1em" height="1em" viewBox="0 0 320 512">
 <g>
 <path d="M305 239c9.4 9.4 9.4 24.6 0 33.9L113 465c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l175-175L79 81c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0L305 239z" stroke="currentColor" />
@@ -679,8 +679,8 @@
 <div class="max-md:hidden flex items-center gap-2">
 <span class="text-sm text-textWeak mr-2">Items per page</span>
 <div class="flex rounded-md border border-strokeWeak overflow-hidden">
-<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=25" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">25</button>
-<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=50" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">50</button>
+<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=25" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">25</button>
+<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=50" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">50</button>
 <button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-fillWeak text-textStrong" type="button">100</button>
 </div>
 </div>
@@ -1136,18 +1136,18 @@
 </div>
 </form>
 </div>
-<div class="flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3">
+<div class="flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3" _="on click from &lt;button[data-hx-get]/&gt; in me set list to closest &lt;[id$=&quot;_page&quot;]/&gt; then if list call list.scrollIntoView()">
 <div class="flex items-center gap-4">
 <span class="text-sm text-textWeak tabular-nums">1-1 of 3</span>
 <div class="flex gap-1">
-<button class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button">
+<button aria-label="Previous page" class="p-1.5 rounded border border-strokeWeak opacity-40 cursor-not-allowed" type="button" disabled>
 <svg class="icon w-4 h-4" width="1em" height="1em" viewBox="0 0 320 512">
 <g>
 <path d="M15 239c-9.4 9.4-9.4 24.6 0 33.9L207 465c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9L65.9 256 241 81c9.4-9.4 9.4-24.6 0-33.9s-24.6-9.4-33.9 0L15 239z" stroke="currentColor" />
 </g>
 </svg>
 </button>
-<button class="p-1.5 rounded border border-strokeWeak hover:bg-fillWeak cursor-pointer" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=1&amp;per_page=1" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">
+<button aria-label="Next page" class="p-1.5 rounded border border-strokeWeak hover:bg-fillWeak cursor-pointer" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=1&amp;per_page=1" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">
 <svg class="icon w-4 h-4" width="1em" height="1em" viewBox="0 0 320 512">
 <g>
 <path d="M305 239c9.4 9.4 9.4 24.6 0 33.9L113 465c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l175-175L79 81c-9.4-9.4-9.4-24.6 0-33.9s24.6-9.4 33.9 0L305 239z" stroke="currentColor" />
@@ -1159,9 +1159,9 @@
 <div class="max-md:hidden flex items-center gap-2">
 <span class="text-sm text-textWeak mr-2">Items per page</span>
 <div class="flex rounded-md border border-strokeWeak overflow-hidden">
-<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=25" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">25</button>
-<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=50" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">50</button>
-<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=100" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerHTML" data-hx-push-url="true">100</button>
+<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=25" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">25</button>
+<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=50" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">50</button>
+<button class="cursor-pointer px-3 py-1.5 text-sm font-medium transition-colors bg-bgRaised text-textWeak hover:bg-fillWeak" type="button" data-hx-get="/p/<uuid>/issues?filter=Inbox&amp;period=24h&amp;type[]=api_change&amp;page=0&amp;per_page=100" data-hx-push-url="true" data-hx-target="#anomalyListContainer" data-hx-select="#anomalyListContainer" data-hx-swap="outerMorph">100</button>
 </div>
 </div>
 </div>

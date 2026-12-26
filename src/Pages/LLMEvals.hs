@@ -596,7 +596,7 @@ experimentGetH pid key baselineP fromP toP sinceP = do
     $ PageCtx
       bw
         { pageTitle = "LLM & Agents"
-        , pageTitleUrl = Just $ windowed window ((urls.traces pid).llmGetH (Just "experiments") Nothing Nothing Nothing Nothing) Nothing
+        , pageTitleUrl = Just $ windowed window ((urls.traces pid).llmGetH (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing) Nothing
         , pageTitleSuffix = Just $ maybe "Experiment" (truncateText 60 . (.name)) run
         , menuItem = Just "LLM & Agents"
         }

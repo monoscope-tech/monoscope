@@ -136,7 +136,7 @@ instance Outcome Saved where
     VersionSaved pid name _ -> Just $ (urls.traces pid).llmPromptGetH name Nothing Nothing Nothing
     WentLive pid name _ -> Just $ (urls.traces pid).llmPromptGetH name Nothing Nothing Nothing
     where
-      tab pid v = (urls.traces pid).llmGetH (Just v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+      tab pid v = (urls.traces pid).llmGetH (Just v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   outcomeToast =
     Just . \case
       CaseSaved name -> successToast $ "Saved to " <> name
@@ -185,7 +185,7 @@ libraryCtx :: Projects.ProjectId -> Text -> Text -> BWConfig -> BWConfig
 libraryCtx pid view title bw =
   bw
     { pageTitle = "LLM & Agents"
-    , pageTitleUrl = Just $ (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+    , pageTitleUrl = Just $ (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     , pageTitleSuffix = Just $ truncateText 60 title
     , menuItem = Just "LLM & Agents"
     }
