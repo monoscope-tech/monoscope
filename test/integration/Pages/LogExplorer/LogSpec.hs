@@ -476,7 +476,7 @@ spec = do
       -- A query the log list can't draw opens on the chart that can, drawn with the page.
       agg <- explorerPage tr testPid (Just "name == \"GET\" | summarize count() by name") Nothing Nothing
       (any (T.isInfixOf " checked") (tagsWith ["id=\"viz-top_list\""] agg), "&quot;type&quot;:&quot;top_list&quot;" `T.isInfixOf` agg) `shouldBe` (True, True)
-      alertForm <- renderT <$> call tr (Log.alertFormH testPid Nothing)
+      alertForm <- renderT <$> call tr (Log.alertFormH testPid Nothing Nothing)
       -- The detail container replaces an in-flight request (htmx's default queue dropped the new
       -- click and froze the loader); the viz container takes its type from the checked tab and
       -- draws a chart tab with the page; the trace overlay is no scroll container; the editor's

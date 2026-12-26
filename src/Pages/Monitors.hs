@@ -306,7 +306,7 @@ monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow condition
           p_ [class_ "text-sm text-textStrong py-2"] "A chart threshold is crossed"
         SelectCondition choice ->
           let isThresholdType = maybe True (== "threshold_exceeded") choice
-           in formSelectFieldWith_ FieldSm def{extraAttrs = [term "hx-on:change" "document.getElementById('thresholds').open = this.value == 'threshold_exceeded'"]} "Alert when" "conditionType" False do
+           in formSelectFieldWith_ FieldSm def{extraAttrs = [term "hx-on:change" "document.getElementById('thresholds').open = this.form.elements.alertThreshold.required = this.value == 'threshold_exceeded'"]} "Alert when" "conditionType" False do
                 option_ ([value_ "threshold_exceeded"] <> [selected_ "" | isThresholdType]) "chart threshold is crossed"
                 option_ ([value_ "has_matches"] <> [selected_ "" | not isThresholdType]) "the query has any results"
 
