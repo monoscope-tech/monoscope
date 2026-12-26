@@ -277,9 +277,11 @@ wholeHourWindow = 6 * 3600
 -- partial hour would otherwise be read raw on every refresh, and a week back that is a 10-60s scan
 -- of cold storage (2026-11-22's burst).
 windowUnits :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> TimePicker.TimeWindow -> Eff es [Unit]
-windowUnits pid window = tierUnits pid start window.toTime
-  where
-    start = if diffUTCTime window.toTime window.fromTime >= wholeHourWindow then toHour floor window.fromTime else window.fromTime
+windowUnits pid window = tierUnits pid (unitsStart window) window.toTime
+
+
+unitsStart :: TimePicker.TimeWindow -> UTCTime
+unitsStart window = if diffUTCTime window.toTime window.fromTime >= wholeHourWindow then toHour floor window.fromTime else window.fromTime
 
 
 -- | The window's units through TimeFusion's @llm_1h@ tier: one query that TF serves from whole
@@ -507,7 +509,10 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
       -- An unset picker stays unset, so each tab opens on its own default window.
       tabLink v = (urls.traces pid).llmGetH (Just $ viewParam v) Nothing Nothing Nothing Nothing (nonEmptyT fromP) (nonEmptyT toP) (nonEmptyT sinceP) Nothing
   body <- withDeferredBody deferredM "llmContainer" url (tableSkeleton_ 8) do
-    let conversationsIn = windowUnits pid window >>= \units -> (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap)) <$> (withFailedScores <$> Evals.selectEvaluations pid window.fromTime window.toTime Nothing <*> withJudged pid (conversationsOf units))
+    let conversationsIn = do
+          units <- windowUnits pid window
+          (evals, scoresCapped) <- Evals.selectEvaluations pid (unitsStart window) window.toTime Nothing
+          (,bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped) . withFailedScores evals <$> withJudged pid (conversationsOf units)
         reset = link view Nothing Nothing Nothing Nothing Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, Pydantic AI, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
@@ -604,7 +609,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
                     }
               }
       ScoresView -> do
-        evals <- Evals.selectEvaluations pid window.fromTime window.toTime Nothing
+        (evals, capped) <- Evals.selectEvaluations pid window.fromTime window.toTime Nothing
         let summaries = Evals.summarise evals
         pure
           $ ScoresBody
@@ -614,7 +619,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
               , features =
                   base.features
                     { rowLink = Just \s -> scoreExplorerUrl s.name
-                    , resultSummary = Just $ countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result"
+                    , resultSummary = Just $ countNoun (length summaries) "score" <> " from " <> countNoun (length evals) "result" <> capped
                     , zeroState = Just ZeroState{icon = "circle-check", title = "No scores yet", description = "Send gen_ai.evaluation.result events from your evaluators, or rate a conversation Good or Bad.", action = docs "Send scores"}
                     }
               }
@@ -628,7 +633,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
               , features =
                   base.features
                     { rowLink = Just \r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)
-                    , resultSummary = Just $ countNoun (length runs) "experiment"
+                    , resultSummary = Just $ countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap)
                     , zeroState = Just ZeroState{icon = "flask", title = "No experiments in this time range", description = "Run a dataset through your agent with Pydantic Evals and export its spans here to compare runs.", action = docs "Run an experiment"}
                     }
               }
@@ -747,8 +752,9 @@ conversationGetH pid key fromP toP sinceP = do
   (sess, _, bw) <- mkPageCtx pid
   window <- llmWindow "24H" fromP toP sinceP
   unscored <- viaNonEmpty head <$> (withJudged pid . filter ((== key) . (.key)) . conversationsOf =<< windowUnits pid window)
-  -- An evaluator may score a conversation long after its last span.
-  evals <- maybe (pure []) (\c -> Evals.selectEvaluations pid c.started (max window.toTime c.lastSeen) (Just (c.key, c.units))) unscored
+  now <- Time.currentTime
+  -- A conversation may be scored long after its last span, and after the window being viewed.
+  evals <- maybe (pure []) (\c -> fst <$> Evals.selectEvaluations pid c.started (max now c.lastSeen) (Just (c.key, c.units))) unscored
   steps <- maybe (pure []) (\c -> selectCalls pid c.started c.lastSeen 2000 c.units) unscored
   let summary = viaNonEmpty head . withFailedScores evals . one =<< unscored
   addRespHeaders
@@ -805,7 +811,7 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
         section_ [class_ "hidden group-has-[.ctab-timeline:checked]/ctab:block"] timeline_
         section_ [class_ "hidden group-has-[.ctab-transcript:checked]/ctab:block"] transcript_
       aside_ [class_ "flex flex-col gap-4"] do
-        whenJust (viaNonEmpty last $ filter (not . T.null . (.traceId)) d.steps) \s -> card_ "Scores" $ Evals.scoreCard_ d.pid d.viewer s.traceId (viaNonEmpty head $ mapMaybe (.conversation) d.steps) d.evals
+        card_ "Scores" $ Evals.scoreCard_ d.pid d.viewer lastTrace (d.key <$ guard (d.key /= lastTrace)) d.evals
         card_ "Cost by model" $ forM_ byModel \(model, calls) -> do
           let cost = sum (mapMaybe (.cost) calls)
           div_ [class_ "flex flex-col gap-1"] do
@@ -826,6 +832,8 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
     unpriced = length $ filter (isNothing . (.cost)) inference
     count f = prettyPrintCount $ round $ sum $ mapMaybe f inference
     avgLatency = viaNonEmpty (\xs -> fromIntegral (sum xs) / fromIntegral (length xs) :: Double) (map (.duration) inference)
+    -- Empty for a conversation of trace-less logs, which is scored by its id alone.
+    lastTrace = fromMaybe "" $ viaNonEmpty last $ filter (not . T.null) $ map (.traceId) d.steps
     stepScores = M.fromListWith (flip (<>)) [(p, [e]) | e <- d.evals, p <- toList e.parentId]
     failedTools = length [s | s <- d.steps, s.operation == "execute_tool", s.failed]
     byModel = sortOn (Down . sum . mapMaybe (.cost) . snd) $ M.toList $ M.fromListWith (flip (<>)) [(fromMaybe "unknown model" s.model, [s]) | s <- inference]

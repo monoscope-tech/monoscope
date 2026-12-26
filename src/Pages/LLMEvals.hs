@@ -19,6 +19,7 @@ module Pages.LLMEvals (
   scoreColumns,
   scoreCard_,
   selectExperiments,
+  runCap,
   experimentColumns,
   changeOf,
   experimentGetH,
@@ -65,6 +66,7 @@ import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
+import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
@@ -144,21 +146,31 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       Errored -> (Nothing, Nothing :: Maybe Double)
 
 
-evaluationCap :: Int64
+evaluationCap, runCap, caseCap :: Int64
 evaluationCap = 5000
+runCap = 200
+caseCap = 1000
 
 
--- | The window's scores, newest first; @scope@ narrows them to one conversation (its id and traces).
--- A person who rates again replaces their earlier rating.
-selectEvaluations :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe (Text, [Text]) -> Eff es [Evaluation]
+-- | A number as its sender wrote it. Parsed here, not cast in SQL: one value that is no number would fail the whole query.
+numberIn :: Maybe Text -> Maybe Double
+numberIn = (GenAI.num . AE.String =<<)
+
+
+-- | The window's scores, newest first, and a note when the cap cut them; @scope@ narrows them to one
+-- conversation (its id and traces). A person who rates again replaces their earlier rating.
+selectEvaluations :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe (Text, [Text]) -> Eff es ([Evaluation], Text)
 selectEvaluations pid from to scope =
-  ordNubOn (\e -> maybe (Left (e.at, e.traceId, e.parentId, e.score.name)) (\r -> Right (r, e.score.name, e.conversation <|> Just e.traceId)) e.rater)
-    . map evaluation
+  ( \rows ->
+      ( ordNubOn (\e -> maybe (Left (e.at, e.traceId, e.parentId, e.conversation, e.target, e.score.name)) (\r -> Right (r, e.score.name, e.conversation <|> Just e.traceId)) e.rater) $ map evaluation rows
+      , bool "" (" (newest " <> show evaluationCap <> " scores)") (length rows >= fromIntegral evaluationCap)
+      )
+  )
     <$> Hasql.withHasqlTimefusion
       ( Hasql.interp
           $ [HI.sql| SELECT timestamp, COALESCE(context___trace_id, ''), NULLIF(parent_id, ''), attributes___gen_ai___conversation___id,
               attributes -> 'gen_ai' -> 'evaluation' ->> 'name', attributes -> 'gen_ai' -> 'evaluation' ->> 'target',
-              attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'label', (attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value')::float8,
+              attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'label', attributes -> 'gen_ai' -> 'evaluation' -> 'score' ->> 'value',
               attributes -> 'gen_ai' -> 'evaluation' ->> 'explanation', attributes -> 'error' ->> 'type',
               attributes -> 'gen_ai' -> 'evaluation' -> 'evaluator' ->> 'source', attributes___user___id
             FROM otel_logs_and_spans
@@ -168,11 +180,11 @@ selectEvaluations pid from to scope =
       )
   where
     evaluation (EvaluationRow at trId parentId conversation name target label value reason err source user) =
-      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, rater = user <* guard (source == Just humanSource)}
+      Evaluation{score = Score (fromMaybe "score" name) (verdictOf err label $ numberIn value) (nonEmptyT reason), at, traceId = trId, parentId, conversation = nonEmptyT conversation, target, rater = user <* guard (source == Just humanSource)}
 
 
 -- | A 'selectEvaluations' row, positionally as its query selects it.
-data EvaluationRow = EvaluationRow UTCTime Text (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Double) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text)
+data EvaluationRow = EvaluationRow UTCTime Text (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text) (Maybe Text)
   deriving stock (Generic)
   deriving anyclass (HI.DecodeRow)
 
@@ -314,7 +326,7 @@ instance Outcome Rated where
   outcomeToast _ = Just "Rating saved"
 
 
-data RatingRejection = RatingUnknown | RatingCommentTooLong
+data RatingRejection = RatingUnknown | RatingCommentTooLong | RatingNotSaved
   deriving stock (Eq, Show)
 
 
@@ -322,6 +334,7 @@ instance Refusal RatingRejection where
   refusalMessage = \case
     RatingUnknown -> "Choose Good or Bad"
     RatingCommentTooLong -> "Keep the comment under 2,000 characters"
+    RatingNotSaved -> "Your rating was not saved. Try again."
 
 
 humanScore :: Text
@@ -338,9 +351,11 @@ conversationRatePostH pid form = act do
     | maybe False ((> 2000) . T.length) reason -> pure $ Left RatingCommentTooLong
     | Just verdict <- M.lookup form.rating $ M.fromList [("good", Passed), ("bad", Failed)] -> do
         let score = Score humanScore verdict reason
-        Telemetry.insertSystemLog ctx.timefusionWrite
+        bimapF (const RatingNotSaved) (const $ Rated score)
+          $ Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite
+          $ Telemetry.mintOtelLogIds
+          $ V.singleton
           $ evaluationEvent pid Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
-        pure $ Right $ Rated score
     | otherwise -> pure $ Left RatingUnknown
 
 
@@ -370,7 +385,8 @@ scoreCard_ pid viewer trId conversation evals = do
   form_ [class_ "flex flex-col gap-2", hxPost_ (urls.traces pid).llmConversationRatePost, hxTarget_ "#own-rating", hxSwap_ "outerHTML"] do
     input_ [type_ "hidden", name_ "trace", value_ trId]
     whenJust conversation \c -> input_ [type_ "hidden", name_ "conversation", value_ c]
-    input_ [type_ "text", name_ "comment", maxlength_ "2000", Aria.label_ "Why (optional)", placeholder_ "Why? (optional)", class_ "input input-sm w-full text-base sm:text-xs"]
+    -- Enter would press the form's first button, Good.
+    input_ [[__|on keydown[key is 'Enter'] halt|], type_ "text", name_ "comment", maxlength_ "2000", Aria.label_ "Why (optional)", placeholder_ "Why? (optional)", class_ "input input-sm w-full text-base sm:text-xs"]
     div_ [class_ "grid grid-cols-2 gap-2"] $ forM_ ([("good", "circle-check", "Good"), ("bad", "circle-xmark", "Bad")] :: [(Text, Text, Html ())]) \(v, icon, label) ->
       button_ [type_ "submit", name_ "rating", value_ v, class_ "btn btn-sm"] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> label
 
@@ -395,21 +411,21 @@ data Experiment = Experiment
   , crashed :: Int64
   -- ^ Cases whose task raised. SDKs leave them out of the pass rate.
   }
-  deriving stock (Generic, Show)
-  deriving anyclass (HI.DecodeRow)
+  deriving stock (Show)
 
 
 -- | The window's runs, newest first.
 selectExperiments :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Experiment]
 selectExperiments pid from to = Hasql.withHasqlTimefusion do
   runs <-
-    Hasql.interp
-      [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
+    map (\(spanId, trId, started, duration, failed, name, task, dataset, cases, rate) -> Experiment{traceId = trId, cases = numberIn cases, passRate = numberIn rate, cost = Nothing, crashed = 0, ..})
+      <$> Hasql.interp
+        [HI.sql| SELECT COALESCE(context___span_id, ''), COALESCE(context___trace_id, ''), timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false),
           COALESCE(attributes ->> 'name', name, 'experiment'), attributes ->> 'task_name', attributes ->> 'dataset_name',
-          (attributes ->> 'n_cases')::float8, (attributes ->> 'assertion_pass_rate')::float8, NULL::float8, 0::bigint
+          attributes ->> 'n_cases', attributes ->> 'assertion_pass_rate'
         FROM otel_logs_and_spans
         WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND attributes___gen_ai___operation___name = 'experiment'
-        ORDER BY timestamp DESC LIMIT 200 |]
+        ORDER BY timestamp DESC LIMIT #{runCap} |]
   totals <- case nonEmpty runs of
     Nothing -> pure []
     Just rs ->
@@ -450,7 +466,8 @@ selectCases pid run =
           [HI.sql| SELECT id::text, timestamp, COALESCE(duration, 0), COALESCE(status_code = 'ERROR', false), status_message, attributes
             FROM otel_logs_and_spans
             WHERE project_id = #{pid.toText} AND timestamp >= #{run.started} AND timestamp <= #{runEnd run} AND context___trace_id = #{run.traceId} AND parent_id = #{run.spanId}
-            ORDER BY timestamp LIMIT 1000 |]
+            AND attributes ->> 'case_name' IS NOT NULL
+            ORDER BY timestamp LIMIT #{caseCap} |]
       )
 
 
@@ -501,26 +518,33 @@ caseScores v = case v of
 
 -- | How a case moved against the same case in the baseline. Only pass and fail settle it: whether a
 -- higher number is better depends on the evaluator, so a measurement shows its difference instead.
+-- A failure the baseline never had a result for, such as a new evaluator's, is not compared.
 data Change = Regressed | StillFailing | Improved | Unchanged | NotCompared
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 
--- | >>> let c v err = Case "" (Unsafe.read "2026-01-01 00:00:00 UTC") "a" "" Nothing Nothing 0 err [Score "exact" v Nothing]
+-- | >>> import Data.Time (UTCTime (UTCTime), fromGregorian)
+-- >>> let c v err = Case "" (UTCTime (fromGregorian 2026 1 1) 0) "a" "" Nothing Nothing 0 err [Score "exact" v Nothing]
 -- >>> [changeOf (Just $ c Passed Nothing) (c Failed Nothing), changeOf (Just $ c Failed Nothing) (c Passed Nothing), changeOf (Just $ c Failed Nothing) (c Failed Nothing), changeOf (Just $ c Passed Nothing) (c Passed (Just "boom")), changeOf Nothing (c Passed Nothing)]
 -- [Regressed,Improved,StillFailing,Regressed,NotCompared]
+-- >>> let c scores = Case "" (UTCTime (fromGregorian 2026 1 1) 0) "a" "" Nothing Nothing 0 Nothing [Score n v Nothing | (n, v) <- scores]
+-- >>> changeOf (Just $ c [("exact", Passed)]) (c [("exact", Passed), ("new", Failed)])
+-- NotCompared
 changeOf :: Maybe Case -> Case -> Change
 changeOf baseline c = case baseline of
   Nothing -> NotCompared
   Just b
-    | any (`notElem` failures b) (failures c) -> Regressed
-    | any (`notElem` failures c) (failures b) -> Improved
+    | any (`elem` passes b) (failures c) -> Regressed
+    | any (`elem` passes c) (failures b) -> Improved
     | null (failures c) -> Unchanged
-    | otherwise -> StillFailing
+    | any (`elem` failures b) (failures c) -> StillFailing
+    | otherwise -> NotCompared
 
 
--- | What failed in a case: an evaluator by name, or the task itself.
-failures :: Case -> [Maybe Text]
+-- | What failed, and what passed, in a case: an evaluator by name, or the task itself.
+failures, passes :: Case -> [Maybe Text]
 failures c = [Nothing | isJust c.failed] <> [Just s.name | s <- c.scores, s.verdict == Failed]
+passes c = [Nothing | isNothing c.failed] <> [Just s.name | s <- c.scores, s.verdict == Passed]
 
 
 data ExperimentDetail = ExperimentDetail {pid :: Projects.ProjectId, window :: TimePicker.TimeWindow, run :: Maybe Experiment, cases :: [Case], baseline :: Maybe (Experiment, [Case]), others :: [Experiment]}
@@ -530,14 +554,14 @@ newtype ExperimentGet = ExperimentPage (PageCtx ExperimentDetail)
   deriving newtype (ToHtml)
 
 
--- | One run, against the previous run of its dataset unless @baseline@ names another (or "none").
+-- | One run, against the previous run of its dataset (of its task, when it names none) unless @baseline@ names another (or "none").
 experimentGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders ExperimentGet)
 experimentGetH pid key baselineP fromP toP sinceP = do
   (_, _, bw) <- mkPageCtx pid
   window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("30D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
   runs <- selectExperiments pid window.fromTime window.toTime
   let run = find ((== key) . (.spanId)) runs
-      others = [r | r <- runs, Just x <- [run], r.dataset == x.dataset, r.spanId /= x.spanId]
+      others = [r | r <- runs, Just x <- [run], r.dataset == x.dataset, isJust x.dataset || r.task == x.task, r.spanId /= x.spanId]
       chosen = case nonEmptyT baselineP of
         Just k -> find ((== k) . (.spanId)) others
         Nothing -> run >>= \x -> find ((< x.started) . (.started)) others
@@ -567,7 +591,7 @@ experimentDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap-5
     header_ [class_ "flex flex-wrap items-end justify-between gap-3"] do
       div_ [class_ "flex min-w-0 flex-col gap-1"] do
         h1_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml run.name
-        p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [("dataset " <>) <$> run.dataset, countNoun (length d.cases) "case" <$ guard True, Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
+        p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [("dataset " <>) <$> run.dataset, bool "" "first " (length d.cases >= fromIntegral caseCap) <> countNoun (length d.cases) "case" <$ guard True, Just $ toText $ getDurationNSMS $ fromIntegral run.duration, GenAI.formatUsd <$> run.cost]
       div_ [class_ "flex flex-wrap items-end gap-2"] do
         unless (null d.others) $ form_ [class_ "flex items-center gap-2", method_ "get"] do
           forM_ (TimePicker.rangePairs $ TimePicker.TimePicker d.window.sinceQuery d.window.fromQuery d.window.toQuery) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]

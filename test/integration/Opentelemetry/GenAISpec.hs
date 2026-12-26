@@ -11,12 +11,14 @@ import Data.Effectful.LLM qualified as ELLM
 import Data.List (lookup)
 import Data.ProtoLens (defMessage)
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful.Dispatch.Dynamic (interpose)
 import Langchain.LLM.Core qualified as Chat
+import Models.Apis.ErrorPatterns qualified as ErrorPatterns
+import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Bots.Utils qualified as Bot
 import Pages.Components (Deferred (..))
@@ -126,7 +128,7 @@ spec = around withTestResources do
       let (from, to) = around' now
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\c -> (c.key, c.title, c.llmCalls, c.tokens, c.cost)) (toList table.rows) `shouldBe` [("sess-b", Just "Write the tests", 1, 1000, Just 0.5), ("sess-a", Just "Fix the failing build", 1, 5030, Just 0.0021)]
-      renderT <$> call tr (LLM.conversationGetH pid "sess-a" from to Nothing) >>= (`shouldContainAll` ["Fix the failing build", "$0.0021"])
+      renderT <$> call tr (LLM.conversationGetH pid "sess-a" from to Nothing) >>= (`shouldContainAll` ["Fix the failing build", "$0.0021", "name=\"rating\""])
       -- The refreshing shell resends an unset picker as since=&from=&to=; that list read the app-wide
       -- five minutes ("0 of 0 conversations") while the page's charts read the day.
       event (-7200) "sess-c" "p3" [("event.name", "user_prompt"), ("prompt", "Two hours ago")]
@@ -184,12 +186,20 @@ spec = around withTestResources do
       evaluate 0xa1 span1 "relevance" [("gen_ai.evaluation.score.value", "0.87")]
       evaluate 0xa2 "" "grounded" [("gen_ai.evaluation.score.label", "fail"), ("gen_ai.evaluation.score.value", "0"), ("gen_ai.evaluation.explanation", "Cites a missing order")]
       evaluate 0xa2 "" "relevance" [("error.type", "timeout")]
+      -- A score value is free text to its sender; one that is no number must not fail the query.
+      evaluate 0xa1 "" "tone" [("gen_ai.evaluation.score.label", "warm"), ("gen_ai.evaluation.score.value", "high")]
+      -- A batch evaluator stamps many trace-less scores with one time; each is its own score.
+      forM_ ["conv-good", "conv-bad"] \conv -> ingestLogRecordWith (PLF.eventName .~ "gen_ai.evaluation.result") tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) "evaluation" [("gen_ai.evaluation.name", "batch"), ("gen_ai.evaluation.score.label", "pass"), ("gen_ai.conversation.id", conv)] (ago 20)
       telemetryDbQuery @_ @(Only (Maybe Text)) tr [sql| SELECT DISTINCT name FROM otel_logs_and_spans WHERE project_id = ? AND kind = 'log' |] (Only pid) `shouldReturn` [Only (Just "gen_ai.evaluation.result")]
+      -- logEventName_doesNotRekeyErrors: naming a log leaves its error group as it was.
+      let errorLog = Telemetry.mkSystemLog pid "app.failure" Telemetry.SLError "checkout failed" mempty Nothing now
+          hashOf l = map (\(e :: ErrorPatterns.ATError) -> e.hash) $ toList (Telemetry.getAllATErrors $ V.singleton l)
+      hashOf errorLog `shouldBe` hashOf (errorLog :: Telemetry.OtelLogsAndSpans){Telemetry.name = Nothing}
       -- A failed score flags its conversation, and filters like any signal.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody failing))) <- page "conversations" (Just "grounded failed")
       map (\c -> (c.key, c.signals)) (toList failing.rows) `shouldBe` [("conv-bad", [LLM.FailedScore "grounded failed" (Just "Cites a missing order")])]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody scores))) <- page "scores" Nothing
-      sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"])]
+      sort [(s'.name, sort $ map (show @Text . (.score.verdict)) $ toList s'.scores) | s' <- toList scores.rows] `shouldBe` [("batch", ["Passed", "Passed"]), ("grounded", ["Failed", "Passed"]), ("relevance", ["Errored", "Measured 0.87"]), ("tone", ["Labelled \"warm\""])]
       renderT scores `shouldContainAll` ["50%", "avg", "0.87"]
       -- The step an evaluator judged shows its scores beside it.
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["grounded · pass", "relevance · 0.87", "Good", "Bad"])
@@ -200,6 +210,8 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ScoresBody rated))) <- page "scores" Nothing
       [(s'.human, map (.score.verdict) $ toList s'.scores) | s' <- toList rated.rows, s'.name == "User rating"] `shouldBe` [(True, [Evals.Failed])]
       renderT <$> call tr (LLM.conversationGetH pid "conv-good" from to Nothing) >>= (`shouldContainAll` ["Rated bad", "Wrong refund amount", "You"])
+      -- A rating given while viewing a past window is still there on reload.
+      renderT <$> call tr (LLM.conversationGetH pid "conv-good" from (Just $ toText $ iso8601Show now) Nothing) >>= (`shouldContainAll` ["Rated bad"])
       call tr (Evals.conversationRatePostH pid (Evals.RatingForm "great" Nothing "a1" Nothing)) >>= (`shouldBe` Just Evals.RatingUnknown) . leftToMaybe
 
     it "compares an experiment with the previous run of its dataset, regressions first" \tr -> do
@@ -233,6 +245,11 @@ spec = around withTestResources do
       -- "Nothing" turns the comparison off; an unknown run says so instead of failing.
       isNothing . (.baseline) <$> open (pad "c2") (Just "none") `shouldReturn` True
       renderT <$> open "missing" Nothing >>= (`shouldContainAll` ["not in the selected time range"])
+      -- Runs that name no dataset are only compared within one task, and a case count that is no number is absent.
+      forM_ ([("e4", "c4", "summarise", -50), ("e5", "c5", "classify", -40)] :: [(Text, Text, Text, NominalDiffTime)]) \(trId, root, task, at) ->
+        ingestSpanLinked tr apiKey trId root Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("task_name", task), ("n_cases", "unknown")] (addUTCTime at now)
+      undatasetted <- open (pad "c5") Nothing
+      ((.cases) <$> undatasetted.run, (.name) . fst <$> undatasetted.baseline) `shouldBe` (Just Nothing, Nothing)
 
     it "bills the assistant from the provider's reported usage, not an estimate" \tr -> do
       let provider = interpose @ELLM.LLM \_ -> \case

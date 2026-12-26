@@ -2678,7 +2678,8 @@ atErrorFrom spanObj mechanism handled rawTyp msg stack =
       ua = attr "user_agent.original"
       (uaBrowser, uaOs, uaDevice) = maybe (Nothing, Nothing, Nothing) ((\(b, o, d) -> (known b, known o, Just d)) . classifyUserAgent) ua
       known v = v <$ guard (v /= "Other")
-      hashes = EF.computeErrorHashes spanObj.project_id serviceName spanObj.name rt typ msg stack
+      -- A log's name is its event name; hashing it would re-key the errors grouped before logs had names.
+      hashes = EF.computeErrorHashes spanObj.project_id serviceName (mfilter (const $ spanObj.kind /= Just "log") spanObj.name) rt typ msg stack
    in ErrorPatterns.ATError
         { projectId = UUIDId <$> UUID.fromText spanObj.project_id
         , when = spanObj.timestamp
