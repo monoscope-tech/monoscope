@@ -2092,15 +2092,12 @@ executeToolAt cursor config tc = do
     inConversation :: Applicative m => (UUIDId "conversation" -> m ToolResult) -> m ToolResult
     inConversation f = maybe (pure $ ToolResult "Documents are only available in Monoscope conversations." Nothing) f $ documentConversation config
     writeMemory arguments = case (invocationContext config.invocationMode, parseMaybe (AE.parseJSON @Memory.Edit) $ AE.toJSON arguments) of
-      (Just context, Just edit) -> either memoryError memoryResult <$> Memory.writeRunPageTx config.projectId context.id edit
+      (Just context, Just edit) -> either Memory.writeErrorGuidance memoryResult <$> Memory.writeRunPageTx config.projectId context.id edit
       _ -> pure "Wiki writes require a durable run, pageId, version and bounded document."
     memoryResult page = encodeText $ AE.toJSON page & _Object %~ KM.insert "url" (AE.String url)
       where
         path = urls.projectWikiGet config.projectId (T.splitOn "/" $ Memory.pagePathText page.path) Nothing Nothing Nothing False
         url = maybe path (\cfg -> hostPath cfg.hostUrl path) config.sourceConfig
-    memoryError = \case
-      Memory.StaleRevision -> "Wiki page changed; read the current revision before retrying."
-      Memory.PathTaken -> "Wiki page path is already in use."
     slackThread denied f = case config.access of
       SlackInvestigationAccess run -> f run
       (MemberAccess{}; ServiceAccess; SlackAccess{}; SlackCommandAccess{}) -> pure denied
