@@ -18,6 +18,7 @@ module Models.Apis.SchemaCatalog (
   upsertTemplates,
   upsertCatalogRows,
   getByKeysBatch,
+  scopesByKeys,
   endpointCatalog,
   getSummary,
   upsertSummary,
@@ -233,6 +234,17 @@ getByKeysBatch pairs
                    JOIN unnest(#{pids}::uuid[], #{khs}::text[]) m(pid, kh)
                      ON c.project_id = m.pid AND c.key_hash = m.kh |]
       pure $ HM.fromList [((UUIDId r.projectId, r.keyHash), readRowToEntry r) | r <- rows]
+
+
+-- | Each key's kind and scope alone: 'getByKeysBatch' also loads every learned field, value and
+-- count, which took 80-90ms for one page of issues.
+scopesByKeys :: DB es => Projects.ProjectId -> V.Vector Text -> Eff es (HM.HashMap Text (SchemaLearning.KeyKind, SchemaLearning.Scope))
+scopesByKeys pid keys
+  | V.null keys = pure HM.empty
+  | otherwise =
+      HM.fromList
+        . map (\(key, kind, HI.AsJsonb scope) -> (key, (kind, scope)))
+        <$> Hasql.interp [HI.sql| SELECT key_hash, key_kind, scope FROM apis.schema_catalog WHERE project_id = #{pid} AND key_hash = ANY(#{keys}) |]
 
 
 -- | The learned HTTP endpoints of one host — or one endpoint, when

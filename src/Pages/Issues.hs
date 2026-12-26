@@ -2342,22 +2342,22 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
       )
 
   -- Recover source identity for issues written before subjects were stored.
-  schemas <- SchemaCatalog.getByKeysBatch $ V.fromList [(pid, row.base.targetHash) | row <- issues, row.base.issueType == Issues.ApiChange]
-  let withSchema row = case (apiChangeData row.base, HM.lookup (pid, row.base.targetHash) schemas) of
-        (Just d, Just entry) ->
+  schemas <- SchemaCatalog.scopesByKeys pid $ V.fromList [row.base.targetHash | row <- issues, row.base.issueType == Issues.ApiChange]
+  let withSchema row = case (apiChangeData row.base, HM.lookup row.base.targetHash schemas) of
+        (Just d, Just (kind, source)) ->
           row
             & Optics.field @"base"
             %~ \base ->
               base
-                { Issues.service = entry.scope.service <|> base.service
+                { Issues.service = source.service <|> base.service
                 , Issues.issueData =
                     Aeson
                       $ AE.toJSON
                         d
-                          { Issues.subject = Just $ ApiChanges.schemaSubject entry.template.keyKind entry.scope
-                          , Issues.endpointMethod = fromMaybe d.endpointMethod entry.scope.method
-                          , Issues.endpointPath = fromMaybe d.endpointPath entry.scope.urlPath
-                          , Issues.endpointHost = fromMaybe d.endpointHost entry.scope.host
+                          { Issues.subject = Just $ ApiChanges.schemaSubject kind source
+                          , Issues.endpointMethod = fromMaybe d.endpointMethod source.method
+                          , Issues.endpointPath = fromMaybe d.endpointPath source.urlPath
+                          , Issues.endpointHost = fromMaybe d.endpointHost source.host
                           }
                 }
         _ -> row
