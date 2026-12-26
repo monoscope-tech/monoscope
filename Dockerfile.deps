@@ -100,9 +100,10 @@ RUN cd e2e && npm ci --prefer-offline --no-audit && \
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg graphviz && rm -rf /var/lib/apt/lists/*
 
 # CI's weeder check otherwise compiles weeder every run; without zstd, actions/cache
-# gzips the ~850MB dist-newstyle, which costs ~1.5min per save.
+# gzips the ~850MB dist-newstyle, which costs ~1.5min per save. Retried: a Hackage mirror's 403
+# here threw away an hour's build.
 RUN apt-get update && apt-get install -y --no-install-recommends zstd && rm -rf /var/lib/apt/lists/* && \
-  cabal install weeder --install-method=copy --installdir=/usr/local/bin --overwrite-policy=always
+  for try in 1 2 3; do cabal install weeder --install-method=copy --installdir=/usr/local/bin --overwrite-policy=always && exit; sleep 60; done; exit 1
 
 # The resulting image contains:
 # - All system libraries
