@@ -135,3 +135,33 @@ test("a small DOM change does not restyle the page", async ({ page, browser }) =
   expect(dimmed.slice(0, 2)).toEqual(["0.2", "0.2"]);
   expect(dimmed[2]).not.toBe("0.2");
 });
+
+// Axis and legend text kept the colour of the theme the chart was created with: near-white on white
+// after switching to light, and dark grey on dark for charts that got our registered dark theme.
+test("chart text is painted in the page's text colour, before and after a theme switch", async ({ page }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  // Fixed series, so there is a legend to paint whatever the project holds.
+  const painted = () => page.evaluate(() => {
+    const { echarts } = window as any;
+    const el = document.querySelector<HTMLElement>("#log-explorer-all-traces");
+    const chart = el && echarts?.getInstanceByDom(el);
+    if (!chart?.getOption()?.xAxis) return ["loading"];
+    const now = Date.now();
+    chart.setOption({ dataset: { source: [["timestamp", "OK", "ERROR"], [now - 6e5, 5, 2], [now, 3, 1]] }, legend: { show: true, data: ["OK", "ERROR"], formatter: "{n|{name}}", textStyle: { rich: { n: { width: 40 } } } }, series: ["OK", "ERROR"].map((name) => ({ type: "bar", name, encode: { x: "timestamp", y: name } })) });
+    const fills = new Set<string>();
+    chart.getZr().storage.getDisplayList(true).forEach((d: any) => d.type === "tspan" && fills.add(d.style.fill));
+    return [...fills];
+  });
+  const token = () => page.evaluate(() => {
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    ctx.fillStyle = getComputedStyle(document.body).getPropertyValue("--color-textWeak");
+    ctx.fillRect(0, 0, 1, 1);
+    return "#" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((c) => c.toString(16).padStart(2, "0")).join("");
+  });
+  const dark = await token();
+  await expect.poll(painted, { timeout: 20_000 }).toEqual([dark]);
+  await page.evaluate(() => (window as any).toggleDarkMode());
+  const light = await token();
+  expect(light).not.toBe(dark);
+  await expect.poll(painted).toEqual([light]);
+});

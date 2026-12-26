@@ -387,6 +387,10 @@ const applyChartTheme = (opt: Record<string, any>) => {
   if (styles.textColor) {
     opt.legend = opt.legend || {};
     opt.legend.textStyle = { ...opt.legend.textStyle, color: styles.textColor };
+    // Set outright: the theme echarts was created with supplies these otherwise, and keeps them after
+    // a theme switch. Legend names are rich text, which takes only the global colour.
+    opt.textStyle = { ...opt.textStyle, color: styles.textColor };
+    for (const axis of [opt.xAxis, opt.yAxis].flat()) if (axis) axis.axisLabel = { ...axis.axisLabel, color: styles.textColor };
   }
   opt.tooltip = {
     ...opt.tooltip,
@@ -869,7 +873,7 @@ export const drawSized = (chart: any, el: HTMLElement | null, options: any, unit
   if (onlyIfChanged && drawnLayouts.get(chart) === key) return;
   drawnLayouts.set(chart, key);
   const selected = legendSelections.get(chart);
-  chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), notMerge ? { replaceMerge: REPLACED_ON_REDRAW } : false);
+  chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), { lazyUpdate: true, ...(notMerge && { replaceMerge: REPLACED_ON_REDRAW }) });
 };
 // A chart builds its tooltip on first hover. Built up front, each chart scrolled past measured the
 // page once for it (1.8s over eight screens of metrics), and most are never hovered.
