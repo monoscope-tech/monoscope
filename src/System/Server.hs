@@ -7,7 +7,9 @@ import Control.Concurrent.Async (Async, AsyncCancelled, async, cancel, mapConcur
 import Control.Concurrent.STM (check)
 import Control.Exception.Safe qualified as Safe
 import Data.Aeson qualified as AE
+import Data.ByteString.Builder (toLazyByteString)
 import Data.ByteString.Char8 qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.HashMap.Strict qualified as HM
 import Data.Pool as Pool (destroyAllResources)
@@ -29,10 +31,11 @@ import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
-import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
-import Network.HTTP.Types.Header (hCacheControl, hVary)
+import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500, statusCode)
+import Network.HTTP.Types.Header (hCacheControl, hContentType, hVary)
 import Network.Wai
 import Network.Wai.Handler.Warp (InvalidRequest (ConnectionClosedByPeer), defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Internal (Response (ResponseBuilder))
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
@@ -679,6 +682,7 @@ instance FromHttpApiData ByteString where
 mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Application
 mkServer logger env tp =
   privateByDefault
+    . errorsAsPages env
     . agentChangesRefused
     . OAuth.mcpRelay env
     $ genericServeTWithContext
@@ -707,6 +711,20 @@ privateByDefault app req respond = app req $ respond . mapResponseHeaders policy
         . (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
         $ if section == ["public"] || any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
     setIfAbsent k v hs = if any ((== k) . fst) hs then hs else (k, v) : hs
+
+
+-- | A handler's bare @throwError err403@ has no body, which a browser opening the address shows as a
+-- blank page. Such a request gets the error page instead; htmx, scripts and API clients keep the bare status.
+errorsAsPages :: AuthContext -> Middleware
+errorsAsPages env app req respond
+  | req.requestMethod == methodGet && "text/html" `BS.isPrefixOf` header "Accept" && BS.null (header "HX-Request") = app req \case
+      ResponseBuilder status hs body
+        | statusCode status >= 400 && LBS.null (toLazyByteString body) ->
+            respond $ responseLBS status ((hContentType, "text/html; charset=utf-8") : filter ((/= hContentType) . fst) hs) $ Auth.errorPageHtml env.config $ statusCode status
+      response -> respond response
+  | otherwise = app req respond
+  where
+    header name = maybe "" snd $ find ((== name) . fst) req.requestHeaders
 
 
 -- | The tab marks requests its assistant's click or fill starts (ai-browser-call.ts). They may only read:

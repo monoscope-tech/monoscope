@@ -815,7 +815,6 @@ servantRejection envCfg e req
 errorPageHtml :: EnvConfig -> Int -> LByteString
 errorPageHtml envCfg code = renderBS $ bodyWrapper def{pageTitle = title <> " — Monoscope", config = envCfg} do
   div_ [class_ "flex flex-col items-center justify-center min-h-[60vh] text-center gap-4 px-4"] do
-    div_ [class_ "text-6xl opacity-30"] icon
     h1_ [class_ "text-7xl font-bold text-textWeak"] $ toHtml (show @Text code)
     h2_ [class_ "text-2xl font-semibold"] $ toHtml title
     p_ [class_ "text-textWeak max-w-md"] $ toHtml desc
@@ -823,15 +822,15 @@ errorPageHtml envCfg code = renderBS $ bodyWrapper def{pageTitle = title <> " �
       button_ [class_ "btn", onclick_ "history.back()"] "Go Back"
       a_ [href_ "/", class_ "btn btn-primary"] "Home"
   where
-    (icon, title, desc) :: (Html (), Text, Text) = case code of
-      400 -> ("🚫", "Bad Request", "The request could not be understood. Please check and try again.")
-      401 -> ("🔒", "Unauthorized", "You need to be logged in to access this page.")
-      403 -> ("⛔", "Forbidden", "You don't have permission to access this resource.")
-      404 -> ("🔍", "Not Found", "The page you're looking for doesn't exist or has been moved.")
-      500 -> ("💥", "Internal Server Error", "Something went wrong on our end. Please try again later.")
-      502 -> ("🌐", "Bad Gateway", "We're having trouble connecting. Please try again shortly.")
-      503 -> ("🔧", "Service Unavailable", "We're temporarily offline for maintenance. Please try again soon.")
-      c -> ("⚠️", "Error " <> show c, "An unexpected error occurred.")
+    (title, desc) :: (Text, Text) = case code of
+      400 -> ("Bad Request", "The request could not be understood. Please check and try again.")
+      401 -> ("Unauthorized", "You need to be logged in to access this page.")
+      403 -> ("Forbidden", "You don't have permission to access this resource.")
+      404 -> ("Not Found", "The page you're looking for doesn't exist or has been moved.")
+      500 -> ("Internal Server Error", "Something went wrong on our end. Please try again later.")
+      502 -> ("Bad Gateway", "We're having trouble connecting. Please try again shortly.")
+      503 -> ("Service Unavailable", "We're temporarily offline for maintenance. Please try again soon.")
+      c -> ("Error " <> show c, "An unexpected error occurred.")
 
 
 data ClientMetadata = ClientMetadata

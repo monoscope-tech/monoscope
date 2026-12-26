@@ -87,6 +87,19 @@ spec = around withTestResources $ describe "Shared demo guest" do
     writes tr "member-acme" `shouldReturn` replicate 8 200
     httpStatus guest (Home.slackConnectPostH testPid) `shouldReturn` 403
 
+  -- refusedPage_wasBlank: the sidebar's Storage link gave a guest an empty 403, a white page with no way back.
+  it "refusedPage_opensAsAPageThatSaysSo" \tr -> do
+    let open headers = WT.runSession (WT.request $ WT.setPath Wai.defaultRequest{Wai.requestHeaders = headers} "/p/00000000-0000-0000-0000-000000000000/byob_s3") $ Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider
+        accept = [("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")]
+        body = decodeUtf8 . WT.simpleBody
+    opened <- open accept
+    (H.statusCode $ WT.simpleStatus opened, snd <$> find ((== "Content-Type") . fst) (WT.simpleHeaders opened)) `shouldBe` (403, Just "text/html; charset=utf-8")
+    body opened `shouldSatisfy` T.isInfixOf "have permission to access this resource"
+    -- A request from script, or a client that didn't ask for a page, keeps the bare refusal.
+    for_ [("HX-Request", "true") : accept, [("Accept", "*/*")], []] \headers -> do
+      refused <- open headers
+      (H.statusCode $ WT.simpleStatus refused, body refused) `shouldBe` (403, "")
+
   -- demoGuest_monitorRedefiners_needARealMember: #1231 moved monitor creation to members, but the handlers
   -- that clone, redefine, retitle or reactivate a query monitor still took the guest's demo edit role.
   it "demoGuest_monitorRedefiners_needARealMember" \tr -> do
