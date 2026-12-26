@@ -199,7 +199,7 @@ spec = describe "Monitoring" do
       evalMonitorValueAt (addUTCTime 60 t0) tr anyResults.id 1
       (.currentStatus) <$> fetchMonitor tr anyResults.id `shouldReturn` Monitors.MSAlerting
       -- Reopening it in the editor used to select "threshold" and a 5-minute window, which a save then wrote back.
-      editor <- renderT <$> call tr (Log.alertFormH testPid (Just $ UUID.toText anyId))
+      editor <- renderT <$> call tr (Log.alertFormH testPid (Just $ UUID.toText anyId) Nothing)
       editor `shouldContainAll` ["value=\"has_matches\" selected", "value=\"720m\" selected"]
       -- A grouped "below" monitor read its highest group, so the lowest one never alerted.
       upsert alertForm{Alerts.alertId = Just (UUID.toText belowId), Alerts.direction = Issues.Below, Alerts.alertThreshold = 2, Alerts.query = "name == \"edsl-a\" or name == \"edsl-b\" | summarize count() by name", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}

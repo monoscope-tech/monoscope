@@ -15,6 +15,7 @@ module Pages.LLMEvals (
   flagTone,
   selectEvaluations,
   evaluationsOf,
+  failedQuery,
   summarise,
   digest,
   digest_,
@@ -80,8 +81,9 @@ import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
-import Utils (countNoun, drawerRowAttrs_, faSprite_, fmtDate, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
+import Utils (countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtDate, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
 import Web.FormUrlEncoded (FromForm)
+import Web.HttpApiData (toUrlPiece)
 import Web.Links
 
 
@@ -99,10 +101,26 @@ verdictOf :: Maybe Text -> Maybe Text -> Maybe Double -> Verdict
 verdictOf err label value
   | isJust err = Errored
   | word `elem` map Just ["pass", "passed", "true", "correct"] = Passed
-  | word `elem` map Just ["fail", "failed", "false", "incorrect"] = Failed
+  | word `elem` map Just failWords = Failed
   | otherwise = fromMaybe Errored $ (Measured <$> value) <|> (Labelled <$> nonEmptyT label)
   where
     word = T.toLower . T.strip <$> label
+
+
+failWords :: [Text]
+failWords = ["fail", "failed", "false", "incorrect"]
+
+
+-- | The Explorer query that finds what an eval flagged, for the ones a query over single events can find.
+failedQuery :: Giver -> Text -> Maybe Text
+failedQuery giver name = case giver of
+  BuiltIn ToolError -> Just "attributes.gen_ai.operation.name == \"execute_tool\" and status_code == \"ERROR\""
+  BuiltIn ModelError -> Just $ "attributes.gen_ai.operation.name in (" <> T.intercalate ", " (map encodeText GenAI.inferenceOps) <> ") and status_code == \"ERROR\""
+  BuiltIn (Truncated; Filtered; Looping; ContextPressure) -> Nothing
+  Model _; Member _ -> result "== \"fail\"" -- the word 'evaluationEvent' writes
+  Evaluator -> result $ "matches /^ *(" <> T.intercalate "|" failWords <> ") *$/" -- in any case, as 'verdictOf' reads it
+  where
+    result label = Just $ "name == " <> encodeText eventName <> " and attributes.gen_ai.evaluation.name == " <> encodeText name <> " and attributes.gen_ai.evaluation.score.label " <> label
 
 
 eventName, humanSource, judgeSource :: Text
@@ -124,13 +142,14 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       , ("gen_ai.evaluation.score.value",) . AE.toJSON <$> value
       , ("gen_ai.evaluation.explanation",) . AE.String <$> e.score.reason
       , ("gen_ai.evaluation.evaluator.source",) . AE.String <$> source
+      , ("monoscope.eval.kind",) . AE.String <$> kind
       , ("gen_ai.conversation.id",) . AE.String <$> e.conversation
       , ("user.id",) . AE.String <$> member
       ]
-    (source, member) = case e.giver of
-      (Evaluator; BuiltIn _) -> (Nothing, Nothing)
-      Model _ -> (Just judgeSource, Nothing)
-      Member uid -> (Just humanSource, Just uid)
+    (source, member, kind) = case e.giver of
+      (Evaluator; BuiltIn _) -> (Nothing, Nothing, Nothing)
+      Model k -> (Just judgeSource, Nothing, Just $ toUrlPiece k)
+      Member uid -> (Just humanSource, Just uid, Nothing)
     (label, value) = case e.score.verdict of
       Passed -> (Just "pass", Just 1)
       Failed -> (Just "fail", Just 0)
@@ -158,6 +177,7 @@ numberIn = (GenAI.num . AE.String =<<)
 -- | The window's scores, newest first, and a note when the cap cut them; @scope@ narrows them to one
 -- conversation (its id and traces). A person who rates again, or a judge that judges
 -- again (deleted and re-created under its name), replaces what it gave the conversation before.
+-- "Happens" evals are left out: their stored verdicts are complete, and would use up the cap.
 selectEvaluations :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Maybe (Text, [Text]) -> Eff es ([Evaluation], Text)
 selectEvaluations pid from to scope =
   ( \rows ->
@@ -173,7 +193,8 @@ selectEvaluations pid from to scope =
               attributes -> 'gen_ai' -> 'evaluation' ->> 'explanation', attributes -> 'error' ->> 'type',
               attributes -> 'gen_ai' -> 'evaluation' -> 'evaluator' ->> 'source', attributes___user___id
             FROM otel_logs_and_spans
-            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND name = #{eventName} |]
+            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to} AND name = #{eventName}
+              AND COALESCE(attributes -> 'monoscope' -> 'eval' ->> 'kind', '') <> #{toUrlPiece KindSignal} |]
           <> foldMap (\(key, traces) -> [HI.sql| AND (attributes___gen_ai___conversation___id = #{key} OR context___trace_id = ANY(#{V.fromList traces})) |]) scope
           <> [HI.sql| ORDER BY timestamp DESC LIMIT #{evaluationCap} |]
       )

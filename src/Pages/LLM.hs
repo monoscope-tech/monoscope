@@ -488,6 +488,13 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         reset = windowed window ((urls.traces pid).llmGetH (Just $ viewParam view) Nothing Nothing Nothing Nothing Nothing perPageM searchM) Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
+        evalStrip_ (giver, name, about) = div_ [class_ "mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] do
+          div_ [class_ "flex min-w-0 flex-1 flex-col max-sm:basis-full"] do
+            evalName_ giver name
+            whenJust about $ span_ [class_ "text-xs text-textWeak line-clamp-2"] . toHtml
+          whenJust (alertUrl giver name) \to' -> a_ [class_ "btn btn-sm", href_ to'] $ faSprite_ "bell" "regular" "h-3.5 w-3.5" >> "Create alert"
+        -- The Explorer with this eval's failures and a monitor form that only needs saving.
+        alertUrl giver name = Evals.failedQuery giver name <&> \q -> (urls.logExplorer pid).logExplorerGet (Just q) Nothing (Just "24H") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing <> "&alert_title=" <> toUriStr (Evals.flagLabel giver name) <> "#create-alert-toggle"
         resultsUrl name results = (urls.logExplorer pid).logExplorerGet (Just $ "name == \"gen_ai.evaluation.result\" and attributes.gen_ai.evaluation.name == " <> encodeText name) Nothing window.sinceQuery window.fromQuery (formatUTC . addUTCTime 1 <$> viaNonEmpty F1.maximum [e.at | e <- results, e.at > window.toTime] <|> window.toQuery) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
         table, base :: Table a
         table = inventoryTable "llm" url
@@ -496,8 +503,13 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         listing columns rows to' summary none = base{columns, rows = V.fromList rows, features = base.features{rowLink = Just to', resultSummary = Just summary, zeroState = Just none}}
     case view of
       ConversationsView -> do
-        (conversations, _, capped) <- conversationsIn
+        (described, (conversations, _, capped)) <- concurrently (if isJust signalM then selectSignals pid else pure []) conversationsIn
         let topics = topicsOf now conversations
+            -- The eval being filtered on, whether or not it flagged anything here.
+            filtered = listToMaybe do
+              label <- toList signalM
+              (giver, name, about) <- [(Evals.Model d.kind, d.name, Just d.description) | d <- described] <> [(Evals.BuiltIn rule, ruleLabel rule, Just $ ruleHelp rule) | rule <- universe] <> [(e.giver, e.score.name, Nothing) | c <- conversations, e <- c.flags]
+              (giver, name, about) <$ guard (Evals.flagLabel giver name == label)
             labels = map flagOf . (.flags)
             inTopic c = maybe True (\t -> any (\tp -> tp.template == t && any ((== c.key) . (.key)) tp.conversations) topics) topicM
             all' = V.fromList conversations
@@ -512,6 +524,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , features =
                   base.features
                     { rowLink = Just \c -> windowed window ((urls.traces pid).llmConversationGetH c.key)
+                    , header = base.features.header <> (evalStrip_ <$> filtered)
                     , zeroState = Just $ if null conversations then zero else ZeroState{icon = "circle-check", title = "No matching conversations", description = "None of this time range's " <> countNoun (length conversations) "conversation" <> " match.", action = ESLink reset "Show all"}
                     , resultSummary = Just $ show (V.length shown) <> " of " <> show (V.length all') <> " conversations" <> capped
                     , facets =
@@ -529,8 +542,9 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         ctx <- ask @AuthContext
         (described, (conversations, given, capped)) <- concurrently (selectSignals pid) conversationsIn
         let owned = Evals.evaluationsOf [(c.key, c.units) | c <- conversations] given
-            -- A verdict given after the window counts only for the window's own conversations.
-            inWindow = [e | e <- given, e.at <= window.toTime] <> [e | e <- concat (M.elems owned), e.at > window.toTime]
+            -- A verdict given after the window, and any a model gave, counts only for the window's own conversations.
+            inWindow = [e | e <- given, M.member (e.traceId, e.conversation) owner || e.at <= window.toTime && not (byModel e)]
+            byModel e = case e.giver of Evals.Model _ -> True; (Evals.BuiltIn _; Evals.Evaluator; Evals.Member _) -> False
             owner = M.fromList [((e.traceId, e.conversation), key) | (key, es) <- M.toList owned, e <- es]
             subject e = M.findWithDefault (fromMaybe e.traceId e.conversation) (e.traceId, e.conversation) owner
             isOf d s = s.giver == Evals.Model d.kind && s.name == d.name
@@ -561,7 +575,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , rows = V.fromList $ sortWith (Down . (.flagged)) $ rows <> builtIn
               , features =
                   base.features
-                    { header = Just $ div_ [class_ "mt-3"] $ newEval_ (null rows) (null described)
+                    { header = base.features.header <> Just (div_ [class_ "mt-3"] $ newEval_ (null rows) (null described))
                     , rowLink = Just (.url)
                     , resultSummary = Just $ countNoun (length rows + length builtIn) "eval" <> " · " <> countNoun (length conversations) "conversation" <> capped
                     }
@@ -621,7 +635,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       [ col
           "Eval"
           ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
-              span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml r.name) >> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] (source r.giver)
+              evalName_ r.giver r.name
               unless (T.null r.about) $ span_ [class_ "truncate text-xs text-textWeak", title_ r.about] $ toHtml r.about
           )
           & fillCol
@@ -640,12 +654,6 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       , col "Results" (num . fromIntegral . length . (.results)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
       , col "" (maybe (span_ [class_ "sr-only"] "No actions") (deleteSignal_ pid) . (.described)) & withAttrs [class_ "w-12 text-right"]
       ]
-      where
-        source = \case
-          Evals.BuiltIn _ -> "Built-in"
-          Evals.Model _ -> "Model"
-          Evals.Evaluator -> "Code"
-          Evals.Member _ -> "People"
 
     -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
     newEval_ :: Bool -> Bool -> Html ()
@@ -717,11 +725,21 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       ]
 
 
+-- | An eval's name beside who answers it.
+evalName_ :: Evals.Giver -> Text -> Html ()
+evalName_ giver name =
+  span_ [class_ "flex items-center gap-2 font-medium text-textStrong"] $ span_ [class_ "truncate"] (toHtml name) >> span_ [class_ "rounded bg-fillWeak px-1.5 py-0.5 text-xs font-normal text-textWeak"] case giver of
+    Evals.BuiltIn _ -> "Built-in"
+    Evals.Model _ -> "Model"
+    Evals.Evaluator -> "Code"
+    Evals.Member _ -> "People"
+
+
 deleteSignal_ :: Projects.ProjectId -> LLMSignal -> Html ()
 deleteSignal_ pid s =
-  LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) $ "Delete “" <> s.name <> "”? " <> case s.kind of
+  LLMLibrary.trashButton_ ("Delete " <> s.name) ((urls.traces pid).llmSignalDelete s.id) $ "Delete “" <> s.name <> "”? It stops running. " <> case s.kind of
     Decisions.KindSignal -> "Conversations it flagged lose the flag."
-    Decisions.KindJudge -> "It stops running. Results it already gave stay."
+    Decisions.KindJudge -> "Results it already gave stay."
 
 
 -- | A share as a bar. Neutral: it carries no action, and brand blue means clickable.
@@ -991,7 +1009,7 @@ selectSignals pid =
       WHERE s.project_id = #{pid} GROUP BY s.id ORDER BY s.created_at |]
 
 
--- | The verdicts of the evals that flag on a match, among these conversations: only the others' are telemetry.
+-- | The stored verdicts of the "Happens" evals, among these conversations.
 -- An unsettled answer is stored as no match, so its probability tells it apart.
 selectVerdicts :: DB es => Projects.ProjectId -> [Text] -> Eff es [Evals.Evaluation]
 selectVerdicts pid keys =
@@ -1004,8 +1022,8 @@ selectVerdicts pid keys =
 -- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
 -- one window read and one span fetch for the project (and one more per conversation a full fetch cut
 -- off), then one decision request per conversation,
--- asking every signal pending for it at once. A judge waits until a conversation has gone quiet, since
--- one still running has not had its chance to pass, and its verdict is sent as a score.
+-- asking every eval pending for it at once. A conversation waits until it has gone quiet, since it is
+-- checked once. Verdicts are sent as events, for monitors and dashboards to read.
 evaluateSignals :: (DB es, ELLM.LLM :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Sleep :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
 evaluateSignals pid = do
   signals <- selectSignals pid
@@ -1018,7 +1036,8 @@ evaluateSignals pid = do
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
           [HI.sql| SELECT signal_id, conversation_key FROM apis.llm_signal_matches
             WHERE signal_id = ANY(#{V.fromList $ map (.id) signals}) AND conversation_key = ANY(#{V.fromList $ map (.key) convs}) |]
-    let pending = [(c, sig.id) | sig <- signals, c <- take 20 [c | c <- convs, sig.kind == Decisions.KindSignal || c.lastSeen < addUTCTime (-600) now, not $ (sig.id, c.key) `S.member` judged]]
+    let quiet = filter ((< addUTCTime (-600) now) . (.lastSeen)) convs
+        pending = [(c, sig.id) | sig <- signals, c <- take 20 [c | c <- quiet, not $ (sig.id, c.key) `S.member` judged]]
         wanted = ordNubOn (.key) $ map fst pending
         stepCap = 5000 :: Int
         fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
@@ -1041,14 +1060,15 @@ evaluateSignals pid = do
           (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`elem` due) . (.id)) signals
           (scoredTrace, conversation) = scoreTarget c.key steps
       ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
+      judgedAt <- Time.currentTime -- not the run's start: a monitor's window may have passed that by now
       let verdicts = [(sig, Decisions.settle p, Decisions.signalReason sig.kind p) | (sig, p) <- zip asked ps]
-          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf settled) (Just reason), at = now, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model Decisions.KindJudge} | (sig, settled, reason) <- verdicts, sig.kind == Decisions.KindJudge]
-      -- Scores first: a verdict recorded without its score would never be given again.
+          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf sig.kind settled) (Just reason), at = judgedAt, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model sig.kind} | (sig, settled, reason) <- verdicts]
+      -- Events first: a verdict recorded without its event would never be given again.
       sent <-
         if V.null scores
           then pure True
-          else Evals.recordEvaluations ctx pid scores >>= either (\e -> False <$ Log.logAttention "LLM judge scores were not saved; the next run judges again" (c.key, displayException e)) (\() -> pure True)
-      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | (sig, settled, reason) <- verdicts, sent || sig.kind == Decisions.KindSignal] <> [(sig.id, False, "No captured reply to judge") | sig <- unreadable]
+          else Evals.recordEvaluations ctx pid scores >>= either (\e -> False <$ Log.logAttention "LLM eval results were not saved; the next run checks again" (c.key, displayException e)) (\() -> pure True)
+      let (sids, matched, reasons) = unzip3 $ [(sig.id, settled == Decisions.Yes, reason) | sent, (sig, settled, reason) <- verdicts] <> [(sig.id, False, "No captured reply to judge") | sig <- unreadable]
       unless (null sids)
         $ Hasql.interpExecute_
           [HI.sql| INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason)
@@ -1056,10 +1076,10 @@ evaluateSignals pid = do
             JOIN apis.llm_signals live ON live.id = v.s -- one deleted during this run has no row to refer to
             ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
   where
-    -- An unsettled answer is neither: a coin flip must not flag a conversation or move the pass rate.
-    scoreOf = \case
-      Decisions.Yes -> Evals.Passed
-      Decisions.No -> Evals.Failed
+    -- A problem that shows fails its eval; a requirement that is met passes it. An unsettled answer is neither: a coin flip must not flag a conversation or move the pass rate.
+    scoreOf kind = \case
+      Decisions.Yes -> bool Evals.Failed Evals.Passed (kind == Decisions.KindJudge)
+      Decisions.No -> bool Evals.Passed Evals.Failed (kind == Decisions.KindJudge)
       Decisions.Unsettled -> Evals.Labelled "unsure"
 
     -- What the judge reads: the opening request, every call's messages, and failed tools. A long

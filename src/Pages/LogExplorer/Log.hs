@@ -1040,15 +1040,16 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
 
 -- | Lazily-loaded alert configuration form (HTMX partial). Kept off the shell's
 -- hot path — the shell no longer forks a teams query or renders this every load.
-alertFormH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders AlertForm)
-alertFormH pid alertM = do
+-- @titleM@ names a new monitor that a link asked for: any result in the last hour alerts.
+alertFormH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders AlertForm)
+alertFormH pid alertM titleM = do
   (session, project) <- Projects.sessionAndProject pid
   alertDM <- lookupAlert pid alertM
   teams <- V.fromList <$> ManageMembers.getTeams pid
-  addRespHeaders $ AlertForm project session.environment alertDM teams
+  addRespHeaders $ AlertForm project session.environment titleM alertDM teams
 
 
-data AlertForm = AlertForm Projects.Project (Maybe Text) (Maybe Monitors.QueryMonitor) (V.Vector ManageMembers.Team)
+data AlertForm = AlertForm Projects.Project (Maybe Text) (Maybe Text) (Maybe Monitors.QueryMonitor) (V.Vector ManageMembers.Team)
 
 
 -- | Resolve an @?alert=<uuid>@ query param to its monitor, if it parses and exists.
@@ -1612,11 +1613,12 @@ apiLogsPage page = do
       -- innerHTML, not morph: idiomorph mutates nodes in place, so hyperscript never
       -- processes `install FieldMenuDelegate` on morphed-in content.
       lazyPanel_
-        ((urls.logExplorer page.pid).alertFormGet $ (.id.toText) <$> page.alert)
+        ((urls.logExplorer page.pid).alertFormGet ((.id.toText) <$> page.alert) Nothing)
         "loadAlertForm once"
         "Loading alert form"
         [ [__|init if #create-alert-toggle.checked then trigger loadAlertForm on me end
               on change[#create-alert-toggle.checked] from #create-alert-toggle trigger loadAlertForm on me|]
+        , hxVals_ "js:{...(params().alert_title && {title: params().alert_title})}"
         ]
 
     detailsPanel = LogItem.detailsPanel_ page.pid page.targetEvent LogItem.ExplorerPanel
@@ -1689,9 +1691,10 @@ curateCols addCols removeCols = sortOn rank . filter keep
 -- | Render alert configuration form for creating log-based alerts
 instance ToHtml AlertForm where
   toHtmlRaw = toHtml
-  toHtml (AlertForm project selectedEnvironment alertM teams) = toHtml @(Html ()) do
+  toHtml (AlertForm project selectedEnvironment titleM alertM teams) = toHtml @(Html ()) do
     let pid = project.id
-        monitorEnvironment = maybe selectedEnvironment (.environment) alertM
+        -- An eval's results are Monoscope's own events, in no environment.
+        monitorEnvironment = maybe (selectedEnvironment <* guard (isNothing titleM)) (.environment) alertM
         monitorService = alertM >>= (.service)
     div_ [class_ "surface-raised h-full flex flex-col group/alt"] do
       div_ [class_ "flex items-center justify-between px-4 py-2.5"] do
@@ -1722,17 +1725,18 @@ instance ToHtml AlertForm where
           ]
           do
             input_ [type_ "hidden", name_ "alertId", value_ $ maybe "" (.id.toText) alertM]
-            let title = maybe "" (.alertConfig.title) alertM
+            let title = maybe (fold titleM) (.alertConfig.title) alertM
+                defaultMins = if isJust titleM then 60 else 5
             if maybe False (isJust . (.widgetId)) alertM
               then input_ [type_ "hidden", name_ "title", value_ title]
               else formField_ FieldSm def{value = title, placeholder = "e.g. High error rate on checkout API"} "Name" "title" True Nothing
 
             -- "Any results" is saved as a count of at least one ('AlertUI.alertFormInput').
             let anyResults m = m.alertThreshold == 1 && isNothing m.warningThreshold && isNothing m.alertRecoveryThreshold && not m.triggerLessThan
-                conditionType = bool "threshold_exceeded" "has_matches" $ any anyResults alertM
-            AlertUI.monitorScheduleSection_ project.paymentPlan (maybe 5 (.checkIntervalMins) alertM) (maybe 5 (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
+                conditionType = bool "threshold_exceeded" "has_matches" $ maybe (isJust titleM) anyResults alertM
+            AlertUI.monitorScheduleSection_ project.paymentPlan (maybe defaultMins (.checkIntervalMins) alertM) (maybe defaultMins (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
 
-            AlertUI.thresholdsSection_ (alertM >>= (.alertConfig.unit)) Nothing (fmap (.alertThreshold) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
+            AlertUI.thresholdsSection_ (conditionType == "threshold_exceeded") (alertM >>= (.alertConfig.unit)) Nothing (maybe (1 <$ titleM) (Just . (.alertThreshold)) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
 
             div_ [class_ "border-y border-strokeWeak py-3"] do
               p_ [class_ "text-sm font-medium text-textStrong"] "Scope"

@@ -476,7 +476,7 @@ data LogExplorerRoutes' mode = LogExplorerRoutes'
   , logExplorerHistoryPost :: mode :- "log_explorer" :> "history" :> ReqBody '[FormUrlEncoded] (Opaque "QueryLibrary.SaveQueryForm") :> PostNoContent
   , saveQueryPost :: mode :- "log_explorer" :> "queries" :> ReqBody '[FormUrlEncoded] (Opaque "QueryLibrary.SaveQueryForm") :> Post '[HTML] (RespHeaders (Opaque "QueryLibrary.QueryLibraryView"))
   , deleteQueryPost :: mode :- "log_explorer" :> "queries" :> Capture "id" Text :> Delete '[HTML] (RespHeaders (Opaque "QueryLibrary.QueryLibraryView"))
-  , alertFormGet :: mode :- "log_explorer" :> "alert_form" :> QPT "alert" :> Get '[HTML] (RespHeaders (Opaque "Log.AlertForm"))
+  , alertFormGet :: mode :- "log_explorer" :> "alert_form" :> QPT "alert" :> QPT "title" :> Get '[HTML] (RespHeaders (Opaque "Log.AlertForm"))
   , logExplorerItemDetailedGet :: mode :- "log_explorer" :> Capture "logItemID" UUID.UUID :> Capture "createdAt" UTCTime :> "detailed" :> QPT "source" :> QPT "tab" :> QPT "subtab" :> QueryFlag "partial" :> Get '[HTML] (RespHeaders (Opaque "LogItem.ApiItemDetailed"))
   , logExplorerRelatedMetricsGet :: mode :- "log_explorer" :> Capture "logItemID" UUID.UUID :> Capture "createdAt" UTCTime :> "related_metrics" :> Get '[HTML] (RespHeaders (Opaque "Metrics.RelatedMetrics"))
   , logExplorerExpandGet :: mode :- "log_explorer" :> "expand" :> QPT "kind" :> QPT "key" :> QPI "skip" :> QPT "query" :> QPT "since" :> QPT "from" :> QPT "to" :> Get '[JSON] (RespHeaders AE.Value)
