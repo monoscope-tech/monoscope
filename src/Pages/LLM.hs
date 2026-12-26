@@ -488,7 +488,13 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       -- The ways to see one tab's data.
       siblings = tabOf view : filter (\v -> tabOf v == tabOf view && v /= tabOf view) universe
       switch_ :: Html ()
-      switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 w-fit"] $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(if | v == ConversationsView -> "All" | v == TopicsView -> "By topic" | otherwise -> toHtml $ viewLabel v, tabLink v, v == view) | v <- siblings]
+      switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 flex items-center justify-between gap-2"] do
+        div_ $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(if | v == ConversationsView -> "All" | v == TopicsView -> "By topic" | otherwise -> toHtml $ viewLabel v, tabLink v, v == view) | v <- siblings]
+        when (tabOf view == ConversationsView) $ div_ [class_ "flex gap-2 md:hidden"] jumps_
+      -- In the page header, where phones need the room for the tabs and get them here instead.
+      jumps_ :: Html ()
+      jumps_ = forM_ ([("list-tree", "LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery), ("dashboard", "Dashboard", urls.llmDashboardRedirect pid [])] :: [(Text, Text, Text)]) \(icon, label, to') ->
+        a_ [class_ "btn btn-sm", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
       path = T.takeWhile (/= '?')
       -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
@@ -608,11 +614,14 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
           $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "An experiment is one run of a dataset through your agent. Open a dataset for the code to run it, then compare runs here to see what got better or worse.", action = docs "Run an experiment"}
       DatasetsView -> do
         (runsKnown, rows) <- LLMLibrary.selectDatasetRows pid
+        let unread = callout_ WarningBadge Nothing "Experiments could not be loaded, so datasets known only from them are missing. Reload to try again."
+            withNotice t = t{features = t.features{header = t.features.header <> (div_ [class_ "mt-3"] unread <$ guard (not runsKnown))}}
         pure
           $ DatasetsBody
+          $ withNotice
           $ paged (pure . (.name))
-          $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset" <> bool " · runs could not be loaded, reload to try again" "" runsKnown)
-          $ ZeroState{icon = "database", title = "No datasets yet", description = "A dataset is a set of test cases to run your agent against. Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
+          $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset")
+          $ ZeroState{icon = "database", title = bool "No saved datasets" "No datasets yet" runsKnown, description = "A dataset is a set of test cases to run your agent against. Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
       PromptsView -> do
         rows <- Library.prompts pid Nothing
         let t =
@@ -639,10 +648,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         , menuItem = Just "LLM & Agents"
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
-            -- Phones need the room for the tabs; both pages are also under Explorer and Dashboards.
-            let jump_ icon label to' = a_ [class_ "btn btn-sm max-md:hidden", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
-            jump_ "list-tree" "LLM calls" $ llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery
-            jump_ "dashboard" "Dashboard" $ urls.llmDashboardRedirect pid []
+            div_ [class_ "flex gap-2 max-md:hidden"] jumps_
             unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
       body

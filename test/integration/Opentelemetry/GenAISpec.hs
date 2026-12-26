@@ -410,8 +410,11 @@ spec = around withTestResources do
       T.length (fst $ T.breakOn ">breaks<" html) `shouldSatisfy` (< T.length (fst $ T.breakOn ">steady<" html))
       -- A dataset the code owns is listed from its runs, and opens.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody datasets))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
-      [(d.name, isJust d.saved, d.ran, map (.name) d.runs) | d <- toList datasets.rows] `shouldBe` [("refunds", False, 2, ["run e2", "run e1"]), ("other", False, 1, ["run e3"])]
-      renderT datasets `shouldContainAll` ["+17 pts", "67%", "1 crashed"]
+      [(d.name, isJust d.saved, d.ran, map (.name) d.runs) | d <- toList datasets.rows] `shouldBe` [("refunds", False, Just 2, ["run e2", "run e1"]), ("other", False, Just 1, ["run e3"])]
+      renderT datasets `shouldContainAll` ["67%", "1 crashed"]
+      -- datasetRow_crashesDoNotCompare: the rate leaves crashed cases out, so fixing a crash read as a drop.
+      renderT datasets `shouldSatisfy` not . T.isInfixOf " pts"
+      run "e8" "c8" "other" (addUTCTime (-54) now) "0.5" [("steady", "41", exact "false", recall "1")]
       renderT <$> call tr (LLMLibrary.datasetGetH pid "refunds") >>= (`shouldContainAll` ["No cases saved here", "run e1", "run e2"])
       renderT <$> call tr (LLMLibrary.datasetGetH pid "nobody") >>= (`shouldContainAll` ["no experiments in the last 30 days"])
       -- datasetRow_failedRun_saysError: a run that broke before any case showed only a dash. One naming a blank dataset is no dataset.
@@ -419,7 +422,7 @@ spec = around withTestResources do
         ingestSpanReq tr $ mkSpanRequest trId root Nothing "evaluate" [] (Just $ defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR & PTF.message .~ "boom") [mkAttr "gen_ai.operation.name" "experiment", mkAttr "dataset_name" dataset] (mkResource apiKey []) (addUTCTime (-55) now)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody broken))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
       [(d.name, map (.failed) d.runs) | d <- toList broken.rows, d.name `notElem` ["refunds", "other"]] `shouldBe` [("broken", [True])]
-      renderT broken `shouldContainAll` ["Error"]
+      renderT broken `shouldContainAll` ["Error", "−50 pts"]
       -- A case saved from a conversation leads back to it from every run.
       call tr (LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm "refunds" "breaks" Nothing (Just "conv-9")) >>= (`shouldSatisfy` isRight)
       renderT <$> open (pad "c2") Nothing >>= (`shouldContainAll` ["Original conversation", "/llm/conversations/conv-9?from="])
@@ -456,7 +459,7 @@ spec = around withTestResources do
       AE.toJSON exported ^.. key "cases" . values . key "expected_output" . _String `shouldBe` ["It ships Monday.", "It ships Monday."]
       toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
-      [(d.name, (.cases) <$> d.saved, d.ran) | d <- toList listed.rows] `shouldBe` [("refunds", Just 2, 0)]
+      [(d.name, (.cases) <$> d.saved, d.ran) | d <- toList listed.rows] `shouldBe` [("refunds", Just 2, Just 0)]
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
       map (.name) detail.runs `shouldBe` ["run of refunds"]

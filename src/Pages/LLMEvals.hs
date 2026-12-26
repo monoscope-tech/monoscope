@@ -599,9 +599,9 @@ data ExperimentDetail = ExperimentDetail {pid :: Projects.ProjectId, window :: T
 -- ^ @origins@: a link to the conversation each saved case came from, by the case's name.
 
 
--- | The conversation a case was saved from. Cases outlive any recent window, so it opens on the time around the save.
+-- | The conversation a case was saved from. Cases outlive any recent window, so it opens on the month before the save.
 originUrl :: Projects.ProjectId -> Library.DatasetCase -> Maybe Text
-originUrl pid c = c.conversation <&> \k -> (urls.traces pid).llmConversationGetH k (Just $ formatUTC $ addUTCTime (negate $ 30 * nominalDay) c.savedAt) Nothing Nothing
+originUrl pid c = c.conversation <&> \k -> (urls.traces pid).llmConversationGetH k (Just $ formatUTC $ addUTCTime (negate $ 30 * nominalDay) c.savedAt) (Just $ formatUTC $ addUTCTime nominalDay c.savedAt) Nothing
 
 
 newtype ExperimentGet = ExperimentPage (PageCtx ExperimentDetail)

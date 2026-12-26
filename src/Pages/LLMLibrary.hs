@@ -85,7 +85,8 @@ import Web.Links
 
 
 -- | A dataset saved here, or one only known from the experiments that name it, with how often it ran and its last two runs, newest first.
-data DatasetRow = DatasetRow {name :: Text, saved :: Maybe Library.Dataset, ran :: Int64, runs :: [Evals.Experiment]}
+-- @ran@ is Nothing when the runs could not be read.
+data DatasetRow = DatasetRow {name :: Text, saved :: Maybe Library.Dataset, ran :: Maybe Int64, runs :: [Evals.Experiment]}
 
 
 -- | Datasets in the order they last changed or ran, with the runs of the last 30 days. False when the
@@ -95,16 +96,14 @@ selectDatasetRows pid = do
   window <- mkWindow Nothing Nothing (Just "30D")
   (saved, read') <- concurrently (Library.datasets pid Nothing) $ tryAny do
     (counts, runs) <- concurrently (Evals.countRuns pid window.fromTime window.toTime) $ Evals.selectExperiments pid window.fromTime window.toTime Evals.LastTwo
-    let byName = M.fromListWith (flip (<>)) [(name, [r]) | r <- runs, Just name <- [r.dataset]]
-    -- Only the last run's crashes are shown, so only its trace is read.
-    latest <- Evals.withTotals pid runs $ mapMaybe listToMaybe $ M.elems byName
-    pure (counts, M.unionWith (\new old -> new <> drop 1 old) (M.fromList [(name, [r]) | r <- latest, Just name <- [r.dataset]]) byName)
+    totalled <- Evals.withTotals pid runs runs
+    pure (counts, M.fromListWith (flip (<>)) [(name, [r]) | r <- totalled, Just name <- [r.dataset]])
   whenLeft_ read' \e -> Log.logAttention "LLM datasets listed without their runs" (pid, displayException e)
   let (counts, runs) = fromRight mempty read'
       stored = M.fromList [(d.name, d) | d <- saved]
       active d = max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs)
   -- A browser resolves "." and ".." away as path segments, so such a dataset has no page to open.
-  pure (isRight read', sortWith (Down . active) [DatasetRow{name, saved = M.lookup name stored, ran = M.findWithDefault 0 name counts, runs = M.findWithDefault [] name runs} | name <- S.toList $ M.keysSet stored <> M.keysSet counts, name `notElem` [".", ".."]])
+  pure (isRight read', sortWith (Down . active) [DatasetRow{name, saved = M.lookup name stored, ran = M.findWithDefault 0 name counts <$ rightToMaybe read', runs = M.findWithDefault [] name runs} | name <- S.toList $ M.keysSet stored <> M.keysSet counts, name `notElem` [".", ".."]])
 
 
 datasetColumns :: [Column DatasetRow]
@@ -113,13 +112,14 @@ datasetColumns =
   , col "Cases" (\d -> maybe dash_ number_ $ (prettyPrintCount . fromIntegral . (.cases) <$> d.saved) <|> (prettyPrintCount . round <$> (listToMaybe d.runs >>= (.cases)))) & withAttrs [class_ "w-20 text-right"]
   , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "min-w-44"]
   , col "Change" (maybe dash_ change_ . change) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
-  , col "Runs" (number_ . prettyPrintCount . fromIntegral . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
+  , col "Runs" (maybe dash_ (number_ . prettyPrintCount . fromIntegral) . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Last activity" (maybe dash_ (localTimeFmt_ "MMM dd, HH:mm") . (\d -> max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs))) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
   where
-    -- In points of the pass rate, against the run before.
+    -- In points of the pass rate, against the run before. SDKs leave crashed cases out of the rate, so a run with any does not compare.
+    change :: DatasetRow -> Maybe Int
     change d = case d.runs of
-      now : before : _ -> (\a b -> round (100 * (a - b)) :: Int) <$> now.passRate <*> before.passRate
+      now : before : _ | all (\(r :: Evals.Experiment) -> r.crashed == 0 && not r.failed) [now, before] -> (\a b -> round $ 100 * (a - b)) <$> now.passRate <*> before.passRate
       _ -> Nothing
     change_ n
       | n > 0 = span_ [class_ "text-xs tabular-nums text-textSuccess"] $ toHtml $ "+" <> show @Text n <> " pts"
