@@ -12,6 +12,7 @@ module Pages.Projects (
   pagerdutyDisconnectH,
   trackerConnectH,
   trackerDisconnectH,
+  trackerSettingsH,
   slackDisconnectH,
   -- ManageMembers
   manageMembersGetH,
@@ -342,7 +343,7 @@ allChannels = map display [minBound .. maxBound :: ProjectMembers.NotificationCh
 data IntegrationsSaved = IntegrationsSaved IntegrationChange IntegrationsConfig
 
 
-data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected | TrackerConnected | TrackerDisconnected
+data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected | TrackerConnected | TrackerDisconnected | TrackerSettingsSaved
   deriving stock (Eq, Show)
 
 
@@ -365,6 +366,7 @@ instance Outcome IntegrationsSaved where
     SlackDisconnected -> "Slack disconnected"
     TrackerConnected -> "Tickets connected"
     TrackerDisconnected -> "Tickets disconnected"
+    TrackerSettingsSaved -> "Ticket settings saved"
 
 
 integrationsSaved :: Projects.ProjectId -> IntegrationChange -> ATAuthCtx IntegrationsSaved
@@ -541,6 +543,13 @@ trackerDisconnectH pid = do
     Tickets.disconnectTracker pid
     logIntegrationAudit pid Projects.AEIntegrationDisconnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
   done =<< integrationsSaved pid TrackerDisconnected
+
+
+trackerSettingsH :: Projects.ProjectId -> Tickets.TrackerSettings -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
+trackerSettingsH pid settings = do
+  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  Tickets.saveTrackerSettings pid settings
+  done =<< integrationsSaved pid TrackerSettingsSaved
 
 
 slackDisconnectH :: Projects.ProjectId -> ATAuthCtx (ActionResult SlackNotInstalled IntegrationsSaved)
@@ -756,10 +765,15 @@ renderTracker pid trackerM repositories = div_ [class_ "pt-6 space-y-2", id_ "tr
   sectionLabel_ "Tickets"
   p_ [class_ "text-xs text-textWeak"] "Create a ticket from any issue. When Monoscope opens a fix pull request, it also creates the issue's ticket and links the two. Tickets get a comment when their issue is resolved, reopened or archived."
   case trackerM of
-    Just tracker -> div_ [class_ "flex items-center gap-2 rounded-xl border border-strokeWeak p-3"] do
-      span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ Tickets.providerLabel (Tickets.trackerProvider tracker) <> ": " <> tracker.label
-      connectionBadge_ True
-      button_ ([class_ "btn btn-xs btn-ghost text-textError ml-auto", type_ "button", hxPost_ $ Links.urls.projects.trackerDisconnect pid] <> integrationsSwapAttrs_) "Disconnect"
+    Just tracker -> div_ [class_ "space-y-3 rounded-xl border border-strokeWeak p-3"] do
+      div_ [class_ "flex items-center gap-2"] do
+        span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ Tickets.providerLabel (Tickets.trackerProvider tracker) <> ": " <> tracker.label
+        connectionBadge_ True
+        button_ ([class_ "btn btn-xs btn-ghost text-textError ml-auto", type_ "button", hxPost_ $ Links.urls.projects.trackerDisconnect pid] <> integrationsSwapAttrs_) "Disconnect"
+      form_ ([hxPost_ $ Links.urls.projects.trackerSettings pid, hxTrigger_ "change"] <> integrationsSwapAttrs_)
+        $ toggleRow_ "close-on-resolve" "Close tickets when their issue is resolved" "A ticket opens again if its issue is reopened or comes back."
+        $ [name_ "closeOnResolve", value_ "true"]
+        <> [checked_ | tracker.closeOnResolve]
     Nothing -> div_ [class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak"] do
       form_ ([class_ "flex flex-col gap-2 p-3", hxPost_ $ Links.urls.projects.linearConnect pid] <> integrationsSwapAttrs_) do
         p_ [class_ "text-sm font-medium text-textStrong"] "Linear"

@@ -54,6 +54,7 @@ module Models.Projects.GitSync (
   GitHubCredentialId,
   credentialCreds,
   getGitHubCredentials,
+  reusableInstallations,
   GitHubConnection (..),
   githubConnection,
   getGitHubCredential,
@@ -140,7 +141,7 @@ import Models.Projects.DashboardTemplates (Editable, askTemplates, editableIn)
 import Models.Projects.Dashboards (Dashboard, DashboardId)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
-import Models.Projects.Projects (PersistentSessionId, ProjectId)
+import Models.Projects.Projects (PersistentSessionId, ProjectId, UserId)
 import Network.HTTP.Client (Manager)
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), columnsAs, selectFrom)
@@ -466,6 +467,19 @@ credentialCreds c = mkGitCreds c.installationId c.accessToken
 -- | A project's grants, most recently granted first.
 getGitHubCredentials :: DB es => ProjectId -> Eff es [GitHubCredential]
 getGitHubCredentials pid = Hasql.interp (selectFrom @GitHubCredential <> [HI.sql| WHERE project_id = #{pid} ORDER BY created_at DESC |])
+
+
+-- | App installations the user's other projects already use, as (account, installation), for a project that
+-- lacks them. GitHub's install page never returns from an account that already has the App.
+reusableInstallations :: DB es => UserId -> ProjectId -> Eff es [(Text, Int64)]
+reusableInstallations uid pid =
+  Hasql.interp
+    [HI.sql| SELECT DISTINCT ON (c.installation_id) c.account, c.installation_id
+             FROM projects.git_credentials c JOIN projects.project_members m ON m.project_id = c.project_id
+             WHERE m.user_id = #{uid} AND m.active AND m.deleted_at IS NULL
+               AND c.host = #{Git.GitHub} AND c.api_base IS NULL AND c.installation_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM projects.git_credentials own WHERE own.project_id = #{pid} AND own.installation_id = c.installation_id)
+             ORDER BY c.installation_id, c.created_at DESC |]
 
 
 data GitHubConnection = NoInstallation | Installed GitHubCredentialId | Linked

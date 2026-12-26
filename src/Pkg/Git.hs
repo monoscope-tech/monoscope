@@ -74,6 +74,7 @@ module Pkg.Git (
   OpenPullRequest (..),
   githubJson,
   createIssue,
+  setIssueClosed,
   PullNumber (..),
   getRepositoryAccess,
   getPublicationPullRequest,
@@ -900,6 +901,12 @@ createIssue conn repo title body
   | otherwise =
       tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/issues") $ AE.object ["title" AE..= title, "body" AE..= body])
         <&> (>>= bimap toText (\issue -> (issue.number, issue.htmlUrl)) . AE.eitherDecode @CreatedIssue . (^. W.responseBody))
+
+
+-- | Close a GitHub issue as completed, or open it again. Setting the state it already has changes nothing.
+setIssueClosed :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Bool -> Eff es (Either Text ())
+setIssueClosed conn repo number closed =
+  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number)) $ AE.object ["state" AE..= bool @Text "open" "closed" closed, "state_reason" AE..= bool @Text "reopened" "completed" closed])
 
 
 data CommitChecks = CommitChecks {totalCount :: Int, checkRuns :: [CommitCheck]}

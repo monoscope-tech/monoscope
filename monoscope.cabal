@@ -371,6 +371,7 @@ extra-source-files:
     static/migrations/0363_llm_datasets_and_prompts.sql
     static/migrations/0364_ticket_updates.sql
     static/migrations/0365_llm_judges.sql
+    static/migrations/0366_close_tickets_on_resolve.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

@@ -721,6 +721,7 @@ projectsServer =
     , pagerdutyDisconnect = Integrations.pagerdutyDisconnectH
     , linearConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectLinear pid
     , githubIssuesConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectGitHub pid
+    , trackerSettings = Integrations.trackerSettingsH
     , trackerDisconnect = Integrations.trackerDisconnectH
     , slackDisconnect = Integrations.slackDisconnectH
     , notificationsTestPost = Settings.notificationsTestPostH

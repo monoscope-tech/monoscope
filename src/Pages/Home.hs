@@ -197,7 +197,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       ChooseRepositories cid -> prompt "GitHub is installed. Choose which repositories Monoscope can review." "Choose repositories for PR reviews" (urls.repositoryConnectGet d.pid (Just cid))
       CheckSetup run -> setupNotice_ (Just d.pid) run
       ConnectApplication -> prompt "Connect a repository and send your first request with your coding agent." "Connect your application" (stepUrl d.pid Projects.AutoInstrument)
-      ConnectGitHub -> prompt "Your app is sending data. Connect its repository for pull request reviews." "Connect GitHub" (urls.githubAppInstall d.pid (Just "code"))
+      ConnectGitHub -> prompt "Your app is sending data. Connect its repository for pull request reviews." "Connect GitHub" (urls.githubAppInstall d.pid (Just "code") Nothing)
       SendData -> prompt "Your repository is connected. Run your app locally to see your first request." "Start sending data" (stepUrl d.pid Projects.Instrument)
       ExploreTraffic -> prompt "Your repository is connected and Monoscope has received application data." "Explore live requests" (logExplorerUrl d.pid)
   whenJust (mfilter (not . (.invited)) d.slack) slackConnectCard_
