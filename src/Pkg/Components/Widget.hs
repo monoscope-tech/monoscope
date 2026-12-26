@@ -821,6 +821,10 @@ pinWidget range@(start, end) w = w{timeFrom = Just $ formatUTCMicros start, time
 
 -- | A dashboard tab's widgets inside another page: a 12-column grid from each widget's own width,
 -- groups flattened, every widget standalone, so a page can show a view of a dashboard without gridstack.
+-- Nothing prefills them here, so one marked eager loads itself instead of reading as no data:
+--
+-- >>> "intersect once" `T.isInfixOf` toStrict (renderText $ embeddedWidgets_ (UUIDId UUID.nil) [(def :: Widget){wType = WTStat, eager = Just True}])
+-- True
 embeddedWidgets_ :: Projects.ProjectId -> [Widget] -> Html ()
 embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (concatMap flat ws) \w ->
   div_
@@ -841,7 +845,7 @@ embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (conca
             WTLogs; WTTable -> "h-96"
             _ -> "h-72"
     ]
-    $ widget_ w{_projectId = Just pid, standalone = Just True}
+    $ widget_ w{_projectId = Just pid, standalone = Just True, eager = w.eager <* w.dataset}
   where
     flat w = maybe [w] (concatMap flat) w.children
 
@@ -1651,12 +1655,14 @@ renderTable widget = do
       fromMaybe (maybe (div_ [class_ "flex h-full min-h-32 items-center justify-center", id_ tableId] $ loadingIndicator_ LdSM LdSpinner) toHtmlRaw widget.html) inline
 
 
--- | Render stat widget content with HTMX lazy loading support
--- Always includes HTMX attributes so widget can refresh on update-query events. An eager stat with no
+-- | A stat's headline. A plain stat fetches itself with HTMX; a sparkline stat's number comes with its
+-- chart's data (@setStatValue@ in widgets.ts), so a second fetch would only race it. An eager stat with no
 -- value reads as the client's no-data dash (@NO_DATA_VALUE@ in widgets.ts), never an empty headline:
 --
 -- >>> "Value\">—</strong>" `T.isInfixOf` toStrict (renderText $ renderStatContent (def :: Widget){eager = Just True} Nothing)
 -- True
+-- >>> [T.isInfixOf "hx-get" . toStrict . renderText $ renderStatContent (def :: Widget){wType = t} Nothing | t <- [WTStat, WTTimeseriesStat]]
+-- [True,False]
 renderStatContent :: Widget -> Maybe Text -> Html ()
 renderStatContent widget valueM = do
   let chartId = maybeToMonoid widget.id
@@ -1664,16 +1670,20 @@ renderStatContent widget valueM = do
       hasData = or widget.eager || isJust (widget.dataset >>= (.value))
       grade = statGrade widget
   div_
-    [ id_ statContentId
-    , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
-      class_ $ "stat-widget px-3 flex flex-col [[data-stat-grid=plain]_&]:my-auto " <> bool "py-3 " "py-2 " (or widget._isNested)
-    , hxGet_ $ widgetFetchUrl (widget & #eager ?~ True)
-    , hxTrigger_ $ bool "intersect once, update-query from:window" "update-query from:window" hasData
-    , hxTarget_ $ idSelector statContentId
-    , hxSelect_ $ idSelector statContentId
-    , hxSwap_ "outerHTML"
-    , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
-    ]
+    ( [ id_ statContentId
+      , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
+        class_ $ "stat-widget px-3 flex flex-col [[data-stat-grid=plain]_&]:my-auto " <> bool "py-3 " "py-2 " (or widget._isNested)
+      ]
+        <> memptyIfFalse
+          (widget.wType == WTStat)
+          [ hxGet_ $ widgetFetchUrl (widget & #eager ?~ True)
+          , hxTrigger_ $ bool "intersect once, update-query from:window" "update-query from:window" hasData
+          , hxTarget_ $ idSelector statContentId
+          , hxSelect_ $ idSelector statContentId
+          , hxSwap_ "outerHTML"
+          , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
+          ]
+    )
     $ div_ [class_ "flex flex-col gap-1"] do
       div_ [class_ "flex flex-wrap items-baseline gap-x-2"] do
         strong_ [class_ $ "text-lg font-semibold tabular-nums " <> maybe "text-textStrong" ((\(_, _, txt, _) -> txt) . toneCls . fst) grade, id_ $ chartId <> "Value"]
@@ -1715,7 +1725,8 @@ renderChart actions widget = do
       chartId = maybeToMonoid widget.id
       isTimeseriesStat = widget.wType == WTTimeseriesStat
       -- A plain stat's value is its query's one result, not a sum over bins: always shown.
-      fallback = guard (widget.wType == WTStat || summed) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value headUnit
+      -- An empty sparkline stat reads as no data, as it does once the browser refreshes it.
+      fallback = guard (widget.wType == WTStat || summed && maybe True ((> 0) . (.count)) (widget.dataset >>= (.stats))) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value headUnit
       valueM =
         ( do
             guard isTimeseriesStat
