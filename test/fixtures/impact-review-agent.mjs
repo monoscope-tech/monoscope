@@ -69,7 +69,7 @@ assert.deepEqual(JSON.parse((await input.next()).value).Right, observations[0], 
 assert.ok(observations[0].queryResult.dataset.flat().includes(100));
 assert.equal(observations[0].queryResult.limitReached, false);
 assert.equal(observations[2].queryResult.dataset.length, 1);
-assert.equal(observations[2].queryResult.limitReached, true);
+assert.equal(observations[2].queryResult.limitReached, true, 'three one-second groups, one taken: ' + JSON.stringify(observations));
 process.stdout.write(JSON.stringify({ tag: 'Query', contents: { service: 'test-service', query: 'body contains "another-in-scope-event" | project body = body | take 1' } }) + '\n');
 const logReply = JSON.parse((await input.next()).value);
 const logs = logReply.Right;
