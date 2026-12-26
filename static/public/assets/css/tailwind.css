@@ -2786,7 +2786,7 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
 }
 
 /* Selection is an interaction signal, not another neutral surface. */
-:where(.tab.tab-active, .tab[aria-selected='true'], .tab[aria-current='page'], input.tab:checked) {
+:where(.tab.tab-active, .tab[aria-selected='true'], .tab[aria-current='page'], input.tab:checked, .tab:has(> input:checked)) {
   background-color: var(--color-fillBrand-weak) !important;
   border-color: var(--color-strokeBrand-strong) !important;
   color: var(--color-textBrand) !important;

@@ -374,6 +374,7 @@ extra-source-files:
     static/migrations/0366_close_tickets_on_resolve.sql
     static/migrations/0367_monitor_refire_digest.sql
     static/migrations/0368_monitor_mailed_alerting.sql
+    static/migrations/0369_ai_usage_signal_trial_source.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

@@ -15,14 +15,20 @@ module Pages.LLM (
   conversationsOf,
   topicsOf,
   evaluateSignals,
+  trySignal,
   llmSignalPostH,
+  llmSignalTryH,
   llmSignalRunPostH,
+  llmSignalEditH,
   llmSignalDeleteH,
   LLMSignal (..),
   EvalRow (..),
   SignalForm (..),
+  SignalEdit (..),
   SignalQueued (..),
   SignalRejection (..),
+  SignalTrial (..),
+  TrialRefusal (..),
 ) where
 
 import BackgroundJobs.Types qualified as Jobs
@@ -47,7 +53,8 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
-import Effectful.Concurrent.Async (concurrently)
+import Effectful.Concurrent (Concurrent)
+import Effectful.Concurrent.Async (concurrently, pooledForConcurrentlyN)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Log qualified as Log
@@ -56,7 +63,7 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
-import Lucid.Htmx (hxPost_, hxSwap_, hxTarget_, hxVals_)
+import Lucid.Htmx (hxInclude_, hxIndicator_, hxPost_, hxSwap_, hxTarget_, hxVals_)
 import Lucid.Hyperscript (__)
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Ids qualified as Projects
@@ -66,7 +73,7 @@ import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.LLMTypes (Rule (..), Unit (..))
 import Models.Telemetry.LLMTypes qualified as Evals
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
-import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, disclosure_, formField_, infoTip_, localTimeFmt_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
+import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, dialogTrigger_, disclosure_, formField_, infoTip_, localTimeFmt_, nativeDialogWith_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindowOr, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_)
 import Pages.LLMEvals qualified as Evals
@@ -82,8 +89,8 @@ import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, done)
-import Utils (TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
+import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Toast (..), ToastLevel (..), act, addRespHeaders, done, successToast)
+import Utils (LoadingSize (..), TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, htmxIndicator_, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
 import Web.Links
@@ -410,7 +417,7 @@ viewHelp_ view = infoTip_ "llm-view-info" (T.toLower $ viewLabel view) do
     (purpose, section) :: (Text, Text) = case view of
       ConversationsView -> ("What your agents said and did, what it cost, and what went wrong.", "Find-a-Conversation")
       TopicsView -> ("What people ask for most, grouped by their opening request.", "Group-Conversations-by-Topic")
-      EvalsView -> ("Checks that run on every conversation and flag the ones that fail.", "Check-Conversations-with-Evals")
+      EvalsView -> ("Checks that flag the conversations that fail them. " <> modelChecks, "Check-Conversations-with-Evals")
       DatasetsView -> ("Questions your agent must always get right. Run them before you ship a change.", "Save-Test-Cases-in-a-Dataset")
       ExperimentsView -> ("Each run of a dataset through your agent, compared with the run before it.", "Compare-Changes-with-an-Experiment")
       PromptsView -> ("Your prompts and how each version performs. Change the live one without a deploy.", "Version-Your-Prompts")
@@ -615,7 +622,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , rows = V.fromList $ sortWith (Down . (.flagged)) $ rows <> builtIn
               , features =
                   base.features
-                    { header = base.features.header <> Just (div_ [class_ "mt-3"] $ newEval_ (null rows) (null described))
+                    { header = base.features.header <> Just (div_ [class_ "mt-3"] $ newEval_ (null rows) (null described) >> mapM_ editEval_ described)
                     , rowLink = Just (.url)
                     , resultSummary = Just $ countNoun (length rows + length builtIn) "eval" <> " · " <> countNoun (length conversations) "conversation" <> capped
                     }
@@ -630,13 +637,13 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       DatasetsView -> do
         (runsKnown, rows) <- LLMLibrary.selectDatasetRows pid
         let unread = callout_ WarningBadge Nothing "Experiments could not be loaded, so datasets known only from them are missing. Reload to try again."
-            withNotice t = t{features = t.features{header = t.features.header <> (div_ [class_ "mt-3"] unread <$ guard (not runsKnown))}}
+            withNotice t = t{features = t.features{header = t.features.header <> Just (div_ [class_ "mt-3 flex flex-col gap-3"] $ LLMLibrary.newItem_ (null rows) "New dataset" (LLMLibrary.caseForm_ pid LLMLibrary.NewDataset) >> unless runsKnown unread)}}
         pure
           $ DatasetsBody
           $ withNotice
           $ paged (pure . (.name))
           $ listing LLMLibrary.datasetColumns rows (\d -> (urls.traces pid).llmDatasetGetH d.name) (countNoun (length rows) "dataset")
-          $ ZeroState{icon = "database", title = bool "No saved datasets" "No datasets yet" runsKnown, description = "A dataset is a set of test cases to run your agent against. Open a conversation and choose Save as test case to start one.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
+          $ ZeroState{icon = "database", title = bool "No saved datasets" "No datasets yet" runsKnown, description = "A dataset is a set of test cases to run your agent against. Create one above, or open a conversation and choose Save as test case.", action = ESLink (tabLink ConversationsView) "Browse conversations"}
       PromptsView -> do
         rows <- Library.prompts pid Nothing
         let t =
@@ -696,48 +703,82 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
           & withAttrs [class_ "min-w-56"]
       , col "Flagged" (\r -> if r.flagged > 0 then tonePill_ (Evals.flagTone r.giver) (prettyPrintCount r.flagged) else num 0) & withAttrs [class_ "w-24 text-right"]
       , col "Results" (num . fromIntegral . length . (.results)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
-      , col "" (maybe (span_ [class_ "sr-only"] "No actions") (deleteSignal_ pid) . (.described)) & withAttrs [class_ "w-12 text-right"]
+      , col "" (maybe (span_ [class_ "sr-only"] "No actions") (\s -> div_ [class_ "flex justify-end"] $ dialogTrigger_ (editDialog s) [class_ "btn btn-xs btn-ghost", Aria.label_ $ "Edit " <> s.name] (faSprite_ "pen-to-square" "regular" "h-3.5 w-3.5") >> deleteSignal_ pid s) . (.described)) & withAttrs [class_ "w-20 text-right"]
       ]
 
     -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
     newEval_ :: Bool -> Bool -> Html ()
-    newEval_ open isFirst = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
-      summary_ [class_ "flex cursor-pointer list-none flex-wrap items-center gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden"] do
-        span_ [class_ "inline-flex flex-1 items-center gap-2 text-sm font-semibold text-textStrong"] $ span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] (faSprite_ "plus" "regular" "h-3 w-3") >> "New eval"
-        unless isFirst $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none", [__|on click halt the event's default|]] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Run now"
-        faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
-      form_ [class_ "flex flex-col gap-4 border-t border-strokeWeak p-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
-        div_ [class_ "flex flex-wrap items-center gap-1.5", role_ "group", Aria.labelledby_ "eval-examples"] $ span_ [id_ "eval-examples", class_ "me-1 text-xs text-textWeak"] "Examples" >> forM_ examples \(kind, name, description) ->
-          button_
-            [ type_ "button"
-            , class_ "rounded-full border border-strokeWeak px-3 py-1.5 text-xs text-textStrong transition-[background-color,border-color,scale] hover:border-strokeBrand-weak hover:bg-fillBrand-weak active:scale-[0.96]"
-            , data_ "flag" $ "flag-" <> toUrlPiece kind
-            , data_ "name" name
-            , data_ "description" description
-            , [__|on click set #eval-name.value to @data-name then set #eval-description.value to @data-description then set #{@data-flag}'s checked to true then call #eval-description.focus()|]
-            ]
-            $ toHtml name
+    newEval_ open isFirst = div_ [class_ "relative"] do
+      -- Over the summary's row, not in it: a summary's content is one control.
+      unless isFirst $ div_ [class_ "absolute end-10 top-0 z-1 flex h-12 items-center"] $ button_ [type_ "button", class_ "btn btn-sm btn-ghost", hxPost_ (urls.traces pid).llmSignalRunPost, hxSwap_ "none"] $ faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5" >> "Run now"
+      LLMLibrary.newItem_ open "New eval" $ form_ [class_ "flex flex-col gap-4", hxPost_ (urls.traces pid).llmSignalPost, hxSwap_ "none"] do
+        LLMLibrary.exampleRows_ [(heading, grid, [(name, description, [("kind", toUrlPiece kind), ("name", name), ("description", description)]) | (kind, name, description) <- rows]) | (heading, grid, rows) <- examples]
         formField_ FieldSm def{placeholder = "User frustration", extraAttrs = [maxlength_ "80"], inputId = Just "eval-name"} "Name" "name" True Nothing
         fieldset_ [class_ "flex flex-col gap-2"] do
           legend_ [class_ "mb-2 text-xs font-medium text-textStrong"] "Flag a conversation when this"
-          div_ [class_ "tabs tabs-box w-max"] $ forM_ ([(Decisions.KindSignal, "Happens"), (Decisions.KindJudge, "Is not true")] :: [(Decisions.SignalKind, Html ())]) \(kind, label) ->
-            label_ [class_ "tab has-[:checked]:tab-active"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, id_ $ "flag-" <> toUrlPiece kind, class_ "sr-only"] <> [checked_ | kind == Decisions.KindSignal]) >> label
-          textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ "The user repeats a request, says the answer is wrong, or gives up.", class_ "textarea textarea-sm w-full text-base sm:text-xs"] ""
-        div_ [class_ "flex items-center gap-2"] do
+          div_ [class_ "tabs tabs-box tabs-outline w-max"] $ forM_ ([(Decisions.KindSignal, "Happens", signalHint), (Decisions.KindJudge, "Is not true", "The assistant gave the user what they asked for.")] :: [(Decisions.SignalKind, Html (), Text)]) \(kind, label, hint) ->
+            label_ [class_ "tab has-[:checked]:tab-active has-[:checked]:font-semibold has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, class_ "sr-only", data_ "placeholder" hint] <> [checked_ | kind == Decisions.KindSignal]) >> label
+          textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ signalHint, class_ "textarea textarea-sm w-full text-base sm:text-xs", [__|on change from closest <form/> set my @placeholder to (the first <input[name=kind]:checked/> in my form)'s @data-placeholder|]] ""
+        div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
           primaryButton_ [type_ "submit"] "Create eval"
           infoTip_ "eval-usage" "eval usage" "Each result counts as one event towards your plan."
+          tryButton_ "eval-trial"
+          p_ [class_ "max-w-prose text-xs text-textWeak"] $ toHtml modelChecks
+        trialResult_ "eval-trial"
+      where
+        signalHint = "The user repeats a request, says the answer is wrong, or gives up."
 
-    examples :: [(Decisions.SignalKind, Text, Text)]
+    tryButton_, trialResult_ :: Text -> Html ()
+    tryButton_ target = button_ [type_ "button", class_ "btn btn-sm", hxPost_ (urls.traces pid).llmSignalTryPost, hxInclude_ "closest form", hxTarget_ $ "#" <> target, hxSwap_ "innerHTML", hxIndicator_ $ "#" <> target <> "-loading", term "hx-disable" "this"] do
+      toHtml $ "Try on " <> show @Text trialSize <> " conversations"
+      htmxIndicator_ (target <> "-loading") LdXS
+    trialResult_ target = div_ [id_ target, role_ "status", class_ "empty:hidden"] ""
+
+    editDialog :: LLMSignal -> Text
+    editDialog s = "edit-eval-" <> s.id.toText
+
+    -- The wording alone: alerts and earlier results know an eval by its name, and by which way it flags.
+    editEval_ :: LLMSignal -> Html ()
+    editEval_ s = nativeDialogWith_ [term "hx-morph-skip" ""] (editDialog s) ("Edit " <> s.name) "max-w-xl" $ form_ [class_ "mt-4 flex flex-col gap-4", hxPost_ $ (urls.traces pid).llmSignalEditPost s.id, hxSwap_ "none"] do
+      input_ [type_ "hidden", name_ "name", value_ s.name] >> input_ [type_ "hidden", name_ "kind", value_ $ toUrlPiece s.kind]
+      formField_ FieldSm def{inputType = "textarea", value = s.description, extraAttrs = [maxlength_ "2000", rows_ "4", class_ "text-base sm:text-xs"], inputId = Just $ editDialog s <> "-description", hint = Just "Applies to conversations checked from now on. Results it already gave stay."} (case s.kind of Decisions.KindSignal -> "Flag a conversation when this happens"; Decisions.KindJudge -> "Flag a conversation when this is not true") "description" True Nothing
+      trialResult_ $ editDialog s <> "-trial"
+      div_ [class_ "flex flex-wrap items-center gap-3"] $ primaryButton_ [type_ "submit"] "Save changes" >> tryButton_ (editDialog s <> "-trial")
+
+    -- By whose behaviour they check, each group with its grid classes.
+    examples :: [(Text, Text, [(Decisions.SignalKind, Text, Text)])]
     examples =
-      [ (Decisions.KindSignal, "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
-      , (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
-      , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
-      , (Decisions.KindSignal, "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
-      , (Decisions.KindSignal, "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
-      , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
-      , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
-      , (Decisions.KindJudge, "On topic", "Every assistant reply is about the user's request.")
-      , (Decisions.KindJudge, "Same language as the user", "The assistant replies in the language the user writes in.")
+      [
+        ( "What the user does"
+        , ""
+        ,
+          [ (Decisions.KindSignal, "User frustration", "The user repeats a request, says the answer is wrong, or gives up.")
+          , (Decisions.KindSignal, "Question left unanswered", "The user asks something and the conversation ends without an answer to that question.")
+          , (Decisions.KindSignal, "Asks for a human", "The user asks to speak to a person, contact support, or escalate.")
+          ]
+        )
+      ,
+        ( "How it uses tools"
+        , ""
+        ,
+          [ (Decisions.KindSignal, "Tool failure ignored", "A tool returns an error or an empty result and the agent carries on as if it succeeded.")
+          , (Decisions.KindSignal, "Wrong tool", "The agent calls a tool that cannot answer the question, or ignores what a tool returned.")
+          , (Decisions.KindSignal, "Redundant lookups", "The agent fetches the same data more than once, or looks up something it already had.")
+          ]
+        )
+      ,
+        ( "What the assistant says"
+        , "sm:col-span-2 sm:grid-cols-2"
+        ,
+          [ (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
+          , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
+          , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
+          , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
+          , (Decisions.KindJudge, "On topic", "Every assistant reply is about the user's request.")
+          , (Decisions.KindJudge, "Same language as the user", "The assistant replies in the language the user writes in.")
+          , (Decisions.KindJudge, "Courteous", "Every assistant reply is polite, even when the user is upset.")
+          ]
+        )
       ]
 
     conversationColumns :: [Column Conversation]
@@ -873,7 +914,9 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
       aside_ [class_ "flex flex-col gap-4 max-lg:order-first"] do
         card_ "Evals" $ uncurry (Evals.evalCard_ d.pid d.viewer) (scoreTarget d.key d.steps) c.flags d.evals
         disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4"] "text-sm font-semibold text-textStrong" "Save as test case"
-          $ LLMLibrary.saveCaseCard_ d.pid d.key d.datasets (LLMLibrary.caseDraft inference)
+          $ div_ [class_ "mt-3"]
+          $ LLMLibrary.caseForm_ d.pid
+          $ LLMLibrary.FromConversation d.key d.datasets (LLMLibrary.caseDraft inference)
         card_ "Cost by model" $ forM_ byModel \(model, calls) -> do
           let cost = sum (mapMaybe (.cost) calls)
           div_ [class_ "flex flex-col gap-1"] do
@@ -1041,6 +1084,20 @@ data StepKind = AgentStep | ModelStep | ToolStep | OtherStep
 -- * Evals described in plain language
 
 
+-- | How long a conversation must be quiet before a model checks it, since each is checked once.
+quietMinutes :: Int
+quietMinutes = 10
+
+
+-- | The most conversations one run checks for one eval.
+checksPerRun :: Int
+checksPerRun = 20
+
+
+modelChecks :: Text
+modelChecks = "A model checks conversations from the last 24 hours once they have been quiet for " <> show quietMinutes <> " minutes, up to " <> show checksPerRun <> " per eval each hour."
+
+
 -- | A behaviour a model checks conversations for, with how many it has judged and matched (a judge: passed).
 data LLMSignal = LLMSignal {id :: UUIDId "llm_signal", kind :: Decisions.SignalKind, name :: Text, description :: Text, matched :: Int64, judged :: Int64}
   deriving stock (Generic)
@@ -1065,7 +1122,7 @@ selectVerdicts pid keys =
         WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.conversation_key = ANY(#{V.fromList keys}) |]
 
 
--- | Judges the day's conversations each signal has not judged yet (at most 20 per signal per run):
+-- | Judges the day's conversations each signal has not judged yet (at most 'checksPerRun' per signal per run):
 -- one window read and one span fetch for the project (and one more per conversation a full fetch cut
 -- off), then one decision request per conversation,
 -- asking every eval pending for it at once. A conversation waits until it has gone quiet, since it is
@@ -1082,33 +1139,26 @@ evaluateSignals pid = do
         <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
           [HI.sql| SELECT signal_id, conversation_key FROM apis.llm_signal_matches
             WHERE signal_id = ANY(#{V.fromList $ map (.id) signals}) AND conversation_key = ANY(#{V.fromList $ map (.key) convs}) |]
-    let quiet = filter ((< addUTCTime (-600) now) . (.lastSeen)) convs
-        pending = [(c, sig.id) | sig <- signals, c <- take 20 [c | c <- quiet, not $ (sig.id, c.key) `S.member` judged]]
+    let pending = [(c, sig.id) | sig <- signals, c <- take checksPerRun [c | c <- quietBy now convs, not $ (sig.id, c.key) `S.member` judged]]
         wanted = ordNubOn (.key) $ map fst pending
-        stepCap = 5000 :: Int
-        fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
-    calls <- maybe (pure []) fetch (nonEmpty wanted)
-    -- A full fetch kept its oldest spans: a conversation seen after the last of them is read on its own.
-    let cutAt = guard (length calls >= stepCap) *> viaNonEmpty last calls
-        byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
+    readSteps <- stepsReader pid wanted
     forM_ wanted \c -> do
-      steps <- if any ((<= c.lastSeen) . (.timestamp)) cutAt then fetch (one c) else pure $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
+      steps <- readSteps c
       let wantedBy = V.fromList [sid | (w, sid) <- pending, w.key == c.key]
-      -- Read again: a run that overlaps this one may have judged the conversation since.
-      due :: [UUIDId "llm_signal"] <-
-        Hasql.interp
-          [HI.sql| SELECT s.id FROM apis.llm_signals s WHERE s.id = ANY(#{wantedBy})
+      -- Read again: an overlapping run may have judged the conversation since, or someone reworded an eval.
+      due <-
+        M.fromList
+          <$> Hasql.interp @[(UUIDId "llm_signal", Text)]
+            [HI.sql| SELECT s.id, s.description FROM apis.llm_signals s WHERE s.id = ANY(#{wantedBy})
             AND NOT EXISTS (SELECT 1 FROM apis.llm_signal_matches m WHERE m.signal_id = s.id AND m.conversation_key = #{c.key}) |]
-      let history = conversationHistory steps
-          -- Without a captured reply (Claude Code logs prompts only) there is nothing to pass or fail:
-          -- recorded as judged, never scored. A last call that failed is itself the outcome.
-          answered = any ((`notElem` ["system", "developer", "user"]) . fst) history || (not (null history) && any (.failed) (viaNonEmpty last steps))
-          (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`elem` due) . (.id)) signals
+      let (facts, answered) = judgeable c steps
+          -- Not answered: recorded as judged, never scored.
+          (asked, unreadable) = partition (\sig -> sig.kind == Decisions.KindSignal || answered) $ filter ((`M.member` due) . (.id)) signals
           (scoredTrace, conversation) = scoreTarget c.key steps
-      ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal (AE.object ["conversation" AE..= conversationText c.title history steps]) (Decisions.signals [(sig.kind, sig.id.toText, sig.name, sig.description) | sig <- asked])
+      ps <- Decisions.decideOr ("LLM signal evaluation failed for conversation " <> c.key) [] ctx.config pid ProjectsM.UsageSignal facts (Decisions.signals [(sig.kind, sig.id.toText, sig.name, M.findWithDefault sig.description sig.id due) | sig <- asked])
       judgedAt <- Time.currentTime -- not the run's start: a monitor's window may have passed that by now
       let verdicts = [(sig, Decisions.settle p, Decisions.signalReason sig.kind p) | (sig, p) <- zip asked ps]
-          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (scoreOf sig.kind settled) (Just reason), at = judgedAt, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model sig.kind} | (sig, settled, reason) <- verdicts]
+          scores = V.fromList [Evals.Evaluation{score = Evals.Score sig.name (verdictOf sig.kind settled) (Just reason), at = judgedAt, traceId = scoredTrace, parentId = Nothing, conversation, target = Nothing, giver = Evals.Model sig.kind} | (sig, settled, reason) <- verdicts]
       -- Events first: a verdict recorded without its event would never be given again.
       sent <-
         if V.null scores
@@ -1121,34 +1171,64 @@ evaluateSignals pid = do
             SELECT v.s, #{c.key}, v.m, v.r FROM unnest(#{V.fromList sids}::uuid[], #{V.fromList matched}::bool[], #{V.fromList reasons}::text[]) AS v(s, m, r)
             JOIN apis.llm_signals live ON live.id = v.s -- one deleted during this run has no row to refer to
             ON CONFLICT (signal_id, conversation_key) DO UPDATE SET matched = EXCLUDED.matched, reason = EXCLUDED.reason, evaluated_at = now() |]
+
+
+-- | A problem that shows fails its eval; a requirement that is met passes it. An unsettled answer is neither: a coin flip must not flag a conversation or move the pass rate.
+verdictOf :: Decisions.SignalKind -> Decisions.Settled -> Evals.Verdict
+verdictOf kind = \case
+  Decisions.Yes -> bool Evals.Failed Evals.Passed (kind == Decisions.KindJudge)
+  Decisions.No -> bool Evals.Passed Evals.Failed (kind == Decisions.KindJudge)
+  Decisions.Unsettled -> Evals.Labelled "unsure"
+
+
+-- | Which of these conversations have ended, as far as anyone can tell.
+quietBy :: UTCTime -> [Conversation] -> [Conversation]
+quietBy now = filter ((< addUTCTime (fromIntegral $ -(60 * quietMinutes)) now) . (.lastSeen))
+
+
+-- | How to read each of these conversations' spans: one fetch for all of them, and one more for each that a full
+-- fetch, which keeps its oldest spans, cut off.
+stepsReader :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> [Conversation] -> Eff es (Conversation -> Eff es [Call])
+stepsReader pid wanted = do
+  calls <- maybe (pure []) fetch (nonEmpty wanted)
+  let cutAt = guard (length calls >= stepCap) *> viaNonEmpty last calls
+      byUnit = M.fromListWith (flip (<>)) [(bool c.traceId c.id (T.null c.traceId), [c]) | c <- calls]
+  pure \c -> if any ((<= c.lastSeen) . (.timestamp)) cutAt then fetch (one c) else pure $ sortOn (.timestamp) $ concatMap (\u -> M.findWithDefault [] u byUnit) c.units
   where
-    -- A problem that shows fails its eval; a requirement that is met passes it. An unsettled answer is neither: a coin flip must not flag a conversation or move the pass rate.
-    scoreOf kind = \case
-      Decisions.Yes -> bool Evals.Failed Evals.Passed (kind == Decisions.KindJudge)
-      Decisions.No -> bool Evals.Passed Evals.Failed (kind == Decisions.KindJudge)
-      Decisions.Unsettled -> Evals.Labelled "unsure"
+    stepCap = 5000 :: Int
+    fetch ws = selectCalls pid (F1.minimum $ fmap (.started) ws) (F1.maximum $ fmap (.lastSeen) ws) (fromIntegral stepCap) (concatMap (.units) ws)
 
-    -- What the judge reads: the opening request, every call's messages, and failed tools. A long
-    -- conversation keeps its start and, for the outcome, more of its end.
-    conversationText :: Maybe Text -> [(Text, Text)] -> [Call] -> Text
-    conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines [role <> ": " <> body | (role, body) <- history]] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
-      where
-        clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
 
-    -- As (role, text). A call's input may repeat all, some or none of the history: only what is not there
-    -- yet is added, counting repeats, so a request the user makes twice is there twice.
-    conversationHistory :: [Call] -> [(Text, Text)]
-    conversationHistory calls = foldl' (\seen c -> seen <> (map line (msgs c "input") L.\\ seen) <> map line (msgs c "output")) [] source
-      where
-        source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
-        inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-        msgs c = genAIMessages (unAesonTextMaybe c.attributes)
-        line (messageParts -> (role, parts)) = (role, unwords (map part parts))
-        part p = case p ^? AL.key "type" . AL._String of
-          Just "tool_call" -> "[calls " <> fromMaybe "tool" (p ^? AL.key "name" . AL._String) <> "]"
-          Just "tool_call_response" -> "[result " <> T.take 200 (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"
-          Just _ -> maybe "" jsonAsText (p ^? AL.key "content")
-          Nothing -> jsonAsText p
+-- | What a model is told of a conversation, and whether there is a reply in it to pass or fail: without one captured
+-- (Claude Code logs prompts only) there is not. A last call that failed is itself the outcome.
+judgeable :: Conversation -> [Call] -> (AE.Value, Bool)
+judgeable c steps = (AE.object ["conversation" AE..= conversationText c.title history steps], any ((`notElem` ["system", "developer", "user"]) . fst) history || (not (null history) && any (.failed) (viaNonEmpty last steps)))
+  where
+    history = conversationHistory steps
+
+
+-- | What the judge reads: the opening request, every call's messages, and failed tools. A long
+-- conversation keeps its start and, for the outcome, more of its end.
+conversationText :: Maybe Text -> [(Text, Text)] -> [Call] -> Text
+conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines [role <> ": " <> body | (role, body) <- history]] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
+  where
+    clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
+
+
+-- | As (role, text). A call's input may repeat all, some or none of the history: only what is not there
+-- yet is added, counting repeats, so a request the user makes twice is there twice.
+conversationHistory :: [Call] -> [(Text, Text)]
+conversationHistory calls = foldl' (\seen c -> seen <> (map line (msgs c "input") L.\\ seen) <> map line (msgs c "output")) [] source
+  where
+    source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
+    inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
+    msgs c = genAIMessages (unAesonTextMaybe c.attributes)
+    line (messageParts -> (role, parts)) = (role, unwords (map part parts))
+    part p = case p ^? AL.key "type" . AL._String of
+      Just "tool_call" -> "[calls " <> fromMaybe "tool" (p ^? AL.key "name" . AL._String) <> "]"
+      Just "tool_call_response" -> "[result " <> T.take 200 (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"
+      Just _ -> maybe "" jsonAsText (p ^? AL.key "content")
+      Nothing -> jsonAsText p
 
 
 -- | The trace and conversation id a score of this conversation names: its latest trace, empty when it is
@@ -1181,23 +1261,39 @@ maxSignals :: Int
 maxSignals = 20
 
 
--- | A new or deleted eval reloads the list; a re-run only says so.
-data SignalQueued = SignalCreated Projects.ProjectId | SignalsRequeued | SignalDeleted Projects.ProjectId
+validDescription :: Text -> Bool
+validDescription d = not (T.null d) && T.length d <= 2000
+
+
+newtype SignalEdit = SignalEdit {description :: Text}
+  deriving stock (Generic)
+  deriving anyclass (FromForm)
+
+
+noModelKey :: Text
+noModelKey = "This server has no TYPESAFE_API_KEY, so no model can check conversations."
+
+
+-- | A new, reworded or deleted eval reloads the list; a re-run only says so.
+data SignalQueued = SignalCreated Projects.ProjectId | SignalReworded Projects.ProjectId | SignalsRequeued | SignalsNotConfigured | SignalDeleted Projects.ProjectId
   deriving stock (Eq, Show)
 
 
 instance Outcome SignalQueued where
   outcomeRedirect = \case
     SignalCreated pid -> listed pid
+    SignalReworded pid -> listed pid
     SignalDeleted pid -> listed pid
-    SignalsRequeued -> Nothing
+    SignalsRequeued; SignalsNotConfigured -> Nothing
     where
       listed pid = Just $ (urls.traces pid).llmGetH (Just $ viewParam EvalsView) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   outcomeToast =
     Just . \case
       SignalDeleted _ -> "Eval deleted"
-      SignalCreated _ -> "Eval created. Results appear in a minute."
-      SignalsRequeued -> "Running on today's conversations. Results appear in a minute."
+      SignalReworded _ -> "Eval saved. Conversations checked from now on use the new wording."
+      SignalCreated _ -> successToast $ "Eval created. Each run checks up to " <> show checksPerRun <> " finished conversations."
+      SignalsNotConfigured -> Toast ErrorToast noModelKey Nothing Nothing
+      SignalsRequeued -> successToast $ "Checking up to " <> show checksPerRun <> " more finished conversations per eval."
 
 
 llmSignalPostH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
@@ -1207,7 +1303,7 @@ llmSignalPostH pid form = act do
   existing <- map (.name) <$> selectSignals pid
   let (name, description) = (T.strip form.name, T.strip form.description)
   if
-    | T.null name || T.null description || T.length name > 80 || T.length description > 2000 -> pure $ Left SignalIncomplete
+    | T.null name || T.length name > 80 || not (validDescription description) -> pure $ Left SignalIncomplete
     | any ((== T.toLower name) . T.toLower) (map ruleLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
     | length existing >= maxSignals -> pure $ Left SignalLimitReached
     | otherwise -> do
@@ -1215,11 +1311,101 @@ llmSignalPostH pid form = act do
         Right (SignalCreated pid) <$ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid)
 
 
+-- | How many conversations a draft eval is tried on.
+trialSize :: Int
+trialSize = 10
+
+
+data TrialRefusal = NothingToCheck | TrialsUsedUp | TrialsNotConfigured
+  deriving stock (Eq, Show)
+
+
+-- | What a draft eval would say of recent conversations, with how likely the model found its description to be true, or why it said nothing.
+data SignalTrial = SignalTrial {pid :: Projects.ProjectId, kind :: Decisions.SignalKind, tried :: Either TrialRefusal [(Conversation, Either Text (Evals.Verdict, Double))]}
+
+
+instance ToHtml SignalTrial where
+  toHtmlRaw = toHtml
+  toHtml trial = toHtmlRaw @(Html ()) $ div_ [class_ "flex flex-col gap-2 rounded-lg border border-strokeWeak bg-fillWeaker p-3 text-xs"] case trial.tried of
+    Left refusal -> p_ [class_ "text-textStrong"] case refusal of
+      NothingToCheck -> "Describe what to check, then try it."
+      TrialsUsedUp -> "This project has tried evals as often as it can for now. Try again in an hour, or create the eval."
+      TrialsNotConfigured -> toHtml noModelKey
+    Right [] -> p_ [class_ "text-textStrong"] $ toHtml $ "No conversation from the last 24 hours has been quiet for " <> show @Text quietMinutes <> " minutes yet. You can still create the eval."
+    Right rows -> do
+      p_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ "Would flag " <> show @Text (length [() | (_, Right (Evals.Failed, _)) <- rows]) <> " of " <> countNoun (length rows) "recent conversation"
+      ul_ [class_ "flex flex-col divide-y divide-strokeWeak"] $ forM_ (sortOn (rank . snd) rows) \(c, answer) -> li_ [class_ "flex items-center gap-3 py-1.5"] do
+        a_ [class_ "min-w-0 flex-1 truncate text-textBrand hover:underline", href_ $ (urls.traces trial.pid).llmConversationGetH c.key Nothing Nothing (Just "24H"), target_ "_blank", rel_ "noopener"] $ toHtml $ displayTitle c
+        case answer of
+          Left why -> span_ [class_ "text-textWeak"] $ toHtml why
+          Right (verdict, p) -> do
+            span_ [class_ "tabular-nums text-textWeak"] $ toHtml $ show @Text (round @Double @Int $ 100 * case trial.kind of Decisions.KindSignal -> p; Decisions.KindJudge -> 1 - p) <> "% likely to flag"
+            case verdict of
+              Evals.Failed -> tonePill_ (Evals.flagTone $ Evals.Model trial.kind) "Flag"
+              Evals.Passed -> tonePill_ NeutralBadge "Pass"
+              _ -> tonePill_ NeutralBadge "Unsure"
+    where
+      rank :: Either Text (Evals.Verdict, Double) -> Int
+      rank = \case
+        Right (Evals.Failed, _) -> 0
+        Right (Evals.Passed, _) -> 2
+        Right _ -> 1
+        Left _ -> 3
+
+
+-- | Asks a draft eval about the newest finished conversations. Nothing is kept: no verdict, no event.
+trySignal :: (Concurrent :> es, DB es, ELLM.LLM :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es) => Projects.ProjectId -> SignalForm -> Eff es SignalTrial
+trySignal pid form = do
+  ctx <- ask @AuthContext
+  now <- Time.currentTime
+  used :: Int64 <- Hasql.interpScalar [HI.sql| SELECT count(*) FROM projects.ai_usage WHERE project_id = #{pid} AND source = #{ProjectsM.UsageSignalTrial} AND created_at > #{addUTCTime (-3600) now} |]
+  SignalTrial pid form.kind
+    <$> if
+      | not (validDescription description) -> pure $ Left NothingToCheck
+      | T.null ctx.config.typesafeApiKey -> pure $ Left TrialsNotConfigured
+      | any (used + fromIntegral trialSize >) (ProjectsM.hourlyCallCap ProjectsM.UsageSignalTrial) -> pure $ Left TrialsUsedUp
+      | otherwise -> do
+          convs <- take trialSize . quietBy now . conversationsOf <$> (windowUnits pid =<< mkWindowOr "24H" Nothing Nothing Nothing)
+          readSteps <- stepsReader pid convs
+          Right <$> pooledForConcurrentlyN 5 convs \c -> do
+            (facts, answered) <- judgeable c <$> readSteps c
+            (c,)
+              <$> if form.kind == Decisions.KindJudge && not answered
+                then pure $ Left "No captured reply"
+                else first whyNot <$> (Decisions.decide ctx.config pid ProjectsM.UsageSignalTrial facts (Decisions.signals [(form.kind, "draft", T.strip form.name, description)]) >>= logged . fmap verdict)
+  where
+    description = T.strip form.description
+    verdict ps = maybe (Evals.Labelled "unsure", 0.5) (\p -> (verdictOf form.kind (Decisions.settle p), p)) $ viaNonEmpty head ps
+    logged answer = answer <$ whenLeft_ answer (Decisions.logFailure "LLM signal trial failed")
+    whyNot = \case
+      Decisions.AllowanceSpent -> "AI allowance used up for now"
+      Decisions.NotConfigured; Decisions.MissingAnswers; Decisions.RequestFailed _ -> "Could not be checked"
+
+
+llmSignalTryH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (RespHeaders SignalTrial)
+llmSignalTryH pid form = do
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  addRespHeaders =<< trySignal pid form
+
+
 -- | Repeated runs coalesce into the one queued evaluation.
 llmSignalRunPostH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done SignalQueued))
 llmSignalRunPostH pid = do
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
-  Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid) >> done SignalsRequeued
+  ctx <- ask @AuthContext
+  if T.null ctx.config.typesafeApiKey
+    then done SignalsNotConfigured
+    else Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid) >> done SignalsRequeued
+
+
+llmSignalEditH :: Projects.ProjectId -> UUIDId "llm_signal" -> SignalEdit -> ATAuthCtx (ActionResult SignalRejection SignalQueued)
+llmSignalEditH pid sid form = act do
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  if validDescription description
+    then bool (Left SignalGone) (Right $ SignalReworded pid) . (> 0) <$> Hasql.interpExecute [HI.sql| UPDATE apis.llm_signals SET description = #{description} WHERE id = #{sid} AND project_id = #{pid} |]
+    else pure $ Left SignalIncomplete
+  where
+    description = T.strip form.description
 
 
 llmSignalDeleteH :: Projects.ProjectId -> UUIDId "llm_signal" -> ATAuthCtx (ActionResult SignalRejection SignalQueued)

@@ -117,6 +117,7 @@ module Models.Projects.Projects (
   AIUsageTotals (..),
   AIUsageSource (..),
   recordAIUsage,
+  hourlyCallCap,
   meteredAI,
   pricedTokens,
   estimatedTokens,
@@ -1303,7 +1304,7 @@ estimatedTokens :: AE.ToJSON a => a -> Int
 estimatedTokens = ceiling . (/ 4) . (fromIntegral :: Int64 -> Double) . BSL.length . AE.encode
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageSignalTrial | UsageBackground
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
@@ -1324,12 +1325,32 @@ recordAIUsage pid model source usage = do
 -- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
 meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
 meteredAI pid model source estimate usage call =
-  withinAIBudget pid >>= bool (pure Nothing) do
-    reserved <- recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+  withinAIBudget pid >>= bool (pure Nothing) (maybe (Just <$> record) recordWithin $ hourlyCallCap source) >>= traverse \reserved -> do
     result <- call
     for_ (usage <$> result) \u ->
       EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
-    pure $ Just result
+    pure result
+  where
+    record = recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+    -- Counted and recorded under one lock, so calls made at once cannot share the last place.
+    recordWithin cap = do
+      at <- currentTime
+      EHasql.transaction TxS.ReadCommitted TxS.Write do
+        void $ EHasql.queryTx @[Text] [HI.sql| SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('/', 'ai_calls', #{source}::text, #{pid}::text), 0))::text |]
+        fmap HI.getOneColumn
+          <$> EHasql.queryTx
+            [HI.sql|
+          INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
+          SELECT #{pid}, #{model}, #{source}, #{estimate}, 0, 0, #{at}
+          WHERE (SELECT count(*) FROM projects.ai_usage WHERE project_id = #{pid} AND source = #{source} AND created_at > #{addUTCTime (-3600) at}) < #{cap}
+          RETURNING id |]
+
+
+-- | Calls a project may make in an hour, for a source someone can repeat at will: a paid plan has no other limit.
+hourlyCallCap :: AIUsageSource -> Maybe Int64
+hourlyCallCap = \case
+  UsageSignalTrial -> Just 100
+  UsageInteractive; UsageRoutine; UsageSlackInvestigation; UsageConversationTitle; UsageMcp; UsageSignal; UsageBackground -> Nothing
 
 
 -- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
