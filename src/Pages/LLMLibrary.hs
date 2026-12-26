@@ -5,7 +5,8 @@ module Pages.LLMLibrary (
   selectDatasetRows,
   datasetColumns,
   promptColumns,
-  saveCaseCard_,
+  CaseSource (..),
+  caseForm_,
   newPrompt_,
   newItem_,
   exampleRows_,
@@ -141,15 +142,31 @@ caseDraft steps = fromMaybe ("", "") $ viaNonEmpty last [d | s <- steps, let d =
       _ -> guard (maybe True (== "text") $ p ^? key "type" . _String) *> p ^? key "content" . _String
 
 
--- | Saves a conversation as a test case, its answer corrected first where it was wrong.
-saveCaseCard_ :: Projects.ProjectId -> Text -> [Text] -> (Text, Text) -> Html ()
-saveCaseCard_ pid conversation names (input, output) = form_ [class_ "mt-3 flex flex-col gap-3", hxPost_ (urls.traces pid).llmDatasetCasePost, hxSwap_ "none"] do
-  input_ [type_ "hidden", name_ "conversation", value_ conversation]
-  formField_ FieldSm def{placeholder = "support-questions", value = fromMaybe "" $ viaNonEmpty head names, extraAttrs = [maxlength_ "80", list_ "llm-datasets", autocomplete_ "off"], inputId = Just "case-dataset"} "Dataset" "dataset" True Nothing
-  datalist_ [id_ "llm-datasets"] $ forM_ names \n -> option_ [value_ n] ""
-  formField_ FieldSm def{inputType = "textarea", value = input, extraAttrs = [rows_ "3"], inputId = Just "case-input"} "Input" "input" True Nothing
-  formField_ FieldSm def{inputType = "textarea", value = output, extraAttrs = [rows_ "4"], inputId = Just "case-expected", info = Just "Correct this if the agent got it wrong. Evaluators compare new answers with it."} "Expected answer" "expected" False Nothing
-  button_ [type_ "submit", class_ "btn btn-sm self-start"] "Save test case"
+-- | Where a test case comes from: a conversation (its key, the project's datasets, its question and answer), or typed by hand.
+data CaseSource = FromConversation Text [Text] (Text, Text) | NewDataset | AddTo Text
+
+
+-- | Saves a test case, a conversation's answer corrected first where it was wrong.
+caseForm_ :: Projects.ProjectId -> CaseSource -> Html ()
+caseForm_ pid source = form_ [class_ "flex flex-col gap-3", hxPost_ (urls.traces pid).llmDatasetCasePost, hxSwap_ "none"] do
+  case source of
+    FromConversation conversation names _ -> do
+      input_ [type_ "hidden", name_ "conversation", value_ conversation]
+      datasetField (fromMaybe "" $ viaNonEmpty head names) [list_ "llm-datasets"]
+      datalist_ [id_ "llm-datasets"] $ forM_ names \n -> option_ [value_ n] ""
+    NewDataset -> datasetField "" []
+    AddTo name -> input_ [type_ "hidden", name_ "dataset", value_ name]
+  formField_ FieldSm def{inputType = "textarea", value = input, placeholder = "Where is order 12?", extraAttrs = [rows_ "3"], inputId = Just "case-input"} (case source of NewDataset -> "First input"; FromConversation{}; AddTo _ -> "Input") "input" True Nothing
+  formField_ FieldSm def{inputType = "textarea", value = output, placeholder = "It ships on Monday.", extraAttrs = [rows_ "4"], inputId = Just "case-expected", info = Just expectedHelp} "Expected answer" "expected" False Nothing
+  case source of
+    FromConversation{} -> button_ [type_ "submit", class_ "btn btn-sm self-start"] "Save test case"
+    NewDataset -> div_ $ primaryButton_ [type_ "submit"] "Create dataset"
+    AddTo _ -> div_ $ primaryButton_ [type_ "submit"] "Add case"
+  where
+    datasetField value attrs = formField_ FieldSm def{placeholder = "support-questions", value, extraAttrs = [maxlength_ "80", autocomplete_ "off"] <> attrs, inputId = Just "case-dataset"} "Dataset" "dataset" True Nothing
+    ((input, output), expectedHelp) = case source of
+      FromConversation _ _ draft -> (draft, "Correct this if the agent got it wrong. Evaluators compare new answers with it.")
+      NewDataset; AddTo _ -> (("", ""), "What a right answer says. Evaluators compare new answers with it.")
 
 
 data CaseForm = CaseForm {dataset :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text}
@@ -169,13 +186,14 @@ instance Refusal LibraryRejection where
     NotThere -> "It no longer exists. Reload the page."
 
 
-data Saved = CaseSaved Text | CaseDeleted Projects.ProjectId Text | DatasetDeleted Projects.ProjectId | VersionSaved Projects.ProjectId Text Int32 | WentLive Projects.ProjectId Text Int32 | PromptDeleted Projects.ProjectId
+data Saved = CaseSaved Text | CaseAdded Projects.ProjectId Text | CaseDeleted Projects.ProjectId Text | DatasetDeleted Projects.ProjectId | VersionSaved Projects.ProjectId Text Int32 | WentLive Projects.ProjectId Text Int32 | PromptDeleted Projects.ProjectId
   deriving stock (Eq, Show)
 
 
 instance Outcome Saved where
   outcomeRedirect = \case
     CaseSaved _ -> Nothing
+    CaseAdded pid name -> Just $ (urls.traces pid).llmDatasetGetH name
     CaseDeleted pid name -> Just $ (urls.traces pid).llmDatasetGetH name
     DatasetDeleted pid -> Just $ tab pid "datasets"
     PromptDeleted pid -> Just $ tab pid "prompts"
@@ -186,6 +204,7 @@ instance Outcome Saved where
   outcomeToast =
     Just . \case
       CaseSaved name -> successToast $ "Saved to " <> name
+      CaseAdded _ name -> successToast $ "Saved to " <> name
       CaseDeleted _ _ -> "Case deleted"
       DatasetDeleted _ -> "Dataset deleted"
       PromptDeleted _ -> "Prompt deleted"
@@ -201,11 +220,11 @@ validText t = not (T.null t) && T.length t <= 100_000
 datasetCasePostH :: Projects.ProjectId -> CaseForm -> ATAuthCtx (ActionResult LibraryRejection Saved)
 datasetCasePostH pid form = act do
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
-  let (name, input, expected) = (T.strip form.dataset, T.strip form.input, nonEmptyT $ T.strip <$> form.expected)
+  let (name, input, expected, conversation) = (T.strip form.dataset, T.strip form.input, nonEmptyT $ T.strip <$> form.expected, nonEmptyT form.conversation)
   if
     | not (validName name) -> pure $ Left NameInvalid
     | not (all validText $ input : toList expected) -> pure $ Left TextInvalid
-    | otherwise -> bool (Left DatasetFull) (Right $ CaseSaved name) <$> Library.saveCase pid name input expected (nonEmptyT form.conversation)
+    | otherwise -> bool (Left DatasetFull) (Right $ maybe (CaseAdded pid name) (const $ CaseSaved name) conversation) <$> Library.saveCase pid name input expected conversation
 
 
 datasetCaseDeleteH :: Projects.ProjectId -> Text -> UUIDId "llm_dataset_case" -> ATAuthCtx (ActionResult LibraryRejection Saved)
@@ -315,6 +334,7 @@ datasetDetail_ d = page_ do
         , features = def{rowLink = Just \r -> (urls.traces d.pid).llmExperimentGetH r.spanId Nothing Nothing Nothing (Just "30D")}
         , config = def{renderAsTable = True}
         }
+  when (isJust d.saved || not (null d.runs)) $ newItem_ (null d.cases) "Add case" $ caseForm_ d.pid $ AddTo d.name
   when (isJust d.saved) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Cases"
     toHtml Table{columns = caseColumns, rows = V.fromList d.cases, features = def{rowAttrs = Just $ const [class_ "group/row align-top"]}, config = def{renderAsTable = True}}
@@ -367,9 +387,9 @@ newPrompt_ :: Projects.ProjectId -> Bool -> Maybe (Text, Text) -> Html ()
 newPrompt_ pid open current = newItem_ open (maybe "New prompt" (const "New version") current) $ promptForm_ pid current
 
 
--- | A form behind its title.
+-- | A form behind its title. A page refresh leaves it alone: it holds what someone is writing.
 newItem_ :: Bool -> Html () -> Html () -> Html ()
-newItem_ open title form = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
+newItem_ open title form = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised", term "hx-morph-skip" ""] <> [open_ "" | open]) do
   summary_ [class_ "flex cursor-pointer list-none items-center gap-3 px-4 py-3 text-sm font-semibold text-textStrong [&::-webkit-details-marker]:hidden"] do
     span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] $ faSprite_ "plus" "regular" "h-3 w-3"
     span_ [class_ "flex-1"] title
@@ -381,33 +401,31 @@ newItem_ open title form = details_ ([class_ "group/new rounded-xl border border
 -- field name)]). A field still holding what an example put there is not the reader's own; filling over text
 -- that is offers it back.
 exampleRows_ :: [(Text, Text, [(Text, Text, [(Text, Text)])])] -> Html ()
-exampleRows_ groups = div_ [class_ "flex flex-col gap-2"] do
+exampleRows_ groups = div_ [class_ "flex flex-col gap-2", data_ "examples" "", fill] do
+  span_ [class_ "text-xs font-medium text-textStrong"] "Start from an example"
   div_ [class_ "grid gap-x-4 gap-y-3 sm:grid-cols-2 xl:grid-cols-4 max-sm:max-h-72 max-sm:overflow-y-auto"] $ forM_ groups \(heading, grid, rows) ->
-    div_ [class_ $ "grid content-start gap-x-4 " <> grid, role_ "group", Aria.label_ $ "Examples: " <> heading] do
-      span_ [class_ "col-span-full pb-1 text-xs font-medium text-textWeak"] $ toHtml heading
+    div_ [class_ $ "grid content-start gap-x-4 " <> grid, role_ "group", Aria.label_ $ T.stripEnd $ "Examples " <> heading] do
+      unless (T.null heading) $ span_ [class_ "col-span-full pb-1 text-xs text-textWeak"] $ toHtml heading
       forM_ rows \(name, about, values) ->
         button_
           [ type_ "button"
           , class_ "-mx-2 flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-lg px-2 py-1.5 text-start transition-colors hover:bg-fillBrand-weak focus-visible:outline-2"
           , title_ about
-          , data_ "fill" $ decodeUtf8 $ AE.encode values
+          , data_ "fill" $ decodeUtf8 $ AE.encode $ M.fromList values
           , [__|on click
               set form to my form
               for field in form.elements
                 if field.defaultValue is not undefined and field.type is not 'radio' and field.value is not field.defaultValue
-                  set form.typed to Array.from(new FormData(form))
+                  make a FormData from form called typed
+                  set form.typed to Object.fromEntries(typed)
                   remove @hidden from the first <[data-undo-example]/> in form
                   break
                 end
               end
-              for pair in JSON.parse(@data-fill)
-                set form.elements[pair[0]].value to pair[1]
-                set form.elements[pair[0]].defaultValue to pair[1]
-              end
-              trigger change on form|]
+              send fill(values: JSON.parse(@data-fill), example: true) to closest <[data-examples]/>|]
           ]
           do
-            span_ [class_ "text-xs font-medium text-textStrong"] $ toHtml name
+            span_ [class_ "text-xs font-medium text-textBrand"] $ toHtml name
             span_ [class_ "line-clamp-2 text-xs text-textWeak"] $ toHtml about
   div_ [role_ "status"]
     $ p_ [hidden_ "", data_ "undo-example" "", class_ "text-xs text-textWeak"]
@@ -416,21 +434,46 @@ exampleRows_ groups = div_ [class_ "flex flex-col gap-2"] do
       [ type_ "button"
       , class_ "cursor-pointer font-medium text-textBrand underline underline-offset-2"
       , [__|on click
-          for pair in my form.typed set my form.elements[pair[0]].value to pair[1] end
           add @hidden to closest <[data-undo-example]/>
-          trigger change on my form|]
+          send fill(values: my form.typed, example: false) to closest <[data-examples]/>|]
       ]
       "Undo"
+  where
+    -- Field by field: hyperscript sets a property of a radio group on every radio in it.
+    fill =
+      [__|on fill(values, example)
+          set form to closest <form/>
+          for field in form.elements
+            set given to values[field.name]
+            if given is not undefined
+              if field.type is 'radio'
+                set field.checked to (field.value is given)
+              else
+                set field.value to given
+                if example set field.defaultValue to given end
+              end
+            end
+          end
+          send change to form|]
 
 
 promptForm_ :: Projects.ProjectId -> Maybe (Text, Text) -> Html ()
 promptForm_ pid current = form_ [class_ "flex flex-col gap-3", hxPost_ (urls.traces pid).llmPromptPost, hxSwap_ "none"] do
   case current of
     Just (name, _) -> input_ [type_ "hidden", name_ "name", value_ name]
-    Nothing -> formField_ FieldSm def{placeholder = "support-reply", extraAttrs = [maxlength_ "80"], inputId = Just "prompt-name"} "Name" "name" True Nothing
+    Nothing -> do
+      exampleRows_ [("", "col-span-full sm:grid-cols-3", [(title, about, [("name", name), ("template", template)]) | (title, about, name, template) <- starters])]
+      formField_ FieldSm def{placeholder = "support-reply", extraAttrs = [maxlength_ "80"], inputId = Just "prompt-name"} "Name" "name" True Nothing
   formField_ FieldSm def{inputType = "textarea", value = foldMap snd current, placeholder = "You help customers of {{company}}. Answer from the order record only.", extraAttrs = [rows_ "8", class_ "font-mono"], inputId = Just "prompt-template", info = Just "Write variables as {{name}}. Your code fills them in."} "Template" "template" True Nothing
   when (isJust current) $ formField_ FieldSm def{placeholder = "Shorter, names the order", extraAttrs = [maxlength_ "500"], inputId = Just "prompt-note"} "What changed" "note" False Nothing
   primaryButton_ [type_ "submit", class_ "self-start"] $ maybe "Create prompt" (const "Save new version") current
+  where
+    starters :: [(Text, Text, Text, Text)]
+    starters =
+      [ ("Answer a customer", "Replies from a record you pass in, and says when the answer is not there.", "support-reply", "You help customers of {{company}}.\n\nAnswer the question using only this record:\n{{record}}\n\nQuestion: {{question}}\n\nIf the record does not hold the answer, say so and offer to pass them to a person.")
+      , ("Summarize a ticket", "Three sentences on what they want, what was tried and what is open.", "ticket-summary", "Summarize this support ticket for the {{team}} team in at most three sentences. Say what the customer wants, what has been tried, and what is still open.\n\n{{ticket}}")
+      , ("Sort into categories", "Replies with one category from a list you pass in.", "message-category", "Put the message below into exactly one of these categories: {{categories}}\n\nMessage: {{message}}\n\nReply with the category name only.")
+      ]
 
 
 promptPostH :: Projects.ProjectId -> PromptForm -> ATAuthCtx (ActionResult LibraryRejection Saved)

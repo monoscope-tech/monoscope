@@ -143,6 +143,14 @@ request, every turn's messages and failed tools. 70% or more is yes, 30% or less
 is unsettled, which flags nothing. The model gives a probability, not an explanation, so that is the
 reason shown. A conversation is checked once.
 
+**Trying a draft.** The form asks its draft of the 10 newest conversations a run would check
+(`trySignal`) and lists what it would flag. Nothing is kept: no verdict, no event. These calls are
+metered as `signal_trial`, up to 100 an hour per project, since a paid plan has no other limit.
+
+**Editing.** Only the description can change. Alerts and stored results know an eval by its name, and
+a stored "yes" means the opposite for the two kinds. The new wording applies to conversations checked
+from then on.
+
 Because it is checked once, a conversation waits until it has been quiet for 10 minutes. An "is not
 true" eval skips one without a captured reply unless its last call failed. Results are events dated
 when given, so monitors see them: `pass` or `fail`, whichever way the eval asks,

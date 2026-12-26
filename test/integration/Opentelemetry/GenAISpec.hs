@@ -40,6 +40,7 @@ import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import System.Config (AuthContext (..), EnvConfig (..))
+import UnliftIO.Async (mapConcurrently)
 import Web.ApiHandlers qualified as Api
 import Web.ApiTypes qualified as ApiT
 
@@ -206,19 +207,23 @@ spec = around withTestResources do
       chat "5" "conv-silent" 1100 []
       chat "6" "conv-running" 60 $ exchange "Refund order 15" "One moment"
       -- trySignal_predictsAndKeepsNothing: a draft answers as the saved eval would, about finished conversations only.
-      let resolved = LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
+      let wanted = "The assistant gave the user what they asked for."
+          resolved = LLM.SignalForm Decisions.KindJudge "Request resolved" wanted
           draft form = runTestBg now tr $ deciding judgeOf $ LLM.trySignal pid form
           answers = fmap (sort . map (\(c, answer) -> (c.key, show @Text $ fst <$> answer))) . (.tried)
           saying = sort . map (second $ show @Text @(Either Text Evals.Verdict))
       trial <- draft resolved
       answers trial `shouldBe` Right (saying [("conv-good", Right Evals.Passed), ("conv-long", Right Evals.Passed), ("conv-bad", Right Evals.Failed), ("conv-unclear", Right $ Evals.Labelled "unsure"), ("conv-silent", Left "No captured reply")])
-      renderT trial `shouldContainAll` ["Would flag 1 of 5 recent conversations", "5% likely", "Unsure", "No captured reply"]
-      (`shouldBe` Right (saying [("conv-good", Right Evals.Failed), ("conv-long", Right Evals.Failed), ("conv-bad", Right Evals.Passed), ("conv-unclear", Right $ Evals.Labelled "unsure"), ("conv-silent", Right Evals.Passed)])) . answers =<< draft resolved{LLM.kind = Decisions.KindSignal}
-      answers <$> draft resolved{LLM.description = " "} `shouldReturn` Left LLM.NothingToCheck
+      renderT trial `shouldContainAll` ["Would flag 1 of 5 recent conversations", "95% likely to flag", "Unsure", "No captured reply"]
+      (`shouldBe` Right (saying [("conv-good", Right Evals.Failed), ("conv-long", Right Evals.Failed), ("conv-bad", Right Evals.Passed), ("conv-unclear", Right $ Evals.Labelled "unsure"), ("conv-silent", Right Evals.Passed)])) . answers =<< draft (LLM.SignalForm Decisions.KindSignal "Request resolved" wanted)
+      answers <$> draft (LLM.SignalForm Decisions.KindJudge "Request resolved" " ") `shouldReturn` Left LLM.NothingToCheck
       answers <$> call tr (LLM.llmSignalTryH pid resolved) `shouldReturn` Left LLM.TrialsNotConfigured
       -- Metered apart from saved evals' runs, and stopped at the hour's limit: a paid plan has no other.
       dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) `shouldReturn` (9 :: Int)
-      dbExec tr [sql| INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) SELECT ?, 'jev', 'signal_trial', 1, 0, 0, ? FROM generate_series(1, 82) |] (pid, now)
+      dbExec tr [sql| INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) SELECT ?, 'jev', 'signal_trial', 1, 0, 0, ? FROM generate_series(1, 78) |] (pid, now)
+      -- trySignal_atOnceSharesTheLimit: each passed the check before any had recorded a call, so five together went past 100.
+      void $ mapConcurrently (const $ draft resolved) [1 .. 5 :: Int]
+      dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) >>= (`shouldSatisfy` \n -> n > (87 :: Int) && n <= 100)
       answers <$> draft resolved `shouldReturn` Left LLM.TrialsUsedUp
       dbOne tr [sql| SELECT count(*)::int FROM apis.llm_signals WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
       Right created <- call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
@@ -231,7 +236,7 @@ spec = around withTestResources do
       -- evalForm_saysWhatRuns: it promised "every conversation" and results "in a minute", while a run skips live conversations and stops at 20.
       renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"The assistant gave the user what they asked for.\""]
       -- runNow_outsideSummary: a button inside a summary is not a control of its own to assistive tech.
-      (T.breakOn "</summary>" . snd . T.breakOn "<summary") (renderT scoresBody) `shouldSatisfy` not . T.isInfixOf "Run now" . fst
+      (T.breakOn "</summary>" . snd . T.breakOn "<summary") (renderT scoresBody) `shouldSatisfy` \(summary, rest) -> not ("Run now" `T.isInfixOf` summary) && "Run now" `T.isInfixOf` renderT scoresBody && not (T.null rest)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
       -- Only the failure is flagged: a passing verdict is not a matched signal.
       [(c.key, map flag c.flags) | c <- toList convs.rows, not (null c.flags)] `shouldBe` [("conv-bad", [("Request resolved failed", Just "5% likely to meet the requirement, judged by a decision model")])]
@@ -241,6 +246,15 @@ spec = around withTestResources do
       [(e.name, e.flagged) | e <- take 1 $ toList evals.rows] `shouldBe` [("Request resolved", 1)]
       [e.url | e <- take 1 $ toList evals.rows] `shouldSatisfy` all ("signal=Request%20resolved%20failed" `T.isInfixOf`)
       sort (map (.name) (toList evals.rows)) `shouldBe` sort ("Request resolved" : map LLM.ruleLabel universe)
+      -- editEval_newWordingOnly: another project cannot reword it, and conversations already checked keep their results.
+      [sidEdited] <- map (\(Only i) -> i) <$> dbQuery tr [sql| SELECT id FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
+      call tr (LLM.llmSignalEditH other sidEdited $ LLM.SignalEdit "x") `shouldReturn` Left LLM.SignalGone
+      call tr (LLM.llmSignalEditH pid sidEdited $ LLM.SignalEdit " ") `shouldReturn` Left LLM.SignalIncomplete
+      call tr (LLM.llmSignalEditH pid sidEdited $ LLM.SignalEdit " The refund was issued. ") `shouldReturn` Right (LLM.SignalReworded pid)
+      run
+      LLM.LLMPage _ (PageCtx _ (DeferredBody reworded)) <- view "evals"
+      renderT reworded `shouldContainAll` ["The refund was issued.", "Edit Request resolved"]
+      length (results reworded) `shouldBe` 4
       -- Another project cannot delete it; deleting stops the judging and keeps the scores given.
       [sid] <- map (\(Only i) -> i) <$> dbQuery tr [sql| SELECT id FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
       call tr (LLM.llmSignalDeleteH other sid) `shouldReturn` Left LLM.SignalGone
@@ -307,6 +321,17 @@ spec = around withTestResources do
       readIORef read' >>= (`shouldMatchList` [take 5 expected, expected, expected]) . map messageLines
       -- judge_scoreIsDatedWhenGiven: dated at the conversation's end, it fell before every monitor's window.
       telemetryDbQuery tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? AND name = 'gen_ai.evaluation.result' AND timestamp < ? |] (pid, now) `shouldReturn` [Only (0 :: Int)]
+      deleteJudge >> newJudge
+      -- editEval_midRun: a run kept the wording it started with, and those conversations were never asked again.
+      wordings <- newIORef []
+      runTestBg (addUTCTime 240 now) tr
+        $ deciding
+          ( \d -> do
+              modifyIORef' wordings (T.isInfixOf "It was refunded." (show d.questions) :)
+              answeringAll 0.95 d <$ dbExec tr [sql| UPDATE apis.llm_signals SET description = 'It was refunded.' WHERE project_id = ? |] (Only pid)
+          )
+        $ LLM.evaluateSignals pid
+      readIORef wordings >>= (`shouldBe` [True, True, True, True, False])
       deleteJudge
       -- judge_idleProjectStillJudged: a conversation that ended just before its project went idle is judged by the next hourly run.
       newJudge
@@ -379,8 +404,12 @@ spec = around withTestResources do
       -- evalAlert_findsAnyCase: an evaluator may shout, and its alert must still hear it.
       V.length . (.logsData) <$> call tr (Log.logExplorerDataH pid def{Log.query = Evals.failedQuery Evals.Evaluator "citations", Log.from = from, Log.to = to}) `shouldReturn` 2
       -- evals_unsettledIsNotAPass: a coin flip is stored as no match, and read as a pass.
-      _ <- dbExec tr [sql| WITH s AS (INSERT INTO apis.llm_signals (project_id, name, description) VALUES (?, 'User frustration', 'The user gives up.') RETURNING id)
-        INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason) SELECT id, v.k, false, v.r FROM s, (VALUES ('conv-good', 'Judged 55% likely by a decision model'), ('conv-bad', 'Judged 4% likely by a decision model')) v(k, r) |] (Only pid)
+      _ <-
+        dbExec
+          tr
+          [sql| WITH s AS (INSERT INTO apis.llm_signals (project_id, name, description) VALUES (?, 'User frustration', 'The user gives up.') RETURNING id)
+        INSERT INTO apis.llm_signal_matches (signal_id, conversation_key, matched, reason) SELECT id, v.k, false, v.r FROM s, (VALUES ('conv-good', 'Judged 55% likely by a decision model'), ('conv-bad', 'Judged 4% likely by a decision model')) v(k, r) |]
+          (Only pid)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody more))) <- page "evals" Nothing
       [(r.name, r.flagged, sort $ map (show @Text . (.score.verdict)) r.results) | r <- toList more.rows, r.name `elem` ["citations", "User frustration"]]
         `shouldMatchList` [("citations", 1, ["Failed", "Failed"]), ("User frustration", 0, ["Labelled \"unsure\"", "Passed"])]
@@ -488,6 +517,11 @@ spec = around withTestResources do
       runQueryEffect tr $ forM_ ([3 .. Library.maxCases] :: [Int64]) \n -> void $ Library.saveCase pid "refunds" ("filler " <> show n) Nothing Nothing
       save "refunds" "One too many" "" >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
       save "refunds" "Where is order 12?" "It ships Tuesday." >>= (`shouldSatisfy` isRight)
+      -- typedCase_startsADataset: a case typed by hand needs no conversation, and opens the dataset it went to.
+      call tr (LLMLibrary.datasetCasePostH pid $ LLMLibrary.CaseForm "by-hand" "Where is order 9?" Nothing (Just "")) `shouldReturn` Right (LLMLibrary.CaseAdded pid "by-hand")
+      LLMLibrary.DatasetPage (PageCtx _ typed) <- call tr $ LLMLibrary.datasetGetH pid "by-hand"
+      map (\c -> (c.input, c.conversation)) typed.cases `shouldBe` [("Where is order 9?", Nothing)]
+      call tr (LLMLibrary.datasetDeleteH pid "by-hand") >>= (`shouldSatisfy` isRight)
       caseId <- maybe (fail "no case") (pure . (.id)) $ viaNonEmpty head detail.cases
       call tr (LLMLibrary.datasetCaseDeleteH other "refunds" caseId) >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
       call tr (LLMLibrary.datasetCaseDeleteH pid "refunds" caseId) >>= (`shouldSatisfy` isRight)
