@@ -14,6 +14,7 @@ module Pkg.GenAI (
   inferenceOps,
   agentRunOps,
   num,
+  json,
   formatUsd,
   FinishReasons (..),
   Abnormal (..),

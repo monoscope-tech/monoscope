@@ -1100,23 +1100,23 @@ apiEndpointGet pid eid = do
 
 
 apiDatasetsList :: Projects.ProjectId -> ATBaseCtx [DatasetSummary]
-apiDatasetsList pid = map (\d -> DatasetSummary{name = d.name, cases = d.cases, updatedAt = d.updatedAt}) <$> Library.datasets pid
+apiDatasetsList pid = map (\d -> DatasetSummary{name = d.name, cases = d.cases, updatedAt = d.updatedAt}) <$> Library.datasets pid Nothing
 
 
 apiDatasetGet :: Projects.ProjectId -> Text -> ATBaseCtx DatasetExport
 apiDatasetGet pid name = do
   dataset <- notFoundOr RDataset =<< Library.datasetByName pid name
-  exportDataset name <$> Library.datasetCases dataset.id
+  exportDataset name <$> Library.datasetCases Nothing dataset.id
 
 
 apiPromptsList :: Projects.ProjectId -> ATBaseCtx [PromptSummary]
-apiPromptsList pid = map (\p -> PromptSummary{name = p.name, liveVersion = p.live, latestVersion = p.latest, updatedAt = p.updatedAt}) <$> Library.prompts pid
+apiPromptsList pid = map (\p -> PromptSummary{name = p.name, liveVersion = p.live, latestVersion = p.latest, updatedAt = p.updatedAt}) <$> Library.prompts pid Nothing
 
 
 apiPromptGet :: Projects.ProjectId -> Text -> Maybe Int32 -> ATBaseCtx PromptTemplate
 apiPromptGet pid name versionM = do
   prompt <- notFoundOr RPrompt =<< Library.promptByName pid name
-  v <- notFoundOr RPrompt . find ((== fromMaybe prompt.live versionM) . (.version)) =<< Library.promptVersions prompt.id
+  v <- notFoundOr RPrompt . listToMaybe =<< Library.promptVersions prompt.id (Just $ fromMaybe prompt.live versionM)
   pure PromptTemplate{name, version = v.version, live = v.version == prompt.live, template = v.template, variables = Library.templateVariables v.template, note = v.note, createdAt = v.createdAt}
 
 

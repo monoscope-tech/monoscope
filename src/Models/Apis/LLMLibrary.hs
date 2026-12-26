@@ -38,29 +38,34 @@ data Dataset = Dataset {id :: UUIDId "llm_dataset", name :: Text, cases :: Int64
   deriving anyclass (HI.DecodeRow)
 
 
-data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text, createdAt :: UTCTime}
+data DatasetCase = DatasetCase {id :: UUIDId "llm_dataset_case", name :: Text, input :: Text, expected :: Maybe Text, conversation :: Maybe Text}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
-datasets :: DB es => Projects.ProjectId -> Eff es [Dataset]
-datasets pid =
+-- | All of a project's datasets, or @only@ the one of that name.
+datasets :: DB es => Projects.ProjectId -> Maybe Text -> Eff es [Dataset]
+datasets pid only =
   Hasql.interp
     [HI.sql| SELECT d.id, d.name, count(c.id), COALESCE(max(c.created_at), d.created_at)
       FROM apis.llm_datasets d LEFT JOIN apis.llm_dataset_cases c ON c.dataset_id = d.id
-      WHERE d.project_id = #{pid} GROUP BY d.id ORDER BY 4 DESC |]
+      WHERE d.project_id = #{pid} ^{named} GROUP BY d.id ORDER BY 4 DESC |]
+  where
+    named = foldMap (\n -> [HI.sql| AND d.name = #{n} |]) only
 
 
 datasetByName :: DB es => Projects.ProjectId -> Text -> Eff es (Maybe Dataset)
-datasetByName pid name = find ((== name) . (.name)) <$> datasets pid
+datasetByName pid name = listToMaybe <$> datasets pid (Just name)
 
 
 -- | Oldest first. Comparing two runs matches cases by name, so a name depends on its input alone: one
--- that is not the whole input ends in the input's hash, and deleting a case renames no other.
-datasetCases :: DB es => UUIDId "llm_dataset" -> Eff es [DatasetCase]
-datasetCases did =
+-- that is not the whole input ends in the input's hash, and deleting a case renames no other. @clip@
+-- cuts the texts to that many characters, for a page that shows only their start.
+datasetCases :: DB es => Maybe Int32 -> UUIDId "llm_dataset" -> Eff es [DatasetCase]
+datasetCases clip did =
   Hasql.interp
-    [HI.sql| SELECT id, CASE WHEN title = input THEN title ELSE title || ' (' || left(md5(input), 6) || ')' END, input, expected, conversation_key, created_at
+    [HI.sql| SELECT id, CASE WHEN title = input THEN title ELSE title || ' (' || left(md5(input), 6) || ')' END,
+        left(input, COALESCE(#{clip}::int, 2147483647)), left(expected, COALESCE(#{clip}::int, 2147483647)), conversation_key
       FROM (SELECT *, left(regexp_replace(btrim(input), '\s+', ' ', 'g'), 60) title FROM apis.llm_dataset_cases WHERE dataset_id = #{did}) titled
       ORDER BY created_at, id |]
 
@@ -101,24 +106,29 @@ data PromptVersion = PromptVersion {version :: Int32, template :: Text, note :: 
   deriving anyclass (HI.DecodeRow)
 
 
-prompts :: DB es => Projects.ProjectId -> Eff es [Prompt]
-prompts pid =
+-- | All of a project's prompts, or @only@ the one of that name.
+prompts :: DB es => Projects.ProjectId -> Maybe Text -> Eff es [Prompt]
+prompts pid only =
   Hasql.interp
     [HI.sql| SELECT p.id, p.name, p.latest_version, p.live_version, v.created_at
       FROM apis.llm_prompts p JOIN apis.llm_prompt_versions v ON v.prompt_id = p.id AND v.version = p.latest_version
-      WHERE p.project_id = #{pid} ORDER BY 5 DESC |]
+      WHERE p.project_id = #{pid} ^{named} ORDER BY 5 DESC |]
+  where
+    named = foldMap (\n -> [HI.sql| AND p.name = #{n} |]) only
 
 
 promptByName :: DB es => Projects.ProjectId -> Text -> Eff es (Maybe Prompt)
-promptByName pid name = find ((== name) . (.name)) <$> prompts pid
+promptByName pid name = listToMaybe <$> prompts pid (Just name)
 
 
--- | Newest first.
-promptVersions :: DB es => UUIDId "llm_prompt" -> Eff es [PromptVersion]
-promptVersions promptId =
+-- | Newest first, or @only@ that version.
+promptVersions :: DB es => UUIDId "llm_prompt" -> Maybe Int32 -> Eff es [PromptVersion]
+promptVersions promptId only =
   Hasql.interp
     [HI.sql| SELECT v.version, v.template, v.note, NULLIF(btrim(u.first_name || ' ' || u.last_name), ''), v.created_at
-      FROM apis.llm_prompt_versions v LEFT JOIN users.users u ON u.id = v.created_by WHERE v.prompt_id = #{promptId} ORDER BY v.version DESC |]
+      FROM apis.llm_prompt_versions v LEFT JOIN users.users u ON u.id = v.created_by WHERE v.prompt_id = #{promptId} ^{numbered} ORDER BY v.version DESC |]
+  where
+    numbered = foldMap (\n -> [HI.sql| AND v.version = #{n} |]) only
 
 
 -- | Saves the next version and returns its number. Only a prompt's first version goes live by

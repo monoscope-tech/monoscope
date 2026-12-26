@@ -39,6 +39,7 @@ import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
 import Effectful (Eff, (:>))
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Error.Static (throwError)
 import Effectful.Labeled (Labeled)
 import Effectful.Reader.Static (ask)
@@ -52,8 +53,9 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
 import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), copyButton_, disclosure_, formField_, localTimeFmt_, primaryButton_, tonePill_)
-import Pages.Containers (mkWindow)
+import Pages.Containers (mkWindow, mkWindowOr)
 import Pages.GenAIMessages (Call (..), genAIMessages, messageParts)
+import Pages.LLMEvals (dash_, number_)
 import Pages.LLMEvals qualified as Evals
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
@@ -63,8 +65,8 @@ import Relude hiding (ask)
 import Servant (Headers, addHeader, err404)
 import Servant.API (Header)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
-import Utils (countNoun, faSprite_, getDurationNSMS, hostPath, nonEmptyT, prettyPrintCount, toUriStr, truncateText)
+import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders, successToast)
+import Utils (countNoun, encodeText, faSprite_, getDurationNSMS, hostPath, nonEmptyT, prettyPrintCount, toUriStr, truncateText)
 import Web.ApiTypes (DatasetExport, exportDataset)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
@@ -136,12 +138,12 @@ instance Outcome Saved where
       tab pid v = (urls.traces pid).llmGetH (Just v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
   outcomeToast =
     Just . \case
-      CaseSaved name -> fromString $ toString $ "Saved to " <> name
+      CaseSaved name -> successToast $ "Saved to " <> name
       CaseDeleted _ _ -> "Case deleted"
       DatasetDeleted _ -> "Dataset deleted"
       PromptDeleted _ -> "Prompt deleted"
-      VersionSaved _ _ v -> fromString $ "Saved version " <> show v
-      WentLive _ _ v -> fromString $ "Version " <> show v <> " is live"
+      VersionSaved _ _ v -> successToast $ "Saved version " <> show v
+      WentLive _ _ v -> successToast $ "Version " <> show v <> " is live"
 
 
 validName, validText :: Text -> Bool
@@ -194,8 +196,10 @@ datasetGetH pid name = do
   ctx <- ask @AuthContext
   dataset <- maybe (throwError err404) pure =<< Library.datasetByName pid name
   window <- mkWindow Nothing Nothing (Just "30D")
-  cases <- Library.datasetCases dataset.id
-  runs <- Evals.selectExperiments pid window.fromTime window.toTime (Just name)
+  (cases, runs) <-
+    concurrently (Library.datasetCases (Just $ fromIntegral shownText + 1) dataset.id)
+      $ (\rs -> Evals.withTotals pid rs $ take 10 rs)
+      =<< Evals.selectExperiments pid window.fromTime window.toTime (Just name)
   addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", dataset, cases, runs}
 
 
@@ -203,7 +207,7 @@ datasetExportGetH :: Projects.ProjectId -> Text -> ATAuthCtx (Headers '[Header "
 datasetExportGetH pid name = do
   _ <- ProjectsM.sessionAndProject pid
   dataset <- maybe (throwError err404) pure =<< Library.datasetByName pid name
-  addHeader "attachment; filename=\"dataset.json\"" . exportDataset name <$> Library.datasetCases dataset.id
+  addHeader "attachment; filename=\"dataset.json\"" . exportDataset name <$> Library.datasetCases Nothing dataset.id
 
 
 instance ToHtml DatasetDetail where
@@ -241,7 +245,7 @@ datasetDetail_ d = page_ do
       , "from pydantic_evals import Dataset"
       , "from pydantic_evals.evaluators import EqualsExpected"
       , ""
-      , "r = httpx.get(\"" <> d.host <> "api/v1" <> datasetApiPath d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
+      , "r = httpx.get(\"" <> d.host <> "api/v1/llm_datasets/" <> toUriStr d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
       , "dataset = Dataset[str, str, dict].from_dict(r.raise_for_status().json())"
       , "dataset.add_evaluator(EqualsExpected())"
       , "dataset.evaluate_sync(my_agent, name=\"prompt v2\")  # appears under Experiments"
@@ -250,8 +254,8 @@ datasetDetail_ d = page_ do
     h2_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
       Table
-        { columns = Evals.experimentColumns
-        , rows = V.fromList $ take 10 d.runs
+        { columns = Evals.experimentColumns False
+        , rows = V.fromList d.runs
         , features = def{rowLink = Just \r -> (urls.traces d.pid).llmExperimentGetH r.spanId Nothing Nothing Nothing (Just "30D")}
         , config = def{renderAsTable = True}
         }
@@ -267,21 +271,13 @@ datasetDetail_ d = page_ do
       ]
 
 
--- | The dataset's path under @/api/v1@.
-datasetApiPath :: Text -> Text
-datasetApiPath name = "/llm_datasets/" <> toUriStr name
+-- | How much of a case's text its page shows.
+shownText :: Int
+shownText = 800
 
 
 clamp_ :: Text -> Html ()
-clamp_ = span_ [class_ "line-clamp-4 whitespace-pre-wrap break-words text-xs text-textStrong"] . toHtml . truncateText 800
-
-
-dash_ :: Html ()
-dash_ = span_ [class_ "text-textWeak"] "—"
-
-
-number_ :: Text -> Html ()
-number_ = span_ [class_ "tabular-nums text-textWeak"] . toHtml
+clamp_ = span_ [class_ "line-clamp-4 whitespace-pre-wrap break-words text-xs text-textStrong"] . toHtml . truncateText shownText
 
 
 -- * Prompts
@@ -350,7 +346,7 @@ promptDeleteH pid name = act do
 
 -- | How a prompt version did in production, from the calls that name it in @gen_ai.prompt.*@. Latency and
 -- cost are averages over the calls that report one: a call sent as a log has no duration.
-data PromptUse = PromptUse {version :: Text, calls :: Int64, errors :: Int64, latency :: Maybe Double, cost :: Maybe Double, lastUsed :: UTCTime}
+data PromptUse = PromptUse {version :: Text, calls :: Int64, errors :: Int64, latency :: Maybe Double, cost :: Maybe Double}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
@@ -361,7 +357,7 @@ selectPromptUse pid from to name =
   Hasql.withHasqlTimefusion
     $ Hasql.interp
       [HI.sql| SELECT COALESCE(regexp_replace(attributes -> 'gen_ai' -> 'prompt' ->> 'version', '^v', ''), ''), count(*)::bigint, sum(CASE WHEN status_code = 'ERROR' THEN 1 ELSE 0 END)::bigint,
-          avg(duration)::float8, avg(attributes___gen_ai___usage___cost)::float8, max(timestamp)
+          avg(duration)::float8, avg(attributes___gen_ai___usage___cost)::float8
         FROM otel_logs_and_spans
         WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp <= #{to}
           AND attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}) AND attributes -> 'gen_ai' -> 'prompt' ->> 'name' = #{name}
@@ -380,9 +376,12 @@ promptGetH pid name fromP toP sinceP = do
   (_, _, bw) <- mkPageCtx pid
   ctx <- ask @AuthContext
   prompt <- maybe (throwError err404) pure =<< Library.promptByName pid name
-  window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("7D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
-  versions <- Library.promptVersions prompt.id
-  uses <- M.fromList . map (\u -> (u.version, u)) <$> selectPromptUse pid window.fromTime window.toTime name
+  window <- mkWindowOr "7D" fromP toP sinceP
+  (versions, uses) <-
+    concurrently (Library.promptVersions prompt.id Nothing)
+      $ M.fromList
+      . map (\u -> (u.version, u))
+      <$> selectPromptUse pid window.fromTime window.toTime name
   addRespHeaders $ PromptPage $ PageCtx (libraryCtx pid "prompts" name bw){pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly} PromptDetail{pid, host = hostPath ctx.config.hostUrl "", window, prompt, versions, uses}
 
 
@@ -401,7 +400,7 @@ promptDetail_ d = page_ do
       [ "import os, httpx"
       , ""
       , "p = httpx.get(\"" <> d.host <> "api/v1/llm_prompts/" <> toUriStr d.prompt.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"}).raise_for_status().json()"
-      , "system = p[\"template\"]" <> foldMap (\(slot, v) -> ".replace(" <> quoted slot <> ", " <> T.map (\c -> if isAlphaNum c then c else '_') v <> ")") (maybe [] (Library.templateSlots . (.template)) live)
+      , "system = p[\"template\"]" <> foldMap (\(slot, v) -> ".replace(" <> encodeText slot <> ", " <> T.map (\c -> if isAlphaNum c then c else '_') v <> ")") (maybe [] (Library.templateSlots . (.template)) live)
       , ""
       , "# On the model call's span, so each version's calls are counted here:"
       , "span.set_attributes({\"gen_ai.prompt.name\": p[\"name\"], \"gen_ai.prompt.version\": str(p[\"version\"])})"
@@ -429,7 +428,6 @@ promptDetail_ d = page_ do
       $ toHtml v.template
   where
     live = find ((== d.prompt.live) . (.version)) d.versions
-    quoted = decodeUtf8 . AE.encode
-    callsUrl v = (urls.logExplorer d.pid).logExplorerGet (Just $ "attributes.gen_ai.prompt.name == " <> quoted d.prompt.name <> " and attributes.gen_ai.prompt.version in (" <> quoted v <> ", " <> quoted ("v" <> v) <> ")") Nothing d.window.sinceQuery d.window.fromQuery d.window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+    callsUrl v = (urls.logExplorer d.pid).logExplorerGet (Just $ "attributes.gen_ai.prompt.name == " <> encodeText d.prompt.name <> " and attributes.gen_ai.prompt.version in (" <> encodeText v <> ", " <> encodeText ("v" <> v) <> ")") Nothing d.window.sinceQuery d.window.fromQuery d.window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     stat_ :: Text -> Html () -> Html ()
     stat_ n what = span_ $ strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml n) >> " " >> what
