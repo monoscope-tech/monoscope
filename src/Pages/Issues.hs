@@ -164,7 +164,7 @@ import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
 import System.IO.Error (userError)
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast)
-import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
+import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, getDurationNSMS, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (parseQueryParamMaybe)
 import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), ProjectsRoutes' (..), explorerUrl, urls)
@@ -2500,15 +2500,18 @@ data IssueTab = TabInbox | TabAcknowledged | TabArchived | TabSpam | TabSyntheti
   deriving stock (Bounded, Enum, Eq, Ord, Show)
 
 
--- | Presets of the list's type filter, then the signals behind the issues. No types: the signals are open.
+-- | Presets of the list's type filter, and the signals behind the issues. No types: the signals are open.
 issueViewTabs_ :: Projects.ProjectId -> ([Text] -> Text) -> Maybe [Text] -> Html ()
 issueViewTabs_ pid listUrl typesM =
   navTabStrip_ ViewTabs "Issue type" "tabs-xs md:tabs-sm"
-    $ [(toHtml lbl, listUrl types, (sortNub <$> typesM) == Just (sortNub types)) | (lbl, types) <- presets]
-    <> [("Signals", (urls.issues pid).signalsGet Nothing, isNothing typesM)]
+    $ preset ("All", [])
+    -- Second, not last: the strip scrolls, and the end is off screen at laptop widths.
+    : ("Signals", (urls.issues pid).signalsGet Nothing, isNothing typesM)
+    : map preset presets
   where
+    preset (lbl, types) = (toHtml lbl, listUrl types, (sortNub <$> typesM) == Just (sortNub types))
     presets :: [(Text, [Text])]
-    presets = [("All", []), ("Errors", ["runtime_exception"]), ("Alerts", ["query_alert"]), ("Log patterns", ["log_pattern", "log_pattern_rate_change"]), ("Improvements", ["performance"]), ("API changes", ["api_change"]), ("Feedback", ["feedback"])]
+    presets = [("Errors", ["runtime_exception"]), ("Alerts", ["query_alert"]), ("Log patterns", ["log_pattern", "log_pattern_rate_change"]), ("Improvements", ["performance"]), ("API changes", ["api_change"]), ("Feedback", ["feedback"])]
 
 
 data IssueSignals = IssueSignals {projectId :: Projects.ProjectId, now :: UTCTime, period :: Text, found :: Issues.Signals}
@@ -2519,6 +2522,10 @@ instance ToHtml IssueSignals where
   toHtmlRaw = toHtml
 
 
+signalsLimit :: Int
+signalsLimit = 100
+
+
 -- | What came in over the period and the issue or improvement each signal became.
 issueSignalsGetH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx IssueSignals))
 issueSignalsGetH pid periodM = do
@@ -2527,15 +2534,15 @@ issueSignalsGetH pid periodM = do
   now <- Time.currentTime
   let period = if periodM == Just "7d" then "7d" else "24h"
       since = addUTCTime (negate $ bool nominalDay (7 * nominalDay) $ period == "7d") now
-  found <- Issues.selectSignals pid (mkScopedQuery pid (Nothing, Nothing) session.environment session.service) since 100
-  let listUrl types = (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] types
+  found <- Issues.selectSignals pid (mkScopedQuery pid (Nothing, Nothing) session.environment session.service) since signalsLimit
+  let listUrl = (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing []
   addRespHeaders $ PageCtx bw{pageTitle = "Issues", menuItem = Just "Issues", freeTierStatus, navTabs = Just $ issueViewTabs_ pid listUrl Nothing} IssueSignals{projectId = pid, now, period, found}
 
 
 issueSignals_ :: IssueSignals -> Html ()
 issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
   div_ [class_ "flex flex-wrap items-center justify-between gap-3"] do
-    p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [Just $ countNoun (sum $ (.evidence.events) <$> s.found.signals) "signal" <> " became " <> countNoun (length s.found.signals) "finding", guarded (not . T.null) filteredText]
+    p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [Just summary, guarded (not . T.null) filteredText, guard (length s.found.signals >= signalsLimit) $> ("showing the latest " <> show signalsLimit <> " findings")]
     navTabStrip_ ViewTabs "Period" "tabs-xs" [(toHtml label, (urls.issues s.projectId).signalsGet $ Just p, s.period == p) | (label, p) <- [("24 hours", "24h"), ("7 days", "7d")] :: [(Text, Text)]]
   if null s.found.signals
     then emptyState_ def "No signals in this period" "Errors, alerts, log patterns and slow operations show up here as they are detected."
@@ -2547,31 +2554,39 @@ issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
         th_ [class_ "w-28 sm:w-40"] "Finding"
       tbody_ $ forM_ s.found.signals signalRow
   where
+    verdictOf Issues.Signal{issue, evidence = e} = Issues.signalVerdict issue.issueType e.firing e.recoveries e.longestAlertSecs e.markedSpam
+    isNoise verdict = verdict `elem` [Issues.SignalSpam, Issues.SignalFlapping]
+    summary =
+      let verdicts = verdictOf <$> s.found.signals
+          tally = [countNoun n noun | (noun, is) <- [("issue", (== Issues.SignalIssue)), ("improvement", (== Issues.SignalImprovement))], let { n = length $ filter is verdicts }, n > 0] <> [show n <> " noise" | let n = length $ filter isNoise verdicts, n > 0]
+       in countNoun (sum $ (.evidence.events) <$> s.found.signals) "signal" <> bool (": " <> T.intercalate ", " tally) "" (null tally)
     filteredText = case s.found.filtered of
       [] -> ""
+      [(reason, n)] -> countNoun n "endpoint change" <> " filtered automatically (" <> reasonText reason <> ")"
       reasons -> countNoun (sum $ snd <$> reasons) "endpoint change" <> " filtered automatically (" <> T.intercalate ", " [fmtInt n <> " " <> reasonText reason | (reason, n) <- reasons] <> ")"
     reasonText = \case
       "endpoint_proven_by_traffic" -> "confirmed by traffic"
       "scanner_probe" -> "from scanners"
       other -> T.replace "_" " " other
-    signalRow Issues.Signal{issue, evidence = e} = do
-      let verdict = Issues.signalVerdict issue.issueType e.firing e.recoveries e.longestAlertSecs e.markedSpam
-          noise = verdict `elem` [Issues.SignalSpam, Issues.SignalFlapping]
+    signalRow signal@Issues.Signal{issue, evidence = e} = do
+      let verdict = verdictOf signal
+          noise = isNoise verdict
           detail =
             T.intercalate " · "
               $ catMaybes
                 [ issue.service
                 , Just $ if e.events == 1 then "1 signal" else countNoun e.events "related signal"
                 , guard (e.issues > 1) $> (show e.issues <> " issues merged")
-                , guard e.firing $> "Firing now"
-                , guard (e.recoveries > 0) $> ("Recovered by itself " <> bool (fmtInt e.recoveries <> " times") "once" (e.recoveries == 1) <> foldMap (\secs -> ", longest " <> countNoun (max 1 $ ceiling $ secs / 60 :: Int) "minute") e.longestAlertSecs)
+                , guard (e.recoveries > 0) $> ("Recovered by itself " <> bool (fmtInt e.recoveries <> " times") "once" (e.recoveries == 1) <> foldMap (\secs -> ", longest " <> getDurationNSMS (round $ secs * 1e9)) e.longestAlertSecs)
                 ]
       tr_ [class_ $ "align-top border-t border-strokeWeak" <> bool "" " text-textWeak" noise] do
         td_ [class_ "max-md:hidden"] $ lastSeenCell_ s.now $ Just e.latestAt
         td_ [class_ "max-md:hidden text-xs"] $ toHtml $ T.intercalate ", " $ ordNub $ sourceLabel <$> V.toList e.sources
         td_ [class_ "min-w-0"] do
           a_ ([href_ $ issueDetailUrl s.projectId issue.id, class_ $ "block truncate text-sm font-medium hover:text-textBrand " <> bool "text-textStrong" "text-textWeak" noise] <> navTabAttrs) $ renderIssueTitle_ issue
-          span_ [class_ "block truncate text-xs text-textWeak"] $ toHtml detail
+          span_ [class_ "block truncate text-xs text-textWeak"] do
+            when e.firing $ span_ [class_ "font-medium text-textError"] "Firing now" >> " · "
+            toHtml detail
         td_ do
           span_ [class_ "block text-xs font-medium"] case verdict of
             Issues.SignalSpam -> "Noise"

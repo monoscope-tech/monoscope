@@ -123,7 +123,7 @@ spec = around withTestResources $ describe "Issues" do
     dbExec tr [sql| INSERT INTO apis.issue_activity_log (issue_id, event, created_at, metadata) VALUES (?, 'merged', ?, jsonb_build_object('into', ?::text)), (?, 'acknowledged', ?, '{"reason": "scanner_probe"}') |] (dup, ago 5, err, change, ago 5)
     (page, became) <- verdicts Nothing
     [snd <$> find ((== i) . fst) became | i <- [flappy, outage, slow, err, dup, change]] `shouldBe` [Just (Issues.SignalFlapping, 3), Just (Issues.SignalIssue, 2), Just (Issues.SignalImprovement, 1), Just (Issues.SignalIssue, 2), Nothing, Nothing]
-    renderT page `shouldContainAll` ["Noise: flapping", "Recovered by itself 3 times, longest 6 minutes", "Firing now", "2 issues merged", "Improvement #", "1 endpoint change filtered automatically (1 from scanners)"]
+    renderT page `shouldContainAll` ["Noise: flapping", "Recovered by itself 3 times, longest 6.0 min", "Firing now", "2 issues merged", "Improvement #", "8 signals: 2 issues, 1 improvement, 1 noise", "1 endpoint change filtered automatically (from scanners)"]
     -- A stale critical issue ranks below a firing monitor and anything active today.
     dbExec tr [sql| UPDATE apis.issues SET critical = TRUE, severity = 'critical', created_at = ?, updated_at = ? WHERE id = ? |] (ago 100000, ago 100000, slow)
     order <- filter (`elem` [outage, slow, err]) . map issueIdOf <$> listRows tr "Inbox" []
