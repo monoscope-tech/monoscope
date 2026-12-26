@@ -114,7 +114,9 @@ parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
   Just s -> toRange (parseSince now s <|> parseSince now fallbackSince)
   Nothing -> case (parseT tp.from, parseT tp.to) of
     (Nothing, Nothing) -> toRange (parseSince now fallbackSince)
-    (f, t) -> (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
+    (from, t) ->
+      let f = from <|> liftA2 (\(a, b, _) -> addUTCTime (diffUTCTime a b)) (parseSince now fallbackSince) t
+       in (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
   where
     parseT = (>>= iso8601ParseM @Maybe @UTCTime . toString)
     toRange = maybe (Nothing, Nothing, Nothing) \(f, t, lbl) -> (Just f, Just t, Just lbl)
@@ -133,6 +135,10 @@ parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
 -- (Just 2024-10-31 11:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("1H",""))
 -- >>> parseTimeRange epoch (TimePicker Nothing (Just "2025-12-31T22:00:00Z") Nothing)
 -- (Just 2025-12-31 22:00:00 UTC,Nothing,Nothing)
+--
+-- An end alone takes the fallback span back from it; unbounded below, a chart scanned all history:
+-- >>> parseTimeRange epoch (TimePicker Nothing Nothing (Just "2025-12-31T22:00:00Z"))
+-- (Just 2025-12-31 21:00:00 UTC,Just 2025-12-31 22:00:00 UTC,Just ("2025-12-31T21:00:00Z","2025-12-31T22:00:00Z"))
 -- >>> parseTimeRange epoch (TimePicker Nothing (Just "invalid") Nothing) == parseTimeRange epoch (TimePicker Nothing Nothing Nothing)
 -- True
 parseTimeRange :: UTCTime -> TimePicker -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
