@@ -157,6 +157,24 @@ one of its dataset, or any other you pick, with regressions first. Only pass/fai
 decide whether a case regressed; a number shows its difference, since higher is not always better.
 Crashed cases are counted separately because SDKs leave them out of the pass rate.
 
+### Datasets and prompts (`Pages.LLMLibrary`)
+These are kept in Postgres (`Models.Apis.LLMLibrary`), not the telemetry store, so no retention or
+time range applies.
+
+A **dataset** holds up to 1,000 test cases. "Save as test case" on a conversation fills in its last
+question and answer, to correct before saving; saving the same input again replaces the expected
+answer. `GET /api/v1/llm_datasets/{name}` returns what `Dataset.from_dict` in Pydantic Evals loads.
+A run of it appears under Experiments and on the dataset, matched by dataset name.
+
+A **prompt** is a template with numbered versions that never change. The first goes live by itself;
+later ones when someone presses Make live. `GET /api/v1/llm_prompts/{name}` returns the live version,
+or `?version=3`. Filling in `{{variables}}` is the application's job. A version's calls, latency, cost
+and failures come from inference spans carrying `gen_ai.prompt.name` and `gen_ai.prompt.version`
+(Langfuse's `langfuse.observation.prompt.*` is read as the same).
+
+Reading either needs an API key with `read` or `full` scope; an `ingest` key is refused. Both are MCP
+tools and CLI commands too: `monoscope llm-datasets`, `monoscope llm-prompts`.
+
 ### Signals (deterministic)
 | Signal | Rule |
 |---|---|

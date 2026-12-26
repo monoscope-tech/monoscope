@@ -283,7 +283,7 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing from to Nothing (Just "1")
       map (\(d :: Library.Dataset) -> (d.name, d.cases)) (toList listed.rows) `shouldBe` [("refunds", 2)]
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
-      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm/datasets/refunds"]
+      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds"]
       caseId <- maybe (fail "no case") (pure . (.id)) $ viaNonEmpty head detail.cases
       call tr (LLMLibrary.datasetCaseDeleteH other "refunds" caseId) >>= (`shouldBe` Just LLMLibrary.NotThere) . leftToMaybe
       call tr (LLMLibrary.datasetCaseDeleteH pid "refunds" caseId) >>= (`shouldSatisfy` isRight)

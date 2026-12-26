@@ -64,7 +64,7 @@ import Servant (Headers, addHeader, err404)
 import Servant.API (Header)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
-import Utils (countNoun, faSprite_, getDurationNSMS, nonEmptyT, prettyPrintCount, toUriStr, truncateText)
+import Utils (countNoun, faSprite_, getDurationNSMS, hostPath, nonEmptyT, prettyPrintCount, toUriStr, truncateText)
 import Web.ApiTypes (DatasetExport, exportDataset)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
@@ -198,7 +198,7 @@ datasetGetH pid name = do
   window <- mkWindow Nothing Nothing (Just "30D")
   cases <- Library.datasetCases dataset.id
   runs <- filter ((== Just name) . (.dataset)) <$> Evals.selectExperiments pid window.fromTime window.toTime
-  addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = T.dropWhileEnd (== '/') ctx.config.hostUrl, dataset, cases, runs}
+  addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", dataset, cases, runs}
 
 
 datasetExportGetH :: Projects.ProjectId -> Text -> ATAuthCtx (Headers '[Header "Content-Disposition" Text] DatasetExport)
@@ -243,7 +243,7 @@ datasetDetail_ d = page_ do
       , "from pydantic_evals import Dataset"
       , "from pydantic_evals.evaluators import EqualsExpected"
       , ""
-      , "r = httpx.get(\"" <> d.host <> "/api/v1" <> datasetApiPath d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
+      , "r = httpx.get(\"" <> d.host <> "api/v1" <> datasetApiPath d.dataset.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
       , "dataset = Dataset[str, str, dict].from_dict(r.raise_for_status().json())"
       , "dataset.add_evaluator(EqualsExpected())"
       , "dataset.evaluate_sync(my_agent, name=\"prompt v2\")  # appears under Experiments"
@@ -271,7 +271,7 @@ datasetDetail_ d = page_ do
 
 -- | The dataset's path under @/api/v1@.
 datasetApiPath :: Text -> Text
-datasetApiPath name = "/llm/datasets/" <> toUriStr name
+datasetApiPath name = "/llm_datasets/" <> toUriStr name
 
 
 clamp_ :: Text -> Html ()
@@ -308,14 +308,14 @@ newtype LiveForm = LiveForm {version :: Int32}
   deriving anyclass (FromForm)
 
 
--- | The new-prompt form, above the Prompts table.
-newPrompt_ :: Projects.ProjectId -> Bool -> Html ()
-newPrompt_ pid open = details_ ([class_ "group/new mt-3 rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
+-- | The form for a new prompt or, given a prompt's name and newest template, its next version.
+newPrompt_ :: Projects.ProjectId -> Bool -> Maybe (Text, Text) -> Html ()
+newPrompt_ pid open current = details_ ([class_ "group/new rounded-xl border border-strokeWeak bg-bgRaised"] <> [open_ "" | open]) do
   summary_ [class_ "flex cursor-pointer list-none items-center gap-3 px-4 py-3 text-sm font-semibold text-textStrong [&::-webkit-details-marker]:hidden"] do
     span_ [class_ "grid h-6 w-6 place-items-center rounded-md bg-fillBrand-strong text-white"] $ faSprite_ "plus" "regular" "h-3 w-3"
-    span_ [class_ "flex-1"] "New prompt"
+    span_ [class_ "flex-1"] $ maybe "New prompt" (const "New version") current
     faSprite_ "chevron-down" "regular" "h-3.5 w-3.5 text-iconNeutral transition-transform group-open/new:rotate-180"
-  div_ [class_ "border-t border-strokeWeak p-4"] $ promptForm_ pid Nothing
+  div_ [class_ "border-t border-strokeWeak p-4"] $ promptForm_ pid current
 
 
 promptForm_ :: Projects.ProjectId -> Maybe (Text, Text) -> Html ()
@@ -383,7 +383,7 @@ promptGetH pid name fromP toP sinceP = do
   window <- mkWindow fromP toP $ nonEmptyT sinceP <|> ("7D" <$ guard (all (isNothing . nonEmptyT) [fromP, toP]))
   versions <- Library.promptVersions prompt.id
   uses <- M.fromList . map (\u -> (bareVersion u.version, u)) <$> selectPromptUse pid window.fromTime window.toTime name
-  addRespHeaders $ PromptPage $ PageCtx (libraryCtx pid "prompts" name bw){pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly} PromptDetail{pid, host = T.dropWhileEnd (== '/') ctx.config.hostUrl, window, prompt, versions, uses}
+  addRespHeaders $ PromptPage $ PageCtx (libraryCtx pid "prompts" name bw){pageActions = Just $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly} PromptDetail{pid, host = hostPath ctx.config.hostUrl "", window, prompt, versions, uses}
   where
     -- SDKs may write a version as v3.
     bareVersion v = fromMaybe v $ T.stripPrefix "v" v
@@ -403,12 +403,13 @@ promptDetail_ d = page_ do
     $ unlines
       [ "import os, httpx"
       , ""
-      , "p = httpx.get(\"" <> d.host <> "/api/v1/llm/prompts/" <> toUriStr d.prompt.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"}).raise_for_status().json()"
+      , "p = httpx.get(\"" <> d.host <> "api/v1/llm_prompts/" <> toUriStr d.prompt.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"}).raise_for_status().json()"
       , "system = p[\"template\"]" <> foldMap (\v -> ".replace(\"{{" <> v <> "}}\", " <> T.map (\c -> if isAlphaNum c then c else '_') v <> ")") (maybe [] (Library.templateVariables . (.template)) live)
       , ""
       , "# On the model call's span, so each version's calls are counted here:"
       , "span.set_attributes({\"gen_ai.prompt.name\": p[\"name\"], \"gen_ai.prompt.version\": str(p[\"version\"])})"
       ]
+  newPrompt_ d.pid False $ (d.prompt.name,) . (.template) <$> viaNonEmpty head d.versions
   div_ [class_ "flex flex-col gap-3"] $ forM_ d.versions \v -> article_ [class_ "flex flex-col gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] do
     div_ [class_ "flex flex-wrap items-center gap-x-3 gap-y-1"] do
       h2_ [class_ "text-sm font-semibold text-textStrong"] $ "Version " >> show v.version
@@ -422,15 +423,16 @@ promptDetail_ d = page_ do
     div_ [class_ "flex flex-wrap gap-x-6 gap-y-1 text-xs text-textWeak"] $ case M.lookup (show v.version) d.uses of
       Nothing -> "No calls in this time range"
       Just u -> do
-        stat_ (prettyPrintCount $ fromIntegral u.calls) "calls"
+        a_ [class_ "text-textBrand hover:underline", href_ $ callsUrl u.version] $ toHtml $ countNoun u.calls "call"
         stat_ (toText $ getDurationNSMS $ round u.latency) "average"
         whenJust u.cost \c -> stat_ (GenAI.formatUsd $ c / fromIntegral (max 1 u.calls)) "per call"
         stat_ (show (round @Double @Int $ 100 * fromIntegral u.errors / fromIntegral (max 1 u.calls)) <> "%") "failed"
-    pre_ [class_ "max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fillWeaker p-3 text-xs text-textStrong"] $ toHtml v.template
-  section_ [class_ "flex flex-col gap-3 rounded-xl border border-strokeWeak bg-bgRaised p-4"] do
-    h2_ [class_ "text-sm font-semibold text-textStrong"] "New version"
-    promptForm_ d.pid $ (d.prompt.name,) . (.template) <$> viaNonEmpty head d.versions
+    disclosure_ [open_ "" | v.version `elem` [d.prompt.live, d.prompt.latest]] "text-xs text-textWeak" "Template"
+      $ pre_ [class_ "mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fillWeaker p-3 text-xs text-textStrong"]
+      $ toHtml v.template
   where
     live = find ((== d.prompt.live) . (.version)) d.versions
+    quoted = decodeUtf8 . AE.encode
+    callsUrl v = (urls.logExplorer d.pid).logExplorerGet (Just $ "attributes.gen_ai.prompt.name == " <> quoted d.prompt.name <> " and attributes.gen_ai.prompt.version == " <> quoted v) Nothing d.window.sinceQuery d.window.fromQuery d.window.toQuery Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     stat_ :: Text -> Html () -> Html ()
     stat_ n what = span_ $ strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml n) >> " " >> what

@@ -667,7 +667,7 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
               , features =
                   base.features
                     { rowLink = Just \p -> (urls.traces pid).llmPromptGetH p.name Nothing Nothing Nothing
-                    , header = Just $ LLMLibrary.newPrompt_ pid (null rows)
+                    , header = Just $ div_ [class_ "mt-3"] $ LLMLibrary.newPrompt_ pid (null rows) Nothing
                     , resultSummary = Just $ countNoun (length rows) "prompt"
                     , zeroState = Just ZeroState{icon = "file-lines", title = "No prompts yet", description = "Create one above. Your code fetches the live version, so you can change it without a deploy.", action = docs "Use a prompt"}
                     }
@@ -691,7 +691,8 @@ llmGetH pid viewM agentM modelM signalM topicM fromP toP sinceP deferredM = do
         , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == view) | v <- universe] <> [("LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery, False)]
         , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
             a_ [class_ "btn btn-sm", href_ $ urls.llmDashboardRedirect pid []] $ faSprite_ "dashboard" "regular" "h-3.5 w-3.5" >> "Dashboard"
-            TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
+            -- Datasets and prompts are kept, not observed: no time range applies.
+            unless (view `elem` [DatasetsView, PromptsView]) $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
         }
       body
   where
