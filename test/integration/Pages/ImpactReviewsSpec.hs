@@ -3885,6 +3885,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     [review] <- runQueryEffect tr $ Reviews.latestRuns testPid
     when requested $ dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson (Reviews.Ask "monoscope" Reviews.Prove Nothing Nothing Nothing), review.id)
     seen <- newIORef ([] :: [(Bool, Bool, Bool, Bool)])
+    omitFinal <- newIORef False
     let title = "Existing preferences survive"
         gap = "The existing preference row was never seeded"
         draft name status keys = AE.object $ graded <> ["findings" AE..= ([] :: [AE.Value]), "coverage" AE..= ([] :: [Text]), "claims" AE..= ([Impact.Claim (Just False) name status (if status == Impact.Unverified then gap else "Checked the migration") keys] :: [Impact.Claim])]
@@ -3903,8 +3904,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
                   pure key
             when retry $ void $ record "Column exists" []
             unrelated <- unlift $ check $ matched "proof-1"
-            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, gap `T.isInfixOf` fromMaybe request.prompt repair, isLeft dropped, isLeft unrelated)])
-            answer <- if retry then matched <$> record "Migration recovers" [title] else pure partial
+            modifyIORef' seen (<> [(title `T.isInfixOf` request.prompt, gap `T.isInfixOf` fromMaybe request.prompt repair, isRight dropped, isLeft unrelated)])
+            answer <- if retry then matched <$> record "Migration recovers" [title] else bool partial (draft "Column exists" Impact.Unverified []) <$> readIORef omitFinal
             (decodeUtf8 (AE.encode answer) <$) <$> unlift (check answer)
           operation -> pure $ refuse operation
         run offset retry = void $ runTestBgRecordingHTTP (addUTCTime offset frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (withKey "draft" (AE.Bool True) $ pullRequestAt base revision 1) $ verify retry $ Impact.reviewPullRequest review.id
@@ -3938,6 +3939,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.retryRun testPid review.id
     run 120 False
     runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [(title, gap)]
+    -- outstandingClaim_omittedFromTheFinalDraftIsPublishedUnverified: mirror #13 renamed one, exhausted its submissions
+    -- and lost six proven claims; the review now publishes rather than rejecting.
+    writeIORef omitFinal True
+    runQueryEffect tr $ Reviews.retryRun testPid review.id
+    run 180 False
+    runQueryEffect tr (Reviews.unverifiedClaims review) `shouldReturn` [("Column exists", gap), (title, "Not rechecked in this review.")]
     replay `shouldReturn` Nothing
 
   for_ [("descendant", T.replicate 40 "c"), ("squash", revision)] \(label, deployed) -> it ("mergedProof_replaysOnlyAfterMappedProductionTrafficOnAVerifiedRevision " <> label) \tr -> do
@@ -4057,10 +4064,12 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Right scriptBody <- pure $ Memory.mkMemoryText $ T.replicate 1300 "x" <> "seed_complete"
     Right _ <- runQueryEffect tr $ Memory.writePage testPid (UUIDId UUID.nil) 0 (Just scriptPath) (Memory.Document scriptTitle scriptBody) (Memory.Member $ UUIDId UUID.nil)
     prompt <- newIORef ""
-    let compared = withHTTPResponses \_ endpoint -> pure if "/compare/" `T.isInfixOf` toText endpoint then Just $ AE.encode $ AE.object ["files" AE..= ([AE.object ["filename" AE..= ("README.md" :: Text), "status" AE..= ("modified" :: Text)]] :: [AE.Value])] else Nothing
-        reviewNew agent = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "d") next 1) $ compared $ agent $ tryAny $ Impact.reviewPullRequest new.id
+    -- carriedClaim_survivesTheBaseBranchMoving: master moved under the push (the base side proves its new tip), so
+    -- its changed files join the pull request's own; neither touches the claim, which still carries.
+    let compared = withHTTPResponses \_ endpoint -> pure if "/compare/" `T.isInfixOf` toText endpoint then Just $ AE.encode $ AE.object ["files" AE..= ([AE.object ["filename" AE..= (if T.replicate 40 "e" `T.isInfixOf` toText endpoint then "Makefile" else "README.md" :: Text), "status" AE..= ("modified" :: Text)]] :: [AE.Value])] else Nothing
+        reviewNew agent = runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = cfg}) $ pullRequestApi [Git.PullRequestFile "checkout.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")] [] pass (pullRequestAt (T.replicate 40 "e") next 1) $ compared $ agent $ tryAny $ Impact.reviewPullRequest new.id
     void $ reviewNew $ repositoryReview \request _ _ _ -> writeIORef prompt request.prompt $> Left "stop"
-    readIORef prompt >>= (`shouldContainAll` ["An earlier review of this pull request, at " <> revision, "node proof.mjs", "The receipt shows Retried once.", "\"evidenceLimitReached\":[\"dashboard queries\"]", carried, "Files changed since then: README.md"])
+    readIORef prompt >>= (`shouldContainAll` ["An earlier review of this pull request, at " <> revision, "node proof.mjs", "The receipt shows Retried once.", "\"evidenceLimitReached\":[\"dashboard queries\"]", carried, "Files changed since then: README.md, Makefile", "report it again citing its earlier proof key"])
     -- Only scripts that passed on the head are offered.
     readIORef prompt >>= (`shouldNotSatisfy` T.isInfixOf "broken-proof.mjs")
     -- proofGuide_isReadBeforePlanning: the repository's guide page exists in the wiki and reaches the agent.
@@ -4097,6 +4106,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     Just reviewed <- runQueryEffect tr $ Reviews.getRun new.id
     stored <- maybe (fail "no result") (either fail pure . AET.parseEither AE.parseJSON) reviewed.result
     (map (.proofKeys) (fold stored.claims), map (.key) (fold stored.proofs)) `shouldBe` ([[carried]], [carried, carried])
+    -- reviewQueueWait_isMeasuredWithoutProofs: admission wait comes from the agent attempt, not a recording.
+    runQueryEffect tr (Reviews.proofSpeed reviewed) >>= (`shouldSatisfy` \(queued, recorded, _) -> isJust queued && isNothing recorded)
     Impact.renderReview "https://app.monoscope.tech" reviewed (Impact.GitHubComment True "/run" Nothing) stored `shouldSatisfy` T.isInfixOf ("The receipt still shows Retried once. · tested at <code>" <> T.take 8 revision <> "</code>")
 
   it "reviewTriggers_draftsFollowTheModeAndMembersCanAskInEveryMode" \tr -> do

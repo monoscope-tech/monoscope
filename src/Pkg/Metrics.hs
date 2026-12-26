@@ -17,6 +17,7 @@ module Pkg.Metrics (
   workspacePrepareHist,
   reviewFirstRecordingHist,
   reviewLearning,
+  reviewQueueWaitHist,
   checkRestoreHist,
   bump,
   recordMs,
@@ -222,6 +223,14 @@ reviewFirstRecordingHist =
   unsafePerformIO
     $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.first_recording.duration" (Just "s") Nothing defaultAdvisoryParameters
 {-# NOINLINE reviewFirstRecordingHist #-}
+
+
+-- | Seconds a review waited for admission (creation to its first agent attempt), by @project_id@.
+reviewQueueWaitHist :: Histogram
+reviewQueueWaitHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.queue_wait.duration" (Just "s") Nothing defaultAdvisoryParameters
+{-# NOINLINE reviewQueueWaitHist #-}
 
 
 -- | What a finished review reused or taught, by @kind@ (carried_claim, reused_script, guide_edit) and @project_id@.
