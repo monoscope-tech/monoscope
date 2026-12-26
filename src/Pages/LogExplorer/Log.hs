@@ -1075,7 +1075,8 @@ timelineHidden = "group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-cha
 
 
 -- | Shimmer placeholder mirroring 'sessionsHeader_' (6-KPI grid + over-time bar
--- card) so the summary region keeps its height during the sessions-viz swap.
+-- card) so the summary region keeps its height when the summary arrives: 79px tiles, and 66px for
+-- the bars and their time labels.
 -- NB: the #page-summary-region wrapper classes are repeated verbatim at every
 -- use site (here, 'chartSummarySkeleton_', the two headers, 'apiLogsPage') —
 -- Tailwind's scanner and locality both want them written on the element.
@@ -1084,13 +1085,13 @@ sessionsSummarySkeleton_ =
   div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2", role_ "status", Aria.label_ "Loading session summary"] do
     div_ [class_ "grid grid-cols-6 max-md:grid-cols-3 gap-2"]
       $ replicateM_ 6
-      $ div_ [class_ "surface-raised rounded-2xl px-3 py-2 flex flex-col gap-1"] do
-        div_ [class_ "h-3 w-16 rounded skeleton-shimmer"] ""
-        div_ [class_ "h-6 w-20 rounded skeleton-shimmer"] ""
-        div_ [class_ "h-3 w-14 rounded skeleton-shimmer"] ""
+      $ div_ [class_ "surface-raised rounded-2xl px-3 py-2 flex flex-col gap-0.5"] do
+        div_ [class_ "h-3 my-0.5 w-16 rounded skeleton-shimmer"] ""
+        div_ [class_ "h-6 mb-px w-20 rounded skeleton-shimmer"] ""
+        div_ [class_ "h-3 my-0.5 w-14 rounded skeleton-shimmer"] ""
     div_ [class_ "surface-raised rounded-2xl px-3 py-2"] do
-      div_ [class_ "h-3 w-28 rounded skeleton-shimmer mb-2"] ""
-      div_ [class_ "h-12 w-full rounded skeleton-shimmer"] ""
+      div_ [class_ "h-3 w-28 rounded skeleton-shimmer mt-0.5 mb-1.5"] ""
+      div_ [class_ "h-16.5 w-full rounded skeleton-shimmer"] ""
 
 
 -- | Shimmer placeholder mirroring the chart+latency widget strip (the non-sessions
@@ -1143,7 +1144,7 @@ summaryChartCard_ title noteM bucketStartEpoch bucketWidthSec axisM barEls =
         swatch "bg-fillBrand-strong/70" "Clean"
         swatch "bg-fillError-strong" "Errored"
     if null barEls
-      then div_ [class_ "h-12 flex items-center justify-center text-xs text-textWeak"] "No data in range"
+      then div_ [class_ "h-16.5 flex items-center justify-center text-xs text-textWeak"] "No data in range"
       else do
         div_ ([class_ "flex items-end gap-[2px] h-12", data_ "summary-chart" "", data_ "bucket-start" (T.show bucketStartEpoch), data_ "bucket-width" (T.show bucketWidthSec)] <> maybe [] (\n -> [data_ "note" n]) noteM) $ sequence_ barEls
         whenJust axisM \(axisStart, axisEnd) -> do

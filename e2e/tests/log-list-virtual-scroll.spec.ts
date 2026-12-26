@@ -254,6 +254,19 @@ test("deep paging and live delivery preserve the row under the reader", async ({
 
 // Regression: the page painted with its chart and filters, then scripts hid both at phone width and
 // the list below jumped up 268px.
+// Regression: the summary placeholder was 23px shorter than the summary, which pushed the list down.
+for (const viz of ['patterns', 'sessions']) test(`the ${viz} list keeps its place when its summary loads`, async ({ page }) => {
+  await page.addInitScript(() => {
+    const tops: Set<number> = ((window as any).__tops = new Set());
+    const look = () => { const list = document.getElementById('facets_and_loglist'); if (list) tops.add(Math.round(list.getBoundingClientRect().top)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer?viz_type=${viz}`);
+  await expect(page.locator('#page-summary-region strong').first()).toBeVisible();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => [...(window as any).__tops])).toHaveLength(1);
+});
+
 // Regression: the filters showed until their script ran, then collapsed and moved the list 287px.
 test('filters hidden earlier stay hidden from the first frame', async ({ page }) => {
   await page.addInitScript(() => {
