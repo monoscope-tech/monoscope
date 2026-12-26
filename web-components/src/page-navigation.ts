@@ -73,8 +73,9 @@ document.addEventListener('click', (e) => {
 });
 
 (window as any).htmx?.registerExtension('page-navigation', {
-  // hyperscript finds what to clean up by its marker, which the server's markup never carries.
-  init: () => (window as any).htmx.config.morphIgnore.push('data-hyperscript-powered'),
+  // Marks only the browser sets, which a morph would strip: the one hyperscript finds what to clean up
+  // by, and the user's choice of table columns.
+  init: () => (window as any).htmx.config.morphIgnore.push('data-hyperscript-powered', 'data-forced'),
   htmx_before_request(_elt: Element, { ctx }: any) {
     if (!isPageSwap(ctx)) return;
     abortCurrent?.();
