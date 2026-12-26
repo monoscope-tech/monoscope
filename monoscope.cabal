@@ -378,6 +378,7 @@ extra-source-files:
     static/migrations/0371_token_webhook_secrets.sql
     static/migrations/0372_error_severity_by_impact.sql
     static/migrations/0373_rate_existing_errors.sql
+    static/migrations/0375_mcp_oauth_refresh_rotation.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

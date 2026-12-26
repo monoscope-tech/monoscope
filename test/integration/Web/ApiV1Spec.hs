@@ -6,9 +6,10 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Lens (key, nth, _Array, _Bool, _Integer, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
+import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum)
 import Data.Effectful.Hasql qualified as Hasql
-import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
+import Data.Effectful.Wreq (HTTP (..), runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
 import Data.List qualified as List
 import Data.Map qualified as Map
 import Data.OpenApi (OpenApi, info, title, version)
@@ -35,6 +36,7 @@ import Network.HTTP.Types qualified as H
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wai.Test qualified as WT
+import Network.Wreq qualified as Wreq
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.Charts.Charts qualified as Charts
 import Pages.Charts.Types (MetricsData (..))
@@ -730,23 +732,35 @@ spec = describe "API v1" do
       (asm ^? _Just . key "issuer" . _String, asm ^.. _Just . key "code_challenge_methods_supported" . _Array . traverse . _String, asm ^? _Just . key "authorization_response_iss_parameter_supported") `shouldBe` (Just issuer, ["S256"], Just (AE.Bool True))
       -- Dynamic registration refuses redirects a browser could be bounced through.
       let register uris = request app H.methodPost "/oauth/register" [json] (AE.encode $ AE.object ["client_name" AE..= ("Claude" :: Text), "redirect_uris" AE..= (uris :: [Text])])
-      status <$> register ["http://evil.test/cb"] `shouldReturn` 400
+      for_ @[] ["http://evil.test/cb", "HTTP://evil.test/cb", "JavaScript:alert(1)"] \uri -> status <$> register [uri] `shouldReturn` 400
       registered <- register ["https://claude.ai/api/mcp/auth_callback"]
       status registered `shouldBe` 201
       cid <- maybe (fail "no client_id") pure $ AE.decode @AE.Value (WT.simpleBody registered) ^? _Just . key "client_id" . _String
       let callback = "https://claude.ai/api/mcp/auth_callback"
           verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
           challenge = Just "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-          authReq redirect pkce = OAuth.AuthorizeRequest (Just "code") (Just cid) (Just redirect) (Just "st8") pkce (Just "S256") (Just "mcp") (Just $ Auth.mcpResource host Nothing)
-          consentPage redirect = renderT . getResponse <$> runAuthHandler tr (OAuth.authorizeH (authReq redirect challenge))
+          authReq = authReqOf cid
+          authReqOf client redirect pkce = OAuth.AuthorizeRequest (Just "code") (Just client) (Just redirect) (Just "st8") pkce (Just "S256") (Just "mcp") (Just $ Auth.mcpResource host Nothing)
+          consentPage redirect = authorizePage $ authReq redirect challenge
+          authorizePage req = renderT . getResponse <$> runAuthHandler tr (OAuth.authorizeH req)
           decide pkce d =
             runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback pkce) <> Form.toForm ([("project_id", testPid.toText), ("decision", d)] :: [(Text, Text)])) <&> \h -> case lookupResponseHeader @"Location" h of
               Header l -> l
               _ -> ""
           param k url = join $ List.lookup k $ H.parseQueryText $ encodeUtf8 $ T.drop 1 $ T.dropWhile (/= '?') url
-      consentPage callback >>= (`shouldContainAll` ["Claude", "claude.ai", "name=\"project_id\"", testPid.toText, "Use self-hosted", "name=\"instance_url\""])
+      consentPage callback >>= (`shouldContainAll` ["Claude", "https://claude.ai.", "name=\"project_id\"", testPid.toText, "Use self-hosted", "name=\"instance_url\""])
       -- An unregistered redirect is an error page, never a redirect: no open redirect.
       consentPage "https://evil.test/cb" >>= (`shouldContainAll` ["does not match"])
+      -- consentDestination_namesTheScheme: an app's own scheme read like a website's host.
+      app' <- register ["cursor://anysphere.cursor-mcp/oauth/callback"]
+      appCid <- maybe (fail "no client_id") pure $ AE.decode @AE.Value (WT.simpleBody app') ^? _Just . key "client_id" . _String
+      authorizePage (authReqOf appCid "cursor://anysphere.cursor-mcp/oauth/callback" challenge) >>= (`shouldContainAll` ["cursor://anysphere.cursor-mcp", "app on this device"])
+      -- A redirect stored before its scheme was refused is refused when used.
+      dbExec tr [sql|UPDATE users.oauth_clients SET redirect_uris = '{JavaScript:alert(1)}' WHERE client_id = ?::uuid|] (Only appCid)
+      authorizePage (authReqOf appCid "JavaScript:alert(1)" challenge) >>= (`shouldContainAll` ["does not match"])
+      -- Anyone may register a client, so opening a malformed request stays here; the member may follow the link back.
+      malformed <- authorizePage $ authReq callback Nothing
+      malformed `shouldContainAll` ["PKCE is required", "href=\"https://claude.ai/api/mcp/auth_callback?error=invalid_request&amp;", "Return to https://claude.ai"]
       denied <- decide challenge "deny"
       map (`param` denied) ["error", "state", "iss"] `shouldBe` [Just "access_denied", Just "st8", Just issuer]
       noPkce <- decide Nothing "allow"
@@ -770,11 +784,34 @@ spec = describe "API v1" do
       -- bearerScheme_caseInsensitive: ChatGPT sends "bearer"; RFC 6750 makes the scheme case-insensitive.
       mcpList [("Authorization", encodeUtf8 $ "bearer " <> access)] `shouldReturn` 200
       status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
-      -- Refresh rotates both secrets; a spent refresh token is refused.
+      -- Refresh rotates both secrets. A client that lost the answer asks again and hears the same one.
       (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)
       refreshed `shouldBe` 200
-      fst <$> refresh (tokenField "refresh_token" tokens) `shouldReturn` 400
+      let secretsOf r = (tokenField "access_token" r, tokenField "refresh_token" r)
+      second secretsOf <$> refresh (tokenField "refresh_token" tokens) `shouldReturn` (200, secretsOf rotated)
       let rotatedAccess = tokenField "access_token" rotated
+      mcpList [bearer rotatedAccess] `shouldReturn` 200
+      mcpList [bearer access] `shouldReturn` 401
+      -- refreshReuse_keepsGrant: past that minute, or once its successor is spent too, a spent token means two
+      -- holders, so the grant ends for both. Anything else presented as a refresh token ends nothing.
+      let connect = do
+            c <- decide challenge "allow" >>= maybe (fail "no code") pure . param "code"
+            snd <$> formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 c), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", verifier)]
+          next r = refresh (tokenField "refresh_token" r)
+          aged = dbExec tr [sql|UPDATE users.oauth_grants SET rotated_at = rotated_at - interval '2 minutes'|] ()
+          ended first' latest = do
+            next first' >>= (`shouldBe` 400) . fst
+            mcpList [bearer $ tokenField "access_token" latest] `shouldReturn` 401
+            fst <$> next latest `shouldReturn` 400
+      late <- connect
+      (_, lateNext) <- next late
+      aged
+      ended late lateNext
+      older <- connect
+      newest <- snd <$> (next older >>= next . snd)
+      for_ @[] ["msr_unknown", "msr_" <> T.replicate 64 "0", tokenField "access_token" newest] \stranger -> fst <$> refresh stranger `shouldReturn` 400
+      mcpList [bearer $ tokenField "access_token" newest] `shouldReturn` 200
+      ended older newest
       mcpList [bearer rotatedAccess] `shouldReturn` 200
       -- Revoking either token ends the grant's session.
       fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 $ tokenField "refresh_token" rotated)] `shouldReturn` 200
@@ -803,21 +840,21 @@ spec = describe "API v1" do
       dbQuery tr [sql|SELECT project_id IS NULL, relay_url, relay_key NOT LIKE '%sk-self%' FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` [(True, "https://selfhosted.example.com" :: Text, True)]
       -- The relay dials what 'tenantManager' vets; here every name resolves to the loopback fake instance,
       -- over plain http since a test cannot present a trusted certificate (the stored origin is https-only).
-      (tenant, _, _) <- Config.newProbeManagers (const $ Config.resolveHost "127.0.0.1") (const False)
+      (tenant, _, probe) <- Config.newProbeManagers (const $ Config.resolveHost "127.0.0.1") (const False)
       seen <- newIORef []
       instanceAnswer <- newIORef H.status200
       let fakeInstance req respond = do
             body <- Wai.strictRequestBody req
             modifyIORef' seen ((Wai.rawPathInfo req, List.lookup "Authorization" (Wai.requestHeaders req), body) :)
             answer <- readIORef instanceAnswer
-            respond $ Wai.responseLBS answer [(H.hContentType, "application/json"), ("Mcp-Session-Id", "sess-1"), ("Set-Cookie", "instance=1")] "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}"
+            respond $ Wai.responseLBS answer [(H.hContentType, "application/json"), ("Mcp-Session-Id", "sess-1"), ("Set-Cookie", "instance=1"), ("Cache-Control", "public, max-age=600")] "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}"
           server = Server.mkServer tr.trLogger tr.trATCtx{tenantManager = tenant} tr.trTracerProvider
       Warp.testWithApplication (pure fakeInstance) \port -> do
         dbExec tr [sql|UPDATE users.oauth_grants SET relay_url = ? WHERE relay_url IS NOT NULL|] (Only $ "http://instance.test:" <> show @Text port)
         let relayed = request server H.methodPost "/api/v1/mcp" [json, bearer relayAccess] (AE.encode $ rpc "tools/list" [])
         r <- relayed
-        (status r, WT.simpleBody r, List.lookup "Mcp-Session-Id" (WT.simpleHeaders r), List.lookup "Set-Cookie" (WT.simpleHeaders r))
-          `shouldBe` (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}", Just "sess-1", Nothing)
+        (status r, WT.simpleBody r, List.lookup "Mcp-Session-Id" (WT.simpleHeaders r), List.lookup "Set-Cookie" (WT.simpleHeaders r), List.lookup "Cache-Control" (WT.simpleHeaders r))
+          `shouldBe` (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}", Just "sess-1", Nothing, Just "private, no-store")
         readIORef seen `shouldReturn` [("/api/v1/mcp", Just "Bearer sk-self", AE.encode $ rpc "tools/list" [])]
         -- Only the MCP endpoint is relayed, and the token is no cloud credential.
         status <$> request server H.methodGet "/api/v1/schema" [bearer relayAccess] "" `shouldReturn` 401
@@ -831,6 +868,24 @@ spec = describe "API v1" do
         dbOne tr [sql|SELECT count(*) FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` (0 :: Int)
         status <$> relayed `shouldReturn` 401
         length <$> readIORef seen `shouldReturn` 2
+      -- connectRelay_buffersWholeAnswer: only the status of the instance's /api/v1/me matters, so little of its body is read.
+      answered <- newIORef 0
+      Warp.testWithApplication (pure \_ respond -> respond $ Wai.responseLBS H.status200 [] $ LBS.replicate 5_000_000 120) \port -> do
+        let http :: forall x es. IOE :> es => Eff (HTTP ': es) x -> Eff es x
+            http = interpret \_ -> \case
+              GetWith opts _ -> liftIO do
+                r <- Wreq.getWith opts $ "http://instance.test:" <> show port <> "/api/v1/me"
+                r <$ writeIORef answered (LBS.length $ r ^. Wreq.responseBody)
+              _ -> error "unexpected request"
+        connected <-
+          Servant.runHandler
+            $ effToServantHandlerTestHTTP http tr.trTestClock tr.trUUIDRef tr.trATCtx{tenantManager = tenant, probeManager = probe} tr.trLogger tr.trTracerProvider
+            $ atAuthToBase tr.trSessAndHeader
+            $ OAuth.authorizePostH
+            $ Form.toForm (authReq callback challenge)
+            <> Form.toForm ([("project_id", "self_hosted"), ("instance_url", "https://instance.example.com"), ("api_key", "sk-self"), ("decision", "allow")] :: [(Text, Text)])
+        isRight connected `shouldBe` True
+      readIORef answered >>= (`shouldSatisfy` \n -> n > 0 && n <= 1_048_576)
 
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
