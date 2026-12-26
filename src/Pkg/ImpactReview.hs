@@ -1,4 +1,4 @@
-module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
+module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, clearReviewLabels, outdateReviewLabels, reviewLabels, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~))
@@ -1056,6 +1056,78 @@ proofConclusion policy claims
     unsettled = if policy == Reviews.CheckRequired then Git.CheckFailure else Git.CheckNeutral
 
 
+-- | Every label Monoscope puts on a pull request. Red and orange ask for a look, yellow is unfinished,
+-- green is safe; at most one of each kind is on a pull request at a time.
+labelCatalogue :: [Git.Label]
+labelCatalogue =
+  reviewCatalogue
+    <> [ Git.Label "monoscope: fix" "5319e7" "Monoscope opened this pull request to fix an issue it found"
+       , Git.Label "severity: critical" "b60205" "Monoscope rated the issue this fixes as critical"
+       , Git.Label "severity: warning" "d93f0b" "Monoscope rated the issue this fixes as a warning"
+       , Git.Label "severity: info" "c5def5" "Monoscope rated the issue this fixes as informational"
+       , Git.Label "severity: low" "d4e5f7" "Monoscope rated the issue this fixes as low"
+       ]
+
+
+-- | The labels that describe one reviewed commit, so the next push removes them.
+reviewCatalogue :: [Git.Label]
+reviewCatalogue =
+  [ Git.Label "proof: verified" "0e8a16" "Monoscope recorded every claim this pull request makes, and each held"
+  , Git.Label "proof: incomplete" "fbca04" "Some claims this pull request makes still need evidence"
+  , Git.Label "proof: contradicted" "b60205" "A Monoscope recording contradicts a claim this pull request makes"
+  , Git.Label "merge risk: high" "d93f0b" "Monoscope's review rates merging this as high risk"
+  , Git.Label "merge risk: medium" "fbca04" "Monoscope's review rates merging this as medium risk"
+  , Git.Label "merge risk: low" "c2e0c6" "Monoscope's review rates merging this as low risk"
+  ]
+
+
+catalogued :: Text -> Git.Label
+catalogued name = fromMaybe (Git.Label name "ededed" "") $ find ((== name) . (.name)) labelCatalogue
+
+
+-- | What a finished review says at a glance. A change with nothing to prove gets no proof label.
+--
+-- >>> let claim s = Claim (Just False) "Orders" s "Save order" ["proof"]
+-- >>> let labels claims grade = reviewLabels (emptyResult NoFinding [] (read "2026-01-01 00:00:00 UTC") (read "2026-01-01 00:00:00 UTC")){claims = Just claims, assessments = (\g -> [Assessment d g [] | d <- universe]) <$> grade}
+-- >>> map (\cs -> labels (map claim cs) Nothing) [[], [Matches], [Matches, Unverified], [Matches, Differs]]
+-- [[],["proof: verified"],["proof: incomplete"],["proof: contradicted"]]
+-- >>> map (labels [] . Just) [Good, Fair, Poor]
+-- [["merge risk: low"],["merge risk: medium"],["merge risk: high"]]
+reviewLabels :: ReviewResult -> [Text]
+reviewLabels result = proof <> [risk $ mergeRisk $ honestAssessments claims graded | Just graded <- [result.assessments]]
+  where
+    claims = fold result.claims
+    proof = case fst $ proofConclusion Reviews.CheckReport claims of
+      _ | null claims -> []
+      Git.CheckSuccess -> ["proof: verified"]
+      Git.CheckNeutral -> ["proof: incomplete"]
+      Git.CheckFailure -> ["proof: contradicted"]
+    risk = \case LowRisk -> "merge risk: low"; MediumRisk -> "merge risk: medium"; HighRisk -> "merge risk: high"
+
+
+-- | Leaves exactly these review labels on the pull request, and every other label alone.
+setReviewLabels :: HTTP.HTTP :> es => Git.GitConn -> Git.RepoRef -> Int -> [Text] -> Eff es (Either Text ())
+setReviewLabels conn ref number wanted = runExceptT do
+  current <- ExceptT $ Git.labelsOn conn ref number
+  for_ [name | name <- map (.name) reviewCatalogue, name `elem` current, name `notElem` wanted] $ ExceptT . Git.removeLabel conn ref number
+  ExceptT $ Git.addLabels conn ref number $ map catalogued $ filter (`notElem` current) wanted
+
+
+clearReviewLabels :: (Projects.ProjectId, Text, Text) -> Int -> ATBackgroundCtx ()
+clearReviewLabels repository@(_, owner, repo) number = do
+  cleared <- runExceptT do
+    (_, _, _, conn) <- ExceptT $ reviewConnection repository
+    ExceptT $ setReviewLabels conn (Git.RepoRef owner repo "") number []
+  whenLeft_ cleared $ Log.logAttention "Outdated review labels were not removed" . (owner,repo,number,)
+
+
+-- | New commits arrived on a pull request carrying these labels.
+outdateReviewLabels :: DB es => Reviews.PullRequestEvent -> [Text] -> Eff es ()
+outdateReviewLabels event carried =
+  when (any ((`elem` carried) . (.name)) reviewCatalogue)
+    $ whenJustM (Reviews.reviewingProject event) \pid -> void $ Jobs.insertJob $ Jobs.ClearReviewLabels pid event.owner event.repo event.number
+
+
 reviewPullRequest :: Reviews.ReviewId -> ATBackgroundCtx ()
 reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
   case run.state of
@@ -1799,6 +1871,13 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
                   (Catalog.WriteWiki{}; Catalog.EnrichIssue{}) -> AI.EffectfulOperation $ throwIO Investigations.OperationProposalChanged
               cid <- require $ first toText $ AET.parseEither AE.parseJSON response
               Reviews.finishRun lease (Just (cid, runUrl))
+              -- Here and not in 'completeReview', whose replay repairs the ledger without calling GitHub.
+              -- A push before the labels existed could not ask for their removal, so the head is read again after them.
+              labelled <- runExceptT do
+                ExceptT $ setReviewLabels conn ref run.number $ reviewLabels result
+                latest <- ExceptT $ Git.getPullRequest conn ref run.number
+                unless (sameRevision pr latest) $ ExceptT $ setReviewLabels conn ref run.number []
+              whenLeft_ labelled $ Log.logAttention "Pull request was not labelled" . (run.id,)
     -- Where a run writes: its progress comment while it still exists, else the latest review. One living comment per
     -- pull request: answering each ask below itself left Talstack #721 with twelve, four stuck "still running".
     reviewComment :: Reviews.ReviewRun -> Git.GitConn -> Git.RepoRef -> ReviewCtx (Maybe Git.PullRequestComment)
@@ -2768,7 +2847,9 @@ publishIssueFix pid fid = do
           whenJust (matchingOpenFixPullRequest published.run.issueId openPrs) \existing ->
             when (existing.head.ref /= Just branch) $ throwE $ DuplicatePullRequest existing.number
           request <- hoistEither $ first PublicationFailed $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
-          ExceptT $ first PublicationFailed <$> Publication.publishFix request credential (authorize conn repoRef) record
+          receipt <- fmap Publication.publicationReceipt $ ExceptT $ first PublicationFailed <$> Publication.publishFix request credential (authorize conn repoRef) record
+          labelled <- lift $ Git.addLabels conn repoRef (fromIntegral receipt.number) $ map catalogued [Artifacts.severityLabel published.issue, "monoscope: fix"]
+          whenLeft_ labelled $ lift . Log.logAttention "Fix pull request was not labelled" . (pid,fid,)
         attempt = \case
           [] -> pure $ Left NotPublishable
           [only] -> publishWith only
@@ -2813,7 +2894,7 @@ refreshFixPullRequest pid fid = do
       let number = fromIntegral pr.number
       when (pr.state == Git.Open) $ askForProof pid fid published number
       unless (Artifacts.ownsBody target.description current) do
-        github $ Git.addLabels conn repo number target.labels
+        github $ Git.addLabels conn repo number $ map catalogued $ target.labels <> ["monoscope: fix"]
         github $ Git.editPullRequest conn repo number Git.PullRequestEdit{state = Nothing, title = Just target.title, body = Just $ T.intercalate "\n\n" (target.description : filter (not . T.null) [Artifacts.appendedBody current])}
   whenLeft_ outcome \skip -> Log.logAttention "Fix pull request was not refreshed" (pid, fid, show @Text skip)
 

@@ -17,6 +17,7 @@ module Models.Projects.ImpactReviews (
   Command (..),
   CommentRequest (..),
   receiveEvent,
+  reviewingProject,
   receiveWithComment,
   parsePullRequest,
   decodeEvent,
@@ -491,6 +492,11 @@ mentions body = [(before, suffix) | (before, after) <- T.breakOnAll "@" $ unline
 -- a merge queues a build of its merge commit, the base of the pull requests that follow.
 receiveEvent :: DB es => Maybe Ask -> PullRequestEvent -> Eff es Reception
 receiveEvent request event = fst <$> receiveWithComment Nothing request event
+
+
+-- | A project that has reviewed the event's pull request.
+reviewingProject :: DB es => PullRequestEvent -> Eff es (Maybe ProjectId)
+reviewingProject event = fmap (\(HI.OneColumn pid) -> pid) <$> Hasql.interpOne [HI.sql| SELECT project_id FROM projects.pr_review_threads WHERE owner = #{event.owner} AND repo = #{event.repo} AND number = #{event.number} ORDER BY event_at DESC LIMIT 1 |]
 
 
 -- | 'receiveEvent' with the comment that will show the result. @only@ keeps the event to one of the projects that map the repository.

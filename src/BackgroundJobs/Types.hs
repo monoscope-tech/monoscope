@@ -79,6 +79,8 @@ data BgJobs
     FileFixTicket Projects.ProjectId Issues.IssueId Text Text
   | -- | Post one @apis.issue_activity_log@ row on its issue's ticket. Queued by a trigger on that table.
     UpdateTicket Int64
+  | -- | New commits make a pull request's proof and risk labels say more than was checked.
+    ClearReviewLabels Projects.ProjectId Text Text Int
   | PrepareFixWorkspace Projects.ProjectId (UUIDId "issue_fix")
   | UsageReport
   | AnalyzeRepository Projects.ProjectId (UUIDId "repository")

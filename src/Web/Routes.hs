@@ -1261,6 +1261,7 @@ type instance Opaque "Integrations.NotifListForm" = Integrations.NotifListForm
 type instance Opaque "Integrations.PagerdutyConnectForm" = Integrations.PagerdutyConnectForm
 type instance Opaque "Tickets.LinearForm" = Tickets.LinearForm
 type instance Opaque "Tickets.GitHubForm" = Tickets.GitHubForm
+type instance Opaque "Tickets.TrackerSettings" = Tickets.TrackerSettings
 type instance Opaque "Tickets.TicketError" = Tickets.TicketError
 type instance Opaque "Integrations.PagerdutyKeyTooShort" = Integrations.PagerdutyKeyTooShort
 type instance Opaque "Integrations.SlackNotInstalled" = Integrations.SlackNotInstalled

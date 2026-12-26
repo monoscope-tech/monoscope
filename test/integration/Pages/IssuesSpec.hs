@@ -165,8 +165,8 @@ spec = around withTestResources $ describe "Issues" do
         prUrl = "https://github.com/acme/shop/pull/7" :: Text
         linearUrl = "https://linear.app/acme/issue/ENG-1" :: Text
         -- One reply holding every field the Linear calls read, so each parses its own.
-        linearReply state up
-          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}, "issue": {"id": "lin-1", "url": #{linearUrl}, "state": {"type": #{state}}, "team": {"states": {"nodes": [{"id": "st-done-2", "type": "completed", "position": 5}, {"id": "st-done", "type": "completed", "position": 3}, {"id": "st-todo", "type": "unstarted", "position": 1}]}}}}}|]
+        linearReply current up
+          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}, "issue": {"id": "lin-1", "url": #{linearUrl}, "state": {"type": #{current}}, "team": {"states": {"nodes": [{"id": "st-done-2", "type": "completed", "position": 5}, {"id": "st-done", "type": "completed", "position": 3}, {"id": "st-todo", "type": "unstarted", "position": 1}]}}}}}|]
           | otherwise = [aesonQQ|{"errors": [{"message": "Authentication required", "extensions": {"code": "AUTHENTICATION_ERROR"}}]}|]
         reply url
           | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearState <*> readIORef linearUp
@@ -237,7 +237,7 @@ spec = around withTestResources $ describe "Issues" do
 
     -- A project can have its tickets close with their issue. Off by default, as the changes above show; the
     -- state moves before the comment, and a ticket someone cancelled is left alone.
-    let closing on = call tr $ ProjectsPage.trackerSettingsH testPid $ Tickets.TrackerSettings $ guard on $> True
+    let closing enabled = call tr $ ProjectsPage.trackerSettingsH testPid $ Tickets.TrackerSettings $ guard enabled $> True
         moves event = log' a event >> map (T.isInfixOf "commentCreate" &&& find (`elem` (["st-done", "st-todo"] :: [Text])) . T.splitOn "\"") . concatMap snd <$> updates
     void $ closing True
     moves Issues.IEResolved `shouldReturn` [(False, Nothing), (False, Just "st-done"), (True, Nothing)]

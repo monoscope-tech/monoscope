@@ -32,10 +32,10 @@ module Pages.GitSync (
 ) where
 
 import BackgroundJobs qualified
-import Control.Lens ((^?))
+import Control.Lens ((^..), (^?))
 import Control.Monad.Trans.Except (withExceptT)
 import Data.Aeson qualified as AE
-import Data.Aeson.Lens (key, _Integer, _String)
+import Data.Aeson.Lens (key, values, _Integer, _String)
 import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.UUID qualified as UUID
@@ -122,6 +122,7 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just GitSync.revi
             Right event ->
               ImpactReviews.receiveEvent Nothing event >>= \reception -> do
                 when (reception == ImpactReviews.Unmapped) $ Log.logAttention "Pull request not reviewed: its connected repository has no code mapping" (event.owner, event.repo, event.number)
+                when (req.body ^? key "action" . _String == Just "synchronize") $ ImpactReview.outdateReviewLabels event $ req.body ^.. key "pull_request" . key "labels" . values . key "name" . _String
                 status "ok" <$ outcome (show reception)
   where
     attr :: Otel.ToAttribute a => Text -> Maybe a -> Maybe (Text, Otel.Attribute)

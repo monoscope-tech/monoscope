@@ -105,7 +105,10 @@ module Pkg.Git (
   publishPullRequest,
   editPullRequest,
   PullRequestEdit (..),
+  Label (..),
   addLabels,
+  removeLabel,
+  labelsOn,
 
   -- * Webhooks
   WebhookReq (..),
@@ -1008,10 +1011,38 @@ getConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff 
 getConfigurationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
 
 
--- | Adds labels to an issue or pull request, creating any the repository lacks.
-addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Text] -> Eff es (Either Text ())
-addLabels conn repo number labels =
-  void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) (AE.object ["labels" AE..= labels]))
+-- | A label as a repository defines it: a hex color without its @#@, and what it means.
+data Label = Label {name :: Text, color :: Text, description :: Text}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | The color GitHub gives a label it creates because an issue was given one the repository lacks.
+unstyled :: Text
+unstyled = "ededed"
+
+
+-- | Adds labels to an issue or pull request, defining those the repository lacks and coloring those it has
+-- in GitHub's default gray. A color someone chose is kept.
+addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Label] -> Eff es (Either Text ())
+addLabels _ _ _ [] = pure $ Right ()
+addLabels conn repo number labels = runExceptT do
+  for_ labels \label -> do
+    let at = "/labels/" <> enc label.name
+        endpoint = toString . repoUrl conn repo
+    lift (githubJson @AE.Value conn repo at) >>= \case
+      Left _ -> void $ ExceptT $ tryHttp $ W.postWith (gitOpts conn) (endpoint "/labels") $ AE.toJSON label
+      Right found -> when (found ^? key "color" . _String == Just unstyled && label.color /= unstyled) $ void $ ExceptT $ tryHttp $ W.patchWith (gitOpts conn) (endpoint at) $ AE.toJSON label
+  void $ ExceptT $ tryHttp $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) $ AE.object ["labels" AE..= map (.name) labels]
+
+
+removeLabel :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Text -> Eff es (Either Text ())
+removeLabel conn repo number name = void <$> tryHttp (W.deleteWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels/" <> enc name)))
+
+
+-- | The names of the labels an issue or pull request carries.
+labelsOn :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [Text])
+labelsOn conn repo number = fmap (\found -> (found :: AE.Value) ^.. values . key "name" . _String) <$> githubJson conn repo ("/issues/" <> show number <> "/labels?per_page=100")
 
 
 -- | The pull request fields an edit sets; the rest stay as they are.

@@ -372,6 +372,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
       github <- liftIO $ findExecutable "gh"
       Publication.runGitPublicationReal authCtx.tenantManager (CodeReview.ArtifactStore <$> authCtx.config.impactReviewUsageDir <*> authCtx.config.impactReviewCacheDir) github $ ImpactReview.publishIssueFix pid fid
     RefreshFixPullRequest pid fid -> ImpactReview.refreshFixPullRequest pid fid
+    ClearReviewLabels pid owner repo number -> ImpactReview.clearReviewLabels (pid, owner, repo) number
     FileFixTicket pid iid title url -> Tickets.fileFixTicket pid iid title url
     UpdateTicket activity -> Tickets.updateTicket activity
     AnalyzeRepository pid rid -> analyzeRepository pid rid
