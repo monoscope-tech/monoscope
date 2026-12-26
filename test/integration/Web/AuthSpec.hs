@@ -7,7 +7,6 @@ import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.Cache qualified as Cache
-import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.IP qualified as IP
 import Data.List qualified as L

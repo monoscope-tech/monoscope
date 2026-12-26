@@ -91,7 +91,6 @@ import Data.Aeson.Key qualified as AK
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, values, _Bool, _Number, _Object, _String)
 import Data.Aeson.Types (parseEither, parseMaybe)
-import Data.ByteString.Lazy qualified as BSL
 import Data.Char (isAlphaNum)
 import Data.Containers.ListUtils (nubOrdOn)
 import Data.Default (def)

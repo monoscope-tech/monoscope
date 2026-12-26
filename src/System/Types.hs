@@ -471,10 +471,10 @@ type family OneCase f where
   OneCase _ = TypeError ('Text "Says needs a type with exactly one constructor and no fields")
 
 
-instance (Generic a, KnownSymbol msg, OneCase (Rep a)) => Refusal (Says msg a) where refusalMessage _ = toText $ symbolVal (Proxy @msg)
+instance (KnownSymbol msg, OneCase (Rep a)) => Refusal (Says msg a) where refusalMessage _ = toText $ symbolVal (Proxy @msg)
 
 
-instance (Generic a, KnownSymbol msg, OneCase (Rep a)) => Outcome (Says msg a) where outcomeToast _ = Just $ successToast $ toText $ symbolVal (Proxy @msg)
+instance (KnownSymbol msg, OneCase (Rep a)) => Outcome (Says msg a) where outcomeToast _ = Just $ successToast $ toText $ symbolVal (Proxy @msg)
 
 
 -- | A content type named by its MIME string: @data PNG deriving (Accept) via Mime "image/png"@.

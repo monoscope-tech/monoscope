@@ -49,7 +49,7 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry hiding (BulkCol (..))
 import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, withConnection, withRPC)
-import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
+import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata)
 import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
 import Network.GRPC.Common.Protobuf (Proto (..))

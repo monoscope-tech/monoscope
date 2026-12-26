@@ -109,7 +109,6 @@ library
     , data-default
     , deriving-aeson
     , directory
-    , effectful
     , effectful-core
     , effectful-th
     , envy
@@ -133,7 +132,6 @@ library
     , text-display
     , time
     , unliftio
-    , unordered-containers
     , uuid
     , vector
     , wreq

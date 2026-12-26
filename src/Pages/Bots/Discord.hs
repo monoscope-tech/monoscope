@@ -35,7 +35,7 @@ import Relude hiding (ask, asks)
 import Servant.API (Header)
 import Servant.API qualified as Servant
 import Servant.API.ResponseHeaders (Headers, addHeader)
-import Servant.Server (ServerError (errBody), err400, err401, err403, err404)
+import Servant.Server (ServerError (errBody), err400, err401, err404)
 import System.Config (AuthContext (config), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ATBaseCtx)

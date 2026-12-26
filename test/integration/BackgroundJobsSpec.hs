@@ -5,25 +5,19 @@
 module BackgroundJobsSpec (spec) where
 
 import BackgroundJobs qualified
-import Codec.Compression.GZip qualified as GZip
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Concurrent.STM (check)
 import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO, uninterruptibleMask_)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.QQ (aesonQQ)
-import Data.Aeson.Types qualified as AET
-import Data.ByteString qualified as BS
-import Data.ByteString.Base64.URL qualified as B64URL
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
 import Data.Effectful.Wreq (runHTTPRecord)
 import Data.HashMap.Strict qualified as HM
-import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
+import Data.Time (UTCTime (..), addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
@@ -36,22 +30,16 @@ import Ki qualified
 import Log (LogLevel (..))
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Issues qualified as Issues
-import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.Containers qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Network.HTTP.Types.URI (parseQueryText, urlDecode)
 import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (pgEventName)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pages.BodyWrapper (PageCtx (..))
-import Pages.LogExplorer.Log qualified as Log
 import Pages.Projects qualified as ProjectPages
-import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.EmailTemplates qualified as Email
 import Pkg.ExtractionWorker qualified as ExtractionWorker
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parseQueryToAST, parseQueryToComponents)
 import Pkg.TestUtils
 import Servant qualified
 import System.Config qualified as Config
@@ -59,7 +47,7 @@ import System.Environment (setEnv, unsetEnv)
 import System.Posix.Signals (Handler (Ignore), installHandler, raiseSignal, sigINT, sigTERM)
 import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (cancel, concurrently, wait, withAsync)
+import UnliftIO.Async (cancel, wait, withAsync)
 import UnliftIO.Exception (bracket, finally, tryAny)
 
 
