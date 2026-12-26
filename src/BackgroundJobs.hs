@@ -393,11 +393,13 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     CompressReplaySessions -> Replay.compressAndMergeReplaySessions
     MergeReplaySession pid sid -> Replay.mergeReplaySession pid sid
     ExpireReplayData -> Replay.expireOldReplayData
-    -- Admin verbs exist only on TimeFusion's simple protocol, hence Session.script. 31 days keeps 30 whole ones in every time zone.
+    -- Admin verbs exist only on TimeFusion's simple protocol, hence Session.script. Each table's rollups expire with it.
+    -- 31 days keeps 30 whole ones in every time zone; 397 is the longest 13 months.
     ExpireTelemetry -> do
       pids <- Projects.thirtyDayRetentionProjects
-      forM_ pids \pid -> withHasqlTimefusion $ Hasql.use $ Session.script $ "EXPIRE PROJECT '" <> pid.toText <> "' OLDER THAN 31 DAYS"
-      Log.logInfo "Expired telemetry past the 30-day plan retention" ("project_count", length pids)
+      forM_ ((,) <$> pids <*> [("otel_logs_and_spans", 31 :: Int), ("otel_metrics", 397)]) \(pid, (table, days)) ->
+        withHasqlTimefusion $ Hasql.use $ Session.script $ "EXPIRE PROJECT '" <> pid.toText <> "' TABLE " <> table <> " OLDER THAN " <> show days <> " DAYS"
+      Log.logInfo "Expired telemetry past its retention" ("project_count", length pids)
     -- 48h expiry + 30d grace so "Link expired" still renders before deletion.
     ExpireShareEvents -> do
       now <- Time.currentTime
