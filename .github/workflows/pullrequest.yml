@@ -4,11 +4,13 @@ name: Build and Test PR
 # refs below are empty and checkout takes the group's commit.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   merge_group:
 
-# Only the newest revision of each PR needs remote checks.
+# Only the newest revision of an open PR needs remote checks: closing or merging it starts a run that
+# cancels the one in progress and does nothing itself. A merged PR's ref is its base branch, hence the number.
 concurrency:
-  group: pullrequest-${{ github.ref }}
+  group: pullrequest-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,6 +32,7 @@ jobs:
   # job below skips it. See docs/local-ci.md.
   gate:
     name: Gate
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     outputs:
       fingerprints: ${{ steps.checks.outputs.fingerprints }}
@@ -386,6 +389,7 @@ jobs:
 
   release-tests:
     name: Release regression tests
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
