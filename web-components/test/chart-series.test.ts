@@ -127,3 +127,16 @@ test('exemplar tooltips escape telemetry', async () => {
   expect([tip.match(/&lt;img/g)?.length, tip.includes('<img')]).toEqual([2, false]);
   vi.unstubAllGlobals();
 });
+
+// Drawn onto the chart separately, the band threw on a chart still waiting for its data, and the
+// first refresh dropped it.
+test('the highlight band is part of the option, once, however often it is rebuilt', () => {
+  (window as any).echarts = { color: { modifyAlpha: (color: string) => color }, graphic: { LinearGradient: class {} } };
+  const widget = { chartType: 'line', widgetType: 'timeseries_line', chartId: 'c', highlightFrom: '2026-01-01T00:10:00Z', highlightTo: '2026-01-01T00:20:00Z' } as any;
+  const data = [['timestamp', 'v'], [Date.parse('2026-01-01T00:00:00Z'), 1], [Date.parse('2026-01-01T01:00:00Z'), 2]];
+  const opt = { xAxis: { type: 'time' }, yAxis: {}, legend: {}, dataset: { source: data }, series: [] };
+  const band = (o: any) => o.series.filter((s: any) => s.id === '__highlight');
+  const once = updateChartConfiguration(widget, opt, data);
+  expect(band(once)[0].markArea.data[0]).toEqual([{ xAxis: Date.parse(widget.highlightFrom) }, { xAxis: Date.parse(widget.highlightTo) }]);
+  expect(band(updateChartConfiguration(widget, once, data))).toHaveLength(1);
+});
