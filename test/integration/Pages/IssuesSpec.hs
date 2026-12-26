@@ -242,7 +242,8 @@ spec = around withTestResources $ describe "Issues" do
     void $ closing True
     moves Issues.IEResolved `shouldReturn` [(False, Nothing), (False, Just "st-done"), (True, Nothing)]
     writeIORef linearState "completed"
-    moves Issues.IERegressed `shouldReturn` [(False, Nothing), (False, Just "st-todo"), (True, Nothing)]
+    -- issueMovedBackToTheInbox_reopensItsTicket: this is the event a person's undo records.
+    for_ @[] [Issues.IERegressed, Issues.IEUnarchived] \back -> moves back `shouldReturn` [(False, Nothing), (False, Just "st-todo"), (True, Nothing)]
     writeIORef linearState "canceled"
     moves Issues.IEResolved `shouldReturn` [(False, Nothing), (True, Nothing)]
     void $ closing False
@@ -620,6 +621,7 @@ spec = around withTestResources $ describe "Issues" do
       `shouldReturn` replicate 10 403
     -- Unassigned, the viewer's resolve is refused by the assignee rule.
     void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
+    call tr (IssuesPage.reopenErrorPostH pid member) <&> void >>= (`shouldBe` Left IssuesPage.ResolveDenied)
     snapshot `shouldReturn` before
     -- Recording that the viewer opened the issue is a read, not a write.
     httpStatus tr (void $ IssuesPage.issueViewedPostH pid iid) `shouldReturn` 200
@@ -632,6 +634,21 @@ spec = around withTestResources $ describe "Issues" do
     expected <- getTestTime tr.trTestClock
     runHasqlEffect tr $ EHasql.interpExecute_ [HI.sql| UPDATE apis.error_patterns SET state = 'resolved' WHERE project_id = #{testPid} AND hash = #{errHash} |]
     dbQuery tr [sql| SELECT created_at FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'auto_resolved' |] (Only resolved) `shouldReturn` [Only expected]
+
+    -- resolvedError_canBeReopened: a mistaken resolve had no undo. Reopening twice records it once, and an
+    -- open error is left as it is.
+    errId <- dbOne @_ @DataUUID.UUID tr [sql| UPDATE apis.error_patterns SET resolved_in_release = '1.0', error_data = ? WHERE hash = ? RETURNING id |] ([aesonQQ|{"when":"2026-01-01T00:00:00Z","error_type":"T","root_error_type":"T","message":"m","root_error_message":"m","stack_trace":"","hash":"auto-resolve-hash","is_framework":false}|], errHash)
+    let reopen = either (fail . show) (pure . renderT) =<< call tr (IssuesPage.reopenErrorPostH testPid errId)
+        stored = dbQuery @_ @(Text, Maybe Text, Bool) tr [sql| SELECT state::text, resolved_in_release, resolved_at IS NULL FROM apis.error_patterns WHERE id = ? |] (Only errId)
+    control <- reopen
+    control `shouldSatisfy` T.isInfixOf "Resolve issue"
+    void reopen
+    stored `shouldReturn` [("ongoing", Nothing, True)]
+    dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'reopened' |] (Only resolved) `shouldReturn` 1
+    dbExec tr [sql| UPDATE apis.error_patterns SET state = 'regressed' WHERE id = ? |] (Only errId)
+    void reopen
+    stored `shouldReturn` [("regressed", Nothing, True)]
+    dbExec tr [sql| UPDATE apis.error_patterns SET state = 'resolved' WHERE id = ? |] (Only errId)
 
     recent <- seedIssue tr (issueSeed Issues.RuntimeException "window-target"){at = expected}
     let window = map (\r -> (r.base.id, V.sum r.activityBuckets)) . fst <$> runHasqlEffect tr (Issues.selectIssues testPid Issues.PIssueL Issues.defIssueFilters{Issues.period = "24h", Issues.limit = 100})

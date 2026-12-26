@@ -43,9 +43,11 @@ module Pages.Issues (
   AssignErrorForm (..),
   assignErrorPostH,
   resolveErrorPostH,
+  reopenErrorPostH,
   ErrorPatternRejection (..),
   AssigneeChanged,
   ErrorResolved,
+  ErrorReopened,
   ErrorSubscribed,
   ErrorSubscriptionForm (..),
   errorSubscriptionPostH,
@@ -1920,9 +1922,13 @@ errorResolveAction pid err errState canResolve =
         resolveBtn url lbl tip = button_ [class_ "btn btn-sm btn-ghost join-item gap-1.5 text-textSuccess hover:bg-fillSuccess-weak", Aria.label_ tip, term "data-tippy-content" tip, hxPost_ url, hxTarget_ "#error-resolve-action", hxSwap_ "outerHTML"] lbl
     div_ [id_ "error-resolve-action", class_ "join"] do
       if errState == ErrorPatterns.ESResolved
-        then button_ [class_ "btn btn-sm btn-ghost text-textWeak", disabled_ "true"] do
-          faSprite_ "circle-check" "regular" "w-4 h-4"
-          toHtml $ maybe "Resolved" ("Resolved after " <>) err.resolvedInRelease
+        then do
+          button_ [class_ "btn btn-sm btn-ghost join-item text-textWeak", disabled_ "true"] do
+            faSprite_ "circle-check" "regular" "w-4 h-4"
+            toHtml $ maybe "Resolved" ("Resolved after " <>) err.resolvedInRelease
+          button_ [type_ "button", class_ "btn btn-sm btn-ghost join-item gap-1.5", Aria.label_ "Reopen issue", hxPost_ $ (urls.issues pid).reopenErrorPost err.id.unErrorPatternId, hxTarget_ "#error-resolve-action", hxSwap_ "outerHTML"] do
+            faSprite_ "arrow-rotate-left" "regular" "w-4 h-4"
+            "Reopen"
         else do
           resolveBtn (actionUrl False) (faSprite_ "circle-check" "regular" "w-4 h-4" >> "Resolve") "Resolve issue"
           -- Occurrences still reporting this release will not reopen it; a newer one will.
@@ -1970,7 +1976,7 @@ instance Refusal ErrorPatternRejection where
   refusalMessage = \case
     ErrorNotFound -> "Error not found"
     ErrorAssignee a -> refusalMessage a
-    ResolveDenied -> "You do not have permission to resolve this error"
+    ResolveDenied -> "You do not have permission to resolve or reopen this error"
     IncidentChanged -> "The incident changed. Refresh and try resolving again."
 
 
@@ -2027,19 +2033,46 @@ instance ToHtml ErrorResolved where
 
 resolveErrorPostH :: Projects.ProjectId -> UUID.UUID -> Bool -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorResolved)
 resolveErrorPostH pid errUuid inNextRelease = act do
+  withResolvableError pid errUuid \user err -> do
+    let resolved = Right (ErrorResolved pid err inNextRelease) <$ ErrorPatterns.setResolvedInRelease err.id inNextRelease
+    Time.currentTime >>= resolveErrorAs user err >>= \case
+      Incidents.ErrorResolutionDenied -> pure $ Left ResolveDenied
+      Incidents.ErrorResolutionConflict conflict -> do
+        Log.logAttention "Error resolution could not commit incident updates" (pid, err.id, show @Text conflict)
+        pure $ Left IncidentChanged
+      Incidents.ErrorResolved; Incidents.ErrorAlreadyResolved -> resolved
+
+
+-- | The project's error pattern, for an editor or its assignee.
+withResolvableError :: Projects.ProjectId -> UUID.UUID -> (Projects.User -> ErrorPatterns.ErrorPattern -> ATAuthCtx (Either ErrorPatternRejection a)) -> ATAuthCtx (Either ErrorPatternRejection a)
+withResolvableError pid errUuid allowed = do
   (sess, _) <- Projects.sessionAndProject pid
   userPermission <- ProjectMembers.getUserPermission pid sess.user.id
-  withErrorPattern pid errUuid \err -> do
-    let resolved = Right (ErrorResolved pid err inNextRelease) <$ ErrorPatterns.setResolvedInRelease err.id inNextRelease
-    if not (userPermission >= Just ProjectMembers.PEdit || err.assigneeId == Just sess.user.id)
-      then pure $ Left ResolveDenied
-      else
-        Time.currentTime >>= resolveErrorAs sess.user err >>= \case
-          Incidents.ErrorResolutionDenied -> pure $ Left ResolveDenied
-          Incidents.ErrorResolutionConflict conflict -> do
-            Log.logAttention "Error resolution could not commit incident updates" (pid, err.id, show @Text conflict)
-            pure $ Left IncidentChanged
-          Incidents.ErrorResolved; Incidents.ErrorAlreadyResolved -> resolved
+  withErrorPattern pid errUuid \err ->
+    if userPermission >= Just ProjectMembers.PEdit || err.assigneeId == Just sess.user.id then allowed sess.user err else pure $ Left ResolveDenied
+
+
+-- | The resolve control after a reopen.
+data ErrorReopened = ErrorReopened Projects.ProjectId ErrorPatterns.ErrorPattern
+
+
+instance Outcome ErrorReopened where
+  outcomeBody = toHtml
+  outcomeToast _ = Just "Error reopened"
+
+
+instance ToHtml ErrorReopened where
+  toHtml (ErrorReopened pid err) = toHtml $ errorResolveAction pid err ErrorPatterns.ESOngoing True
+  toHtmlRaw = toHtml
+
+
+reopenErrorPostH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorReopened)
+reopenErrorPostH pid errUuid = act $ withResolvableError pid errUuid \user err -> do
+  now <- Time.currentTime
+  whenM (ErrorPatterns.reopenErrorPattern err.id now)
+    $ Issues.selectIssueByHash pid err.hash Issues.AnyIssue
+    >>= traverse_ \issue -> Issues.logIssueActivity pid issue.id Issues.IEReopened (Just user.id) Nothing
+  pure $ Right $ ErrorReopened pid err
 
 
 -- | Resolve an error pattern and close its incident episode, notifying as the user.
