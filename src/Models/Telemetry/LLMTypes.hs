@@ -1,8 +1,9 @@
 -- | What the LLM pages read from telemetry.
-module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..)) where
+module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..), Rule (..)) where
 
 import Data.Time (UTCTime)
 import Hasql.Interpolate qualified as HI
+import Pkg.Decisions (SignalKind)
 import Relude
 
 
@@ -77,7 +78,7 @@ data Score = Score {name :: Text, verdict :: Verdict, reason :: Maybe Text}
   deriving stock (Eq, Show)
 
 
--- | A score event with what it judged: a step (its parent span), a trace, or a conversation.
+-- | One eval's result with what it checked: a step (its parent span), a trace, or a conversation.
 data Evaluation = Evaluation
   { score :: Score
   , at :: UTCTime
@@ -90,6 +91,12 @@ data Evaluation = Evaluation
   deriving stock (Show)
 
 
--- | Who gave a score: an evaluator the customer runs, one of the project's judges, or a member.
-data Giver = Evaluator | Judge | Member Text
+-- | Where a result comes from: a built-in rule, an eval the team described for a model, an evaluator the
+-- customer runs, or a member.
+data Giver = BuiltIn Rule | Model SignalKind | Evaluator | Member Text
   deriving stock (Eq, Ord, Show)
+
+
+-- | The built-in evals: free, explainable rules over a conversation's spans.
+data Rule = ToolError | ModelError | Truncated | Filtered | Looping | ContextPressure
+  deriving stock (Bounded, Enum, Eq, Ord, Show)

@@ -17,7 +17,7 @@ any OpenTelemetry producer, beside the HTTP/DB spans of the same trace.
    work in every existing surface with no new query path.
 3. **Reuse the product.** Traces, the span drawer, Table, dashboards and the AI dock are
    extended, not forked. The AI page is a list + detail over the same spans.
-4. **Signals before LLM judges.** Deterministic, free detectors (tool errors, truncation,
+4. **Rules before models.** Deterministic, free built-in evals (tool errors, truncation,
    refusals, loops, context pressure, retry storms) run on every conversation; LLM
    analysis is one click away through the existing assistant.
 
@@ -82,7 +82,7 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
 - **Overview:** the first widgets of `llm-observability.yaml` (model calls, cost, error rate,
   tokens), rendered by the shared `Widget`, so the page and the dashboard cannot disagree.
 - **Tabs.** *Conversations*; *Topics* (opening messages clustered with `Pkg.Drain`);
-  *Signals* (plain-language signals); *Scores* and *Experiments* (below); *LLM calls* is the Log Explorer with
+  *Evals*, *Experiments*, *Datasets* and *Prompts* (below); *LLM calls* is the Log Explorer with
   `attributes.gen_ai.operation.name != null`, so calls get every Explorer feature for free.
 - **Promoted columns.** `gen_ai.operation.name`, `request.model`, `conversation.id`,
   `agent.name`, `tool.name`, `usage.input_tokens`, `usage.output_tokens` and `usage.cost` are
@@ -93,10 +93,9 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
 - **Totals** are aggregated in SQL per conversation key (GROUP BY over the window), not over a
   capped span sample.
 - **Conversations table** (shared `Table`): title (first user message), agent, models,
-  turns, tool calls, tokens, cost, errors/signals, duration, last seen. Grouping key is
+  turns, tool calls, tokens, cost, flags, duration, last seen. Grouping key is
   `gen_ai.conversation.id`, falling back to the trace id; a trace adopts the id any of its
-  spans carries (frameworks put it only on the root agent span). Facets: agent, model,
-  signal.
+  spans carries (frameworks put it only on the root agent span). Facets: agent, model, flag.
 - **Conversation detail:**
   - *Transcript*: each new message once (LLM inputs repeat the history; we diff), with
     per-step model, latency, tokens, cost chips, tool calls inline with their results.
@@ -107,7 +106,7 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
     tokens, cost and the running total per step; each row opens the span drawer.
   - *Cost by model* and *Tools* cards beside it; "Open trace" goes to the full trace, whose
     header links back with "View conversation".
-  - *Signals*: deterministic findings with the step that caused them.
+  - *Evals*: what flagged the conversation and why, every other result, and the Good and Bad buttons.
   - *Ask AI*: opens the assistant dock seeded with this conversation.
 - **Dashboard** (`llm-observability.yaml`, read-only template): cost by model, tokens by
   type, calls and p95 latency by model, error rate, top tools and tool errors, cost by agent,
@@ -117,33 +116,38 @@ Unknown models carry tokens but no cost; the UI says "unpriced" rather than `$0`
   OpenAI Agents SDK, CrewAI, Mastra, Google ADK, Strands, Agno, Bedrock/Azure/Vertex,
   Claude Code CLI, Claude Console push, MCP, plain OTLP/HTTP.
 
-### Plain-language signals (Raindrop-style)
-A signal is a name plus a description ("The user repeats a request or gives up"), stored in
-`apis.llm_signals`. `EvaluateLLMSignals pid` (on creation, on "Judge new conversations now", and
-hourly for active projects) scans the day once, fetches each unjudged conversation's spans in
-one query, and asks the small model once per signal about up to 20 conversations (opening
-request, every turn's messages, failed tools). A key the judge answers twice is dropped
-(`Drain.answeredOnce`: transcripts are user-written). Verdicts land in
-`apis.llm_signal_matches` with a one-sentence reason. Judged and built-in signals are one
-`Flag` list on a conversation, so matches show as pills (reason on hover) and in the Signal facet next to the built-in ones. Names are unique per
-project, built-in labels included. A conversation is judged once; one that keeps growing
-afterwards is not re-judged (follow-up: re-judge on new turns).
+### Evals (`Pages.LLMEvals`, `Pages.LLM.evaluateSignals`)
+An eval is a named question asked of every conversation. Whoever answers it, the answer is one
+`Evaluation`, read by one table, one flag on the conversation and one card on its page:
 
-### Judges
-A judge is a signal of kind `judge`: its description says what must be true for a conversation to
-pass. It shares the signals' job, limits and allowance, and differs in two ways. It waits until a
-conversation has been quiet for 10 minutes, since one still running has not had its chance to pass.
-And its verdict is sent as a score (below), dated when it was given so monitors see it: pass at 70% or more,
-fail at 30% or less, and "unsure" between, which neither flags the conversation nor moves the pass
-rate. A conversation without a captured reply is not scored, unless its last call failed. Deleting a
-judge keeps its scores. The hourly run includes projects with a judge even when they are idle.
-The model gives a probability, not an explanation, so that is the reason shown.
+| Source | Asked by | Results kept in |
+|---|---|---|
+| Built-in | a rule over the conversation's spans (table below) | nowhere: computed on read |
+| Model | a decision model, about a description the team wrote (`apis.llm_signals`) | `apis.llm_signal_matches`; "is not true" evals also as events |
+| Code | the customer's own evaluator | `gen_ai.evaluation.result` events |
+| People | Good or Bad on the conversation page | `gen_ai.evaluation.result` events |
 
-### Scores (`Pages.LLMEvals`)
-A score is one `gen_ai.evaluation.result` log event (OpenTelemetry GenAI conventions), whoever gave
-it: an online evaluator (Pydantic Evals sends these by default), a judge (above), or a person
-pressing Good or Bad on a conversation. Nothing is stored outside the telemetry store, so a score
-is queried and alerted on like any log: `name == "gen_ai.evaluation.result"`.
+A result passes, fails, is a number or a label, or is an error of the eval itself. Only a failure
+**flags** its conversation: whether a higher number is better depends on the eval. The flag is the
+eval's name when it names a problem ("User frustration") and "<name> failed" when it names a
+requirement. A row on the Evals tab opens the conversations it flagged, or its raw results in the
+Explorer when it flags none (numbers, labels, traces outside any conversation).
+
+**Model evals** flag a conversation when their description *happens* (`kind = 'signal'`) or *is not
+true* (`kind = 'judge'`). `EvaluateLLMSignals pid` runs on creation, on "Run now" and hourly. It scans
+the day once, fetches the spans of conversations not yet checked, and sends one request per
+conversation with every pending eval's question, for up to 20 conversations per eval: the opening
+request, every turn's messages and failed tools. 70% or more is yes, 30% or less is no, and between
+is unsettled, which flags nothing. The model gives a probability, not an explanation, so that is the
+reason shown. A conversation is checked once.
+
+An "is not true" eval waits until the conversation has been quiet for 10 minutes, since one still
+running has not had its chance to meet the requirement, and skips one without a captured reply unless
+its last call failed. Its results are events dated when given, so monitors see them, and outlive the
+eval. The hourly run includes projects with one even when they are idle.
+
+Nothing sent as an event is stored outside the telemetry store, so it is queried and alerted on like
+any log: `name == "gen_ai.evaluation.result"`.
 
 | Attribute | Meaning |
 |---|---|
@@ -152,12 +156,11 @@ is queried and alerted on like any log: `name == "gen_ai.evaluation.result"`.
 | `gen_ai.evaluation.score.value` | a number, averaged when there is no pass or fail label |
 | `gen_ai.evaluation.explanation` | shown as the reason |
 | `error.type` | the evaluator itself failed; never counted as a failed score |
-| `gen_ai.evaluation.target` | what was judged; scores are grouped by evaluator and target |
+| `gen_ai.evaluation.target` | what was checked; results are grouped by evaluator and target |
 
-A score belongs to the conversation it names (`gen_ai.conversation.id`), else to the one its trace is
-part of; a parent span id puts it on that timeline step. Failed scores are `Flag`s, so they filter
-conversations beside the signals. Rating again replaces your earlier rating. A page reads the
-window's newest 5,000 scores.
+A result belongs to the conversation it names (`gen_ai.conversation.id`), else to the one its trace is
+part of; a parent span id puts it on that timeline step. Rating again replaces your earlier rating. A
+page reads the window's newest 5,000 events.
 
 ### Experiments
 A run is one span with `gen_ai.operation.name = experiment` and a child span per case carrying
@@ -185,8 +188,8 @@ and failures come from inference spans carrying `gen_ai.prompt.name` and `gen_ai
 Reading either needs an API key with `read` or `full` scope; an `ingest` key is refused. Both are MCP
 tools and CLI commands too: `monoscope llm-datasets`, `monoscope llm-prompts`.
 
-### Signals (deterministic)
-| Signal | Rule |
+### Built-in evals
+| Eval | Flags when |
 |---|---|
 | Tool error | `execute_tool` span with error status |
 | Truncated | finish reason `length` / `max_tokens` |
@@ -219,7 +222,7 @@ the self-telemetry project shows tokens, cost, models and tools there, and trans
   provided-cost precedence, transcript diffing.
 - Integration (`Opentelemetry.GenAISpec`): ingest one conversation mixing dialects through the
   real OTLP path; assert normalised attributes and cost on the stored rows, the conversations
-  list, topics, the LLM-calls Explorer query, a plain-language signal judged by a stubbed
+  list, topics, the LLM-calls Explorer query, a described eval answered by a stubbed
   model, the trace's cost totals, Claude Code sessions, and billing from reported usage.
 - Dogfood: run the assistant against golden LLM responses with an in-memory span exporter,
   replay its spans through ingest, and assert the AI page shows the conversation.
@@ -229,7 +232,7 @@ the self-telemetry project shows tokens, cost, models and tools there, and trans
   `conversationScope` from the `kind;neutral⇒ai` summary marker and attribute-blob reads to the
   promoted columns. Until then a window crossing that date counts older conversations in the
   table but not in the overview widgets or LLM calls, which read the columns.
-- Signal matches as issues/alerts (route a signal through the issues pipeline).
+- Send every model eval's results as events, so any of them can alert.
 - Read Langfuse's experiment attributes (`langfuse.experiment.*`) as experiments too.
 - Resolve `gen_ai.*_ref` content URIs.
 - Normalise per dialect in a pre-pass (detector + alias table + fixups) so new dialects do not
