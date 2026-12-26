@@ -129,9 +129,18 @@ request, latest message history, failed tools). A key the judge answers twice is
 project, built-in labels included. A conversation is judged once; one that keeps growing
 afterwards is not re-judged (follow-up: re-judge on new turns).
 
+### Judges
+A judge is a signal of kind `judge`: its description says what must be true for a conversation to
+pass. It shares the signals' job, limits and allowance, and differs in two ways. It waits until a
+conversation has been quiet for 10 minutes, since one still running has not had its chance to pass.
+And its verdict is sent as a score (below) at the conversation's last activity: pass at 70% or more,
+fail at 30% or less, and "unsure" between, which neither flags the conversation nor moves the pass
+rate. A conversation without captured messages is not scored. Deleting a judge keeps its scores.
+The model gives a probability, not an explanation, so that is the reason shown.
+
 ### Scores (`Pages.LLMEvals`)
 A score is one `gen_ai.evaluation.result` log event (OpenTelemetry GenAI conventions), whoever gave
-it: an online evaluator (Pydantic Evals sends these by default), your own judge, or a person
+it: an online evaluator (Pydantic Evals sends these by default), a judge (above), or a person
 pressing Good or Bad on a conversation. Nothing is stored outside the telemetry store, so a score
 is queried and alerted on like any log: `name == "gen_ai.evaluation.result"`.
 

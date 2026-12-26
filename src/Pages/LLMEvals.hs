@@ -27,6 +27,7 @@ module Pages.LLMEvals (
   experimentGetH,
   ExperimentGet (..),
   ExperimentDetail (..),
+  recordEvaluations,
   conversationRatePostH,
   RatingForm (..),
   Rated (..),
@@ -38,6 +39,7 @@ import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.Sleep (Sleep)
 import Data.Foldable1 qualified as F1
 import Data.List (partition)
 import Data.Map.Strict qualified as M
@@ -45,9 +47,10 @@ import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
-import Effectful (Eff, (:>))
+import Effectful (Eff, IOE, (:>))
 import Effectful.Concurrent.Async (concurrently)
 import Effectful.Labeled (Labeled)
+import Effectful.Log (Log)
 import Effectful.Reader.Static (ask)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -103,7 +106,7 @@ eventName = "gen_ai.evaluation.result"
 humanSource = "human"
 
 
--- | A person's rating as the event an evaluator would send, so one query reads both.
+-- | A person's rating or a judge's verdict as the event an evaluator would send, so one query reads both.
 evaluationEvent :: Projects.ProjectId -> Evaluation -> Telemetry.OtelLogsAndSpans
 evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary event}
   where
@@ -115,7 +118,7 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       , ("gen_ai.evaluation.score.label",) . AE.String <$> label
       , ("gen_ai.evaluation.score.value",) . AE.toJSON <$> value
       , ("gen_ai.evaluation.explanation",) . AE.String <$> e.score.reason
-      , Just ("gen_ai.evaluation.evaluator.source", AE.String humanSource)
+      , Just ("gen_ai.evaluation.evaluator.source", AE.String $ maybe "monoscope" (const humanSource) e.rater)
       , ("gen_ai.conversation.id",) . AE.String <$> e.conversation
       , ("user.id",) . AE.String <$> e.rater
       ]
@@ -125,6 +128,14 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       Measured v -> (Nothing, Just v)
       Labelled l -> (Just l, Nothing)
       Errored -> (Nothing, Nothing :: Maybe Double)
+
+
+recordEvaluations :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
+recordEvaluations ctx pid evals = do
+  saved <- Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
+  -- The LLM tabs would otherwise show the scores from before these.
+  liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< liftIO (Cache.keys ctx.llmReadsCache)
+  pure saved
 
 
 evaluationCap, runCap, caseCap :: Int64
@@ -326,14 +337,9 @@ conversationRatePostH pid form = act do
     | maybe False ((> 2000) . T.length) reason -> pure $ Left RatingCommentTooLong
     | Just verdict <- M.lookup form.rating $ M.fromList [("good", Passed), ("bad", Failed)] -> do
         let score = Score humanScore verdict reason
-        saved <-
-          Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite
-            $ Telemetry.mintOtelLogIds
-            $ V.singleton
-            $ evaluationEvent pid Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
-        -- The LLM tabs would otherwise show the scores from before this rating.
-        liftIO $ mapM_ (Cache.delete ctx.llmReadsCache) . filter (\(p, _, _, _) -> p == pid) =<< liftIO (Cache.keys ctx.llmReadsCache)
-        pure $ bimap (const RatingNotSaved) (const $ Rated score) saved
+        bimapF (const RatingNotSaved) (const $ Rated score)
+          $ recordEvaluations ctx pid
+          $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, rater = Just sess.user.id.toText}
     | otherwise -> pure $ Left RatingUnknown
 
 

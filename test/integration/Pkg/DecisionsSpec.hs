@@ -35,7 +35,7 @@ spec = aroundAll withTestResources do
   it "triage: signals, issue severity and category, proof setups" \tr -> do
     let conversation = AE.object ["conversation" AE..= ("Opening request: Checkout takes 9 seconds since this morning. Why?\nassistant: [calls search_traces] The payment service's p99 rose after the 08:00 deploy." :: Text)]
     map D.settle
-      <$> ask' tr (conversation, D.signals [("slow", "Slow checkout", "The user asks why checkout is slow."), ("refund", "Refund request", "The user asks for a refund of a payment.")])
+      <$> ask' tr (conversation, D.signals [(D.KindSignal, "slow", "Slow checkout", "The user asks why checkout is slow."), (D.KindSignal, "refund", "Refund request", "The user asks for a refund of a payment.")])
       `shouldReturn` [D.Yes, D.No]
     let issue facts = ask' tr (AE.object facts, D.issueJudgement True True)
     crash <- issue ["Issue type" AE..= ("Runtime exception" :: Text), "Title" AE..= ("NullPointerException in CheckoutController.placeOrder" :: Text), "Error message" AE..= ("Cannot invoke \"Cart.total()\" because \"cart\" is null" :: Text), "Service" AE..= ("checkout" :: Text), "Environment" AE..= ("production" :: Text), "Request context" AE..= ("POST /api/checkout" :: Text), "Occurrences" AE..= (340 :: Int)]

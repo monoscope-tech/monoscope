@@ -369,6 +369,7 @@ extra-source-files:
     static/migrations/0361_issue_trackers.sql
     static/migrations/0362_deployments.sql
     static/migrations/0363_llm_datasets_and_prompts.sql
+    static/migrations/0364_llm_judges.sql
     static/migrations/0364_ticket_updates.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
