@@ -106,3 +106,32 @@ test("page-chrome publishes the globals inline handlers call", async ({
     `not on window (stale web-components build?): ${missing.join(", ")}`,
   ).toEqual([]);
 });
+
+// One changed row count restyled 2,200 elements, on every page: Chrome rechecks everything under a
+// `group/pg` wrapper when any `:has()` rule ends in `::placeholder` or a bare `:nth-child()`, as
+// DaisyUI's form controls did. config/daisyui.mjs drops those rules, by a pattern an upgrade can outgrow.
+test("a small DOM change does not restyle the page", async ({ page, browser }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/monitors`, { waitUntil: "networkidle" });
+  await browser.startTracing(page, { categories: ["devtools.timeline", "blink.user_timing"] });
+  const total = await page.evaluate(() => {
+    document.body.offsetHeight;
+    performance.mark("change-start");
+    document.querySelector("#main-content div")!.append(document.createElement("span"));
+    document.body.offsetHeight;
+    performance.mark("change-end");
+    return document.body.querySelectorAll("*:not(svg *)").length;
+  });
+  const { traceEvents } = JSON.parse((await browser.stopTracing()).toString()) as { traceEvents: { name: string; ts: number; args: { elementCount?: number } }[] };
+  const at = (name: string) => traceEvents.find((e) => e.name === name)!.ts;
+  const restyled = traceEvents.filter((e) => e.name === "UpdateLayoutTree" && e.ts >= at("change-start") && e.ts <= at("change-end"));
+  expect(restyled.length).toBeGreaterThan(0);
+  expect(Math.max(...restyled.map((e) => e.args.elementCount ?? 0))).toBeLessThan(total / 3);
+
+  // The rules that replaced them still dim a disabled control's placeholder, wrapped or not.
+  const dimmed = await page.evaluate(() => {
+    document.body.insertAdjacentHTML("beforeend", '<div id="dim"><input class="input" disabled placeholder="a"><label class="input"><input disabled placeholder="b"></label><input class="input" placeholder="c"></div>');
+    return [...document.querySelectorAll("#dim input")].map((i) => getComputedStyle(i, "::placeholder").opacity);
+  });
+  expect(dimmed.slice(0, 2)).toEqual(["0.2", "0.2"]);
+  expect(dimmed[2]).not.toBe("0.2");
+});
