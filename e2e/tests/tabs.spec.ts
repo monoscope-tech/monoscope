@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test, expect } from "@playwright/test";
 import { DEMO_PROJECT, asDemoAdmin, sql } from "./helpers";
 
@@ -103,4 +104,28 @@ test("issue event card pins its navigator and jumps between trace and logs", asy
     await expect(page.locator("#issue-trace")).toBeInViewport();
     expect(errors.join("\n")).not.toMatch(/is not defined|is not a function/i);
   } finally { sql(cleanup); }
+});
+
+test("every tab fits beside the scope pickers on a laptop", async ({ page, baseURL }) => {
+  test.skip(!process.env.E2E_BASE_URL, "Requires a disposable fixture database");
+  await asDemoAdmin(page, baseURL!);
+  const pid = randomUUID();
+  const facet = (...values: string[]) => ({ distinct: values.length, top: Object.fromEntries(values.map((v) => [v, 1])) });
+  const field = { types: [], formats: [], category: "resource", is_enum: false };
+  const doc = {
+    fields: { "service.name": field, "deployment.environment.name": field },
+    services: [],
+    top_values_by_field: { "service.name": facet("checkout-payments-gateway"), "deployment.environment.name": facet("production") },
+  };
+  sql(`INSERT INTO projects.projects (id,title,payment_plan,onboarding_steps_completed) SELECT '${pid}','Tabs',payment_plan,onboarding_steps_completed FROM projects.projects WHERE id='${DEMO_PROJECT}';
+       INSERT INTO projects.project_members (project_id,user_id,permission) SELECT '${pid}',user_id,permission FROM projects.project_members WHERE project_id='${DEMO_PROJECT}';
+       INSERT INTO apis.schema_summary (project_id,doc) VALUES ('${pid}','${JSON.stringify(doc)}')`);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const scope of ["", "&environment=production&service_scope=checkout-payments-gateway"]) {
+    await page.goto(`/p/${pid}/llm?view=evals${scope}`);
+    await expect(page.locator("[data-scope-picker]")).toHaveCount(2);
+    const strip = page.locator("[data-nav-tab-strip]");
+    await expect(strip.getByRole("link", { name: "Prompts" })).toBeVisible();
+    expect(await strip.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
+  }
 });
