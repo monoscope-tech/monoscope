@@ -1,0 +1,36 @@
+name: Image check
+
+# The checks compile and test the code but never run the Dockerfile, so a mistake there first showed as a
+# failed deploy. Pull request code runs here: read-only, no secrets, nothing published.
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - scripts/ci/release.sh
+      - .github/workflows/image-check.yml
+      - .github/workflows/production-image.yml
+
+concurrency:
+  group: image-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  image:
+    name: Build production image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: scripts/ci/release.sh check
