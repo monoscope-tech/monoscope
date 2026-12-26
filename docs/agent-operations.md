@@ -266,10 +266,9 @@ Unregistered legacy scratch directories, preparation directories and leases rema
 
 `Dockerfile` has an `impact-worker` target for an agent-enabled server. The default `production` target retains the ordinary server runtime. The worker adds the native CLI, Node 24, locked Pi/Gondolin modules, bundled skills, QEMU, Git, FFmpeg, Graphviz and a checksum-verified GitHub CLI 2.103.0 with attachment support. Research runners, build commands, host `node_modules`, guest images and local research artifacts are excluded from that runtime.
 
-Generate production images on this Mac with OrbStack and Rosetta AMD64 emulation.
-Use the local `orbstack` Docker context and `monoscope-local-amd64` builder.
-Inspect their endpoints before building; the socket must be local to this Mac.
-Do not use an SSH builder, production server or GitHub runner for image generation.
+GitHub builds production images; this Mac builds the worker image on top of them, with OrbStack and Rosetta
+AMD64 emulation. Use the local `orbstack` Docker context and `monoscope-local-amd64` builder, and inspect
+their endpoints first; the socket must be local. Do not use an SSH builder or a production server.
 The [local CI reference](local-ci.md) defines builder setup and final signoff.
 
 The optional worker target can be built locally after implementation and focused verification:
@@ -283,7 +282,7 @@ DOCKER_CONTEXT=orbstack docker buildx build --builder monoscope-local-amd64 \
 This command builds a local image; it does not authorize deployment.
 Production deployment requires a merged, verified commit and separate authorization.
 
-The CLI wrapper clears the server's `GHCRTS` before executing the separate binary. Image builds run the CLI as `monoscope` with the server profiling environment still set, import the actual adapter modules, check bundled skill paths, and check GitHub attachment support. These are packaging checks; upload authorization still depends on a suitable credential and the native publication gates.
+The CLI wrapper clears the server's `GHCRTS` before executing the separate binary. Image builds run the CLI as `monoscope` with the server's `GHCRTS` still set, import the actual adapter modules, check bundled skill paths, and check GitHub attachment support. These are packaging checks; upload authorization still depends on a suitable credential and the native publication gates.
 
 On a Linux host, grant only the KVM device and its numeric group, mount an explicit immutable guest directory read-only, and retain the private data volume:
 
@@ -303,7 +302,7 @@ The environment file supplies the existing application database, storage and mod
 
 Production runs the worker as the `monoscope-impact-worker` systemd unit on the KVM host, from `ghcr.io/monoscope-tech/monoscope-impact-worker:current`. CapRover never rolls it, so the host follows production itself:
 
-- Every Mac image build (`make deploy-image`, `make image-follow`, `make land`, `make ship`) also produces the worker image for that tree, tagged `tree-<tree>`. `release.sh worker` fingerprints only what the worker runs (`WORKER_PATHS`: Haskell sources, CLI, proto, cabal files, `Dockerfile`, `impact-review-worker/`, and the base images). A merge that changes none of those, such as a frontend, test, doc or CI change, is retagged onto the existing image in seconds instead of rebuilt.
+- Once GitHub has pushed a master commit's production image, `make image-follow` (under launchd on the Mac) produces the worker image for that tree, as do `make deploy-image` and `make ship`, tagged `tree-<tree>`. `release.sh worker` fingerprints only what the worker runs (`WORKER_PATHS`: Haskell sources, CLI, proto, cabal files, `Dockerfile`, `impact-review-worker/`, and the base images). A merge that changes none of those, such as a frontend, test, doc or CI change, is retagged onto the existing image in seconds instead of rebuilt.
 - `monoscope-worker-follow.timer` runs `scripts/ci/worker-follow.sh` every 2 minutes. It reads the source tree of the image CapRover runs and pulls that tree's worker image. If the image's `io.monoscope.worker-inputs` differs from the running worker's, it swaps `:current` and restarts once no review is running, waiting at most 50 minutes. Equal inputs mean no restart. A deploy through CI therefore reaches the worker without CI having any access to the host.
 - `make worker-follow-install` installs or updates the timer (once per host). `make deploy-worker` builds the worker image for `HEAD` and runs the follower immediately.
 

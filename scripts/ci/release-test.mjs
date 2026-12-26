@@ -321,55 +321,29 @@ test('latest moves to an older master commit while newer ones wait, never backwa
 
 // Regression: 2026-11-26 prod sat ~7h on 7ae8ef9df because every run handed off to a newer push
 // before the Mac finished its image, and the Mac never built those newer pushes' images in time.
-test('CI waits for its own image unless a newer master commit already has one', () => {
-  release(['build']);
-  const tree = git('rev-parse', 'HEAD^{tree}'), own = { [`${image}:tree-${tree}`]: digest };
-  const state = registry();
-  delete state[`${image}:${sha}`];
-  delete state[`${image}:tree-${tree}`];
-  writeFileSync(env.REGISTRY, JSON.stringify(state));
+test('CI builds no image for a commit whose newer master commit already has one', () => {
   writeFileSync(join(repo, 'source'), 'newer');
-  git('commit', '-qam', 'newer master, image not built');
+  git('commit', '-qam', 'newer master');
   git('push', '-q', 'origin', 'HEAD:master');
   const newerTree = git('rev-parse', 'HEAD^{tree}');
   git('checkout', '-q', '--detach', sha);
-  // The Mac finishes this commit's image during the first wait.
-  writeFileSync(join(root, 'bin/sleep'), `#!/usr/bin/env node
-const fs = require('node:fs');
-fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')), ...JSON.parse(process.env.TEST_SLEEP_IMAGE) }));
-`, { mode: 0o755 });
-  Object.assign(env, { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '5', TEST_SLEEP_IMAGE: JSON.stringify(own) });
-  const waited = release(['build']);
-  assert.match(waited.stderr, /waiting for/);
-  assert.doesNotMatch(waited.stderr, /superseded/);
-  assert.equal(registry()[`${image}:${sha}`], digest);
-  delete env.TEST_SLEEP_IMAGE;
-  const state2 = registry();
-  delete state2[`${image}:${sha}`];
-  delete state2[`${image}:tree-${tree}`];
-  writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
-  // Even where the runner may build, a commit that will never deploy gets no build.
-  assert.match(release(['build'], false, { IMAGE_BUILD_FALLBACK: 'true' }).stderr, /superseded/);
-  assert.equal(builds().length, 1);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
+  assert.match(release(['build'], false, { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master' }).stderr, /superseded/);
+  assert.equal(builds().length, 0);
 });
 
-test('GitHub builds and keylessly signs the image once the Mac misses the wait', () => {
-  // Master moved on during the wait; a shallow checkout could not see the ancestry either way.
+test('GitHub builds and keylessly signs the image, then reuses it', () => {
+  // Master moved on without an image; a shallow checkout could not see the ancestry either way.
   git('commit', '--allow-empty', '-qm', 'newer master');
   git('push', '-q', 'origin', 'HEAD:master');
   git('checkout', '-q', '--detach', sha);
-  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '0', IMAGE_BUILD_FALLBACK: 'true', TEST_PLATFORM: 'Linux',
+  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', TEST_PLATFORM: 'Linux',
     DOCKER_CONTEXT: 'default', MONOSCOPE_BUILDER: '', COSIGN_KEY: join(root, 'absent.key'), ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
-  // The workflow's first step only resolves, leaving the build (and its compile cache) to the next.
-  release(['await'], true, gh);
-  assert.equal(builds().length, 0);
-  assert.ok(!existsSync(env.GITHUB_OUTPUT));
   release(['build'], true, gh);
   const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
   assert.ok(!build.includes('--builder'));
   // signedBuild_importsRegistryWritableCache: any GH_TOKEN holder, PR code included, can write a registry cache.
   assert.ok(!build.some(arg => arg.startsWith('--cache-') || arg.startsWith('type=registry')), build.join(' '));
-  assert.ok(build.includes('CACHE_WRITE_BACK=true'));
   // signedBuild_restoresMasterScopeDistCache: any master-scope job can save a cache key the signed build restores.
   // The same holds for the CLI binaries a release publishes.
   for (const path of ['.github/workflows/production-image.yml', '.github/workflows/cli-release.yml']) assert.ok(!/actions\/cache|cache-dance/.test(read(path)), path);
@@ -485,7 +459,6 @@ for (const [name, overrides] of [
   ['remote Docker socket', { TEST_DOCKER_ENDPOINT: 'ssh://production.example' }],
   ['remote builder node', { TEST_BUILDER_ENDPOINT: 'ssh://production.example' }],
   ['extra remote node', { TEST_BUILDER_ENDPOINT: 'orbstack,ssh://production.example' }],
-  ['GitHub runner without build enabled', { GITHUB_ACTIONS: 'true' }],
   ['Linux host', { TEST_PLATFORM: 'Linux' }],
 ]) {
   test(`image generation rejects ${name} without falling back`, () => {
