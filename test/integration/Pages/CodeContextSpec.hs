@@ -241,6 +241,14 @@ isImport :: BackgroundJobs.BgJobs -> Bool
 isImport = \case BackgroundJobs.GitSyncFromRepo{} -> True; BackgroundJobs.GitSyncRepository{} -> True; _ -> False
 
 
+-- | Deliver a webhook and count the imports it queued.
+deliverWebhook :: TestResources -> Git.GitHost -> Text -> Maybe Text -> ByteString -> IO Int
+deliverWebhook tr host ev sig body = do
+  dbExec tr "DELETE FROM background_jobs WHERE payload->>'tag' LIKE 'GitSync%'" ()
+  void $ toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH host Nothing Git.WebhookReq{event = Just ev, signature = sig, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
+  length . filter isImport <$> pendingJobs tr
+
+
 spec :: Spec
 spec = do
   -- Regression: the revision a span reports lives in its /resource/, not its attributes. Every
@@ -1387,14 +1395,14 @@ spec = do
         runQueryEffect tr (GitSync.getGitSyncs testPid) >>= (`shouldSatisfy` null)
         connected <- call configured $ GitSyncPage.repositoryDashboardPostH testPid repository.id selection
         sync <- maybe (fail "Expected dashboard sync") pure connected.content.sync
-        (sync.owner, sync.repo, sync.branch, sync.pathPrefix, sync.installationId, sync.webhookSecret) `shouldBe` ("team", "checkout", "trunk", "ops", Just 42, Just "fixture")
+        (sync.owner, sync.repo, sync.branch, sync.pathPrefix, sync.installationId, sync.webhookSecret) `shouldBe` ("team", "checkout", "trunk", "ops", Just 42, Nothing)
         _ <- testServant configured $ GitSyncPage.repositoryDashboardPostH testPid repository.id selection{GitSyncPage.branch = "different"}
         map (.branch) <$> runQueryEffect tr (GitSync.getGitSyncs testPid) `shouldReturn` ["trunk"]
         jobs <- pendingJobs tr
         length [() | BackgroundJobs.GitSyncRepository project sid <- jobs, project == testPid, sid == sync.id] `shouldBe` 1
         otherPid <- createTestProject tr "Foreign dashboard account"
         foreignAccount <- grantOf tr otherPid Git.GitHub Nothing "foreign" (Just 43) Nothing
-        runQueryEffect tr (GitSync.enableRepositoryDashboardSync testPid repository.id foreignAccount.id "main" "" Nothing) >>= (`shouldSatisfy` isNothing)
+        runQueryEffect tr (GitSync.enableRepositoryDashboardSync testPid repository.id foreignAccount.id "main" "") >>= (`shouldSatisfy` isNothing)
         -- A token repository detects its default branch and gets a generated webhook secret.
         tokenAccount <- grantOf tr testPid Git.GitLab (Just "https://git.example.com") "team" Nothing (Just "fixture-token")
         Just tokenRepo <- runQueryEffect tr $ GitSync.connectRepository testPid tokenAccount.id (Git.GitRepo "team/catalog" "catalog" True "main")
@@ -1584,10 +1592,7 @@ spec = do
       it "webhooks_queueImportsOnlyForVerifiedPushesToTheTrackedRow" \tr -> do
         let pushBody owner repo = toStrict $ AE.encode $ AE.object ["push" AE..= AE.object ["changes" AE..= ([AE.object ["new" AE..= AE.object ["name" AE..= ("main" :: Text)]]] :: [AE.Value])], "ref" AE..= ("refs/heads/main" :: Text), "repository" AE..= AE.object ["full_name" AE..= (owner <> "/" <> repo :: Text)]]
             signed secret body = Just $ "sha256=" <> Utils.hmacSha256Hex secret body
-            deliver host ev sig body = do
-              dbExec tr "DELETE FROM background_jobs WHERE payload->>'tag' LIKE 'GitSync%'" ()
-              void $ toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH host Nothing Git.WebhookReq{event = Just ev, signature = sig, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
-              length . filter isImport <$> pendingJobs tr
+            deliver = deliverWebhook tr
             announced = (>>= (.announcedRevision)) <$> onlySync tr
         setupSyncOn tr Git.GitHub "webhook-owner" "webhook-repo" (Just "s3cret")
         let body = pushBody "webhook-owner" "webhook-repo"
@@ -1631,6 +1636,35 @@ spec = do
         setupSyncOn tr Git.GitLab "acme" "config" (Just "gl-secret")
         let collision = pushBody "acme" "config"
         deliver Git.Gitea "push" (Just $ Utils.hmacSha256Hex "gl-secret" collision) collision `shouldReturn` 0
+
+      it "webhookSecret_tokenRepositoriesNeverHoldTheAppSecret" \tr -> do
+        let withAppSecret secret = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppWebhookSecret = secret}}}
+            configured = withAppSecret "app-secret"
+            ownSecret secret = isJust secret && secret /= Just "app-secret"
+        account <- grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+        Just repository <- runQueryEffect tr $ GitSync.connectRepository testPid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
+        void $ runJob configured (gitHost [("/commits/", "{\"sha\":\"head\"}"), ("/git/trees/", "{\"tree\":[]}")] "{\"full_name\":\"team/checkout\",\"name\":\"checkout\",\"private\":true,\"default_branch\":\"main\"}") (BackgroundJobs.AnalyzeRepository testPid repository.id)
+        [tokenSync] <- runQueryEffect tr $ GitSync.getGitSyncs testPid
+        tokenSync.webhookSecret `shouldSatisfy` ownSecret
+        page <- call configured $ GitSyncPage.repositoryDashboardGetH testPid repository.id
+        renderT page.content `shouldNotSatisfy` T.isInfixOf "app-secret"
+        -- Rows written before this rule are given their own secret; a secret someone chose is kept.
+        otherPid <- createTestProject tr "App installation"
+        appSync <- syncOf tr otherPid Nothing "acme" "config" (GitSync.AppInstallation 42) ""
+        chosenSync <- syncOf tr testPid Nothing "acme" "chosen" (GitSync.PersonalToken "tok") ""
+        dbExec tr "UPDATE projects.git_sync SET webhook_secret = 'app-secret' WHERE id IN (?, ?)" (tokenSync.id, appSync.id)
+        dbExec tr "UPDATE projects.git_sync SET webhook_secret = 'chosen' WHERE id = ?" (Only chosenSync.id)
+        migration <- Query <$> readFileBS "static/migrations/0371_token_webhook_secrets.sql"
+        dbExec tr migration ()
+        (.webhookSecret) <$> syncById tr tokenSync >>= (`shouldSatisfy` ownSecret)
+        (.webhookSecret) <$> syncById tr chosenSync `shouldReturn` Just "chosen"
+        -- Rotating the App's secret takes effect for repositories connected before the rotation.
+        let body = "{\"ref\":\"refs/heads/main\",\"repository\":{\"full_name\":\"acme/config\"}}"
+            deliver configuredAs secret = deliverWebhook (withAppSecret configuredAs) Git.GitHub "push" (Just $ "sha256=" <> Utils.hmacSha256Hex secret body) body
+        deliver "rotated" "app-secret" `shouldReturn` 0
+        deliver "rotated" "rotated" `shouldReturn` 1
+        -- With no App secret configured nothing can be verified, so nothing is accepted.
+        for_ ["", "app-secret"] \secret -> deliver "" secret `shouldReturn` 0
 
       it "webhooks_ignoreGitHubInstallationEventsWithoutRepositories" \tr -> do
         let body =
