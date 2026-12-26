@@ -221,9 +221,10 @@ export function initDashboardPage(gridStackReady: Promise<unknown>, fullLoad: bo
             }, 500);
           });
           gridEl.classList.add('grid-stack-initialized');
+          // Before the first paint: a frame later, everything below the group would visibly move.
+          if (nested) autoFitGroupToChildren();
           let frame = requestAnimationFrame(() => {
             if (!current()) return;
-            if (nested) autoFitGroupToChildren();
             frame = requestAnimationFrame(() => { if (current()) grid.setAnimation(true); });
           });
           dashboardGrids.set(gridEl, () => {
