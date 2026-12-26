@@ -447,7 +447,6 @@ for root, _, files in os.walk("dist-newstyle"):
         m = f[:-4]
         for sep in ("/build/", "/hie/", "-tmp/"):
             if sep in m: m = m.split(sep)[-1]
-        if m.startswith(("Proto/", "Paths_")) or "/autogen/" in m: continue
         if m not in srcs: os.remove(f)
 '
       weeder --config weeder.toml --hie-directory dist-newstyle

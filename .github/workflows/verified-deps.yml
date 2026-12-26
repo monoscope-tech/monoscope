@@ -20,6 +20,3 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - id: deps
         run: scripts/ci/release.sh deps-image
-        # Bootstrap only: master's signed deps image still has GHC 9.12.2. Remove once master's deps-image run signs a 9.14.2 one.
-        env:
-          MONOSCOPE_DEPS_IMAGE: ghcr.io/monoscope-tech/monoscope-deps@sha256:e97d5f64fbb835368cfa36ca0e4e584b41729659e29c910b17649680cb8f6072

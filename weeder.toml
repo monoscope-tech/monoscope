@@ -4,12 +4,10 @@
 roots = [
   "^Main\\.main$",
   "^Start\\.startApp$",
-  "^Paths_",
   "^Spec\\.main$",
   "^Spec\\.spec$",
   # Weeder cannot see doctest and Template Haskell references.
   "^Pkg\\.AssetManifestFingerprint\\.assetManifestFingerprint$",
-  "^Pkg\\.Components\\.Table\\.defaultFeaturesAreInert$",
   "^Pkg\\.ViteAsset\\.viteAssetFile$",
   "^Pkg\\.Parser\\.defPid$",
   "^Pkg\\.QueryCache\\.(slidingWindowSeconds|cacheWindowStart)$",
@@ -19,16 +17,10 @@ type-class-roots = true
 
 root-modules = [
   "^CLI\\.",                           # CLI executable (separate entry point)
-  "^Proto\\.",                         # Auto-generated proto-lens bindings
-  "^Data\\.ProtoLens",                 # proto-lens library (source-repository-package)
   "^Devel$",                           # Dev-mode REPL helpers
   "^System\\.Logging$",               # Logging helpers
   "^System\\.Tracing$",               # Tracing helpers
   "^Data\\.Effectful\\.",             # Custom effect wrappers
-  "^Pkg\\.CLITestUtils$",            # CLI test utilities
-  "^Pkg\\.GitHub$",                   # GitHub integration (used from BackgroundJobs)
   # Re-exported modules weeder can't trace through parent re-exports
-  "^Pages\\.Monitors\\.Testing$",
-  "^Pages\\.Endpoints\\.ApiCatalog$",
   "^Pages\\.Onboarding",
 ]
