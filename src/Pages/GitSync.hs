@@ -143,16 +143,19 @@ gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
     | otherwise -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
   Just fullName -> do
     let (ownerName, repoName) = Git.splitFullName fullName
+    ctx <- ask @Config.AuthContext
     syncs <- GitSync.getGitSyncsByRepo host ownerName repoName
-    outcomes <- forM syncs \sync -> case Git.verifyWebhook host sync.webhookSecret req of
+    -- The App signs with the configured secret; reading it here lets a rotation reach every installation.
+    let appSecret = maybeToRight Git.SecretNotConfigured $ guarded (not . T.null) ctx.config.githubAppWebhookSecret
+        secretFor sync = if isJust sync.installationId then Just <$> appSecret else Right sync.webhookSecret
+    outcomes <- forM syncs \sync -> case secretFor sync >>= \secret -> Git.verifyWebhook host secret req of
       Left err -> do
         Metrics.bump Metrics.gitWebhookRejections [("host", Otel.toAttribute $ Git.hostSlug host), ("reason", Otel.toAttribute $ rejectionReason err)]
         Log.logAttention "Git webhook signature validation failed" (Git.hostSlug host, fullName, Git.webhookRejectionMessage err)
         pure $ Left err
       Right () -> do
-        when (isNothing sync.webhookSecret) $ Log.logWarn "Git webhook accepted without a secret to verify against" (Git.hostSlug host, fullName)
+        when (isNothing sync.installationId && isNothing sync.webhookSecret) $ Log.logWarn "Git webhook accepted without a secret to verify against" (Git.hostSlug host, fullName)
         when (Git.isPushEvent host req.event && Git.webhookTargetsBranch host sync.branch req.body) do
-          ctx <- ask @Config.AuthContext
           whenJust (Git.parseWebhookRevision host req.body) $ void . GitSync.setAnnouncedRevision sync.id
           BackgroundJobs.enqueueJobs ctx [BackgroundJobs.GitSyncRepository sync.projectId sync.id]
           Log.logTrace "Triggered git sync from webhook" (sync.projectId, Git.hostSlug host, fullName)
@@ -171,6 +174,7 @@ gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
     rejectionReason = \case
       Git.SignatureMissing; Git.WebhookIdMissing; Git.TimestampMissing -> "missing"
       Git.MalformedSecret -> "malformed_secret"
+      Git.SecretNotConfigured -> "secret_not_configured"
       Git.SignatureMismatch -> "invalid"
 
 
@@ -581,11 +585,7 @@ repositoryDashboardPostH pid rid form = do
               conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
               ExceptT $ first (const "Could not detect the default branch. Enter a branch or check this account’s repository access.") <$> Git.fetchDefaultBranch conn (Git.RepoRef page.content.repository.owner page.content.repository.repo "HEAD")
             else pure $ T.strip form.branch
-        secret <-
-          if isJust account.installationId
-            then pure $ guarded (not . T.null) ctx.config.githubAppWebhookSecret
-            else Just . show <$> lift UUID.genUUID
-        lift $ GitSync.enableRepositoryDashboardSync pid rid cid branch (T.dropAround (== '/') $ T.strip $ fromMaybe "" form.pathPrefix) secret
+        lift $ GitSync.enableRepositoryDashboardSync pid rid cid branch (T.dropAround (== '/') $ T.strip $ fromMaybe "" form.pathPrefix)
       case result of
         Left err -> addRespHeaders page{content = page.content{setupError = Just err, form}}
         Right sync -> do
@@ -916,7 +916,7 @@ githubAppSelectRepoH pid form = act do
       catMaybes <$> forM (toList selected) \(name, branch) -> do
         let (ownerVal, repoVal) = Git.splitFullName name
         case find (\s -> s.host == Git.GitHub && isNothing s.apiBase && s.owner == ownerVal && s.repo == repoVal) syncs of
-          Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds (guarded (not . T.null) ctx.config.githubAppWebhookSecret) (fromMaybe "" form.pathPrefix)
+          Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds Nothing (fromMaybe "" form.pathPrefix)
           Just existing -> pure $ Just existing
     BackgroundJobs.enqueueJobs ctx $ map (BackgroundJobs.GitSyncRepository pid . (.id)) results
     pure $ SyncPanels [GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing | sync <- results]
