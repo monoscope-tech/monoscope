@@ -120,12 +120,22 @@ test("every tab fits beside the scope pickers on a laptop", async ({ page, baseU
   sql(`INSERT INTO projects.projects (id,title,payment_plan,onboarding_steps_completed) SELECT '${pid}','Tabs',payment_plan,onboarding_steps_completed FROM projects.projects WHERE id='${DEMO_PROJECT}';
        INSERT INTO projects.project_members (project_id,user_id,permission) SELECT '${pid}',user_id,permission FROM projects.project_members WHERE project_id='${DEMO_PROJECT}';
        INSERT INTO apis.schema_summary (project_id,doc) VALUES ('${pid}','${JSON.stringify(doc)}')`);
-  await page.setViewportSize({ width: 1280, height: 800 });
-  for (const scope of ["", "&environment=production&service_scope=checkout-payments-gateway"]) {
-    await page.goto(`/p/${pid}/llm?view=evals${scope}`);
-    await expect(page.locator("[data-scope-picker]")).toHaveCount(2);
-    const strip = page.locator("[data-nav-tab-strip]");
-    await expect(strip.getByRole("link", { name: "Prompts" })).toBeVisible();
-    expect(await strip.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    for (const scope of ["", "&environment=production&service_scope=checkout-payments-gateway"]) {
+      await page.goto(`/p/${pid}/llm?view=evals${scope}`);
+      await expect(page.locator("[data-scope-picker]")).toHaveCount(2);
+      const strip = page.locator("[data-nav-tab-strip]");
+      await expect(strip.getByRole("link", { name: "Prompts" })).toBeVisible();
+      expect(await strip.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    // Its word is hidden at this width, so the tooltip has to say which state the button is in.
+    const toggle = page.locator("[data-live-toggle]");
+    await expect(toggle).toHaveAttribute("data-tippy-content", (await toggle.getAttribute("aria-label"))!);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("data-tippy-content", /^(Pause|Resume) live/);
+    expect(await toggle.getAttribute("data-tippy-content")).toBe(await toggle.getAttribute("aria-label"));
+  } finally {
+    sql(`DELETE FROM apis.schema_summary WHERE project_id='${pid}'; DELETE FROM projects.project_members WHERE project_id='${pid}'; DELETE FROM projects.projects WHERE id='${pid}'`);
   }
 });
