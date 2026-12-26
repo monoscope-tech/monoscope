@@ -96,6 +96,7 @@ module Models.Apis.Issues (
   expireArchives,
   wakeOnEscalation,
   setIssuePriority,
+  raiseErrorSeverity,
   SavedView (..),
   PerfKind (..),
   performanceLabel,
@@ -1731,7 +1732,36 @@ deleteIssueView pid vid = Hasql.interpExecute [HI.sql| DELETE FROM apis.issue_vi
 
 -- | Priority is the issue's severity, set by hand.
 setIssuePriority :: DB es => Projects.ProjectId -> [IssueId] -> IssueSeverity -> Eff es Int64
-setIssuePriority pid iids sev = updateIssues pid iids [HI.sql| severity = #{sev} |]
+setIssuePriority pid iids sev = updateIssues pid iids [HI.sql| severity = #{sev}, critical = #{sev == Critical}, severity_set_by_user = TRUE |]
+
+
+-- | Rate the open issues of these runtime errors by their impact so far: users affected, occurrences, and
+-- how many hours they were seen in. A rating only rises, and one set by hand stays.
+raiseErrorSeverity :: DB es => Projects.ProjectId -> V.Vector Text -> Eff es Int64
+raiseErrorSeverity pid hashes =
+  Hasql.interpExecute
+    [HI.sql|
+      WITH impact AS (
+        SELECT i.id, max(e.users_count) AS users, sum(s.events) AS events, max(s.hours) AS hours
+        FROM apis.issues i
+        JOIN LATERAL (
+          SELECT id, users_count FROM apis.error_patterns WHERE project_id = i.project_id AND hash = i.target_hash
+          UNION -- not OR, which no index serves
+          SELECT id, users_count FROM apis.error_patterns WHERE i.is_framework AND project_id = i.project_id AND parent_hash = i.target_hash
+        ) e ON TRUE
+        CROSS JOIN LATERAL (SELECT coalesce(sum(event_count), 0) AS events, count(*) FILTER (WHERE event_count > 0) AS hours
+          FROM apis.error_hourly_stats WHERE project_id = i.project_id AND error_id = e.id) s
+        WHERE i.project_id = #{pid} AND i.issue_type = ^{enumLit RuntimeException} AND i.archived_at IS NULL
+          AND i.severity <> #{Critical} AND NOT i.severity_set_by_user
+          AND i.target_hash IN (SELECT unnest(ARRAY[hash, parent_hash]) FROM apis.error_patterns WHERE project_id = #{pid} AND hash = ANY(#{hashes}::text[]))
+        GROUP BY i.id
+      ), rated AS (
+        SELECT id, CASE WHEN users >= 5 OR events >= 1000 OR (users >= 1 AND events >= 100) THEN #{Critical}
+                        WHEN users >= 1 OR events >= 20 OR hours >= 6 THEN #{Warning} END AS severity
+        FROM impact
+      )
+      UPDATE apis.issues i SET severity = r.severity, critical = r.severity = #{Critical}
+      FROM rated r WHERE i.id = r.id AND r.severity IS NOT NULL AND r.severity <> i.severity |]
 
 
 setIssueAssignee :: DB es => Projects.ProjectId -> [IssueId] -> Maybe Projects.UserId -> Eff es Int64
@@ -4879,8 +4909,9 @@ mkErrorIssue projectId p occurrences mkTitle recommendedAction = do
       , parentHash = p.parentHash
       , isFramework
       , service = p.service
-      , critical = True
-      , severity = Critical
+      , -- 'raiseErrorSeverity' rates it by impact as occurrences are counted.
+        critical = False
+      , severity = Info
       , title = mkTitle isFramework
       , recommendedAction
       , migrationComplexity = "n/a"
