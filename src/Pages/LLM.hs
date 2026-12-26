@@ -486,9 +486,9 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       -- Datasets and prompts are kept, not observed: no time range applies.
       kept = view `elem` [DatasetsView, PromptsView]
       -- The ways to see one tab's data.
-      siblings = filter ((== tabOf view) . tabOf) universe
+      siblings = tabOf view : filter (\v -> tabOf v == tabOf view && v /= tabOf view) universe
       switch_ :: Html ()
-      switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 w-fit"] $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(bool (toHtml $ viewLabel v) "All" $ v == ConversationsView, tabLink v, v == view) | v <- siblings]
+      switch_ = when (length siblings > 1) $ div_ [class_ "mt-3 w-fit"] $ navTabStrip_ NavLinks (viewLabel (tabOf view) <> " views") "tabs-sm" [(if | v == ConversationsView -> "All" | v == TopicsView -> "By topic" | otherwise -> toHtml $ viewLabel v, tabLink v, v == view) | v <- siblings]
       path = T.takeWhile (/= '?')
       -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
