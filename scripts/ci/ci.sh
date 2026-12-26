@@ -957,7 +957,7 @@ cmd_image() { # [sha] — build and push the production image for a commit
   local sha
   sha=${1:-HEAD}
   sha=$(git rev-parse "$sha^{commit}")
-  builder_keeps_cache_mounts || note "WARNING: builder '$BUILDER' evicts the compile cache, so this is a cold ~40-minute build; run \`make builder-setup\`"
+  builder_keeps_cache_mounts || note "WARNING: builder '$BUILDER' evicts the worker CLI's compile cache; run \`make builder-setup\`"
   # Deploys wait for this image, so a migration that cannot apply to production stops here, before merge.
   scripts/ci/migration-rehearsal.sh "$sha" || die "$sha has a migration that fails on production's schema"
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh build "$sha"
