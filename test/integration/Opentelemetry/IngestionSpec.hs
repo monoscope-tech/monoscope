@@ -293,7 +293,8 @@ spec = do
         http tr.trATCtx key >>= (`shouldSatisfy` isRight)
         -- grpcFailure_answeredAsSuccess: a failed export was logged, then answered OK, so the client dropped it.
         status (Compr.none, logOf 1) `shouldReturn` Left GrpcUnauthenticated
-        http tr.trATCtx "" `shouldReturn` Left 401
+        -- otlpHttp_invalidKey_is401: a missing or malformed key answered 500, as if the server had failed.
+        traverse @[] (http tr.trATCtx) ["", "not-a-key"] `shouldReturn` [Left 401, Left 401]
       -- Postgres down, on a key not yet looked up: it fails at once, where a write retries for its whole budget.
       unseen <- createTestAPIKey tr testPid "otlp-pg-down"
       broken <- breakPools True False tr{trATCtx = ctx}
