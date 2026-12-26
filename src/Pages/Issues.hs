@@ -2553,7 +2553,7 @@ issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
         th_ [class_ "w-40 max-md:hidden"] "Source"
         th_ "Event"
         th_ [class_ "w-28 sm:w-40"] "Finding"
-      tbody_ $ sequence_ $ map snd $ sortOn (Down . fst) $ [(x.evidence.latestAt, signalRow x) | x <- s.found.signals] <> [(d.deployedAt, deploymentRow d) | d <- s.found.deployments]
+      tbody_ $ mapM_ snd $ sortWith (Down . fst) $ [(x.evidence.latestAt, signalRow x) | x <- s.found.signals] <> [(d.deployedAt, deploymentRow d) | d <- s.found.deployments]
   where
     verdictOf Issues.Signal{issue, evidence = e} = Issues.signalVerdict issue.issueType e.firing e.recoveries e.longestAlertSecs e.markedSpam
     isNoise verdict = verdict `elem` [Issues.SignalSpam, Issues.SignalFlapping]
