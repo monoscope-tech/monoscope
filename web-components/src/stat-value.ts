@@ -14,7 +14,8 @@ export const formatNumber = (n: number | null | undefined): string => {
   if (!Number.isInteger(n)) {
     if (abs >= 100) return Math.round(n).toString();
     if (abs >= 10) return parseFloat(n.toFixed(1)).toString();
-    return parseFloat(n.toFixed(2)).toString();
+    // Two significant digits below 0.1, so an axis stepping by 0.005 does not repeat a label.
+    return parseFloat(abs < 0.1 ? n.toPrecision(2) : n.toFixed(2)).toString();
   }
   return n.toString();
 };
@@ -115,6 +116,6 @@ export const formatStatValue = (value: number, unit: string, decimals?: number |
   const suffix = prefix ? '' : (({ '': '', '1': '', '{}': '', By: ' bytes' } as Record<string, string>)[unit] ?? ` ${unit}`);
   if (decimals != null) return `${prefix}${value.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}${suffix}`;
   if (value === 1 && /^[a-z]{2,}s$/i.test(unit)) return `1 ${unit.slice(0, -1)}`;
-  // A non-zero value below the display precision (a rare error rate) must not read as 0.
-  return value > 0 && value < 0.01 ? `<${prefix}0.01${suffix}` : `${prefix}${formatNumber(value)}${suffix}`;
+  // Stats keep two decimals, as the server's formatStatValue does. A non-zero value below that (a rare error rate) must not read as 0.
+  return value > 0 && value < 0.01 ? `<${prefix}0.01${suffix}` : `${prefix}${formatNumber(parseFloat(value.toFixed(2)))}${suffix}`;
 };
