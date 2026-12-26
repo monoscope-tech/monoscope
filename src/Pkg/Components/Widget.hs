@@ -8,6 +8,7 @@ import Control.Lens
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as AE.KeyMap
+import Data.Aeson.TH qualified as AETH
 import Data.Base64.Types qualified as B64
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isAlpha, isDigit, isHexDigit)
@@ -76,7 +77,6 @@ data Query = Query
   }
   deriving stock (Generic, Show, THS.Lift)
   deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Query
 
 
 data Layout = Layout
@@ -439,10 +439,83 @@ data Widget = Widget
   , awaitingInput :: Maybe Awaiting -- runtime: the empty pickers its query needs; it asks for them and runs nothing
   }
   deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.RejectUnknownFields, DAE.FieldLabelModifier '[DAE.StripPrefix "w", DAE.CamelToSnake, DAE.Rename "arning_threshold" "warning_threshold"]] Widget
+  deriving anyclass (Default, NFData)
   -- Widget's nested types have no ToSchema; document it as an open JSON value.
   deriving (ToSchema) via JsonValueSchema Widget
+
+
+data WidgetDataset = WidgetDataset
+  { source :: AE.Value
+  , rowsPerMin :: Maybe Double
+  , value :: Maybe Double
+  , from :: Maybe Int
+  , to :: Maybe Int
+  , stats :: Maybe Charts.MetricsStats
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetDataset
+  deriving (FromHttpApiData) via JSONHttpApiData WidgetDataset
+
+
+data WidgetAxis = WidgetAxis
+  { label :: Maybe Text
+  , showAxisLabel :: Maybe Bool
+  , series :: Maybe [WidgetAxis]
+  , showOnlyMaxLabel :: Maybe Bool
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetAxis
+  deriving (FromHttpApiData) via JSONHttpApiData WidgetAxis
+
+
+data TableColumn = TableColumn
+  { field :: Text
+  , title :: Text
+  , unit :: Maybe Text
+  , sortable :: Maybe Bool
+  , copyable :: Maybe Bool
+  , link :: Maybe Text
+  , width :: Maybe Text
+  , align :: Maybe Text
+  , progress :: Maybe ProgressScale
+  , progressVariant :: Maybe Text -- "default", "info", "error", etc.
+  , columnType :: Maybe ColumnType -- default CTText
+  , decimals :: Maybe Int -- Fixed decimals for a number column, so one column reads at one precision (Apdex 1.00 / 0.99)
+  , hidden :: Maybe Bool -- Carried for links (@{{row.<field>}}@) but not rendered
+  , description :: Maybe Text -- Header tooltip, e.g. what an abbreviation stands for
+  , tooltip :: Maybe Text -- Cell tooltip; a template over @{{row.<field>}}@
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+
+
+data RowClickAction = RowClickAction
+  { setVariable :: Maybe Text
+  , value :: Maybe Text
+  , navigateToTab :: Maybe Text
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake RowClickAction
+  deriving (FromHttpApiData) via JSONHttpApiData RowClickAction
+
+
+-- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
+newtype Awaiting = Awaiting (NonEmpty (Text, Text))
+  deriving stock (Generic, Show, THS.Lift)
+  deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
+  deriving (FromHttpApiData) via JSONHttpApiData Awaiting
+
+
+-- Generic decoding rebuilds every field name from its String for each object it reads, which took most of the
+-- time to load a dashboard; the splice names the fields at compile time. It sees only the types above it.
+$(foldMap (AETH.deriveJSON (DAE.aesonOptions @'[DAE.FieldLabelModifier '[DAE.CamelToSnake]])) [''Query, ''TableColumn])
+$(AETH.deriveJSON (DAE.aesonOptions @'[DAE.OmitNothingFields, DAE.RejectUnknownFields, DAE.FieldLabelModifier '[DAE.StripPrefix "w", DAE.CamelToSnake, DAE.Rename "arning_threshold" "warning_threshold"]]) ''Widget)
+
+
+deriving anyclass instance FromForm Widget
 
 
 instance ToHtml Widget where
@@ -488,20 +561,6 @@ instance AE.FromJSON ModelWidget where
 
 modelWidget :: ModelWidget -> Widget
 modelWidget (ModelWidget widget) = widget
-
-
-data WidgetDataset = WidgetDataset
-  { source :: AE.Value
-  , rowsPerMin :: Maybe Double
-  , value :: Maybe Double
-  , from :: Maybe Int
-  , to :: Maybe Int
-  , stats :: Maybe Charts.MetricsStats
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetDataset
-  deriving (FromHttpApiData) via JSONHttpApiData WidgetDataset
 
 
 -- | The query to run for a widget, paired with the row shape it decodes into.
@@ -610,51 +669,6 @@ foldSeries n md = case V.toList md.headers of
               , Charts.dataset = md.dataset <&> \r -> V.fromList $ join (r V.!? 0) : map (join . (r V.!?) . snd) kept <> [restSum r]
               }
   _ -> md
-
-
-data WidgetAxis = WidgetAxis
-  { label :: Maybe Text
-  , showAxisLabel :: Maybe Bool
-  , series :: Maybe [WidgetAxis]
-  , showOnlyMaxLabel :: Maybe Bool
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetAxis
-  deriving (FromHttpApiData) via JSONHttpApiData WidgetAxis
-
-
-data TableColumn = TableColumn
-  { field :: Text
-  , title :: Text
-  , unit :: Maybe Text
-  , sortable :: Maybe Bool
-  , copyable :: Maybe Bool
-  , link :: Maybe Text
-  , width :: Maybe Text
-  , align :: Maybe Text
-  , progress :: Maybe ProgressScale
-  , progressVariant :: Maybe Text -- "default", "info", "error", etc.
-  , columnType :: Maybe ColumnType -- default CTText
-  , decimals :: Maybe Int -- Fixed decimals for a number column, so one column reads at one precision (Apdex 1.00 / 0.99)
-  , hidden :: Maybe Bool -- Carried for links (@{{row.<field>}}@) but not rendered
-  , description :: Maybe Text -- Header tooltip, e.g. what an abbreviation stands for
-  , tooltip :: Maybe Text -- Cell tooltip; a template over @{{row.<field>}}@
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake TableColumn
-
-
-data RowClickAction = RowClickAction
-  { setVariable :: Maybe Text
-  , value :: Maybe Text
-  , navigateToTab :: Maybe Text
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake RowClickAction
-  deriving (FromHttpApiData) via JSONHttpApiData RowClickAction
 
 
 -- | Widget's project id as Text, or empty when absent.
@@ -1481,13 +1495,6 @@ awaitingInput_ widget missing =
       WTTopList -> "fill this list"
       WTLogs -> "list these events"
       _ -> "draw this chart"
-
-
--- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
-newtype Awaiting = Awaiting (NonEmpty (Text, Text))
-  deriving stock (Generic, Show, THS.Lift)
-  deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
-  deriving (FromHttpApiData) via JSONHttpApiData Awaiting
 
 
 -- | A template's card link, with its project and dashboard placeholders resolved. Widget JSON
