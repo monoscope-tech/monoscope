@@ -428,6 +428,7 @@ data Widget = Widget
   , sqlSig :: Maybe Text -- runtime: 'sqlSignature' of sql/rollupSql, so a viewer's request may run them
   , pngProfile :: Maybe PngProfile
   , dbSource :: Maybe Hasql.SqlSource -- Nothing = default routing
+  , pickers :: Maybe Awaiting -- runtime: every dashboard picker its query uses, so a refetch can tell which are empty
   , awaitingInput :: Maybe Awaiting -- runtime: the empty pickers its query needs; it asks for them and runs nothing
   }
   deriving stock (Generic, Show, THS.Lift)
@@ -545,7 +546,7 @@ instance AE.FromJSON ModelWidget where
     pure $ ModelWidget $ transformOf (#children . _Just . traverse) (#dataset .~ Nothing) widget
     where
       safe widget =
-        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl, isJust widget.awaitingInput])
+        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl, isJust widget.pickers, isJust widget.awaitingInput])
           && all (isNothing . (.sql)) (fold widget.queries)
           && all (isNothing . (.link)) (fold widget.columns)
           && all safe (fold widget.children)
