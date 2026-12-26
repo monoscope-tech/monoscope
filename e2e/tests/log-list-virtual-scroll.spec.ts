@@ -251,3 +251,21 @@ test("deep paging and live delivery preserve the row under the reader", async ({
   expect(result.buffered).toBe(400);
   expect(result.liveRowsVisible).toBe(false);
 });
+
+// Regression: the page painted with its chart and filters, then scripts hid both at phone width and
+// the list below jumped up 268px.
+test('on a phone the timeline and filters start hidden, so the list does not jump', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const tops: Set<number> = ((window as any).__tops = new Set());
+    const look = () => { const list = document.getElementById('logs_list_container'); if (list) tops.add(Math.round(list.getBoundingClientRect().top)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  const hide = page.getByRole('checkbox', { name: 'Hide timeline' });
+  await expect(hide).toBeChecked();
+  await expect(page.locator('#toggle-filters')).toBeChecked();
+  expect(await page.evaluate(() => [...(window as any).__tops])).toHaveLength(1);
+  await hide.uncheck();
+  await expect(page.locator('.timeline').first()).toBeVisible();
+});
