@@ -225,9 +225,9 @@ allTools spec nlSearch =
               estTokens t = (T.length t + 3) `div` 4
               priced analysis = ProjectsM.pricedTokens (aiPriceMicrousd cfg.aiInputMicrousdPerMillionTokens) (aiPriceMicrousd cfg.aiOutputMicrousdPerMillionTokens) (estTokens prompt) (estTokens analysis)
           ProjectsM.meteredAI pid cfg.openaiModel ProjectsM.UsageMcp (estTokens prompt) priced (ELLM.callLLM cfg.openaiModel prompt cfg.openaiApiKey) <&> \case
-            Nothing -> toolError "LLM call failed: this project has used today's AI allowance"
-            Just (Left err) -> toolError ("LLM call failed: " <> err)
-            Just (Right analysis) -> okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
+            Left _ -> toolError "LLM call failed: this project has used today's AI allowance"
+            Right (Left err) -> toolError ("LLM call failed: " <> err)
+            Right (Right analysis) -> okResult $ AE.object ["issue" AE..= issue, "analysis" AE..= analysis]
 
     intArg :: Text -> AE.Object -> Maybe Int
     intArg k o = floor <$> (KM.lookup (AK.fromText k) o >>= preview _Number)

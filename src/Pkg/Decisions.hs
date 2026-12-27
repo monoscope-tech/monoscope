@@ -81,7 +81,7 @@ settle p
 
 
 -- | Why no answers came back. 'NotConfigured' is a deployment choice, not a fault.
-data DecisionFailure = NotConfigured | AllowanceSpent | MissingAnswers | RequestFailed Text
+data DecisionFailure = NotConfigured | Refused Projects.AIRefusal | MissingAnswers | RequestFailed Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.ToJSON)
 
@@ -154,7 +154,7 @@ decideWithUsage config pid source facts judgment = answers <&> (>>= \reply -> (,
     answers
       | T.null config.typesafeApiKey = pure $ Left NotConfigured
       | null questions = pure $ Right $ ELLM.unmetered mempty
-      | otherwise = fromMaybe (Left AllowanceSpent) <$> Projects.meteredAI pid config.typesafeModel source estimate priced (first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions))
+      | otherwise = either (Left . Refused) id <$> Projects.meteredAI pid config.typesafeModel source estimate priced (first RequestFailed <$> ELLM.decide config.typesafeApiKey (ELLM.Decision config.typesafeModel facts questions))
     estimate = Projects.estimatedTokens (facts, questions)
     priced reply = Projects.pricedTokens (Config.aiPriceMicrousd config.decisionInputMicrousdPerMillionTokens) 0 (maybe estimate (round . (.input)) reply.usage) (maybe 0 (round . (.output)) reply.usage)
 
@@ -167,7 +167,7 @@ decideOr what fallback config pid source facts = decide config pid source facts 
 logFailure :: Log :> es => Text -> DecisionFailure -> Eff es ()
 logFailure what = \case
   NotConfigured -> pass
-  AllowanceSpent -> Log.logInfo what AllowanceSpent
+  failure@(Refused _) -> Log.logInfo what failure
   MissingAnswers -> Log.logAttention what MissingAnswers
   failure@(RequestFailed _) -> Log.logAttention what failure
 

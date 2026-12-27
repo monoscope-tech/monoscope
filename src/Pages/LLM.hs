@@ -1404,7 +1404,8 @@ trySignal pid form = do
     verdict ps = maybe (Evals.unsure, 0.5) (\p -> (verdictOf form.kind (Decisions.settle p), p)) $ viaNonEmpty head ps
     logged answer = answer <$ whenLeft_ answer (Decisions.logFailure "LLM signal trial failed")
     whyNot = \case
-      Decisions.AllowanceSpent -> "AI allowance used up for now"
+      Decisions.Refused ProjectsM.DailyAllowanceSpent -> "AI allowance used up for now"
+      Decisions.Refused ProjectsM.HourlyCallsSpent -> "Hourly limit on tries reached"
       Decisions.NotConfigured; Decisions.MissingAnswers; Decisions.RequestFailed _ -> "Could not be checked"
 
 

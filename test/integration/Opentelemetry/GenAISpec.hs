@@ -273,7 +273,9 @@ spec = around withTestResources do
       dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) `shouldReturn` (9 :: Int)
       dbExec tr [sql| INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) SELECT ?, 'jev', 'signal_trial', 1, 0, 0, ? FROM generate_series(1, 78) |] (pid, now)
       -- trySignal_atOnceSharesTheLimit: each passed the check before any had recorded a call, so five together went past 100.
-      void $ mapConcurrently (const $ draft resolved) [1 .. 5 :: Int]
+      atOnce <- mapConcurrently (const $ draft resolved) [1 .. 5 :: Int]
+      -- trySignal_hourlyLimitIsNotTheAllowance: the rows it refused blamed the project's daily AI allowance, which had plenty left.
+      ordNub [why | Right rows <- map (.tried) atOnce, (_, Left why) <- rows] `shouldMatchList` ["No captured reply", "Hourly limit on tries reached"]
       dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) >>= (`shouldSatisfy` \n -> n > (87 :: Int) && n <= 100)
       answers <$> draft resolved `shouldReturn` Left LLM.TrialsUsedUp
       dbOne tr [sql| SELECT count(*)::int FROM apis.llm_signals WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)

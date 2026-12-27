@@ -1519,15 +1519,15 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
           response <- Projects.meteredAI config.projectId (show request.model) source estimate usage $ ELLM.callAgenticChat step.history request apiKey
           void $ requireConfigAccess config
           case response of
-            Nothing -> do
+            Left _ -> do
               record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
               Log.logAttention "AI turn refused: the project's daily AI allowance is spent" (AE.object ["project_id" AE..= config.projectId])
               pure $ Left aiBudgetSpent
-            Just (Left err) -> do
+            Right (Left err) -> do
               record $ Investigations.ModelReturned step.iteration Investigations.ModelRequestFailed
               Log.logAttention "LLM API error" (AE.object ["error" AE..= show @Text err])
               pure $ Left "LLM service temporarily unavailable"
-            Just (Right (ELLM.Reply message _)) -> do
+            Right (Right (ELLM.Reply message _)) -> do
               -- Calls the round did not offer are dropped from the message too: a call left without a result is rejected by the provider.
               let requested = fromMaybe [] $ LLM.toolCalls $ LLM.messageData message
                   offered t = not finalRound || offeredBy request t
@@ -1698,7 +1698,7 @@ callRoutineLLM config model context task = do
 -- | 'Projects.meteredAI' for one prompt, priced by @config@ (unpriced without one); a spent allowance is a 'Left'.
 meteredLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Maybe Config.EnvConfig -> Projects.ProjectId -> Projects.AIUsageSource -> Text -> Text -> Text -> Eff es (Either Text Text)
 meteredLLM config pid source model apiKey prompt =
-  fromMaybe (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . Projects.estimatedTokens) (ELLM.callLLM model prompt apiKey)
+  fromRight (Left aiBudgetSpent) <$> Projects.meteredAI pid model source estimate (pricedUsage config estimate . Projects.estimatedTokens) (ELLM.callLLM model prompt apiKey)
   where
     estimate = Projects.estimatedTokens prompt
 
