@@ -4940,7 +4940,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
   it "proofSetup_failedBuildCannotLaunchPreparedBinary" \_ -> withTemp "proof-build" \bin -> do
     whenJustM (findExecutable "true") \true -> createFileLink true (bin </> "asciinema")
     let setupScript = "false\ntouch " <> toText (bin </> "stale")
-    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just setupScript) "true"]
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ proofScriptIn bin (Just setupScript) "true"]
     doesFileExist (bin </> "stale") `shouldReturn` False
     (.stage) <$> Media.setupReach (decodeUtf8 out) `shouldBe` Just Agent.SetupFailed
 
@@ -4948,24 +4948,24 @@ spec = around withTestResources $ describe "Production impact reviews" do
   -- took with it, so the agent repairing the setup saw one curl line.
   it "proofSetupFailure_returnsTheSetupsOwnLogs" \_ -> withTemp "proof-setup" \bin -> do
     whenJustM (findExecutable "true") \true -> createFileLink true (bin </> "asciinema")
-    let dying = "mkdir -p /tmp/proof && echo 'Variable not found for: POSTMARKAPP_API_TOKEN' > /tmp/proof/app.log && echo 'app did not answer' && exit 1"
-    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just dying) "true"]
+    let dying = "mkdir -p " <> toText bin <> "/proof && echo 'Variable not found for: POSTMARKAPP_API_TOKEN' > " <> toText bin <> "/proof/app.log && echo 'app did not answer' && exit 1"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ proofScriptIn bin (Just dying) "true"]
     (Media.setupReach (decodeUtf8 out) >>= (.failure)) `shouldSatisfy` any ("POSTMARKAPP_API_TOKEN" `T.isInfixOf`)
 
   -- Talstack #808: the app answered 500 on both revisions and setup was graded as reaching it.
   it "proofSetup_appAnswering500_onlyRanAndReturnsItsLogs" \_ -> withTemp "proof-setup-500" \bin -> do
     whenJustM (findExecutable "true") \true -> createFileLink true (bin </> "asciinema")
-    let broken = "mkdir -p /tmp/proof && echo 'KeyError: SESSION_SECRET' > /tmp/proof/app.log && (python3 -c 'import http.server as h, os, threading\nclass H(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(500); s.end_headers()\nthreading.Timer(20, os._exit, [0]).start()\nh.HTTPServer((\"127.0.0.1\", 47311), H).serve_forever()' &) && until curl -s -o /dev/null 127.0.0.1:47311; do sleep 0.1; done && echo http://127.0.0.1:47311/ > /tmp/proof/app-url"
-    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript (Just broken) "true"]
+    let broken = "mkdir -p " <> toText bin <> "/proof && echo 'KeyError: SESSION_SECRET' > " <> toText bin <> "/proof/app.log && (python3 -c 'import http.server as h, os, threading\nclass H(h.BaseHTTPRequestHandler):\n  def do_GET(s): s.send_response(500); s.end_headers()\nthreading.Timer(20, os._exit, [0]).start()\nh.HTTPServer((\"127.0.0.1\", 47311), H).serve_forever()' &) && until curl -s -o /dev/null 127.0.0.1:47311; do sleep 0.1; done && echo http://127.0.0.1:47311/ > " <> toText bin <> "/proof/app-url"
+    (_, out) <- readProcessStdout $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ proofScriptIn bin (Just broken) "true"]
     let reach = Media.setupReach (decodeUtf8 out)
     (.stage) <$> reach `shouldBe` Just Agent.SetupRan
     (reach >>= (.failure)) `shouldSatisfy` any (\failure -> all (`T.isInfixOf` failure) ["answered HTTP 500", "SESSION_SECRET"])
 
   it "proofRecording_verboseTestRetainsFailureWithinCastLimit" \_ -> withTemp "proof-tail" \bin -> do
-    writeFileText (bin </> "asciinema") "#!/bin/sh\ncp verbose.cast /tmp/monoscope-proof.cast\necho 1 > /tmp/monoscope-proof.status\n"
+    writeFileText (bin </> "asciinema") "#!/bin/sh\ncp verbose.cast monoscope-proof.cast\necho 1 > monoscope-proof.status\n"
     void $ readProcessStdout_ $ proc "chmod" ["+x", bin </> "asciinema"]
     writeFileText (bin </> "verbose.cast") $ "{\"version\":2,\"width\":110,\"height\":32}\n" <> T.replicate 600 ("[2,\"o\",\"" <> T.replicate 1000 "x" <> "\"]\n") <> "[3,\"o\",\"assertion failed\"]\n"
-    (_, out) <- readProcessStdout $ setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ Media.proofScript Nothing "false"]
+    (_, out) <- readProcessStdout $ setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "bash" ["-c", toString $ proofScriptIn bin Nothing "false"]
     (cast, output) <- either (fail . toString) pure $ Media.proofCast $ toStrict out
     BS.length cast `shouldSatisfy` (<= 524288)
     output `shouldSatisfy` \txt -> "omitted" `T.isInfixOf` txt && "assertion failed" `T.isSuffixOf` txt
@@ -4978,7 +4978,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     let run args = decodeUtf8 @Text . snd <$> readProcessStdout (setWorkingDir bin $ setEnv [("PATH", bin <> ":/usr/bin:/bin")] $ proc "env" $ map toString args)
         check setupScript command = do
           prefix <- Workspace.testPrefix \script -> run ["bash", "-c", script]
-          let script = T.replace "/tmp/" (toText fixture <> "/") $ Media.proofScript setupScript command
+          let script = proofScriptIn fixture setupScript command
           out <- run $ prefix <> ["bash", "-c", script, "/run/monoscope-regression.sh"]
           pure $ T.isInfixOf "monoscope-proof-failed: exit 18" out
     -- #1355 ran tmp-postgres without the extension its migrations require.
@@ -7888,3 +7888,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
         damagedPackage <- fetch "normal" H.methodGet (path <> "/publication.tar") [authorization]
         H.statusCode damagedPackage.simpleStatus `shouldBe` 503
         damagedPackage.simpleBody `shouldBe` ""
+
+
+-- | The proof script with its files in @dir@. It owns /tmp in its VM; here every shard shares one, and a script
+-- ran whichever setup another shard had just written there.
+proofScriptIn :: FilePath -> Maybe Text -> Text -> Text
+proofScriptIn dir setupScript = T.replace "/tmp/" (toText dir <> "/") . Media.proofScript setupScript
