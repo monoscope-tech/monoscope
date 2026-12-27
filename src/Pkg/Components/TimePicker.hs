@@ -252,12 +252,12 @@ liveDataControls_ submitForm currentRange targetIdM liveDataMode =
           transportBtn "Previous time window" "" [[__|on click call window.shiftTimeRange(-1, me.closest('[data-time-transport]'))|]]
             $ faSprite_ "chevron-left" "regular" "h-3.5 w-3.5 text-iconNeutral opacity-80"
           transportDivider
-          transportBtn "Pause live updates" " relative isolate min-w-24 overflow-hidden px-3" [data_ "live-toggle" "", term "hx-live:aria-label" "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')", term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]] do
+          transportBtn "Pause live updates" " relative isolate min-w-9 2xl:min-w-24 overflow-hidden px-3" (data_ "live-toggle" "" : [term ("hx-live:" <> a) "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')" | a <- ["aria-label", "data-tippy-content"]] <> [term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]]) do
             -- Fills until the next refresh; main.ts drives it from the refresh timer.
             span_ [class_ "pointer-events-none absolute inset-0 -z-10 hidden origin-left scale-x-0 bg-fillBrand-weak group-data-[state=live]/transport:block", data_ "refresh-progress" "", Aria.hidden_ "true"] ""
             span_ [data_ "pause-icon" "", class_ "hidden items-center justify-center align-middle leading-none group-data-[state=live]/transport:inline-flex"] $ faSprite_ "pause" "solid" "h-3.5 w-3.5 text-iconBrand"
             span_ [data_ "play-icon" "", class_ "inline-flex items-center justify-center align-middle leading-none translate-x-px group-data-[state=live]/transport:hidden"] $ faSprite_ "play" "solid" "h-3.5 w-3.5 text-iconNeutral"
-            span_ [data_ "refresh-label" "", class_ "hidden lg:inline text-xs font-medium leading-none", term "hx-live:text" "closest('[data-time-transport]').data.state == 'live' ? 'Pause' : closest('[data-time-transport]').data.state == 'historical' ? 'Historical' : 'Resume'"] "Pause"
+            span_ [data_ "refresh-label" "", class_ "hidden 2xl:inline text-xs font-medium leading-none", term "hx-live:text" "closest('[data-time-transport]').data.state == 'live' ? 'Pause' : closest('[data-time-transport]').data.state == 'historical' ? 'Historical' : 'Resume'"] "Pause"
           transportDivider
           transportBtn "Next time window" " disabled:bg-transparent disabled:text-textDisabled" [data_ "next-window" "", term "hx-live:disabled" "closest('[data-time-transport]').data.live == 'true'", [__|on click call window.shiftTimeRange(1, me.closest('[data-time-transport]'))|]]
             $ faSprite_ "chevron-right" "regular" "h-3.5 w-3.5 text-iconNeutral opacity-80"
@@ -298,7 +298,7 @@ timepicker_ submitForm currentRange targetPr = do
       faSprite_ "calendar" "regular" "h-4 w-4 text-iconNeutral max-md:hidden"
       let attrs = maybe [] (\(s, e) -> [data_ "start" s, data_ "end" e]) currentRange
       span_ (attrs ++ [class_ "inline-block min-w-0 leading-snug text-left whitespace-normal md:whitespace-nowrap", id_ $ targetPr <> "-currentRange"]) $ toHtml displayRange
-      span_ [id_ $ targetPr <> "-offsetIndicator", class_ "text-xs text-textWeak max-md:hidden"] "UTC+0"
+      span_ [id_ $ targetPr <> "-offsetIndicator", class_ "text-xs text-textWeak max-2xl:hidden"] "UTC+0"
       faSprite_ "chevron-down" "regular" "h-3 w-3"
 
   -- The id stops a cross-page morph soft-matching this wrapper onto its popover; DaisyUI's discrete

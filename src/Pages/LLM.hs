@@ -516,7 +516,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       -- In the page header, where phones need the room for the tabs and get them here instead.
       jumps_ :: Html ()
       jumps_ = forM_ ([("list-tree", "LLM calls", llmCallsUrl pid window.sinceQuery window.fromQuery window.toQuery), ("dashboard", "Dashboard", urls.llmDashboardRedirect pid [])] :: [(Text, Text, Text)]) \(icon, label, to') ->
-        a_ [class_ "btn btn-sm", href_ to', Aria.label_ label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-lg:hidden"] (toHtml label)
+        a_ [class_ "btn btn-sm", href_ to', Aria.label_ label, data_ "tippy-content" label, data_ "preserve-page-context" ""] $ faSprite_ icon "regular" "h-3.5 w-3.5" >> span_ [class_ "max-2xl:hidden"] (toHtml label)
       path = T.takeWhile (/= '?')
       -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM

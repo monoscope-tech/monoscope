@@ -1291,9 +1291,10 @@ scopePicker_ scope selected options =
           <> popoverTrigger_ popId
       )
       do
-        span_ [class_ "group-aria-busy:hidden"] $ faSprite_ icon "regular" "w-3.5 h-3.5 text-iconNeutral"
+        span_ [class_ $ "group-aria-busy:hidden" <> bool "" " md:max-2xl:hidden" (isJust selected)] $ faSprite_ icon "regular" "w-3.5 h-3.5 text-iconNeutral"
         span_ [class_ "hidden group-aria-busy:block"] $ faSprite_ "spinner" "regular" "w-3.5 h-3.5 animate-spin text-iconBrand"
-        span_ [class_ "max-w-32 truncate font-normal text-textWeak max-md:hidden", id_ $ popId <> "-label"] $ toHtml $ fromMaybe shortFallback selected
+        -- Until the bar has room to spare a scope is its value, or its icon when unset: the page's tabs come first.
+        span_ [class_ $ "truncate font-normal text-textWeak max-md:hidden " <> maybe "max-w-32 max-2xl:hidden" (const "max-w-20 2xl:max-w-32") selected, id_ $ popId <> "-label"] $ toHtml $ fromMaybe shortFallback selected
         faSprite_ "chevron-down" "regular" "w-3 h-3 text-iconNeutral"
     Components.pickerPopover_ popId "dropdown-end mt-1 w-72" []
       $ Components.pickerCard_
