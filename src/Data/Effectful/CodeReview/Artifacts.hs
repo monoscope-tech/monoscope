@@ -268,10 +268,15 @@ verifyCandidate store repository result directory = do
 -- >>> import Data.Text qualified as T
 
 
+-- Files that decide what a repository's CI runs, with its secrets, as soon as a fix is pushed.
+pipelines :: [String]
+pipelines = [".github/workflows", ".github/actions", ".circleci", ".buildkite", ".woodpecker", ":(glob)**/.gitlab-ci.yml", ":(glob)**/Jenkinsfile*", ".travis.yml", ".drone.yml", ".woodpecker.yml", ".cirrus.yml", "appveyor.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml"]
+
+
 applyCandidate :: ([String] -> IO Text) -> FilePath -> IO ()
 applyCandidate git patch = do
   void $ git ["apply", "--index", patch]
-  void $ git ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--", ".github/workflows", ".github/actions"]
+  void $ git $ ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--"] <> pipelines
   git ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", "--src-prefix=a/"] >>= either (throwIO . userError . toString) pure . checkFixDiff
 
 

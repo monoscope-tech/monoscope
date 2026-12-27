@@ -853,6 +853,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
     renamed `shouldSatisfy` T.isInfixOf "rename from"
     traverse capture [muted, weaker, unconditional, expectedFailure, renamed, detached] `shouldReturn` replicate 6 False
     traverse capture [extended, registered] `shouldReturn` [True, True]
+    -- What a CI provider runs, in any provider's own files, stays the repository's to change.
+    pipelines <- forM ([".github/workflows/ci.yml", ".circleci/config.yml", ".buildkite/pipeline.yml", ".gitlab-ci.yml", "deploy/Jenkinsfile", "docs/circleci.md"] :: [FilePath]) \file -> stagedPatch repository [(file, "run: test\n")]
+    traverse capture pipelines `shouldReturn` [False, False, False, False, False, True]
 
   it "nativeSession_resumesFixAdmissionAndPeerWithoutRepeatingCompletedWork" \_ -> CLI.withCliBin \cli -> withTemp "native-sdk-fix" \directory -> do
     image <- guestImage
@@ -3132,17 +3135,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     peer <- maybe (fail "Native publication review attempt missing") pure =<< runQueryEffect tr (Usage.startAttempt testPid (Usage.Fix result.runId) "fixture" "native-publication")
     dbExec tr "UPDATE projects.issue_fix_jobs SET result = ?, verified_result = ?, investigation = '{}'::jsonb, checkpoint_investigation = '{}'::jsonb, explanation = ?, media_retained_at = now(), review_attempt_id = ?, review_rationale = 'Fixture independent approval', finished_at = now() WHERE run_id = ?" (Aeson result, Aeson result, Aeson cacheRepair, peer, result.runId)
     completed <- maybe (fail "Native publication capability missing") pure =<< runQueryEffect tr (Fixes.publicationForUser testPid result.runId user)
-    -- The publish job tries the project's personal tokens first; one that cannot push falls back to the App
-    -- installation, whose pull request links Monoscope-signed media. The issue records the PR once.
+    -- The App installation opens the pull request, never a token a member saved for reading repositories.
+    -- The issue records the PR once.
     void $ runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "ada" Nothing (Just "ghp_fixture")
     app <- githubApp tr
     attempts <- newIORef []
     let opened = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" result.head "source" "media" True Publication.Open
         publisher = interpret \env -> \case
           Publication.PublishFix _ credential _ accept -> localSeqUnliftIO env \unlift -> do
-            let installation = case credential of Publication.Installation _ -> True; Publication.Personal _ -> False
-            modifyIORef' attempts (installation :)
-            if installation then Left Publication.NotConfigured <$ unlift (accept opened) else pure $ Left Publication.AccessRevoked
+            modifyIORef' attempts (credential.token :)
+            Left Publication.NotConfigured <$ unlift (accept opened)
         responses pulls readable url
           | "/pulls?state=open" `T.isInfixOf` url = Just <$> pulls
           | readable && "/pulls/7" `T.isSuffixOf` url = pure $ Just $ pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1
@@ -3165,9 +3167,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     readIORef attempts `shouldReturn` []
     retries `shouldReturn` (1 :: Int)
     -- The issue links the PR only once its review is asked for, so a failed ask is retried rather than lost.
-    listing <- newIORef AE.Null
-    publishWith (atomicModifyIORef' listing (AE.Array mempty,)) False
-    readIORef attempts `shouldReturn` [True]
+    publishJob False
+    readIORef attempts `shouldReturn` ["fixture-token"]
     -- The draft exists even if its proof request fails.
     html <- toStrict . renderText <$> runAuthHandler tr (CodeContextPage.issueFixEvidenceH testPid result.runId)
     html `shouldSatisfy` T.isInfixOf opened.url
@@ -3187,8 +3188,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
       pr <- parse AE.parseJSON $ withKey "state" (AE.String prState) $ withKey "draft" (AE.Bool draft) $ pullRequestAt (T.replicate 40 "d") (Fixes.revisionText result.head) 1
       void $ runQueryEffect tr $ Reviews.receiveEvent Nothing $ Reviews.pullRequestEvent (T.toLower mapping.owner) (T.toLower mapping.repo) installation 7 pr
       proving `shouldReturn` expected
-    tried <- readIORef attempts
-    tried `shouldBe` [True, False, True, False, True]
+    readIORef attempts `shouldReturn` replicate 3 "fixture-token"
     dbOne tr "SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' AND metadata->>'url' = ?" (result.issueId, opened.url) `shouldReturn` (1 :: Int)
     -- Talstack #818 put the requested change before the mention in an inline comment.
     let feedback cid body =
@@ -3283,23 +3283,30 @@ spec = around withTestResources $ describe "Production impact reviews" do
         oldBody = "Old description\n\n" <> Artifacts.fixMarker result saved <> "\n\n<!-- monoscope-fix-media:video:a -->\nhttps://v\n\n<!-- monoscope-fix-media:diagram:b -->\n![Reproduction, inferred cause, and verified fix](https://d)\n\n<!-- codesmith:footer -->"
         refreshed = target.description <> "\n\n<!-- codesmith:footer -->"
         side sha = AE.object ["ref" AE..= target.branch, "sha" AE..= sha, "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]]
-        refresh body = fmap fst $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ flip githubResponses (Impact.refreshFixPullRequest testPid result.runId) \url ->
+        refresh :: Text -> Text -> IO [(Text, LByteString)]
+        refresh visibility body = fmap fst $ runTestBgRecordingHTTP frozenTime tr $ Reader.local (\ctx -> ctx{config = app}) $ flip githubResponses (Impact.refreshFixPullRequest testPid result.runId) \url ->
           pure
             $ Just
             $ if
               -- GitHub's pull request list omits @merged@; only a single pull request carries it.
               | "/pulls?state=all" `T.isInfixOf` url -> AE.toJSON ([AE.object ["number" AE..= (7 :: Int), "html_url" AE..= opened.url, "body" AE..= body, "state" AE..= ("open" :: Text), "draft" AE..= True, "merged_at" AE..= AE.Null, "head" AE..= side (Fixes.revisionText result.head), "base" AE..= side (Fixes.revisionText base)]] :: [AE.Value])
               | "/pulls/7" `T.isSuffixOf` url -> AE.object ["number" AE..= (7 :: Int), "html_url" AE..= opened.url, "body" AE..= body, "state" AE..= ("open" :: Text), "draft" AE..= True, "merged" AE..= False, "changed_files" AE..= (1 :: Int), "updated_at" AE..= ("2025-01-01T00:00:00Z" :: Text), "head" AE..= side (Fixes.revisionText result.head), "base" AE..= side (Fixes.revisionText base)]
-              | otherwise -> AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= ("private" :: Text), "permissions" AE..= AE.object ["push" AE..= True]]
+              | otherwise -> AE.object ["full_name" AE..= ("impact-org/checkout" :: Text), "visibility" AE..= visibility, "permissions" AE..= AE.object ["push" AE..= True]]
         edits calls = [edit | (url, sent) <- calls, any (`T.isSuffixOf` url) ["/pulls/7", "/issues/7/labels"], Just edit <- [AE.decode @AE.Value sent]]
     -- Older fix PRs were never asked for a review.
     dbExec tr "DELETE FROM projects.pr_review_runs" ()
-    edits <$> refresh oldBody `shouldReturn` [AE.object ["labels" AE..= (["severity: critical", "monoscope: fix"] :: [Text])], AE.object ["title" AE..= ("fix(test-service): preserve retry tokens" :: Text), "body" AE..= refreshed]]
+    edits <$> refresh "private" oldBody `shouldReturn` [AE.object ["labels" AE..= (["severity: critical", "monoscope: fix"] :: [Text])], AE.object ["title" AE..= ("fix(test-service): preserve retry tokens" :: Text), "body" AE..= refreshed]]
     proving `shouldReturn` (1 :: Int)
-    edits <$> refresh refreshed `shouldReturn` []
+    edits <$> refresh "private" refreshed `shouldReturn` []
     -- A rerun neither rewrites the current body nor asks for the review again.
     proving `shouldReturn` (1 :: Int)
-    credential <- either (fail . show) pure $ Publication.personalCredential $ GitSync.PersonalToken "ghp_fixture"
+    -- publicRepository_fixPullRequestNamesOnlyTheIssueLink: anyone can read it, so nothing in it comes from production.
+    dbExec tr "DELETE FROM projects.pr_review_runs" ()
+    published' <- foldMap (decodeUtf8 @Text . toStrict . AE.encode) . edits <$> refresh "public" oldBody
+    published' `shouldContainAll` ["/issues/" <> result.issueId.toText, "codesmith:footer"]
+    for_ (["Retain retry tokens", "test-service", "critical", "affected", "first seen", T.take 20 result.rootCause, "retry tokens"] :: [Text]) \detail -> published' `shouldNotSatisfy` T.isInfixOf detail
+    dbOne tr "SELECT request->>'focus' FROM projects.pr_review_runs" () >>= (`shouldNotSatisfy` T.isInfixOf "Retain retry tokens")
+    let credential = Publication.Installation "ghp_fixture"
     stages <- newIORef []
     accepted <- newIORef []
     httpRequests <- newIORef []
@@ -3354,7 +3361,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     writeIORef changedRemoteBody (<> "\n\n<!-- codesmith:footer -->")
     isRight <$> runPublisher authorize validate `shouldReturn` True
     writeIORef changedRemoteBody (\text -> text)
-    for_ ([("visibility", Publication.VisibilityChanged), ("denied", Publication.AccessRevoked), ("fork", Publication.PullRequestChanged)] :: [(Text, Publication.Failure)]) \(mode, expected) -> do
+    for_ ([("visibility", Publication.VisibilityChanged), ("fork", Publication.PullRequestChanged)] :: [(Text, Publication.Failure)]) \(mode, expected) -> do
       setMode mode
       failure validate `shouldReturn` Just expected
     setMode "merged"
@@ -6739,7 +6746,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
         edited = T.replicate 40 "e"
         receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" base "source" "media" True Publication.Open
         start = addUTCTime (if retrying then 36 * 3600 else 7200) frozenTime
-        draft = AE.object ["number" AE..= (7 :: Int), "title" AE..= ("fix" :: Text), "html_url" AE..= receipt.url, "body" AE..= ("untrusted-body" :: Text), "head" AE..= AE.object ["sha" AE..= edited]]
+        draft = AE.object ["number" AE..= (7 :: Int), "title" AE..= ("fix" :: Text), "html_url" AE..= receipt.url, "body" AE..= ("untrusted-body" :: Text), "head" AE..= AE.object ["sha" AE..= edited, "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]]]
         respond url
           | "/pulls?" `T.isInfixOf` url = Just $ AE.Array $ V.singleton draft
           | "/compare/" `T.isInfixOf` url = Just $ AE.object ["status" AE..= ("ahead" :: Text)]
@@ -7179,7 +7186,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     alreadyFixed <- seed Issues.RuntimeException "autofix-existing-pr" frozenTime
     Right (routine, _) <- runTestBg frozenTime tr $ Issues.ensureRoutineTemplate (getResponse tr.trSessAndHeader :: Projects.Session).user.id testPid "UTC" Issues.issueAutofixTemplate
     cfg <- githubApp tr
-    let existingPr = AE.object ["number" AE..= (77 :: Int), "title" AE..= ("fix(test-service): already open" :: Text), "body" AE..= ("### Fixes [issue](<https://app.monoscope.tech/p/x/issues/" <> alreadyFixed.toText <> ">)\n\n<!-- monoscope-fix project=x -->" :: Text), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/77" :: Text), "head" AE..= AE.object ["sha" AE..= revision, "ref" AE..= ("monoscope/fix/x/r/c" :: Text)], "user" AE..= AE.object ["login" AE..= ("monoscope-bot[bot]" :: Text)]]
+    let existingPr = AE.object ["number" AE..= (77 :: Int), "title" AE..= ("fix(test-service): already open" :: Text), "body" AE..= ("### Fixes [issue](<https://app.monoscope.tech/p/x/issues/" <> alreadyFixed.toText <> ">)\n\n<!-- monoscope-fix project=x -->" :: Text), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/77" :: Text), "head" AE..= AE.object ["sha" AE..= revision, "ref" AE..= ("monoscope/fix/x/r/c" :: Text), "repo" AE..= AE.object ["full_name" AE..= ("impact-org/checkout" :: Text)]], "user" AE..= AE.object ["login" AE..= ("monoscope-bot[bot]" :: Text)]]
         sweep = void $ runTestBgRecordingHTTP sweepAt tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (\url -> pure $ if "/pulls?" `T.isInfixOf` url then Just (AE.Array $ V.singleton existingPr) else AE.object ["sha" AE..= revision] <$ guard ("/commits/" `T.isInfixOf` url)) $ BackgroundJobs.processBackgroundJob tr.trATCtx $ Jobs.AutofixIssues testPid
         fixed = dbQuery tr "SELECT run.issue_id FROM projects.issue_fix_runs run JOIN projects.issue_fix_jobs job ON job.run_id = run.id ORDER BY run.created_at" ()
     dbExec tr [sql|UPDATE apis.issues SET title = ? WHERE id = ?|] (T.replicate 20 "Vacuum failed ", issue)
@@ -7204,6 +7211,16 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Issues.pauseRoutine testPid routine
     sweep
     fixed `shouldReturn` [Only issue]
+
+  it "autofix_countsOnlyPullRequestsItOpenedAsItsOwn" \tr -> do
+    (_, issue, _) <- fixFixture tr "autofix-lookalike"
+    void $ runTestBg frozenTime tr $ Issues.ensureRoutineTemplate (getResponse tr.trSessAndHeader :: Projects.Session).user.id testPid "UTC" Issues.issueAutofixTemplate
+    cfg <- githubApp tr
+    -- The branch, the body and the login are the author's to choose. A fork's App and a member's branch are not ours either.
+    let lookalike (n :: Int) (repo :: Text) (login :: Text) = AE.object ["number" AE..= n, "title" AE..= ("fix: same issue" :: Text), "body" AE..= ("https://app.monoscope.tech/p/x/issues/" <> issue.toText <> "\n\n<!-- monoscope-fix project=x -->"), "html_url" AE..= ("https://github.com/impact-org/checkout/pull/" <> show @Text n), "head" AE..= AE.object ["sha" AE..= revision, "ref" AE..= ("monoscope/fix/x/r/c" :: Text), "repo" AE..= AE.object ["full_name" AE..= repo]], "user" AE..= AE.object ["login" AE..= login]]
+        listed = [lookalike 78 "someone/checkout" "monoscope-fan", lookalike 79 "someone/checkout" "monoscope-bot[bot]", lookalike 80 "impact-org/checkout" "ada"] :: [AE.Value]
+    void $ runTestBgRecordingHTTP (addUTCTime 7200 frozenTime) tr $ Reader.local (\ctx -> ctx{config = cfg}) $ githubResponses (\url -> pure $ if "/pulls?" `T.isInfixOf` url then Just (AE.toJSON listed) else AE.object ["sha" AE..= revision] <$ guard ("/commits/" `T.isInfixOf` url)) $ Impact.autofixIssues testPid
+    dbQuery tr "SELECT issue_id FROM projects.issue_fix_runs" () `shouldReturn` [Only issue]
 
   -- Shipbubble (2026-12-11): its one service did not name its repository, so the repository had no mapping, every
   -- pull request was NotReviewable with nothing logged, and autofix never ran. A repository-wide mapping covers every
@@ -7663,8 +7680,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
 
     fixed <- maybe (fail "Fixed issue missing") pure =<< runQueryEffect tr (Fixes.fixedIssue testPid issue)
     publicationRequest <- either (fail . show) pure $ Publication.requestFor fixed completedCapability "main" Publication.Private "https://monoscope.example"
-    credential <- either (fail . show) pure $ Publication.personalCredential $ GitSync.PersonalToken "ghp_fixture"
-    leftToMaybe (Publication.personalCredential $ GitSync.AppInstallation 987654) `shouldBe` Just Publication.NativeUnavailable
+    let credential = Publication.Installation "ghp_fixture"
     let receipt = Publication.Receipt 7 "https://github.com/impact-org/checkout/pull/7" completed.head explanation.source (show (hash (toStrict $ AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) True Publication.Open
         authorizePublication _ = pure $ Right ()
         checkPublication _ = pure $ Right ()
@@ -7829,10 +7845,9 @@ spec = around withTestResources $ describe "Production impact reviews" do
           entries <- decodeUtf8 @Text <$> readProcessStdout_ (proc "tar" ["-tf", archive])
           sort (lines entries) `shouldBe` sort (["description.md", "evidence.json", "PUBLISHING.md"] <> Map.keys manifest.files)
           description <- decodeUtf8 @Text <$> readProcessStdout_ (proc "tar" ["-xOf", archive, "description.md"])
-          description `shouldSatisfy` T.isInfixOf "**Proof:** Monoscope's proof and impact review"
-          description `shouldSatisfy` T.isInfixOf ("| | Base " <> T.take 7 (Fixes.revisionText completed.base) <> " | This PR " <> T.take 7 (Fixes.revisionText completed.head) <> " |")
-          description `shouldNotSatisfy` T.isInfixOf "All checks passed"
-          length (words description) `shouldSatisfy` (< 180)
+          -- Nothing says who will read the pull request it goes on, so it names only the issue's page.
+          description `shouldSatisfy` T.isInfixOf ("/issues/" <> completed.issueId.toText)
+          for_ [fixed.title, completed.rootCause, completed.summary] \detail -> description `shouldNotSatisfy` T.isInfixOf detail
           for_ (Map.keys manifest.files) \name ->
             readProcessStdout_ (proc "tar" ["-xOf", archive, toString name]) `shouldReturn` encodeUtf8 name
         publicationDenied <- fetch "unavailable" H.methodGet (path <> "/publication.tar") [authorization]

@@ -6,6 +6,7 @@ import Control.Monad.Trans.Except (throwE)
 import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, nth, _String)
 import Data.Aeson.Types qualified as AET
+import Data.Effectful.AgentArtifacts (plain)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID (UUIDEff)
 import Data.Effectful.Wreq qualified as W
@@ -400,19 +401,20 @@ ticketTitle :: Issues.Issue -> Text
 ticketTitle issue = T.take 250 $ unwords $ words issue.title
 
 
+-- Everything but our own links is text its sender or a model wrote, so it is escaped.
 ticketBody :: Issues.Issue -> Text -> Maybe FixLink -> Text
 ticketBody issue issueUrl fixM =
   T.intercalate "\n\n"
     $ catMaybes
-      [ guarded (not . T.null) $ T.intercalate " · " $ catMaybes [("Service: " <>) <$> issue.service, ("Environment: " <>) <$> issue.environment]
-      , guarded (not . T.null) $ T.strip issue.recommendedAction
+      [ guarded (not . T.null) $ T.intercalate " · " $ catMaybes [("Service: " <>) . plain <$> issue.service, ("Environment: " <>) . plain <$> issue.environment]
+      , guarded (not . T.null) $ T.intercalate "\n" $ map plain $ lines $ T.strip issue.recommendedAction
       , fixLine <$> fixM
       , Just $ "[Open in Monoscope](" <> issueUrl <> ")"
       ]
 
 
 fixLine :: FixLink -> Text
-fixLine fix = "Monoscope opened a pull request for this: [" <> fix.title <> "](" <> fix.url <> ")"
+fixLine fix = "Monoscope opened a pull request for this: [" <> plain fix.title <> "](" <> fix.url <> ")"
 
 
 openKey :: Reader AuthContext :> es => Text -> Eff es (Either TicketError Text)

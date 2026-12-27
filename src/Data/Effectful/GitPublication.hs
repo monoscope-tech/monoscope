@@ -1,4 +1,4 @@
-module Data.Effectful.GitPublication (GitPublication (..), Request, requestFor, publication, Credential (..), credentialToken, personalCredential, Visibility (..), Stage (..), Failure (..), Authorization (..), PullState (..), Receipt (..), PublishedFix, publicationReceipt, publishFix, runGitPublicationReal, runGitPublicationTest) where
+module Data.Effectful.GitPublication (GitPublication (..), Request, requestFor, publication, Installation (..), Visibility (..), Stage (..), Failure (..), Authorization (..), PullState (..), Receipt (..), PublishedFix, publicationReceipt, publishFix, runGitPublicationReal, runGitPublicationTest) where
 
 import Data.Aeson qualified as AE
 import Data.Char (isAlphaNum, isAscii)
@@ -14,7 +14,6 @@ import Data.Text qualified as T
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
-import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.IssueFixes (CompletedFix, Feedback (..), completedFeedback, completedFixContents)
 import Network.HTTP.Client (Manager)
 import Pkg.Git qualified as Git
@@ -38,16 +37,10 @@ requestFor issue completed target visibility origin = do
   let (artifacts, explanation) = completedFixContents completed
   unless (not (T.null $ T.strip target) && T.length target <= 200) $ Left InvalidRequest
   repo <- maybeToRight InvalidRequest $ T.stripPrefix "https://github.com/" artifacts.repository >>= T.stripSuffix ".git"
-  description <- first (const InvalidRequest) $ Artifacts.publicationDescription issue artifacts.result explanation origin
+  description <- first (const InvalidRequest) $ Artifacts.publicationDescription visibility issue artifacts.result explanation origin
   case T.splitOn "/" repo of
     [owner, name] | all (\part -> not (T.null part) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['-', '_', '.'])) part) [owner, name] -> pure Request{artifacts, explanation, target, visibility, description, repo, issue, feedback = completedFeedback completed}
     _ -> Left InvalidRequest
-
-
-personalCredential :: GitSync.GitCreds -> Either Failure Credential
-personalCredential = \case
-  GitSync.PersonalToken token | not (T.null $ T.strip token) -> Right $ Personal token
-  (GitSync.PersonalToken{}; GitSync.AppInstallation{}) -> Left NativeUnavailable
 
 
 newtype PublishedFix = PublishedFix Receipt
@@ -58,7 +51,7 @@ publicationReceipt (PublishedFix receipt) = receipt
 
 
 data GitPublication :: Effect where
-  PublishFix :: Request -> Credential -> (Stage -> m (Either Failure ())) -> (Receipt -> m (Either Failure ())) -> GitPublication m (Either Failure PublishedFix)
+  PublishFix :: Request -> Installation -> (Stage -> m (Either Failure ())) -> (Receipt -> m (Either Failure ())) -> GitPublication m (Either Failure PublishedFix)
 
 
 type instance DispatchOf GitPublication = 'Dynamic
@@ -69,31 +62,28 @@ makeEffect ''GitPublication
 
 runGitPublicationReal :: (HTTP.HTTP :> es, IOE :> es) => Manager -> Maybe ArtifactStore -> Maybe FilePath -> Eff (GitPublication ': es) a -> Eff es a
 runGitPublicationReal manager store githubCli = interpret \env -> \case
-  PublishFix request@Request{artifacts, explanation} credential authorize validate -> localSeqUnlift env \unlift -> withSeqEffToIO \runInIO -> case (store, githubCli) of
+  PublishFix request@Request{artifacts, explanation} installation authorize validate -> localSeqUnlift env \unlift -> withSeqEffToIO \runInIO -> case (store, githubCli) of
     (Just configured, Just github) -> do
       outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ do
-        published <- Native.publish configured github credential artifacts explanation (contextFor request Prepare) (runInIO . unlift . authorize)
+        published <- Native.publish configured github installation artifacts explanation (contextFor request Prepare) (runInIO . unlift . authorize)
         case published of
           Left failure -> pure $ Left failure
           Right receipt | validReceipt request receipt -> runInIO $ runExceptT do
-            ExceptT $ confirmRemote request credential receipt
+            ExceptT $ confirmRemote request installation receipt
             ExceptT $ unlift $ validate receipt
             pure $ PublishedFix receipt
           _ -> pure $ Left InvalidReceipt
       pure $ case outcome of Left _ -> Left ProtocolFailure; Right Nothing -> Left DeadlineExceeded; Right (Just result) -> result
     _ -> pure $ Left NotConfigured
   where
-    confirmRemote :: HTTP.HTTP :> es => Request -> Credential -> Receipt -> Eff es (Either Failure ())
-    confirmRemote request@Request{artifacts, target, visibility, repo = slug} credential receipt = runExceptT do
-      let (token, installation) = (credentialToken credential, case credential of Installation _ -> True; Personal _ -> False)
-      conn <- hoistEither $ first (const InvalidRequest) $ Git.mkGitConn manager Git.GitHub Nothing token
+    confirmRemote :: HTTP.HTTP :> es => Request -> Installation -> Receipt -> Eff es (Either Failure ())
+    confirmRemote request@Request{artifacts, target, visibility, repo = slug} installation receipt = runExceptT do
+      conn <- hoistEither $ first (const InvalidRequest) $ Git.mkGitConn manager Git.GitHub Nothing installation.token
       repo <- hoistEither $ case T.splitOn "/" slug of
         [owner, name] -> Right $ Git.RepoRef owner name target
         _ -> Left InvalidRequest
       access <- ExceptT $ first (const GitHubFailure) <$> Git.getRepositoryAccess conn repo
       unless (access.visibility == visibility) $ hoistEither $ Left VisibilityChanged
-      -- An App installation token is reported no repository role; see Native.publish.
-      unless (access.permissions.push || installation) $ hoistEither $ Left AccessRevoked
       remote <- ExceptT $ first (const GitHubFailure) <$> Git.getPublicationPullRequest conn repo receipt.number
       let context = publication request
           sameRepo = (== T.toCaseFold slug) . T.toCaseFold
@@ -140,7 +130,7 @@ publication request = contextFor request Complete
 contextFor :: Request -> Stage -> Authorization
 contextFor Request{artifacts, explanation, target, visibility, description, repo, issue, feedback} stage =
   let result = artifacts.result
-   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (maybe (Artifacts.fixBranch result) (.branch) feedback) target repo visibility (Artifacts.publicationTitle issue.service result.summary) (T.strip $ T.replace "\r\n" "\n" description) [Artifacts.severityLabel issue] ((\f -> (fromIntegral f.number, f.head, f.marker)) <$> feedback) stage
+   in Authorization result.projectId result.runId result.head explanation.source (show (hashlazy (AE.encode $ Map.toAscList explanation.files) :: Digest SHA256)) (maybe (Artifacts.fixBranch result) (.branch) feedback) target repo visibility (Artifacts.publicationTitle visibility issue.service result.summary) (T.strip $ T.replace "\r\n" "\n" description) [Artifacts.severityLabel issue | visibility /= Public] ((\f -> (fromIntegral f.number, f.head, f.marker)) <$> feedback) stage
 
 
 validReceipt :: Request -> Receipt -> Bool

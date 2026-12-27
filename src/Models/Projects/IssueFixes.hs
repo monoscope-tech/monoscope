@@ -1,4 +1,4 @@
-module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, RelatedFix (..), relatedFixes, deferRelated, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), MissingSignal (..), QuietWindow (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, previousAttempts, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
+module Models.Projects.IssueFixes (FixId, StepId, Revision, mkRevision, revisionText, Setup (..), Feedback (..), RevisionBy (..), createRevision, Candidate (..), Step (..), Phase (..), Progress, phase, verifiedRevision, Run (..), Failure (..), runName, createRun, autofixCandidates, publishedNumbers, RelatedFix (..), relatedFixes, deferRelated, jobOwner, getRun, recordStep, queueJob, PullOutcome (..), Recovery (..), MetricWindow (..), Deployment (..), MissingSignal (..), QuietWindow (..), Published (..), publications, recordPublication, TrackedFix (..), draftAvailable, acceptedRevisions, previousAttempts, duePublications, observePublication, productionSample, failureTrace, preparationDelay, preparationSetup, Lease, Checkpoint, checkpointContents, getCheckpoint, saveReviewedJob, claimJob, agentRunContext, currentJob, releaseJob, failJob, blockJob, finishJob, completedResult, completedExplanation, CompletedFix, completedFeedback, completedFixContents, publicationForUser, fixedIssue, mediaFor, latestMediaForUser, validateResult, artifactRequest, recordJobStep) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Exception.Annotated (try)
@@ -258,6 +258,15 @@ sameFailure children a b
         walk n sid = case join $ Map.lookup (x.trace, sid) children of
           Just next -> Just next == y.spanId || walk (n - 1) next
           _ -> False
+
+
+-- | The pull requests fixes were published as in this repository, whichever project's.
+publishedNumbers :: DB es => Text -> Text -> Eff es [Int64]
+publishedNumbers owner repo =
+  map HI.getOneColumn
+    <$> Hasql.interp
+      [HI.sql|SELECT p.number::bigint FROM projects.issue_fix_publications p JOIN projects.issue_fix_runs f ON f.id = p.run_id
+    WHERE (lower(f.setup->>'owner'), lower(f.setup->>'repo')) = (lower(#{owner}), lower(#{repo}))|]
 
 
 data RelatedFix = RelatedFix {id :: FixId, number :: Int64, original :: Text, head :: Text, issue :: Text, title :: Text, cause :: Text}

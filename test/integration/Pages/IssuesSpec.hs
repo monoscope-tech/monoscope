@@ -198,6 +198,12 @@ spec = around withTestResources $ describe "Issues" do
         log' iid event = runQueryEffect tr $ Issues.logIssueActivity testPid iid event Nothing Nothing
         feed iid = renderT <$> call tr (IssuesPage.issueActivityGetH testPid iid Nothing Nothing)
 
+    -- Text a sender chose must reach the tracker as text: no live mention, link or image.
+    dbExec tr [sql| UPDATE apis.issues SET service = '@acme/oncall [docs](https://example.com/docs)', recommended_action = E'![chart](https://example.com/c.png)\nRestart it' WHERE id IN ? |] (Only $ PGS.In ([b, d] :: [Issues.IssueId]))
+    let inert sent = do
+          T.concat (map snd sent) `shouldContainAll` ["＠acme/oncall", "\\nRestart it", "[Open in Monoscope](http"]
+          for_ ["@acme/oncall", "](https://example.com"] \live -> T.concat (map snd sent) `shouldNotSatisfy` T.isInfixOf live
+
     -- Without a tracker nothing is sent, by hand or by a published fix.
     (void <$> call tr (IssuesPage.ticketPostH testPid a)) `shouldReturn` Left Tickets.NoTracker
     fst <$> fixed a `shouldReturn` []
@@ -229,6 +235,7 @@ spec = around withTestResources $ describe "Issues" do
     map (T.isInfixOf "attachmentCreate" . snd) attached `shouldBe` [True]
     (created, _) <- fixed b
     map (\(_, body) -> (T.isInfixOf "issueCreate" body, T.isInfixOf prUrl body)) created `shouldBe` [(True, True), (False, True)]
+    inert created
     linked b `shouldReturn` 1
 
     -- The ticket hears where its issue stands. Opening it, a comment and a fix say nothing, and an
@@ -277,7 +284,8 @@ spec = around withTestResources $ describe "Issues" do
     connect `shouldReturn` Left Tickets.PublicRepository
     writeIORef githubVisibility "private"
     connect `shouldReturn` Right ()
-    (_, githubTicket) <- sending $ file d
+    (posted, githubTicket) <- sending $ file d
+    inert posted
     githubTicket `shouldBe` Right "https://github.com/acme/shop/issues/42"
     (commented, _) <- fixed d
     [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies

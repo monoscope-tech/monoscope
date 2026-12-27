@@ -2582,23 +2582,24 @@ agentThinking = \case
   Just OpenAI.ReasoningEffort_High -> Agent.High
 
 
--- | True when an open pull request was opened by Monoscope (via @monoscope-bot@, a @monoscope/fix/@
--- branch, or a @monoscope-fix@ body marker).
---
--- >>> let pr branch login body = Git.OpenPullRequest 1 "fix: bug" body "https://github.com/o/r/pull/1" (Git.CommitRef "a" branch Nothing) (Git.CommentAuthor <$> login) Nothing
--- >>> map isMonoscopePullRequest [pr (Just "monoscope/fix/p/r/c") Nothing Nothing, pr Nothing (Just "monoscope-bot[bot]") Nothing, pr Nothing Nothing (Just "<!-- monoscope-fix project=p -->"), pr (Just "feat/x") (Just "alice") (Just "unrelated")]
--- [True,True,True,False]
-isMonoscopePullRequest :: Git.OpenPullRequest -> Bool
-isMonoscopePullRequest pr =
-  maybe False (Artifacts.fixBranchPrefix `T.isPrefixOf`) pr.head.ref
-    || maybe False (Artifacts.fixMarkerPrefix `T.isInfixOf`) pr.body
-    || maybe False (("monoscope" `T.isInfixOf`) . T.toLower . (.login)) pr.user
+-- | The open pull requests Monoscope opened: from the repository's own branches, by its App or recorded when it
+-- published them. Branch names, bodies and similar logins are any author's to choose.
+monoscopePullRequests :: (DB es, HTTP.HTTP :> es) => EnvConfig -> Git.GitConn -> Git.RepoRef -> Eff es (Either Text [Git.OpenPullRequest])
+monoscopePullRequests cfg conn repo = do
+  published <- Fixes.publishedNumbers repo.owner repo.repo
+  let ours (pr :: Git.OpenPullRequest) =
+        any ((== T.toCaseFold (repo.owner <> "/" <> repo.repo)) . T.toCaseFold . (.fullName)) pr.head.repo
+          && (any (byMonoscope cfg) pr.user || fromIntegral pr.number `elem` published)
+  filter ours <<$>> Git.listOpenPullRequests conn repo
 
 
--- | An open Monoscope pull request that already fixes @issueId@.
-matchingOpenFixPullRequest :: Issues.IssueId -> [Git.OpenPullRequest] -> Maybe Git.OpenPullRequest
-matchingOpenFixPullRequest iid =
-  find (\pr -> isMonoscopePullRequest pr && maybe False (("/issues/" <> iid.toText) `T.isInfixOf`) pr.body)
+byMonoscope :: EnvConfig -> Git.CommentAuthor -> Bool
+byMonoscope cfg author = T.toLower author.login == T.toLower cfg.githubAppName <> "[bot]"
+
+
+-- | A Monoscope pull request, of these, that already fixes @issueId@.
+matchingFix :: Issues.IssueId -> [Git.OpenPullRequest] -> Maybe Git.OpenPullRequest
+matchingFix iid = find $ any (("/issues/" <> iid.toText) `T.isInfixOf`) . (.body)
 
 
 -- | Whether the autofix routine's policy lets a fix open its pull request. Fix runs have no approval
@@ -2642,8 +2643,8 @@ autofixIssues pid = whenJustM (mfilter (publishesFixes . (.policy)) <$> Issues.g
             queued <- runExceptT do
               (_, conn) <- ExceptT $ first RepositoryUnreachable <$> CodeContext.mappingConnection cfg pid mapping
               let repoRef = Git.RepoRef mapping.owner mapping.repo mapping.ref
-              openPrs <- ExceptT $ first OpenPullRequestsUnavailable <$> Git.listOpenPullRequests conn repoRef
-              whenJust (matchingOpenFixPullRequest issue openPrs) $ throwE . AlreadyHasOpenPullRequest . (.number)
+              openPrs <- ExceptT $ first OpenPullRequestsUnavailable <$> monoscopePullRequests cfg conn repoRef
+              whenJust (matchingFix issue openPrs) $ throwE . AlreadyHasOpenPullRequest . (.number)
               related <- lift $ coveringDraft cfg routine issue mid conn repoRef openPrs
               base <- ExceptT $ (first InvalidHead . Fixes.mkRevision <=< first HeadUnavailable) <$> Git.headRevision conn repoRef
               let fid = Fixes.runName issue base image
@@ -2808,9 +2809,8 @@ data AutofixSkip = RepositoryUnreachable CodeContext.SnippetError | OpenPullRequ
   deriving stock (Show)
 
 
--- | Opens a verified fix's draft pull request with a personal GitHub token connected to the project, which
--- makes that person its author; tokens that cannot push are skipped, and without one the App installation
--- opens it. The issue's timeline records the PR once its proof review is asked for.
+-- | Opens a verified fix's draft pull request as the App installation its repository is mapped through; a token a
+-- member connected for reading never publishes. The issue's timeline records the PR once its proof review is asked for.
 publishIssueFix :: Projects.ProjectId -> Fixes.FixId -> Eff (Publication.GitPublication ': ATBackgroundEffects) ()
 publishIssueFix pid fid = do
   ctx <- ask @AuthContext
@@ -2819,10 +2819,6 @@ publishIssueFix pid fid = do
     published <- mapExceptT raise $ fixPublication pid fid
     -- The routine's policy applies immediately, so a fix verified before it turned read-only, paused or deleted stays unpublished.
     unlessM (lift $ any (publishesFixes . (.policy)) <$> Issues.getEventRoutine pid Issues.EventIssueFix) $ throwE PolicyHeld
-    accounts <- lift $ GitSync.getGitHubCredentials pid
-    personal <-
-      lift $ catMaybes <$> forM [c | c <- accounts, c.host == Git.GitHub, isNothing c.apiBase, isNothing c.installationId] \c ->
-        GitSync.getGitHubCredential (encodeUtf8 cfg.apiKeyEncryptionSecretKey) pid c.id <&> (rightToMaybe . Publication.personalCredential <=< (GitSync.credentialCreds =<<))
     let feedback = published.run.setup.feedback
         authorize conn ref stage = do
           allowed <- isJust <$> Fixes.publicationForUser pid fid published.owner
@@ -2838,42 +2834,33 @@ publishIssueFix pid fid = do
                   else pure enabled
           pure $ unless (allowed && writer) $ Left Publication.AccessRevoked
         -- A GitHub failure fails the publication, whose retry asks again.
-        record (receipt :: Publication.Receipt) = do
+        record visibility (receipt :: Publication.Receipt) = do
           saved <- Fixes.recordPublication pid fid receipt
           if not saved
             then pure $ Left Publication.InvalidReceipt
             else do
               Hasql.interpScalar [HI.sql|SELECT EXISTS (SELECT 1 FROM apis.issue_activity_log WHERE issue_id = #{published.run.issueId} AND event = #{Issues.IELinked} AND metadata->>'url' = #{receipt.url})|] >>= \case
-                True | isJust feedback -> first (const Publication.GitHubFailure) <$> raise (runExceptT $ askForProof pid fid published (fromIntegral receipt.number))
+                True | isJust feedback -> first (const Publication.GitHubFailure) <$> raise (runExceptT $ askForProof pid fid visibility published (fromIntegral receipt.number))
                 True -> pure $ Right ()
                 False -> do
                   -- The internal collector counts fix PRs by this title (monoscope.code_agents.project fix_prs_7d).
                   let title = "Draft fix PR #" <> show @Text receipt.number
                       link = AE.object ["url" AE..= receipt.url, "title" AE..= title]
-                  queued <- raise $ runExceptT $ askForProof pid fid published (fromIntegral receipt.number)
+                  queued <- raise $ runExceptT $ askForProof pid fid visibility published (fromIntegral receipt.number)
                   whenRight (Left Publication.GitHubFailure) queued $ const do
                     Issues.logIssueActivity pid published.run.issueId Issues.IELinked (Just published.owner) (Just link)
                     Right () <$ Jobs.insertJob (Jobs.FileFixTicket pid published.run.issueId title receipt.url)
-        publishWith credential = runExceptT do
-          conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing (Publication.credentialToken credential)
-          let repoRef = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
-              branch = maybe (Artifacts.fixBranch (fst $ Fixes.completedFixContents published.completed).result) (.branch) feedback
-          access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn repoRef
-          openPrs <- ExceptT $ first RepositoryUnreadable <$> Git.listOpenPullRequests conn repoRef
-          whenJust (matchingOpenFixPullRequest published.run.issueId openPrs) \existing ->
-            when (existing.head.ref /= Just branch) $ throwE $ DuplicatePullRequest existing.number
-          request <- hoistEither $ first PublicationFailed $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
-          receipt <- fmap Publication.publicationReceipt $ ExceptT $ first PublicationFailed <$> Publication.publishFix request credential (authorize conn repoRef) record
-          labelled <- lift $ Git.addLabels conn repoRef (fromIntegral receipt.number) $ map catalogued [Artifacts.severityLabel published.issue, "monoscope: fix"]
-          whenLeft_ labelled $ lift . Log.logAttention "Fix pull request was not labelled" . (pid,fid,)
-        attempt = \case
-          [] -> pure $ Left NotPublishable
-          [only] -> publishWith only
-          candidate : rest ->
-            publishWith candidate >>= \case
-              Left (RepositoryUnreadable{}; PublicationFailed Publication.AccessRevoked) -> attempt rest
-              done -> pure done
-    void $ ExceptT $ attempt $ (if isJust feedback then [] else personal) <> [Publication.Installation published.installation]
+    conn <- hoistEither $ first (RepositoryUnreadable . Git.gitConnErrorMessage) $ Git.mkGitConn ctx.tenantManager Git.GitHub Nothing published.installation
+    let repoRef = Git.RepoRef published.run.setup.owner published.run.setup.repo published.mapping.ref
+        branch = maybe (Artifacts.fixBranch (fst $ Fixes.completedFixContents published.completed).result) (.branch) feedback
+    access <- ExceptT $ first RepositoryUnreadable <$> Git.getRepositoryAccess conn repoRef
+    openPrs <- ExceptT $ first RepositoryUnreadable <$> monoscopePullRequests cfg conn repoRef
+    whenJust (matchingFix published.run.issueId openPrs) \existing ->
+      when (existing.head.ref /= Just branch) $ throwE $ DuplicatePullRequest existing.number
+    request <- hoistEither $ first PublicationFailed $ Publication.requestFor published.issue published.completed published.mapping.ref access.visibility cfg.hostUrl
+    receipt <- fmap Publication.publicationReceipt $ ExceptT $ first PublicationFailed <$> Publication.publishFix request (Publication.Installation published.installation) (authorize conn repoRef) (record access.visibility)
+    labelled <- lift $ Git.addLabels conn repoRef (fromIntegral receipt.number) $ map catalogued $ (Publication.publication request).labels <> ["monoscope: fix"]
+    whenLeft_ labelled $ lift . Log.logAttention "Fix pull request was not labelled" . (pid,fid,)
   whenLeft_ outcome \skip -> do
     Log.logAttention "Verified fix was not published" (pid, fid, show @Text skip)
     -- A failure a later attempt or deploy can clear retries hourly while the fix is under three days old.
@@ -2908,7 +2895,7 @@ refreshFixPullRequest pid fid = do
     prs <- traverse (github . Git.getPublicationPullRequest conn repo . (.number)) numbers
     for_ [(pr, current) | pr <- prs, let { current = T.replace "\r\n" "\n" (fromMaybe "" pr.body) }, Artifacts.fixMarker artifacts.result explanation `elem` lines current] \(pr, current) -> do
       let number = fromIntegral pr.number
-      when (pr.state == Git.Open) $ askForProof pid fid published number
+      when (pr.state == Git.Open) $ askForProof pid fid access.visibility published number
       unless (Artifacts.ownsBody target.description current) do
         github $ Git.addLabels conn repo number $ map catalogued $ target.labels <> ["monoscope: fix"]
         github $ Git.editPullRequest conn repo number Git.PullRequestEdit{state = Nothing, title = Just target.title, body = Just $ T.intercalate "\n\n" (target.description : filter (not . T.null) [Artifacts.appendedBody current])}
@@ -2933,11 +2920,15 @@ fixPublication pid fid = do
 
 -- | Asks once for a fix pull request's proof and impact review, focused on the issue it fixes. An open pull
 -- request the review queue refuses is logged: its repository has no review grant for the installation.
-askForProof :: Projects.ProjectId -> Fixes.FixId -> FixPublication -> Int -> ExceptT PublishSkip ATBackgroundCtx ()
-askForProof pid fid published number = do
+askForProof :: Projects.ProjectId -> Fixes.FixId -> Publication.Visibility -> FixPublication -> Int -> ExceptT PublishSkip ATBackgroundCtx ()
+askForProof pid fid visibility published number = do
   let setup = published.run.setup
       (owner, repo) = (T.toLower setup.owner, T.toLower setup.repo)
-      focus = "Monoscope opened this pull request to fix the issue \"" <> T.take 300 published.issue.title <> "\". Reproduce that behaviour on the merge base and prove it fixed on this branch."
+      -- A public pull request's review can repeat its focus there.
+      issue = case visibility of
+        Publication.Public -> "an issue"
+        (Publication.Private; Publication.Internal) -> "the issue \"" <> T.take 300 published.issue.title <> "\""
+      focus = "Monoscope opened this pull request to fix " <> issue <> ". Reproduce the behaviour it fixes on the merge base and prove it fixed on this branch."
       expected = Fixes.revisionText (fst $ Fixes.completedFixContents published.completed).result.head
   unlessM (lift $ Reviews.askedFor pid owner repo number expected) do
     mgr <- lift $ (.tenantManager) <$> ask @AuthContext
@@ -3049,7 +3040,7 @@ runFix pid fid = bracket (Fixes.claimJob pid fid) (traverse_ Fixes.releaseJob) \
       saved <- require =<< Agent.readSessionContext (Agent.FixSubject fid) context.rootId
       unlessM (canResume pid target Nothing saved) $ throwError NativeSessionLost
       now <- Time.currentTime
-      monoscopePrs <- either (const []) (filter isMonoscopePullRequest) <$> Git.listOpenPullRequests conn ref
+      monoscopePrs <- fromRight [] <$> monoscopePullRequests cfg conn ref
       previous <- case setup.feedback of
         Just feedback | isNothing saved -> do
           pr <- require =<< Git.getPullRequest conn ref feedback.number

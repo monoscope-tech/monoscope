@@ -42,8 +42,8 @@ data Journal = Journal {identity :: Authorization, state :: PublicationState}
 
 
 -- Backend returns a receipt, never the application's PublishedFix capability.
-publish :: ArtifactStore -> FilePath -> Credential -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
-publish store executable credential artifacts explanation context authorize = do
+publish :: ArtifactStore -> FilePath -> Installation -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
+publish store executable Installation{token} artifacts explanation context authorize = do
   outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ runExceptT $ do
     ensure NativeUnavailable $ isAbsolute executable && validToken token
     permit Prepare
@@ -108,9 +108,8 @@ publish store executable credential artifacts explanation context authorize = do
             access = do
               metadata <- api "GET" endpoint Nothing
               ensure VisibilityChanged $ (metadata :: Git.RepositoryAccess).visibility == context.visibility
-              -- GitHub reports no repository role to an App installation token (every permission false); its
-              -- write access is the installation's grant, which the push and pull request enforce themselves.
-              ensure AccessRevoked $ metadata.permissions.push || case credential of Installation _ -> True; Personal _ -> False
+              -- GitHub reports no repository role to an App installation token (every permission false), so its
+              -- write access is left to the push and pull request to enforce.
               ensure IdentityChanged $ T.toCaseFold metadata.fullName == T.toCaseFold context.repo
             guardRemote stage = do
               permit stage
@@ -170,7 +169,7 @@ publish store executable credential artifacts explanation context authorize = do
           case journal.state of Finished _ -> permit Complete >> access; (Prepared; Draft{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}) -> guardRemote Complete
           ensure PullRequestChanged $ final.state == Open || final.merged == Just True
           -- Adding labels a pull request already has changes nothing, so a resumed publication adds them again.
-          when (final.state == Open) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
+          when (final.state == Open && not (null context.labels)) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
           ensure InvalidReceipt $ ownsBody context.description (fromMaybe "" final.body)
           save $ Finished final.number
           pure $ Receipt final.number final.htmlUrl result.head explanation.source context.mediaSha256 final.draft final.state
@@ -178,7 +177,6 @@ publish store executable credential artifacts explanation context authorize = do
   pure $ case outcome of Left _ -> Left GitHubFailure; Right Nothing -> Left DeadlineExceeded; Right (Just result') -> result'
   where
     result = artifacts.result
-    token = credentialToken credential
     permit stage = ExceptT $ authorize stage
     ensure failure = flip unless $ throwE failure
     normalized = T.strip . T.replace "\r\n" "\n"
