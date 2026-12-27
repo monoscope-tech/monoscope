@@ -131,6 +131,8 @@ data Conversation = Conversation
   , activeNs :: Int64
   , flags :: [Evals.Evaluation]
   -- ^ The evals that failed it, once each.
+  , unsure :: [Evals.Evaluation]
+  -- ^ The evals a model could not settle for it, once each.
   , units :: [Text]
   , opening :: Maybe Text
   -- ^ The first tool call, named when no prompt was captured (Pi sends only each turn's delta).
@@ -193,6 +195,7 @@ conversationsOf units = sortOn (Down . (.lastSeen)) $ mapMaybe conversation $ M.
           , activeNs = total \u -> u.endUs * 1000 - round (utcTimeToPOSIXSeconds u.started * 1e9)
           , -- In 'Rule' order.
             flags = [ruleResult k (F1.maximum $ fmap end ne) rule Evals.Failed | (rule, True) <- zip universe [total (.toolErrors) > 0, total (.modelErrors) > 0, total (.truncated) > 0, total (.filtered) > 0, any ((>= 2) . (.repeats)) us, any pressured us]]
+          , unsure = []
           , units = map (.unit) us
           , opening = toolOpening . T.drop 1 . snd . T.breakOn "|" <$> viaNonEmpty F1.minimum (mapMaybe (.firstTool) us)
           }
@@ -358,8 +361,9 @@ selectCalls pid from to limit units = do
 
 -- | Flags each conversation with the results that failed it.
 withFlags :: [Evals.Evaluation] -> [Conversation] -> [Conversation]
-withFlags evals convs = [c{flags = ordNubOn flagOf $ c.flags <> [e | e <- M.findWithDefault [] c.key scored, e.score.verdict == Evals.Failed]} | c <- convs]
+withFlags evals convs = [c{flags = ordNubOn flagOf $ c.flags <> having Evals.Failed c, unsure = ordNubOn flagOf $ having Evals.unsure c} | c <- convs]
   where
+    having verdict c = [e | e <- M.findWithDefault [] c.key scored, e.score.verdict == verdict]
     scored = Evals.evaluationsOf [(c.key, c.units) | c <- convs] evals
 
 
@@ -376,7 +380,7 @@ data Topic = Topic {template :: Text, conversations :: [Conversation]}
 --
 -- >>> import Relude.Unsafe qualified as Unsafe
 -- >>> let t = Unsafe.read @UTCTime "2026-01-01 00:00:00 UTC"
--- >>> let c k title = Conversation k (Just title) t t [] [] [] [] 1 1 0 10 Nothing 0 0 [] [] Nothing
+-- >>> let c k title = Conversation k (Just title) t t [] [] [] [] 1 1 0 10 Nothing 0 0 [] [] [] Nothing
 -- >>> sortOn fst $ map (\x -> (x.template, map (.key) x.conversations)) $ topicsOf t [c "a" "refund order 1234 failed", c "b" "refund order 98 failed", c "c" "why is checkout slow", c "d" "p95 latency on 500s"]
 -- [("p95 latency on 500s",["d"]),("refund order <*> failed",["a","b"]),("why is checkout slow",["c"])]
 topicsOf :: UTCTime -> [Conversation] -> [Topic]
@@ -807,6 +811,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         flagsCell c = div_ [class_ "flex flex-wrap gap-1"] do
           when (c.errors > 0 && null c.flags) $ tonePill_ ErrorBadge $ countNoun c.errors "error"
           forM_ c.flags \e -> span_ [term "data-tippy-content" $ fromMaybe "An evaluator failed this conversation." e.score.reason] $ tonePill_ (Evals.flagTone e.giver) $ flagOf e
+          forM_ c.unsure $ Evals.scorePill_ . (.score)
 
     topicColumns :: [Column Topic]
     topicColumns =
@@ -854,7 +859,8 @@ conversationGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Ma
 conversationGetH pid key fromP toP sinceP = do
   (sess, _, bw) <- mkPageCtx pid
   window <- mkWindowOr "24H" fromP toP sinceP
-  unscored <- find ((== key) . (.key)) . conversationsOf <$> windowUnits pid window
+  -- Not 'windowUnits': a link to an experiment's trace, which no list shows, still opens it.
+  unscored <- find ((== key) . (.key)) . conversationsOf <$> tierUnits pid (unitsStart window) window.toTime
   now <- Time.currentTime
   verdicts <- selectVerdicts pid $ map (.key) $ toList unscored
   -- A conversation may be scored long after its last span, and after the window being viewed.
@@ -1113,7 +1119,7 @@ selectSignals pid =
 -- An unsettled answer is stored as no match, so its probability tells it apart.
 selectVerdicts :: DB es => Projects.ProjectId -> [Text] -> Eff es [Evals.Evaluation]
 selectVerdicts pid keys =
-  map (\(key, name, matched, unsure, reason, at) -> Evals.Evaluation{score = Evals.Score name (if | matched -> Evals.Failed | unsure -> Evals.Labelled "unsure" | otherwise -> Evals.Passed) (Just reason), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.Model Decisions.KindSignal})
+  map (\(key, name, matched, unsure, reason, at) -> Evals.Evaluation{score = Evals.Score name (if | matched -> Evals.Failed | unsure -> Evals.unsure | otherwise -> Evals.Passed) (Just reason), at, traceId = "", parentId = Nothing, conversation = Just key, target = Nothing, giver = Evals.Model Decisions.KindSignal})
     <$> Hasql.interp
       [HI.sql| SELECT m.conversation_key, s.name, m.matched, COALESCE(substring(m.reason FROM '^Judged (\d+)% likely')::int > 30, false), m.reason, m.evaluated_at FROM apis.llm_signal_matches m JOIN apis.llm_signals s ON s.id = m.signal_id
         WHERE s.project_id = #{pid} AND s.kind = #{Decisions.KindSignal} AND m.conversation_key = ANY(#{V.fromList keys}) |]
@@ -1175,7 +1181,7 @@ verdictOf :: Decisions.SignalKind -> Decisions.Settled -> Evals.Verdict
 verdictOf kind = \case
   Decisions.Yes -> bool Evals.Failed Evals.Passed (kind == Decisions.KindJudge)
   Decisions.No -> bool Evals.Passed Evals.Failed (kind == Decisions.KindJudge)
-  Decisions.Unsettled -> Evals.Labelled "unsure"
+  Decisions.Unsettled -> Evals.unsure
 
 
 -- | Which of these conversations have ended, as far as anyone can tell.
@@ -1209,12 +1215,16 @@ judgeable c steps = (AE.object ["conversation" AE..= conversationText c.title hi
 conversationText :: Maybe Text -> [(Text, Text)] -> [Call] -> Text
 conversationText title history calls = unlines $ maybe [] (\t -> ["Opening request: " <> T.take 1000 t]) title <> [clipped $ unlines [role <> ": " <> body | (role, body) <- history]] <> take 20 ["Failed tool: " <> fromMaybe c.name c.tool | c <- calls, c.failed, c.operation == "execute_tool"]
   where
-    clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
+    clipped t = if T.length t <= 26000 then t else T.take 8000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 18000 t
 
 
--- | As (role, text), what each call added.
+-- | As (role, text), what each call added. Tool results share one budget: a judge can only tell whether a reply is
+-- true from what the tools returned, and many results must not crowd the messages out.
 conversationHistory :: [Call] -> [(Text, Text)]
-conversationHistory calls = [messageLine m | (_, input, output) <- freshMessages calls, m <- input <> output]
+conversationHistory calls = map (messageLine $ max 200 $ min 6000 $ 20000 `div` max 1 results) messages
+  where
+    messages = [m | (_, input, output) <- freshMessages calls, m <- input <> output]
+    results = length [() | (_, parts) <- map messageParts messages, p <- parts, p ^? AL.key "type" . AL._String == Just "tool_call_response"]
 
 
 -- | Each call with the input messages it adds and its reply. A call's input may repeat all, some or none of the
@@ -1232,16 +1242,16 @@ freshMessages calls = snd $ mapAccumL told M.empty source
       _ -> (left, Just m)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-    msgs c = fmapToFst messageLine . genAIMessages (unAesonTextMaybe c.attributes)
+    msgs c = fmapToFst (messageLine 200) . genAIMessages (unAesonTextMaybe c.attributes)
 
 
--- | A message as a model reads it: (role, text).
-messageLine :: AE.Value -> (Text, Text)
-messageLine (messageParts -> (role, parts)) = (role, unwords (map part parts))
+-- | A message as a model reads it: (role, text), with this much of each tool result.
+messageLine :: Int -> AE.Value -> (Text, Text)
+messageLine resultCap (messageParts -> (role, parts)) = (role, unwords (map part parts))
   where
     part p = case p ^? AL.key "type" . AL._String of
       Just "tool_call" -> "[calls " <> fromMaybe "tool" (p ^? AL.key "name" . AL._String) <> "]"
-      Just "tool_call_response" -> "[result " <> T.take 200 (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"
+      Just "tool_call_response" -> "[result " <> T.take resultCap (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"
       Just _ -> maybe "" jsonAsText (p ^? AL.key "content")
       Nothing -> jsonAsText p
 
@@ -1390,7 +1400,7 @@ trySignal pid form = do
                 else first whyNot <$> (Decisions.decide ctx.config pid ProjectsM.UsageSignalTrial facts (Decisions.signals [(form.kind, "draft", T.strip form.name, description)]) >>= logged . fmap verdict)
   where
     description = T.strip form.description
-    verdict ps = maybe (Evals.Labelled "unsure", 0.5) (\p -> (verdictOf form.kind (Decisions.settle p), p)) $ viaNonEmpty head ps
+    verdict ps = maybe (Evals.unsure, 0.5) (\p -> (verdictOf form.kind (Decisions.settle p), p)) $ viaNonEmpty head ps
     logged answer = answer <$ whenLeft_ answer (Decisions.logFailure "LLM signal trial failed")
     whyNot = \case
       Decisions.AllowanceSpent -> "AI allowance used up for now"

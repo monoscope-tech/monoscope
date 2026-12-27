@@ -32,6 +32,7 @@ module Pages.LLMEvals (
   withTotals,
   runCap,
   experimentTraces,
+  unsure,
   experimentColumns,
   changeOf,
   experimentGetH,
@@ -54,6 +55,7 @@ import Data.List (partition)
 import Data.Map.Strict qualified as M
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, nominalDay)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, (:>))
@@ -79,7 +81,7 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Decisions (SignalKind (..))
-import Pkg.DeriveUtils (AesonText, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText, rawSql, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
@@ -373,6 +375,11 @@ conversationRatePostH pid form = act do
     | otherwise -> pure $ Left RatingUnknown
 
 
+-- | What a model gives when its answer settles neither way.
+unsure :: Verdict
+unsure = Labelled "unsure"
+
+
 ownRating_ :: Maybe Score -> Html ()
 ownRating_ scoreM = div_ [id_ "own-rating", role_ "status", class_ "empty:hidden"] $ whenJust scoreM (scoreRow_ "You")
 
@@ -399,7 +406,7 @@ evalCard_ pid viewer trId conversation flags evals = do
       (repeated, single) = partition ((> 1) . length . (.results)) unflagged
       tally s = div_ [class_ "w-32 text-right text-xs"] $ digest_ $ digest $ map (.score.verdict) $ toList s.results
       times s = span_ [class_ "font-normal text-textWeak"] $ toHtml $ " × " <> show @Text (length s.results)
-  when (null flags) $ p_ [class_ "text-xs text-textWeak"] "Nothing flagged"
+  when (null flags && all ((/= unsure) . (.score.verdict)) evals) $ p_ [class_ "text-xs text-textWeak"] "Nothing flagged"
   forM_ flagged \s -> div_ [class_ "flex flex-col gap-1"] do
     div_ [class_ "flex flex-wrap items-center justify-between gap-2 text-xs"] do
       span_ [class_ "min-w-0"] $ tonePill_ (flagTone s.giver) (flagLabel s.giver s.name) >> when (length s.results > 1) (times s)
@@ -465,14 +472,20 @@ selectExperiments pid from to which =
 
 
 -- | The traces of the window's experiments, and of those a day before it that may still be running in it.
+-- Few projects run any, and finding that out raw is a scan of cold storage (58s for 30 days), so
+-- TimeFusion's @gen_ai_1m@ tier names the hours that hold one, and only those are read raw. Whole hours
+-- and literal bounds keep the first query on the tier, so both are built as text from a UUID and numbers.
 experimentTraces :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (Set Text)
-experimentTraces pid from to =
-  Hasql.withHasqlTimefusion
-    $ fromList
-    <$> Hasql.interp
-      [HI.sql| SELECT DISTINCT context___trace_id FROM otel_logs_and_spans
-        WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (negate nominalDay) from} AND timestamp <= #{to}
-          AND attributes___gen_ai___operation___name = 'experiment' AND context___trace_id <> '' |]
+experimentTraces pid from to = Hasql.withHasqlTimefusion do
+  hours <- Hasql.interp $ rawSql $ "SELECT time_bucket('1 hour', timestamp) AS h " <> experiments (hour from - 86400) (hour to + 3600) <> " GROUP BY h"
+  if null hours
+    then pure mempty
+    else fromList <$> Hasql.interp (rawSql $ T.intercalate " UNION " ["SELECT context___trace_id " <> experiments start (end + 3600) <> " AND context___trace_id <> ''" | (start, end) <- spans $ map hour hours])
+  where
+    hour t = 3600 * floor (utcTimeToPOSIXSeconds t / 3600) :: Int64
+    -- A range per day, so there are few to plan and no day without an experiment is read.
+    spans hs = M.elems $ M.fromListWith (\(a, b) (c, d) -> (min a c, max b d)) [(h `div` 86400, (h, h)) | h <- hs]
+    experiments start end = "FROM otel_logs_and_spans WHERE project_id = '" <> pid.toText <> "' AND timestamp >= to_timestamp_micros(" <> show (start * 1000000) <> ") AND timestamp < to_timestamp_micros(" <> show (end * 1000000) <> ") AND attributes___gen_ai___operation___name = 'experiment'"
 
 
 -- | How often each dataset ran in the window.
