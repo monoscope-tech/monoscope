@@ -87,7 +87,7 @@ import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
-import Relude.Extra.Tuple (dup, traverseToSnd)
+import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
 import System.Types (ATAuthCtx, ActionResult, Outcome (..), Refusal (..), RespHeaders, act, addRespHeaders)
 import Utils (countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtDate, formatUTC, getDurationNSMS, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', truncateText)
@@ -474,7 +474,7 @@ selectExperiments pid from to which =
 -- | The traces of the window's experiments, and of those a day before it that may still be running in it.
 -- Few projects run any, and finding that out raw is a scan of cold storage (58s for 30 days), so
 -- TimeFusion's @gen_ai_1m@ tier names the hours that hold one, and only those are read raw. Whole hours
--- and literal bounds keep the first query on the tier.
+-- and literal bounds keep the first query on the tier, so both are built as text from a UUID and numbers.
 experimentTraces :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (Set Text)
 experimentTraces pid from to = Hasql.withHasqlTimefusion do
   hours <- Hasql.interp $ rawSql $ "SELECT time_bucket('1 hour', timestamp) AS h " <> experiments (hour from - 86400) (hour to + 3600) <> " GROUP BY h"
@@ -483,8 +483,8 @@ experimentTraces pid from to = Hasql.withHasqlTimefusion do
     else fromList <$> Hasql.interp (rawSql $ T.intercalate " UNION " ["SELECT context___trace_id " <> experiments start (end + 3600) <> " AND context___trace_id <> ''" | (start, end) <- spans $ map hour hours])
   where
     hour t = 3600 * floor (utcTimeToPOSIXSeconds t / 3600) :: Int64
-    -- One branch per hour, until there are too many to plan.
-    spans hs = if length hs <= 24 then map dup hs else maybe [] (\ne -> [(F1.minimum ne, F1.maximum ne)]) (nonEmpty hs)
+    -- A range per day, so there are few to plan and no day without an experiment is read.
+    spans hs = M.elems $ M.fromListWith (\(a, b) (c, d) -> (min a c, max b d)) [(h `div` 86400, (h, h)) | h <- hs]
     experiments start end = "FROM otel_logs_and_spans WHERE project_id = '" <> pid.toText <> "' AND timestamp >= to_timestamp_micros(" <> show (start * 1000000) <> ") AND timestamp < to_timestamp_micros(" <> show (end * 1000000) <> ") AND attributes___gen_ai___operation___name = 'experiment'"
 
 
