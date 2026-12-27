@@ -11,6 +11,7 @@ import './log-query-box';
 // Page chrome (tabs, cookies, tooltips, toasts, HTMX progress). Needed on every page, and
 // publishes globals that inline Lucid attributes call, so it must be eager too.
 import './page-chrome';
+import './redirect-toasts';
 import './resizer';
 import { installStaleChunkReload } from './stale-chunk-reload';
 
