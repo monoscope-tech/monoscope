@@ -384,3 +384,16 @@ test("switching LLM views does not flash a help card nobody opened", async ({ pa
   await page.waitForTimeout(300);
   expect(await page.evaluate(() => (window as any).ghosts)).toEqual([]);
 });
+
+test("opening a page from the command palette swaps it in and remembers it", async ({ page }) => {
+  await page.goto(`${project}/issues`);
+  await page.evaluate(() => { (window as any).sameDocument = true; });
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.locator("#cmd-palette-input").pressSequentially("api cat");
+  const recent = page.waitForRequest(/command-palette\/recents/);
+  await page.locator(`#cmd-palette-results a[role=option][href="${project}/api_catalog"]:visible`).first().click();
+  await expect(page).toHaveURL(/\/api_catalog/);
+  expect(new URLSearchParams((await recent).postData() ?? "").get("url")).toBe(`${project}/api_catalog`);
+  await expect(page.locator("#cmd-palette-backdrop")).toBeHidden();
+  expect(await page.evaluate(() => (window as any).sameDocument)).toBe(true);
+});

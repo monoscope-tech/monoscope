@@ -252,15 +252,16 @@ renderDynamicItems pid recents issues monitors dashboards =
 
 -- Item helpers
 
--- | Records the click as a recent entry (fetch, not hx-post: htmx would cancel the anchor navigation)
+-- | Records the click as a recent entry (a beacon, not hx-post: htmx would cancel the
+-- anchor navigation. It is refused for a demo visitor, which a fetch reports as a script error.)
 recentAttrs :: Projects.ProjectId -> Text -> Text -> [Attribute]
 recentAttrs pid label itemType =
   [ data_ "recent-url" $ urls.commandPaletteRecentPost pid
   , data_ "recent-label" label
   , data_ "recent-type" itemType
-  , [__|on click
-          fetch `${my.dataset.recentUrl}` {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: `label=${encodeURIComponent(my.dataset.recentLabel)}&url=${encodeURIComponent(my.getAttribute('href'))}&itemType=${encodeURIComponent(my.dataset.recentType)}`}
-       |]
+  , [__|on click js(me)
+          navigator.sendBeacon(me.dataset.recentUrl, new URLSearchParams({label: me.dataset.recentLabel, url: me.getAttribute('href'), itemType: me.dataset.recentType}))
+        end|]
   ]
 
 
