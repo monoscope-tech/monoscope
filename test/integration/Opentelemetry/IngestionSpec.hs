@@ -1124,10 +1124,13 @@ spec = do
             , "CREATE TRIGGER test_tf_refuse_row BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_refuse_row()"
             ]
       withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
-      split <-
-        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs)
+      -- pubsubInsert_oneRefusedRow_failsCoTenants: a pull is one insert too, and had no such split.
+      pulled <- sequence [("pull-kept",,Just goodKey) <$> request innocent id, ("pull-refused",,Just badKey) <$> request attacker (AEL.key "request_body" .~ AE.toJSON @Text "InRmLXJlZnVzZWQtcm93Ig=="), ("pull-far-future",,Just badKey) <$> request attacker (AEL.key "timestamp" .~ AE.toJSON @Text "12000-01-01T00:00:00Z")]
+      (pulledSplit, split) <-
+        withPgBackedTf tr "" (\pg -> (,) <$> runTestBg frozenTime pg (processMessages pulled HM.empty) <*> runTestBg frozenTime pg (OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs))
           `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
       either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-dead", "ack-split-kept"], ["tf-refused-row"])
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) pulledSplit `shouldReturn` (["pull-kept", "pull-far-future"], ["pull-refused"])
 
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.

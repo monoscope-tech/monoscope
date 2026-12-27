@@ -98,7 +98,7 @@ import Pkg.Metrics qualified as Metrics
 import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.UsageTelemetry qualified as UsageTelemetry
-import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
+import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl, writeIsolating)
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
 import Servant (NoContent (..), ServerError (..), err400, err401, err404, err503)
@@ -493,19 +493,12 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
       if allEmpty
         then pure (Right (writeAckIds, poison))
         else do
-          -- dbInsert duration is emitted as a separate trace line so dashboards
-          -- alerting on per-batch DB latency keep their metric.
-          (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap writeReady)
-          Log.logTrace "processBatchPipeline: dbInsert complete"
-            $ AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)]
-          case result of
-            -- The chunk shares one insert across tenants: a row the store refuses would send every
-            -- co-tenant's message to the DLQ with it, so each message is written alone instead.
-            Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
-              Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
-              alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
-              pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
-            _ -> pure $ result $> (writeAckIds, poison)
+          let write batch = do
+                -- dbInsert duration is emitted as a separate trace line so dashboards
+                -- alerting on per-batch DB latency keep their metric.
+                (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap batch)
+                result <$ Log.logTrace "processBatchPipeline: dbInsert complete" (AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)])
+          writeIsolating label (writeAckIds, poison) (write writeReady) [(ackId, raw, write [msg]) | msg@(ackId, raw, _) <- writeReady]
     -- Only what was acked: a dead-lettered message is counted by the replay that lands it.
     for_ outcome \(acked, _) -> do
       Metrics.count Metrics.deadIdentityDropped deadCount [("otlp.signal", OA.toAttribute label)]

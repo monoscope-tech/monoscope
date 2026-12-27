@@ -42,6 +42,7 @@ module ProcessMessage (
   overFreeTierQuota,
   sampleSpans,
   sampleMetrics,
+  writeIsolating,
   fetchProjectCache,
   fetchIngestCaches,
 )
@@ -153,17 +154,26 @@ processMessages msgs attrs =
 
           pure (map (\(a, _, _, _) -> a) rMsgs, poison, Just (projectCaches, V.fromList paired))
 
-    writeRes <- case mWrite of
-      Nothing -> pure (Right ())
-      Just (projectCaches, paired) ->
-        Metrics.timed Metrics.ingestWriteHist []
-          . Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker projectCaches
-          . stampHashesAtIngest projectCaches
-          =<< sampleSpans projectCaches (V.map (\(_, _, s) -> s) paired)
+    case mWrite of
+      Nothing -> pure $ Right (rAckIds, poison)
+      Just (projectCaches, paired) -> Metrics.timed Metrics.ingestWriteHist [] do
+        rows <- stampHashesAtIngest projectCaches <$> sampleSpans projectCaches (V.map (\(_, _, s) -> s) paired)
+        let write = Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker projectCaches
+        writeIsolating "pubsub" (rAckIds, poison) (write rows) [(ackId, raw, write $ V.filter ((== s.id) . (.id)) rows) | (ackId, raw, s) <- V.toList paired]
 
-    -- On success the whole batch landed on every store (no per-row poison); the
-    -- only DLQ entries are the decode failures collected upstream in `poison`.
-    pure $ writeRes $> (rAckIds, poison)
+
+-- | Write a batch with @whole@, one insert across tenants. When the store refuses it, a row of one message
+-- would send every co-tenant's to the DLQ with it, so each message is written alone and only the refused
+-- ones join @poison@. @acks@ covers every message of the batch, written or not.
+writeIsolating :: Log :> es => Text -> ([Text], [Telemetry.PoisonMsg]) -> Eff es (Either Telemetry.WriteFailure ()) -> [(Text, ByteString, Eff es (Either Telemetry.WriteFailure ()))] -> Eff es (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
+writeIsolating label (acks, poison) whole alone =
+  whole >>= \case
+    Left wf | length alone > 1 && Hasql.isStatementRefusal wf -> do
+      Log.logAttention "ingest: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length alone, "error" AE..= show @Text wf])
+      refused <- catMaybes <$> forM alone \(ackId, raw, write) -> either (Just . (ackId,raw,) . Telemetry.writeFailureSummary) (const Nothing) <$> write
+      let refusedIds = HashSet.fromList [ackId | (ackId, _, _) <- refused]
+      pure $ Right (filter (not . (`HashSet.member` refusedIds)) acks, poison <> refused)
+    result -> pure $ result $> (acks, poison)
 
 
 -- | A capped project at the hard cap of its daily budget ('IngestBudget.hardCap') by the hourly
