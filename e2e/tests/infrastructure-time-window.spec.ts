@@ -251,9 +251,16 @@ test("the service map redraws for a new time range, keeping the typed filter and
     await expect(node("checkout-earlier")).toHaveCount(0);
     await page.getByRole("searchbox", { name: "Filter services" }).fill("earlier");
     await expect(node("checkout-now")).toHaveCSS("opacity", "0.25");
+    const requests: string[] = [];
+    page.on("request", request => { if (request.url().includes("/service_map?")) requests.push(request.url()); });
+    // Resting on the map must not fetch it: a long range is a heavy page to load for nothing.
+    await node("checkout-now").hover();
     await page.locator('[popovertarget="n-timepicker-popover"]').click();
     await page.locator('#n-timepicker-popover button[data-value="24H"]').click();
     await expect(node("checkout-earlier")).toBeVisible();
+    await node("checkout-earlier").hover();
+    await page.waitForTimeout(500);
+    expect(requests).toHaveLength(1);
     await expect(page.locator("#service-map-counts")).toHaveText("3 services · 2 dependencies");
     await expect(page.getByRole("searchbox", { name: "Filter services" })).toHaveValue("earlier");
     await expect(node("checkout-now")).toHaveCSS("opacity", "0.25");

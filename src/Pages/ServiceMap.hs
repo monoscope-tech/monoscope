@@ -88,6 +88,8 @@ serviceMapPage_ pd = div_ [class_ "w-full h-full overflow-y-auto c-scroll p-4 pt
     , hxSwap_ "outerHTML"
     , term "hx-select-oob" "#service-map-counts"
     , term "hx-sync" "this:replace"
+    , term "hx-preload" "false"
+    , class_ "transition-opacity delay-200 [&.htmx-request]:opacity-50"
     , timeWindowVals_ ""
     ]
     $ case pd.scope of

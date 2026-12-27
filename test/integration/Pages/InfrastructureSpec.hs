@@ -467,6 +467,12 @@ spec = do
       -- Catch-up passes and DLQ replays re-roll existing buckets: replace, never accumulate.
       ((\g' -> [e.stats.requests | e <- V.toList g'.edges]) <$> roll main' frozenTime) `shouldReturn` [e.stats.requests | e <- V.toList g.edges]
 
+      -- Postgres adds the buckets up; a hop's histogram has several bins, and may have none.
+      wide <- createTestProject tr "service-map-buckets"
+      for_ @[] [(60, 10, 1, "{\"80\":6,\"90\":4}"), (120, 20, 2, "{\"80\":20}"), (180, 5, 0, "{}")] \(ago, reqs, errors, hist) ->
+        dbExec tr [sql|INSERT INTO apis.service_dependency_edges_env (project_id, bucket, env, source_key, source_kind, target_key, target_kind, req_count, error_count, sum_duration_ns, lat_hist) VALUES (?, ?, 'prod', 'a', 'service', 'b', 'service', ?, ?, 100, ?::jsonb)|] (wide, addUTCTime (-ago) frozenTime, reqs :: Int, errors :: Int, hist :: Text)
+      ((\w -> [(e.stats.requests, e.stats.errors) | e <- V.toList w.edges]) <$> graphFor wide Nothing) `shouldReturn` [(35, 3)]
+
       (old, oldKey) <- seeded "service-map-old"
       ingestCheckoutTrace tr oldKey (addUTCTime (-86400) frozenTime)
       (V.toList . (.edges) <$> roll old frozenTime) `shouldReturn` []

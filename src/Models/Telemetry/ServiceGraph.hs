@@ -849,32 +849,31 @@ histFromObject :: Map Text Int64 -> LatencyHist
 histFromObject m = LatencyHist $ IntMap.fromListWith (+) [(idx, c) | (k, c) <- Map.toList m, Just idx <- [readMaybe (toString k)]]
 
 
--- | Read the rollup for a range and fold it into a graph. Cheap: a day is a few thousand
--- narrow Postgres rows, merged in memory.
+-- | Read the rollup for a range and fold it into a graph. Postgres adds up the buckets: a week
+-- is over 100,000 of them, and decoding each one's histogram here took 14 seconds.
 -- @envM@ scopes the map to one deployment environment, the way Datadog's Env facet does.
 -- 'Nothing' means every environment; the facet's own values come back on the graph so the
 -- UI lists exactly the environments this project has actually reported in this range.
 serviceGraphForRange :: DB es => Projects.ProjectId -> Maybe Text -> UTCTime -> UTCTime -> Eff es ServiceGraph
 serviceGraphForRange pid envM lo hi = do
-  -- Buckets rolled before the env-dimensioned table existed only live in the original, so the
-  -- read prefers the new table per bucket and falls back to the old one for the rest. Without
-  -- the per-bucket split the two would double-count every hop they both hold; without the
-  -- fallback the map would be empty until a full retention window had rolled through.
+  -- Unnesting the histogram repeats its row once per latency bin, so totals count only the first.
   rows <-
     Hasql.interp
       [HI.sql|
       SELECT env, source_key, source_kind, target_key, target_kind,
-             req_count, error_count, sum_duration_ns, lat_hist
-      FROM apis.service_dependency_edges_env
-      WHERE project_id = #{pid.unUUIDId} AND bucket >= #{lo} AND bucket < #{hi}
-      UNION ALL
-      SELECT '', source_key, source_kind, target_key, target_kind,
-             req_count, error_count, sum_duration_ns, lat_hist
-      FROM apis.service_dependency_edges old
-      WHERE project_id = #{pid.unUUIDId} AND bucket >= #{lo} AND bucket < #{hi}
-        AND NOT EXISTS (
-          SELECT 1 FROM apis.service_dependency_edges_env e
-          WHERE e.project_id = old.project_id AND e.bucket = old.bucket)|]
+             sum(req_count)::bigint, sum(error_count)::bigint, sum(sum_duration_ns)::bigint,
+             coalesce(jsonb_object_agg(bin, spans) FILTER (WHERE bin IS NOT NULL), '{}')
+      FROM (
+        SELECT env, source_key, source_kind, target_key, target_kind, h.bin, sum(h.spans::bigint)::bigint AS spans,
+               sum(req_count) FILTER (WHERE first_bin) AS req_count,
+               sum(error_count) FILTER (WHERE first_bin) AS error_count,
+               sum(sum_duration_ns) FILTER (WHERE first_bin) AS sum_duration_ns
+        FROM apis.service_dependency_edges_env
+        LEFT JOIN LATERAL jsonb_each_text(lat_hist) WITH ORDINALITY AS h(bin, spans, nth) ON TRUE
+        CROSS JOIN LATERAL (SELECT coalesce(h.nth, 1) = 1 AS first_bin) AS f
+        WHERE project_id = #{pid.unUUIDId} AND bucket >= #{lo} AND bucket < #{hi}
+        GROUP BY env, source_key, source_kind, target_key, target_kind, h.bin) AS bins
+      GROUP BY env, source_key, source_kind, target_key, target_kind|]
   let rangeSecs = realToFrac (diffUTCTime hi lo)
       keep ev = maybe True ((== envFromColumn ev) . Just) envM
       samples =
