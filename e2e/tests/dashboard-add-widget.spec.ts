@@ -593,6 +593,9 @@ test("dashboard teams default to @everyone and support bulk add and removal", as
   page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(rows).toHaveCount(0);
+  // Deleting redirects, and the toast used to go with the page it was sent to.
+  await expect(page.locator("#toastsParent").getByText("Selected dashboards were deleted successfully")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("monoscope:redirect-toasts"))).toBeNull();
 });
 
 test("dashboard team requests show progress and retain choices after failures", async ({ page }) => {
