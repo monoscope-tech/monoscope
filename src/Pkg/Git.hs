@@ -153,13 +153,13 @@ import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 -- Relude re-exports 'Show' without its methods, so the redacting instance below has to name
 -- 'showsPrec' from its defining module.
 
-import "ram" Data.ByteArray qualified as BA
 import Text.Show (showString, showsPrec)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton" Crypto.Hash (Digest, SHA1, hash)
 import "crypton" Crypto.Hash.Algorithms (SHA256)
 import "crypton" Crypto.MAC.HMAC qualified as HMAC
+import "ram" Data.ByteArray qualified as BA
 
 
 -- | Which REST dialect a connection speaks.

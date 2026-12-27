@@ -31,7 +31,6 @@ where
 import Control.Exception (throwIO)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64T
-import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.Char (isAlphaNum, isAscii)
@@ -72,6 +71,7 @@ import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton" Crypto.Cipher.AES (AES256)
 import "crypton" Crypto.Cipher.Types qualified as Cipher
 import "crypton" Crypto.Error (eitherCryptoError, throwCryptoError)
+import "ram" Data.ByteArray qualified as BA
 
 
 type ProjectApiKeyId = UUIDId "project_api_key"

@@ -127,7 +127,6 @@ import Data.Aeson.Extra.Merge (lodashMerge)
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Types qualified as AET
-import "ram" Data.ByteArray qualified as BA
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit)
 import Data.Default (Default (..))
 import Data.Digest.XXHash (xxHash)
@@ -178,6 +177,7 @@ import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton" Crypto.Hash (SHA256)
 import "crypton" Crypto.MAC.HMAC qualified as HMAC
+import "ram" Data.ByteArray qualified as BA
 
 
 escapedQueryPartial :: Text -> Text

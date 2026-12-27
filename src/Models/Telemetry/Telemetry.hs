@@ -134,7 +134,6 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as KEM
 import Data.Aeson.Types qualified as AET
 import Data.Bits (shiftL, (.&.), (.|.))
-import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
 import Data.Default (Default (..))
@@ -193,6 +192,7 @@ import System.Logging qualified as Log
 import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, retentionHorizon, scrubNulText, storableJson, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "crypton" Crypto.Hash qualified as Crypto
+import "ram" Data.ByteArray qualified as BA
 
 
 -- $setup

@@ -9,7 +9,6 @@ import Data.Aeson.Key qualified as KEM
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, values, _Array, _Bool, _String)
 import Data.Aeson.Types qualified as AE
-import "ram" Data.ByteArray qualified as BA
 import Data.Default (Default (def))
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUID
@@ -33,6 +32,7 @@ import Hasql.Transaction.Sessions qualified as TxS
 import Lucid qualified as H
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "crypton" Crypto.Hash (Digest, SHA256, hashlazy)
+import "ram" Data.ByteArray qualified as BA
 
 import Control.Exception (ErrorCall (..))
 import Data.Vector qualified as V

@@ -4,7 +4,6 @@ import Control.Lens ((.~), (?~), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as KEYM
 import Data.Aeson.Lens qualified as AEL
-import "ram" Data.ByteArray qualified as BA
 import Data.Effectful.Wreq qualified as Wreq
 import Data.HashMap.Strict qualified as HM
 import Data.Text qualified as T
@@ -32,6 +31,7 @@ import "base64" Data.Base64.Types qualified as B64
 import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton" Crypto.Hash (SHA1)
 import "crypton" Crypto.MAC.HMAC qualified as HMAC
+import "ram" Data.ByteArray qualified as BA
 
 
 joiner :: Text
