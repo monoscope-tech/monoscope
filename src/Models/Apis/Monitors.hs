@@ -30,6 +30,7 @@ module Models.Apis.Monitors (
   monitorToggleActiveById,
   MonitorBulkAction (..),
   monitorAuditEvent,
+  monitorAct,
   monitorsBulkUpdate,
   QueryMonitor (..),
   MonitorAlertConfig (..),
@@ -78,7 +79,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (AuditEvent (..), PlanLimits (..), maxMonitorWindowMins, planLimits)
+import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), PlanLimits (..), logAuditAs, maxMonitorWindowMins, planLimits)
 import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -328,16 +329,19 @@ queryMonitorByProjectId pid mid = Hasql.interpOne (selectFrom @QueryMonitor <> [
 -- authorised on one project could toggle another project's monitor — i.e. silence
 -- someone else's alerting. The web route did exactly that. Scoping here rather than
 -- at the caller makes the mistake unrepresentable for every caller.
-monitorToggleActiveById :: (DB es, Time :> es) => Projects.ProjectId -> QueryMonitorId -> Eff es Int64
-monitorToggleActiveById pid mid = do
+monitorToggleActiveById :: (DB es, Time :> es) => AuditActor -> Projects.ProjectId -> QueryMonitorId -> Eff es ()
+monitorToggleActiveById who pid mid = do
   now <- Time.currentTime
-  Hasql.interpExecute
-    [HI.sql|
+  toggled <-
+    Hasql.interpOne
+      [HI.sql|
         UPDATE monitors.query_monitors SET ^{resetEvaluationSql}, deactivated_at=CASE
             WHEN deactivated_at IS NOT NULL THEN NULL
             ELSE #{now}::timestamptz
         END
-        where id=#{mid} AND project_id=#{pid}|]
+        where id=#{mid} AND project_id=#{pid}
+        RETURNING deactivated_at IS NULL, COALESCE(alert_config->>'title', '')|]
+  whenJust toggled \(active, title) -> logAuditAs who pid (bool AEMonitorDeactivated AEMonitorReactivated active) (Just $ AuditTarget ATMonitor mid.toText title) Nothing
 
 
 -- $setup
@@ -363,6 +367,14 @@ monitorAuditEvent = \case
   BADeactivate -> AEMonitorDeactivated
   BAReactivate -> AEMonitorReactivated
   BAUnmute -> AEMonitorUnmuted
+
+
+-- | 'monitorsBulkUpdate' on a single monitor, logged with the monitor's title as it was.
+monitorAct :: (DB es, Time :> es) => AuditActor -> Projects.ProjectId -> MonitorBulkAction -> Maybe Int -> QueryMonitorId -> Eff es ()
+monitorAct who pid action durationM mid = do
+  titleM <- fmap (.alertConfig.title) <$> queryMonitorByProjectId pid mid
+  void $ monitorsBulkUpdate pid action durationM [mid]
+  logAuditAs who pid (monitorAuditEvent action) (AuditTarget ATMonitor mid.toText <$> titleM) (AE.object . one . ("duration_mins" AE..=) <$> durationM)
 
 
 -- | Apply @action@ to monitors; @durationMinsM@ only matters for 'BAMute'

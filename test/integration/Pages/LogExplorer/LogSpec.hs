@@ -871,7 +871,7 @@ spec = do
       (eventId, eventTime) <- first (fromMaybe UUID.nil . UUID.fromText) <<$>> telemetryDbQuery @_ @(Text, UTCTime) tr [sql|SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'shared-checkout' ORDER BY timestamp DESC LIMIT 1|] (Only testPid) >>= maybe (fail "the shared event was not ingested") pure . listToMaybe
       missing <- nextRandom
       let shares = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.share_events WHERE project_id = ?|] (Only testPid)
-          apiCreate eid = toBaseServantResponse tr $ ApiH.apiShareLinkCreate testPid ApiH.ShareLinkCreate{ApiH.eventId = eid, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Just ShareEvents.ShareLog}
+          apiCreate eid = toBaseServantResponse tr $ ApiH.apiShareLinkCreate (Projects.ByApi "test") testPid ApiH.ShareLinkCreate{ApiH.eventId = eid, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Just ShareEvents.ShareLog}
           view = fmap renderT . toBaseServantResponse tr . Share.shareLinkGetH
       initial <- shares
       void $ E.try @SomeException $ testServant tr $ Share.shareLinkPostH testPid missing eventTime (Just ShareEvents.ShareRequest)

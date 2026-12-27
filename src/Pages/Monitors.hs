@@ -221,8 +221,8 @@ alertUpsertPostH pid form = do
 
 alertSingleToggleActiveH :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATAuthCtx (RespHeaders Alert)
 alertSingleToggleActiveH pid monitorId = do
-  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
-  void $ Monitors.monitorToggleActiveById pid monitorId
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  Monitors.monitorToggleActiveById (Projects.ByUser sess.user.id) pid monitorId
   redirectCS $ (urls.monitors pid).listGet Nothing Nothing
   addRespHeaders $ AlertNoContent ""
 
@@ -403,10 +403,10 @@ teamAlertsGetH pid teamId = do
 
 alertBulkActionH :: Projects.ProjectId -> MonitorBulkAction -> TBulkActionForm -> ATAuthCtx (RespHeaders (PageCtx (Table UnifiedMonitorItem)))
 alertBulkActionH pid action form = do
-  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   let monitorIds = Monitors.QueryMonitorId <$> form.itemId
   unless (null monitorIds) do
-    void $ Monitors.monitorsBulkUpdate pid action Nothing monitorIds
+    void $ Projects.auditedBulk (Projects.ByUser sess.user.id) pid (Monitors.monitorAuditEvent action) form.itemId $ Monitors.monitorsBulkUpdate pid action Nothing monitorIds
     addTriggerEvent "monitorsListChanged" AE.Null
   unifiedMonitorsGetH pid (Just $ monitorTabParam tabAfter) Nothing
   where
@@ -586,13 +586,11 @@ instance Outcome MonitorActed where
     BAReactivate -> "Monitor reactivated"
 
 
--- | One bulk action on a single monitor, audited with the monitor's title as it was.
+-- | One bulk action on a single monitor.
 monitorActionH :: MonitorBulkAction -> Maybe Int -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATAuthCtx (RespHeaders (Done MonitorActed))
 monitorActionH action durationM pid monitorId = do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
-  titleM <- fmap (.alertConfig.title) <$> Monitors.queryMonitorByProjectId pid monitorId
-  void $ Monitors.monitorsBulkUpdate pid action durationM [monitorId]
-  Projects.logAudit pid (Monitors.monitorAuditEvent action) sess (Projects.AuditTarget Projects.ATMonitor monitorId.toText <$> titleM) (AE.object . one . ("duration_mins" AE..=) <$> durationM)
+  Monitors.monitorAct (Projects.ByUser sess.user.id) pid action durationM monitorId
   done $ MonitorActed pid action durationM
 
 

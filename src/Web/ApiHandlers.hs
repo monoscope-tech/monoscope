@@ -148,7 +148,7 @@ import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
 import Models.Projects.ApiKeyScope (ApiKeyScope (..))
-import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (create, duplicate, requireEditable, updateSchema, updateTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -447,29 +447,29 @@ apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
     , -- Monitors
       monitorsList = apiMonitorsList pid
     , monitorGet = apiMonitorGet pid
-    , monitorCreate = apiMonitorCreate pid
-    , monitorApply = apiMonitorApply pid
+    , monitorCreate = apiMonitorCreate who pid
+    , monitorApply = apiMonitorApply who pid
     , monitorYaml = apiMonitorYaml pid
-    , monitorUpdate = apiMonitorUpdate pid
-    , monitorPatch = apiMonitorPatch pid
+    , monitorUpdate = apiMonitorUpdate who pid
+    , monitorPatch = apiMonitorPatch who pid
     , monitorDelete = apiMonitorDelete who pid
-    , monitorToggleActive = apiMonitorToggleActive pid
-    , monitorMute = apiMonitorMute pid
-    , monitorUnmute = apiMonitorUnmute pid
-    , monitorResolve = apiMonitorResolve pid
+    , monitorToggleActive = apiMonitorToggleActive who pid
+    , monitorMute = apiMonitorMute who pid
+    , monitorUnmute = apiMonitorUnmute who pid
+    , monitorResolve = apiMonitorResolve who pid
     , monitorBulk = apiMonitorBulk who pid
     , eventsQuery = apiEventsQuery queryEvents pid
-    , shareLinkCreate = apiShareLinkCreate pid
+    , shareLinkCreate = apiShareLinkCreate who pid
     , -- Dashboards
       dashboardsList = apiDashboardsList pid
     , dashboardGet = apiDashboardGet pid
     , dashboardData = dashboardRenderer pid
-    , dashboardCreate = apiDashboardCreate actor pid
-    , dashboardApply = apiDashboardApply actor pid
-    , dashboardUpdate = apiDashboardUpdate pid
-    , dashboardPatch = apiDashboardPatch pid
+    , dashboardCreate = apiDashboardCreate who pid
+    , dashboardApply = apiDashboardApply who pid
+    , dashboardUpdate = apiDashboardUpdate who pid
+    , dashboardPatch = apiDashboardPatch who pid
     , dashboardDelete = apiDashboardDelete who pid
-    , dashboardDuplicate = apiDashboardDuplicate actor pid
+    , dashboardDuplicate = apiDashboardDuplicate who pid
     , dashboardStar = apiDashboardStar pid
     , dashboardUnstar = apiDashboardUnstar pid
     , dashboardYaml = apiDashboardYaml pid
@@ -608,23 +608,24 @@ apiMonitorGet pid mid = ownedOr RMonitor pid =<< Monitors.queryMonitorById mid
 
 -- | Persist a monitor built from @inp@; @existingM@ carries over the fields an
 -- input can't supply (createdAt, trigger history, status).
-saveMonitor :: Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-saveMonitor pid mid existingM inp = do
+saveMonitor :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+saveMonitor who pid mid existingM inp = do
   when (inp.timeWindowMins <= 0) $ refuse NonPositiveTimeWindow
   now <- Time.currentTime
   mon <- either (refuse . InvalidMonitorQuery) pure $ monitorFromInput pid now mid existingM inp
   limits <- Projects.planLimits . maybe "" (.paymentPlan) <$> Projects.projectById pid
   whenJustM (Monitors.monitorLimitBreach limits (isNothing existingM) mon) (refuse . MonitorOverLimit)
   void $ Monitors.queryMonitorUpsert mon
+  Projects.logAuditAs who pid Projects.AEMonitorSaved (Just $ Projects.AuditTarget Projects.ATMonitor mid.toText mon.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing existingM])
   apiMonitorGet pid mid
 
 
-apiMonitorCreate :: Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorCreate pid inp = UUID.genUUID >>= \uuid -> saveMonitor pid (Monitors.QueryMonitorId uuid) Nothing inp
+apiMonitorCreate :: Projects.AuditActor -> Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorCreate who pid inp = UUID.genUUID >>= \uuid -> saveMonitor who pid (Monitors.QueryMonitorId uuid) Nothing inp
 
 
-apiMonitorUpdate :: Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorUpdate pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonitor pid mid (Just existing) inp
+apiMonitorUpdate :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorUpdate who pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonitor who pid mid (Just existing) inp
 
 
 -- | Upsert keyed by alert title — the monitors-as-code analogue of
@@ -632,11 +633,11 @@ apiMonitorUpdate pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonito
 -- Lookup+insert is racy under concurrent same-title applies (no unique index
 -- on title to hang ON CONFLICT off); accepted for this human/CI-driven path —
 -- the loser just creates a duplicate to clean up.
-apiMonitorApply :: Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorApply pid inp =
+apiMonitorApply :: Projects.AuditActor -> Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorApply who pid inp =
   Monitors.queryMonitorByTitle pid inp.title >>= \case
-    Just existing -> apiMonitorUpdate pid existing.id inp
-    Nothing -> apiMonitorCreate pid inp
+    Just existing -> apiMonitorUpdate who pid existing.id inp
+    Nothing -> apiMonitorCreate who pid inp
 
 
 -- | Inverse of 'monitorFromInput': dump a monitor as the applyable input
@@ -648,13 +649,13 @@ apiMonitorYaml pid mid = do
 
 
 -- | PATCH — merge fields into existing monitor.
-apiMonitorPatch :: Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorPatch -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorPatch pid mid patch = do
+apiMonitorPatch :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorPatch -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorPatch who pid mid patch = do
   existing <- apiMonitorGet pid mid
   let i = monitorToInput existing
       (<?) :: Maybe a -> a -> a
       (<?) = flip fromMaybe
-  saveMonitor pid mid (Just existing)
+  saveMonitor who pid mid (Just existing)
     $ MonitorInput
       { unit = patch.unit <|> i.unit
       , title = patch.title <? i.title
@@ -684,9 +685,7 @@ apiMonitorPatch pid mid patch = do
 
 
 apiMonitorDelete :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx NoContent
-apiMonitorDelete who pid mid = do
-  m <- apiMonitorGet pid mid
-  NoContent <$ Monitors.monitorsBulkUpdate pid Monitors.BADelete Nothing [mid] <* Projects.logAuditAs who pid Projects.AEMonitorDeleted (Just $ Projects.AuditTarget Projects.ATMonitor mid.toText m.alertConfig.title) Nothing
+apiMonitorDelete who pid mid = withRefetchNoContent (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BADelete Nothing mid)
 
 
 -- | Verify a resource belongs to the project via @fetch@, run a mutation,
@@ -702,27 +701,27 @@ withRefetchNoContent :: Applicative m => m a -> m b -> m NoContent
 withRefetchNoContent fetch mutate = fetch *> mutate $> NoContent
 
 
-apiMonitorToggleActive :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorToggleActive pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorToggleActiveById pid mid)
+apiMonitorToggleActive :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorToggleActive who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorToggleActiveById who pid mid)
 
 
-apiMonitorMute :: Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Int -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorMute pid mid durationM = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAMute durationM [mid])
+apiMonitorMute :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Int -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorMute who pid mid durationM = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAMute durationM mid)
 
 
-apiMonitorUnmute :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorUnmute pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAUnmute Nothing [mid])
+apiMonitorUnmute :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorUnmute who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAUnmute Nothing mid)
 
 
-apiMonitorResolve :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorResolve pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAResolve Nothing [mid])
+apiMonitorResolve :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorResolve who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAResolve Nothing mid)
 
 
 apiMonitorBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
 apiMonitorBulk who pid ba =
   bulkExec
     ba
-    [ (slug, count $ auditedBulk who pid (Monitors.monitorAuditEvent act) ba $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
+    [ (slug, count $ Projects.auditedBulk who pid (Monitors.monitorAuditEvent act) ba.ids $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
     | (slug, act) <- [("delete", Monitors.BADelete), ("activate", Monitors.BAReactivate), ("deactivate", Monitors.BADeactivate), ("mute", Monitors.BAMute), ("unmute", Monitors.BAUnmute), ("resolve", Monitors.BAResolve)]
     ]
   where
@@ -765,30 +764,37 @@ dashboardVM pid did = notFoundOr RDashboard =<< Dashboards.getDashboardByProject
 
 
 -- | Insert a new dashboard row from an input.
-insertDashboard :: Projects.ProjectId -> Projects.UserId -> UTCTime -> Dashboards.DashboardId -> Text -> Maybe [Text] -> Maybe [PM.TeamId] -> Maybe Text -> Maybe Dashboards.Dashboard -> ATBaseCtx DashboardFull
-insertDashboard pid uid now did title tags teams filePath schema = do
+insertDashboard :: Projects.AuditActor -> Projects.ProjectId -> UTCTime -> Dashboards.DashboardId -> Text -> Maybe [Text] -> Maybe [PM.TeamId] -> Maybe Text -> Maybe Dashboards.Dashboard -> ATBaseCtx DashboardFull
+insertDashboard who pid now did title tags teams filePath schema = do
   let d =
-        (Dashboards.mkDashboardVM did pid now uid)
+        (Dashboards.mkDashboardVM did pid now (creatorOf who))
           { Dashboards.schema = schema
           , Dashboards.tags = V.fromList (fromMaybe [] tags)
           , Dashboards.title = title
           , Dashboards.teams = V.fromList (fromMaybe [] teams)
           , Dashboards.filePath = filePath
           }
-  toFull <$> Dashboards.insert d
+  toFull <$> create who d
 
 
-apiDashboardCreate :: ApiActor -> Projects.ProjectId -> DashboardInput -> ATBaseCtx DashboardFull
-apiDashboardCreate principal pid inp = do
+-- | A dashboard's creator: the caller when it is a person.
+creatorOf :: Projects.AuditActor -> Projects.UserId
+creatorOf = \case
+  Projects.ByUser uid -> uid
+  Projects.ByApi _ -> Projects.systemUserId
+
+
+apiDashboardCreate :: Projects.AuditActor -> Projects.ProjectId -> DashboardInput -> ATBaseCtx DashboardFull
+apiDashboardCreate who pid inp = do
   when (T.null inp.title) $ refuse $ Required "title"
   now <- Time.currentTime
   did <- UUIDId <$> UUID.genUUID
-  insertDashboard pid (fromMaybe Projects.systemUserId $ principalUser principal) now did inp.title inp.tags inp.teams inp.filePath inp.schema
+  insertDashboard who pid now did inp.title inp.tags inp.teams inp.filePath inp.schema
 
 
 -- | Upsert keyed by file_path.
-apiDashboardApply :: ApiActor -> Projects.ProjectId -> DashboardYAMLDoc -> ATBaseCtx DashboardFull
-apiDashboardApply principal pid doc = do
+apiDashboardApply :: Projects.AuditActor -> Projects.ProjectId -> DashboardYAMLDoc -> ATBaseCtx DashboardFull
+apiDashboardApply who pid doc = do
   now <- Time.currentTime
   existingM <- Dashboards.getDashboardByFilePath pid doc.filePath
   let newTitle = fromMaybe (T.takeWhileEnd (/= '/') doc.filePath) doc.title
@@ -796,26 +802,26 @@ apiDashboardApply principal pid doc = do
     Just existing -> do
       ed <- requireEditable existing
       _ <- updateSchema ed doc.schema (Just now)
-      _ <- updateTitle ed newTitle
+      updateTitle who ed newTitle
       whenJust doc.tags (void . Dashboards.updateTags pid existing.id . V.fromList)
       apiDashboardGet pid existing.id
     Nothing -> do
       did <- UUIDId <$> UUID.genUUID
-      insertDashboard pid (fromMaybe Projects.systemUserId $ principalUser principal) now did newTitle doc.tags doc.teams (Just doc.filePath) (Just doc.schema)
+      insertDashboard who pid now did newTitle doc.tags doc.teams (Just doc.filePath) (Just doc.schema)
 
 
-apiDashboardUpdate :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardInput -> ATBaseCtx DashboardFull
-apiDashboardUpdate pid did inp =
-  apiDashboardPatch pid did DashboardPatch{title = Just inp.title, tags = inp.tags, teams = inp.teams, filePath = inp.filePath, schema = inp.schema}
+apiDashboardUpdate :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> DashboardInput -> ATBaseCtx DashboardFull
+apiDashboardUpdate who pid did inp =
+  apiDashboardPatch who pid did DashboardPatch{title = Just inp.title, tags = inp.tags, teams = inp.teams, filePath = inp.filePath, schema = inp.schema}
 
 
-apiDashboardPatch :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardPatch -> ATBaseCtx DashboardFull
-apiDashboardPatch pid did patch = do
+apiDashboardPatch :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> DashboardPatch -> ATBaseCtx DashboardFull
+apiDashboardPatch who pid did patch = do
   vm <- dashboardVM pid did
   now <- Time.currentTime
   when (isJust patch.title || isJust patch.schema) do
     ed <- requireEditable vm
-    whenJust patch.title $ void . updateTitle ed
+    whenJust patch.title $ updateTitle who ed
     whenJust patch.schema $ \s -> void $ updateSchema ed s (Just now)
   whenJust patch.tags $ void . Dashboards.updateTags pid did . V.fromList
   apiDashboardGet pid did
@@ -827,12 +833,12 @@ apiDashboardDelete who pid did = do
   NoContent <$ Dashboards.deleteDashboardsByIds pid (V.singleton did) <* Projects.logAuditAs who pid Projects.AEDashboardDeleted (Just $ Projects.AuditTarget Projects.ATDashboard did.toText d.summary.title) Nothing
 
 
-apiDashboardDuplicate :: ApiActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
-apiDashboardDuplicate principal pid did = do
+apiDashboardDuplicate :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
+apiDashboardDuplicate who pid did = do
   existing <- dashboardVM pid did
   now <- Time.currentTime
   newId <- UUIDId <$> UUID.genUUID
-  toFull <$> (Dashboards.insert =<< duplicate (fromMaybe Projects.systemUserId $ principalUser principal) now newId existing)
+  toFull <$> (create who =<< duplicate (creatorOf who) now newId existing)
 
 
 apiDashboardStar :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
@@ -951,12 +957,7 @@ apiEventsQuery queryEvents pid q = queryEvents pid q.query q.since q.from q.to q
 -- | Bulk action: currently supports "delete".
 apiDashboardBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
 apiDashboardBulk who pid ba =
-  bulkExec ba [("delete", count $ auditedBulk who pid Projects.AEDashboardDeleted ba $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
-
-
--- | A bulk write, audited once with the ids it was asked for when it changed anything.
-auditedBulk :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> BulkAction UUID.UUID -> ATBaseCtx Int64 -> ATBaseCtx Int64
-auditedBulk who pid event ba act = act >>= \n -> n <$ when (n > 0) (Projects.logAuditAs who pid event Nothing (Just $ AE.object ["ids" AE..= ba.ids]))
+  bulkExec ba [("delete", count $ Projects.auditedBulk who pid Projects.AEDashboardDeleted ba.ids $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
 
 
 -- | Payload for POST /share. event_type defaults to "request" (log/span also accepted).
@@ -982,12 +983,13 @@ data ShareLinkCreated = ShareLinkCreated
   deriving (ToSchema) via SnakeSchema ShareLinkCreated
 
 
-apiShareLinkCreate :: Projects.ProjectId -> ShareLinkCreate -> ATBaseCtx ShareLinkCreated
-apiShareLinkCreate pid req = do
+apiShareLinkCreate :: Projects.AuditActor -> Projects.ProjectId -> ShareLinkCreate -> ATBaseCtx ShareLinkCreated
+apiShareLinkCreate who pid req = do
   authCtx <- ask @AuthContext
   _ <- notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId pid req.eventCreatedAt req.eventId
   shareId <- UUID.genUUID
   ShareEvents.createShareLink shareId pid req.eventId (fromMaybe ShareEvents.ShareRequest req.eventType) req.eventCreatedAt
+  Projects.logAuditAs who pid Projects.AEShareLinkCreated (Just $ Projects.AuditTarget Projects.ATShareLink (UUID.toText shareId) (UUID.toText req.eventId)) Nothing
   let url = hostPath authCtx.config.hostUrl $ "share/r/" <> UUID.toText shareId
   pure ShareLinkCreated{id = shareId, url}
 

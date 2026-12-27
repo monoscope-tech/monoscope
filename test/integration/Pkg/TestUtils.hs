@@ -2078,20 +2078,20 @@ routeApiV1Write tr verb rest params body = case (verb, T.splitOn "/" rest) of
   ("POST", ["issues", "bulk"]) -> jsonRoute tr (ApiH.apiIssuesBulk ApiKeyPrincipal testPid (decodeBody "BulkAction IssueId"))
   ("POST", ["log_patterns", lpid, "ack"]) -> jsonRoute tr (ApiH.apiLogPatternAck ApiKeyPrincipal testPid (parseIntId lpid))
   ("POST", ["log_patterns", "bulk"]) -> jsonRoute tr (ApiH.apiLogPatternsBulk ApiKeyPrincipal testPid (decodeBody "BulkAction Int64"))
-  ("POST", ["monitors"]) -> jsonRoute tr (ApiH.apiMonitorCreate testPid (decodeBody "MonitorInput"))
-  ("POST", ["monitors", "apply"]) -> jsonRoute tr (ApiH.apiMonitorApply testPid (decodeBody "MonitorInput"))
-  ("POST", ["share"]) -> jsonRoute tr (ApiH.apiShareLinkCreate testPid (decodeBody "ShareLinkCreate"))
-  ("POST", ["dashboards"]) -> jsonRoute tr (ApiH.apiDashboardCreate ApiKeyPrincipal testPid (decodeBody "DashboardInput"))
-  ("POST", ["dashboards", "apply"]) -> jsonRoute tr (ApiH.apiDashboardApply ApiKeyPrincipal testPid (decodeBody "DashboardYAMLDoc"))
-  ("PUT", ["dashboards", did]) -> jsonRoute tr (ApiH.apiDashboardUpdate testPid (parseUUIDId did) (decodeBody "DashboardInput"))
-  ("POST", ["dashboards", did, "duplicate"]) -> jsonRoute tr (ApiH.apiDashboardDuplicate ApiKeyPrincipal testPid (parseUUIDId did))
+  ("POST", ["monitors"]) -> jsonRoute tr (ApiH.apiMonitorCreate cliKey testPid (decodeBody "MonitorInput"))
+  ("POST", ["monitors", "apply"]) -> jsonRoute tr (ApiH.apiMonitorApply cliKey testPid (decodeBody "MonitorInput"))
+  ("POST", ["share"]) -> jsonRoute tr (ApiH.apiShareLinkCreate cliKey testPid (decodeBody "ShareLinkCreate"))
+  ("POST", ["dashboards"]) -> jsonRoute tr (ApiH.apiDashboardCreate cliKey testPid (decodeBody "DashboardInput"))
+  ("POST", ["dashboards", "apply"]) -> jsonRoute tr (ApiH.apiDashboardApply cliKey testPid (decodeBody "DashboardYAMLDoc"))
+  ("PUT", ["dashboards", did]) -> jsonRoute tr (ApiH.apiDashboardUpdate cliKey testPid (parseUUIDId did) (decodeBody "DashboardInput"))
+  ("POST", ["dashboards", did, "duplicate"]) -> jsonRoute tr (ApiH.apiDashboardDuplicate cliKey testPid (parseUUIDId did))
   ("POST", ["dashboards", did, "star"]) -> jsonRoute tr (ApiH.apiDashboardStar testPid (parseUUIDId did))
   ("PUT", ["dashboards", did, "widgets"]) -> jsonRoute tr (ApiH.apiDashboardWidgetUpsert testPid (parseUUIDId did) (decodeBody "Widget"))
-  ("PUT", ["monitors", mid]) -> jsonRoute tr (ApiH.apiMonitorUpdate testPid (monitorId mid) (decodeBody "MonitorInput"))
-  ("POST", ["monitors", mid, "mute"]) -> jsonRoute tr (ApiH.apiMonitorMute testPid (monitorId mid) (pInt "duration_minutes" params))
-  ("POST", ["monitors", mid, "unmute"]) -> jsonRoute tr (ApiH.apiMonitorUnmute testPid (monitorId mid))
-  ("POST", ["monitors", mid, "resolve"]) -> jsonRoute tr (ApiH.apiMonitorResolve testPid (monitorId mid))
-  ("POST", ["monitors", mid, "toggle_active"]) -> jsonRoute tr (ApiH.apiMonitorToggleActive testPid (monitorId mid))
+  ("PUT", ["monitors", mid]) -> jsonRoute tr (ApiH.apiMonitorUpdate cliKey testPid (monitorId mid) (decodeBody "MonitorInput"))
+  ("POST", ["monitors", mid, "mute"]) -> jsonRoute tr (ApiH.apiMonitorMute cliKey testPid (monitorId mid) (pInt "duration_minutes" params))
+  ("POST", ["monitors", mid, "unmute"]) -> jsonRoute tr (ApiH.apiMonitorUnmute cliKey testPid (monitorId mid))
+  ("POST", ["monitors", mid, "resolve"]) -> jsonRoute tr (ApiH.apiMonitorResolve cliKey testPid (monitorId mid))
+  ("POST", ["monitors", mid, "toggle_active"]) -> jsonRoute tr (ApiH.apiMonitorToggleActive cliKey testPid (monitorId mid))
   _ -> error $ "runHTTPtoServant: unhandled " <> verb <> " api/v1/" <> rest
   where
     decodeBody :: AE.FromJSON a => Text -> a
@@ -2118,8 +2118,10 @@ routeDeleteRequest tr path
       ["dashboards", did, "star"] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardUnstar testPid (parseUUIDId did))
       other -> error $ "runHTTPtoServant: unhandled DELETE api/v1/" <> T.intercalate "/" other
   | otherwise = error $ "runHTTPtoServant: unhandled DELETE path: " <> path
-  where
-    cliKey = ApiH.apiAuditActor ApiKeyPrincipal (APIKey testPid ScopeFull)
+
+
+cliKey :: Projects.AuditActor
+cliKey = ApiH.apiAuditActor ApiKeyPrincipal (APIKey testPid ScopeFull)
 
 
 ----------------------------------------------------------------------
