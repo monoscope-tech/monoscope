@@ -662,7 +662,7 @@ spec = describe "Monitoring" do
       let resets :: [Monitors.QueryMonitorId -> IO ()]
           resets =
             [ \mid -> fetchMonitor tr mid >>= \m -> void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert m{Monitors.alertThreshold = 101}
-            , \mid -> replicateM_ 2 $ void $ runTestBgNoReset tr $ Monitors.monitorToggleActiveById testPid mid
+            , \mid -> replicateM_ 2 $ void $ runTestBgNoReset tr $ Monitors.monitorToggleActiveById (Projects.ByApi "test") testPid mid
             , \mid -> runTestBgNoReset tr (Monitors.monitorsBulkUpdate testPid Monitors.BAResolve Nothing [mid]) `shouldReturn` 1
             ]
       otherPid <- createTestProject tr "sustained-other-project"

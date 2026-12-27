@@ -321,12 +321,13 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , apiV1OpenApi = pure apiV1OpenApiSpec
         , mcpSetup = MCP.setupPage
         , cookieProtected = \sessionWithCookies ->
-            Servant.hoistServerWithContext
-              (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
-              (Proxy @'[APItoolkitAuthContext])
-              -- The anonymous guest's reads take the demo slot wherever they are made.
-              (bool id (withDemoSlotEff Projects.demoProjectId) (Projects.isDemoGuest (getResponse sessionWithCookies).user) . atAuthToBase sessionWithCookies)
-              (cookieProtectedServer projectTools runNow)
+            let sess = getResponse sessionWithCookies
+             in Servant.hoistServerWithContext
+                  (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
+                  (Proxy @'[APItoolkitAuthContext])
+                  -- Every read of the demo, and every read the anonymous guest makes, takes the demo slot.
+                  (bool id (withDemoSlotEff Projects.demoProjectId) (sess.readsDemo || Projects.isDemoGuest sess.user) . atAuthToBase sessionWithCookies)
+                  (cookieProtectedServer projectTools runNow)
         }
 
 
@@ -553,15 +554,11 @@ cookieProtectedServer projectTools runNow =
     , oauthAuthorizePost = OAuth.authorizePostH
     , -- Sub-route handlers
       projects = projectsServer
-    , logExplorer = slotted (Proxy @LogExplorerRoutes) logExplorerServer
+    , logExplorer = logExplorerServer
     , issues = issuesServer projectTools
     , monitors = monitorsServer
-    , traces = slotted (Proxy @TelemetryRoutes) telemetryServer
+    , traces = telemetryServer
     }
-  where
-    -- Signed-in visitors read the demo too, and only the guest's whole session is slotted.
-    slotted :: HasServer api '[APItoolkitAuthContext] => Proxy api -> (Projects.ProjectId -> ServerT api ATAuthCtx) -> Projects.ProjectId -> ServerT api ATAuthCtx
-    slotted api srv pid = hoistServerWithContext @_ @_ @ATAuthCtx @ATAuthCtx api (Proxy @'[APItoolkitAuthContext]) (withDemoSlotEff pid) (srv pid)
 
 
 logExplorerServer :: Projects.ProjectId -> Servant.ServerT LogExplorerRoutes ATAuthCtx

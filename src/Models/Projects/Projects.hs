@@ -183,6 +183,7 @@ module Models.Projects.Projects (
   logAuditS,
   logAudit,
   logAuditAs,
+  auditedBulk,
   ActivitySource (..),
   ActorKind (..),
   ActivityEntry (..),
@@ -2098,6 +2099,8 @@ data Session = Session
   , service :: Maybe Text
   -- ^ Sticky service selection, read from the @service@ cookie. 'Nothing' means every
   -- service, including rows without a promoted service column.
+  , readsDemo :: Bool
+  -- ^ The request is for the public demo project, whoever makes it.
   }
   deriving stock (Generic, Show)
 
@@ -2185,6 +2188,11 @@ logAuditAs actor pid event target metadataM = do
   EHasql.interpExecute_
     [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_kind, actor_id, actor_email, metadata, target_kind, target_id, target_title)
              VALUES (#{pid}, #{event}, #{kind}, #{uid}, COALESCE(#{label}, (SELECT email::text FROM users.users WHERE id = #{uid})), #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+
+
+-- | A bulk write, logged once with the ids it was asked for when it changed anything.
+auditedBulk :: (AE.ToJSON a, DB es) => AuditActor -> ProjectId -> AuditEvent -> [a] -> Eff es Int64 -> Eff es Int64
+auditedBulk who pid event ids act = act >>= \n -> n <$ when (n > 0) (logAuditAs who pid event Nothing (Just $ AE.object ["ids" AE..= ids]))
 
 
 -- | Which ledger an activity entry comes from: people's changes, issue lifecycle, or AI agent operations.

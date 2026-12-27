@@ -81,7 +81,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
 import Data.List (lookup)
 import Data.Text qualified as T
-import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, utc, utcToZonedTime)
+import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, nominalDay, utc, utcToZonedTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
@@ -216,7 +216,8 @@ brings3PostH pid submitted = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  -- An admin, as for the plan: without its own bucket a project falls under its plan's retention, which deletes.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PAdmin pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -259,7 +260,7 @@ instance ToHtml StorageGet where
               button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-1"] do
                 "Validate & Save"
                 htmxIndicator_ "indicator" LdXS
-            when (isJust page.savedBucket) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
+            when (isJust page.savedBucket && page.permission == Just ProjectMembers.PAdmin) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket. If your plan limits retention, telemetry older than that is then deleted from Monoscope." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
     where
       pid = page.projectId
       canEdit = maybe False (>= ProjectMembers.PEdit) page.permission
@@ -1898,8 +1899,12 @@ handleStripeCheckout envConfig obj = do
             whenJust projectM $ cancelProjectSubscription envConfig
             subDetails <- BJ.getStripeSubDetails envConfig.stripeSecretKey subId
             when (isNothing subDetails) $ Log.logAttention "Stripe sub fetch failed after checkout" (pid.toText, subId)
+            now <- Time.currentTime
             let subItemId = maybe "" (.subItemId) subDetails
-            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) (posixSecondsToUTCTime . fromIntegral <$> (subDetails >>= (.trialEnd)))
+                -- Unread, it counts as the trial this checkout may have granted until subscription.updated tells.
+                unreadTrialEnd = addUTCTime (30 * nominalDay) now <$ guard (grantsTrial (null settledInvoices) plan)
+                trialEnd = maybe unreadTrialEnd (fmap (posixSecondsToUTCTime . fromIntegral) . (.trialEnd)) subDetails
+            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) trialEnd
             void $ ProjectMembers.activateAllMembers pid
             case subDetails of
               Just BJ.StripeSubDetails{trialEnd = Just epoch} -> BJ.scheduleTrialReminders pid epoch

@@ -1484,7 +1484,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- The YAML drawer's route never refuses: its status area says why nothing was saved.
     Done yamlSave <- call tr $ Dashboards.dashboardYamlPutH testPid did (Dashboards.YamlForm "title: Mine\nwidgets: []\n")
     yamlSave `shouldSatisfy` \case Dashboards.YamlReadOnly -> True; _ -> False
-    traverse apiStatus [void $ Api.apiDashboardPatch testPid did ApiTypes.DashboardPatch{ApiTypes.title = Just "Mine", ApiTypes.tags = Nothing, ApiTypes.teams = Nothing, ApiTypes.filePath = Nothing, ApiTypes.schema = Nothing}, void $ Api.apiDashboardWidgetUpsert testPid did (widgetOf Widget.WTStat "Nope")]
+    traverse apiStatus [void $ Api.apiDashboardPatch (Projects.ByApi "test") testPid did ApiTypes.DashboardPatch{ApiTypes.title = Just "Mine", ApiTypes.tags = Nothing, ApiTypes.teams = Nothing, ApiTypes.filePath = Nothing, ApiTypes.schema = Nothing}, void $ Api.apiDashboardWidgetUpsert testPid did (widgetOf Widget.WTStat "Nope")]
       `shouldReturn` [403, 403]
     -- Starring and saved views are not edits.
     _ <- testServant tr $ Dashboards.dashboardStarPostH testPid did

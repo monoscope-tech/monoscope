@@ -15,7 +15,7 @@ import Data.Map qualified as Map
 import Data.OpenApi (OpenApi, info, title, version)
 import Data.Set qualified as S
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
@@ -42,6 +42,8 @@ import Pages.Charts.Charts qualified as Charts
 import Pages.Charts.Types (MetricsData (..))
 import Pages.Dashboards qualified as DashPage
 import Pages.LogExplorer.Log qualified as Log
+import Pages.Monitors qualified as MonitorsPage
+import Pages.Projects (TBulkActionForm (..))
 import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
@@ -352,7 +354,7 @@ spec = describe "API v1" do
           runB = toBaseServantResponse tr
           stored mid = runQueryEffect tr (Monitors.queryMonitorById mid) >>= maybe (fail "monitor not stored") pure
           input t q = (def :: ApiT.MonitorInput){ApiT.title = t, ApiT.query = q, ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
-      created <- runB $ ApiH.apiMonitorCreate testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
+      created <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
       (created.alertConfig.title, created.logQuery, created.environment, created.service) `shouldBe` ("t1", "status_code == 200 | summarize count()", Just "production", Just "checkout")
       -- Scope lives outside the customer's KQL, in the compiled SQL alert evaluation runs.
       (.logQueryAsSql) <$> stored created.id >>= (`shouldContainAll` ["resource___deployment___environment___name = 'production'", "resource___service___name = 'checkout'", "200"])
@@ -361,9 +363,9 @@ spec = describe "API v1" do
         map (.id) all' `shouldBe` [created.id]
       got <- runB $ ApiH.apiMonitorGet testPid created.id
       (got.id, got.alertConfig.unit) `shouldBe` (created.id, Just "s")
-      (.alertConfig.title) <$> runB (ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.title = Just "t2"}) `shouldReturn` "t2"
+      (.alertConfig.title) <$> runB (ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.title = Just "t2"}) `shouldReturn` "t2"
       (.alertConfig.unit) <$> runB (ApiH.apiMonitorGet testPid created.id) `shouldReturn` Just "s"
-      void $ runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.unit = Just "ms"}
+      void $ runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.unit = Just "ms"}
       exported <- runB $ ApiH.apiMonitorYaml testPid created.id
       (exported.condition.unit, exported.environment, exported.service) `shouldBe` (Just "ms", Just "production", Just "checkout")
       apiKey <- createTestAPIKey tr testPid "nested-monitor-config"
@@ -379,30 +381,30 @@ spec = describe "API v1" do
       for_ invalidDocuments \invalid -> status <$> applyDocument invalid `shouldReturn` 400
       status <$> applyDocument document `shouldReturn` 200
       -- PATCH used to keep the OLD compiled SQL, so the monitor kept alerting on its previous query.
-      void $ runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == 500"}
+      void $ runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == 500"}
       recompiled <- stored created.id
       recompiled.logQuery `shouldBe` "status_code == 500"
       recompiled.logQueryAsSql `shouldSatisfy` T.isInfixOf "500"
       -- A query that doesn't compile is refused rather than stored beside the previous SQL.
-      (runB (ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == (("}) >>= evaluateWHNF_) `shouldThrow` anyException
+      (runB (ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == (("}) >>= evaluateWHNF_) `shouldThrow` anyException
       (.logQuery) <$> stored created.id `shouldReturn` "status_code == 500"
-      notify <- runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.emails = Just ["a@b.com"], ApiT.emailAll = Just True, ApiT.slackChannels = Just ["#alerts"], ApiT.severity = Just "critical"}
+      notify <- runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.emails = Just ["a@b.com"], ApiT.emailAll = Just True, ApiT.slackChannels = Just ["#alerts"], ApiT.severity = Just "critical"}
       (length notify.alertConfig.emails, notify.alertConfig.emailAll, toList notify.alertConfig.slackChannels, notify.alertConfig.severity) `shouldBe` (1, True, ["#alerts"], "critical")
-      (.mutedUntil) <$> runB (ApiH.apiMonitorMute testPid created.id (Just 60)) >>= (`shouldSatisfy` isJust)
-      (.mutedUntil) <$> runB (ApiH.apiMonitorUnmute testPid created.id) `shouldReturn` Nothing
+      (.mutedUntil) <$> runB (ApiH.apiMonitorMute keyActor testPid created.id (Just 60)) >>= (`shouldSatisfy` isJust)
+      (.mutedUntil) <$> runB (ApiH.apiMonitorUnmute keyActor testPid created.id) `shouldReturn` Nothing
       -- deactivated_at was DB-inert on upsert: assert against a re-read, never the handler's return.
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
       paused <- stored created.id
       paused.deactivatedAt `shouldSatisfy` isJust
       -- An edit that omits `active` keeps the monitor paused, and keeps when it paused.
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()")
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()")
       (.deactivatedAt) <$> stored created.id `shouldReturn` paused.deactivatedAt
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just True}
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just True}
       (.deactivatedAt) <$> stored created.id `shouldReturn` Nothing
-      inactive <- runB $ ApiH.apiMonitorCreate testPid (input "inactive-on-create" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
+      inactive <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "inactive-on-create" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
       inactive.deactivatedAt `shouldSatisfy` isJust
       (.deactivatedAt) <$> stored inactive.id >>= (`shouldSatisfy` isJust)
-      spare <- runB $ ApiH.apiMonitorCreate testPid (input "bulk-b" "summarize count()")
+      spare <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "bulk-b" "summarize count()")
       deleted <- runB $ ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [inactive.id.unwrap, spare.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       (length deleted.succeeded, deleted.failed) `shouldBe` (2, [])
       bogus <- replicateM 2 UUIDV4.nextRandom
@@ -413,7 +415,7 @@ spec = describe "API v1" do
       runB (ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "nuke", ApiT.ids = [], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldThrow` anyException
       runB (ApiH.apiMonitorGet testPid (Monitors.QueryMonitorId UUID.nil)) `shouldThrow` anyException
       NoContent <- runB $ ApiH.apiMonitorDelete keyActor testPid created.id
-      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event LIKE 'monitor%' ORDER BY id|] (Only testPid)
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event = 'monitor_deleted' ORDER BY id|] (Only testPid)
         `shouldReturn` [("monitor_deleted", Nothing), ("monitor_deleted", Just "toggle")]
 
     -- monitors_queryMonitorLoop_unboundedCountIntervalWindow: one project's monitors (any count, due
@@ -426,19 +428,19 @@ spec = describe "API v1" do
           input i w = (def :: ApiT.MonitorInput){ApiT.title = "m", ApiT.query = "summarize count()", ApiT.alertThreshold = 5, ApiT.checkIntervalMins = i, ApiT.timeWindowMins = w}
           count pid = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ?|] (Only pid)
           clone pid n mid = dbExec tr [sql|INSERT INTO monitors.query_monitors SELECT (jsonb_populate_record(NULL::monitors.query_monitors, to_jsonb(m) || jsonb_build_object('id', gen_random_uuid(), 'project_id', ?::uuid))).* FROM monitors.query_monitors m, generate_series(1, ?) WHERE m.id = ?|] (pid, n :: Int, mid)
-      for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate free i) `shouldThrow` anyException
+      for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate keyActor free i) `shouldThrow` anyException
       count free `shouldReturn` 0
-      hourly <- runB $ ApiH.apiMonitorCreate free (input 60 15)
+      hourly <- runB $ ApiH.apiMonitorCreate keyActor free (input 60 15)
       clone free (Projects.planLimits "Free").queryMonitors hourly.id
-      runB (ApiH.apiMonitorCreate free (input 60 15)) `shouldThrow` anyException
+      runB (ApiH.apiMonitorCreate keyActor free (input 60 15)) `shouldThrow` anyException
       -- Past the cap, existing monitors still save.
-      void $ runB $ ApiH.apiMonitorUpdate free hourly.id (input 120 15)
+      void $ runB $ ApiH.apiMonitorUpdate keyActor free hourly.id (input 120 15)
       -- 40 due monitors in one project don't push another project's one due monitor behind them.
       busy <- createTestProject tr "monitors-busy"
       quiet <- createTestProject tr "monitors-quiet"
-      noisy <- runB $ ApiH.apiMonitorCreate busy (input 1 15)
+      noisy <- runB $ ApiH.apiMonitorCreate keyActor busy (input 1 15)
       clone busy 40 noisy.id
-      lone <- runB $ ApiH.apiMonitorCreate quiet (input 1 15)
+      lone <- runB $ ApiH.apiMonitorCreate keyActor quiet (input 1 15)
       now <- getTestTime tr.trTestClock
       -- A row written below its plan's minimum (before the limit, or by another writer) waits it out.
       dbExec tr [sql|UPDATE monitors.query_monitors SET check_interval_mins = 1, last_evaluated = ? WHERE id = ?|] (addUTCTime (-600) now, hourly.id)
@@ -451,26 +453,88 @@ spec = describe "API v1" do
           runB = toBaseServantResponse tr
           input t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Just ["a"], ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
           doc p t = ApiT.DashboardYAMLDoc{ApiT.filePath = p, ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
-      created <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid (input "d1")
+      created <- runB $ ApiH.apiDashboardCreate keyActor testPid (input "d1")
       everyone <- runB $ PM.getEveryoneTeam testPid
       (created.summary.title, created.summary.teams) `shouldBe` ("d1", V.fromList (map (.id) $ maybeToList everyone))
       V.length created.summary.teams `shouldBe` 1
       (.summary.id) <$> runB (ApiH.apiDashboardGet testPid created.summary.id) `shouldReturn` created.summary.id
       (.summary.starred) <$> runB (ApiH.apiDashboardStar testPid created.summary.id) `shouldReturn` True
       NoContent <- runB $ ApiH.apiDashboardUnstar testPid created.summary.id
-      applied <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "dashes/foo.yaml" "foo")
-      (.summary.id) <$> runB (ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "dashes/foo.yaml" "foo")) `shouldReturn` applied.summary.id
+      applied <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "dashes/foo.yaml" "foo")
+      (.summary.id) <$> runB (ApiH.apiDashboardApply keyActor testPid (doc "dashes/foo.yaml" "foo")) `shouldReturn` applied.summary.id
       Just sync <- runQueryEffect tr $ GitSync.insertGitHubSync (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "team" "dashboards" "main" (GitSync.AppInstallation 42) Nothing ""
-      remote <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "overview.yaml" "Repository overview")
+      remote <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "overview.yaml" "Repository overview")
       void <$> runQueryEffect tr (GitSync.assignDashboardRepository testPid remote.summary.id sync.id) `shouldReturn` Right ()
-      localDash <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "overview.yaml" "Local overview")
+      localDash <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "overview.yaml" "Local overview")
       localDash.summary.id `shouldNotBe` remote.summary.id
       fmap (.title) <$> runQueryEffect tr (Dashboards.getDashboardByProjectId testPid remote.summary.id) `shouldReturn` Just "Repository overview"
       bulk <- runB $ ApiH.apiDashboardBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [applied.summary.id.unwrap, localDash.summary.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       length bulk.succeeded `shouldBe` 2
       NoContent <- runB $ ApiH.apiDashboardDelete keyActor testPid created.summary.id
-      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event LIKE 'dashboard%' ORDER BY id|] (Only testPid)
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event = 'dashboard_deleted' ORDER BY id|] (Only testPid)
         `shouldReturn` [("dashboard_deleted", Nothing), ("dashboard_deleted", Just "d1")]
+
+    -- apiWrites_missingFromTheActivityLog: a monitor muted or saved, a dashboard created or renamed and a share
+    -- link made through /api/v1 or MCP left no entry, and neither did a bulk change made in the browser.
+    it "monitor, dashboard and share link writes appear in the activity log, from the API and from bulk actions" \tr -> do
+      pid <- createTestProject tr "api-activity"
+      apiKey <- createTestAPIKey tr pid "api-activity"
+      ingestTrace tr apiKey "shared-event" frozenTime
+      [(eventId, eventTime)] <- first (fromMaybe UUID.nil . UUID.fromText) <<$>> telemetryDbQuery @_ @(Text, UTCTime) tr [sql|SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'shared-event' LIMIT 1|] (Only pid)
+      let api = apiV1Server (Authenticated pid)
+          runB :: ATBaseCtx a -> IO a
+          runB = toBaseServantResponse tr
+          input = (def :: ApiT.MonitorInput){ApiT.title = "m1", ApiT.query = "summarize count()", ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 60, ApiT.timeWindowMins = 15}
+          dash t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+          doc t = ApiT.DashboardYAMLDoc{ApiT.filePath = "dashes/a.yaml", ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
+          entries :: Projects.ProjectId -> Text -> IO [(Text, Text, Text, Text)]
+          entries p kind = dbQuery tr [sql|SELECT event, COALESCE(target_id, ''), COALESCE(target_title, ''), COALESCE(metadata::text, '') FROM projects.audit_log WHERE project_id = ? AND actor_kind = ? ORDER BY id|] (p, kind)
+      m <- runB $ api.monitorCreate input
+      void $ runB $ api.monitorApply input
+      void $ runB $ api.monitorPatch m.id (def :: ApiT.MonitorPatch){ApiT.title = Just "m2"}
+      void $ runB $ api.monitorMute m.id (Just 60)
+      void $ runB $ api.monitorUnmute m.id
+      void $ runB $ api.monitorResolve m.id
+      void $ runB $ api.monitorToggleActive m.id
+      void $ runB $ api.monitorToggleActive m.id
+      d <- runB $ api.dashboardCreate (dash "d1")
+      -- Saving under the same title is not a rename.
+      for_ @[] ["d1", "d2"] $ void . runB . api.dashboardUpdate d.summary.id . dash
+      copy <- runB $ api.dashboardDuplicate d.summary.id
+      applied <- runB $ api.dashboardApply (doc "a1")
+      void $ runB $ api.dashboardApply (doc "a2")
+      link <- runB $ api.shareLinkCreate ApiH.ShareLinkCreate{ApiH.eventId = eventId, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Nothing}
+      -- A refused write leaves nothing.
+      runB (api.monitorCreate (input :: ApiT.MonitorInput){ApiT.timeWindowMins = 0}) `shouldThrow` anyException
+      let mid = m.id.toText
+          did = d.summary.id.toText
+      entries pid "api"
+        `shouldReturn` [ ("monitor_saved", mid, "m1", "{\"created\": true}")
+                       , ("monitor_saved", mid, "m1", "{\"created\": false}")
+                       , ("monitor_saved", mid, "m2", "{\"created\": false}")
+                       , ("monitor_muted", mid, "m2", "{\"duration_mins\": 60}")
+                       , ("monitor_unmuted", mid, "m2", "")
+                       , ("monitor_resolved", mid, "m2", "")
+                       , ("monitor_deactivated", mid, "m2", "")
+                       , ("monitor_reactivated", mid, "m2", "")
+                       , ("dashboard_created", did, "d1", "")
+                       , ("dashboard_renamed", did, "d2", "{\"from\": \"d1\"}")
+                       , ("dashboard_created", copy.summary.id.toText, "d2 (Copy)", "")
+                       , ("dashboard_created", applied.summary.id.toText, "a1", "")
+                       , ("dashboard_renamed", applied.summary.id.toText, "a2", "{\"from\": \"a1\"}")
+                       , ("share_link_created", UUID.toText link.id, UUID.toText eventId, "")
+                       ]
+      browserMonitor <- runB $ (apiV1Server (Authenticated testPid)).monitorCreate input
+      browserDash <- runB $ (apiV1Server (Authenticated testPid)).dashboardCreate (dash "browser")
+      void $ testServant tr $ MonitorsPage.alertSingleToggleActiveH testPid browserMonitor.id
+      void $ testServant tr $ MonitorsPage.alertBulkActionH testPid Monitors.BADelete $ TBulkActionForm [browserMonitor.id.unwrap]
+      void $ testServant tr $ DashPage.dashboardBulkActionPostH testPid DashPage.BADelete $ DashPage.DashboardBulkActionForm [browserDash.summary.id] []
+      let ids i = "{\"ids\": [\"" <> i <> "\"]}"
+      entries testPid "user"
+        `shouldReturn` [ ("monitor_deactivated", browserMonitor.id.toText, "m1", "")
+                       , ("monitor_deleted", "", "", ids (browserMonitor.id.toText))
+                       , ("dashboard_deleted", "", "", ids browserDash.summary.id.toText)
+                       ]
 
     it "teams, members, API keys, project and /me round-trip" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -521,8 +585,8 @@ spec = describe "API v1" do
           denied :: IO () -> IO ()
           denied = (`shouldThrow` anyException)
       otherPid <- createTestProject tr "Other API project"
-      monitor <- runB $ ApiH.apiMonitorCreate otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
-      dash <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+      monitor <- runB $ ApiH.apiMonitorCreate keyActor otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
+      dash <- runB $ ApiH.apiDashboardCreate keyActor otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       foreignTeam <- runB $ ApiH.apiTeamCreate otherPid (team "foreign" "foreign")
       foreignKey <- runB $ ApiH.apiKeyCreate (ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey otherPid ScopeFull)) otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
       [ownId, foreignId] <- replicateM 2 (UUIDId <$> UUIDV4.nextRandom)
@@ -944,7 +1008,7 @@ spec = describe "API v1" do
           rpcCall (AE.object ["name" AE..= (name :: Text), "arguments" AE..= args])
 
     it "returns an empty dashboard's title and widget list" $ \tr -> do
-      created <- toBaseServantResponse tr $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid ApiT.DashboardInput{ApiT.title = "empty dashboard", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+      created <- toBaseServantResponse tr $ ApiH.apiDashboardCreate keyActor testPid ApiT.DashboardInput{ApiT.title = "empty dashboard", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       rendered <- toBaseServantResponse tr $ DashPage.apiDashboardData testPid created.summary.id Nothing Nothing (Just "1h") Nothing Nothing []
       rendered.id `shouldBe` created.summary.id
       rendered.title `shouldBe` "empty dashboard"

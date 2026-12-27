@@ -121,7 +121,7 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
-import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, create, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTitle)
 import Models.Projects.Dashboards (dashTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -1764,9 +1764,9 @@ instance Outcome WidgetMonitorStatus where
 
 widgetAlertToggleH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done WidgetMonitorStatus))
 widgetAlertToggleH pid widgetId dashboardIdM = do
-  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   monitor <- Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId `whenNothingM` throwError err404{errBody = "Widget monitor not found"}
-  void $ Monitors.monitorToggleActiveById pid monitor.id
+  Monitors.monitorToggleActiveById (Projects.ByUser sess.user.id) pid monitor.id
   done . WidgetMonitorStatus pid widgetId dashboardIdM =<< Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId
 
 
@@ -2253,8 +2253,7 @@ dashboardsPostH pid form = do
               , Dashboards.filePath = filePath
               }
       -- A read-only template is linked only by its entrypoint; created here it is the user's own copy.
-      _ <- Dashboards.insert $ maybe dbd (const $ detach templates dbd) (Dashboards.readOnlyTemplate templates dbd)
-      Projects.logAudit pid Projects.AEDashboardCreated sess (Just $ Projects.AuditTarget Projects.ATDashboard did.toText form.title) Nothing
+      _ <- create (Projects.ByUser sess.user.id) $ maybe dbd (const $ detach templates dbd) (Dashboards.readOnlyTemplate templates dbd)
       case (form.copyWidgetId, form.sourceDashboardId, widgetM) of
         (Just wid, Just src, _) -> void $ dashboardDuplicateWidgetPostH pid dbd.id wid (Just src)
         (_, _, Just w) -> void $ dashboardWidgetPutH pid dbd.id Nothing Nothing w
@@ -2325,8 +2324,7 @@ dashboardRenamePatchH pid dashId form = act do
   monitors <- monitorsNeedingMember pid $ (== Just dashId) . (.dashboardId)
   withEditableDash pid dashId \ed dashVM _ ->
     Right <$> do
-      _ <- updateTitle ed form.title
-      when (form.title /= dashVM.title) $ Projects.logAudit pid Projects.AEDashboardRenamed sess (Just $ Projects.AuditTarget Projects.ATDashboard dashId.toText form.title) (Just $ AE.object ["from" AE..= dashVM.title])
+      updateTitle (Projects.ByUser sess.user.id) ed form.title
       whenJust dashVM.schema \schema -> void $ updateSchema ed (schema & #title ?~ form.title) Nothing
       when (form.title /= dashVM.title) $ forM_ monitors \monitor ->
         whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
@@ -2359,7 +2357,7 @@ dashboardDuplicatePostH pid dashId = do
       now <- Time.currentTime
       newDashId <- UUIDId <$> UUID.genUUID
 
-      _ <- Dashboards.insert =<< duplicate sess.user.id now newDashId dashVM
+      _ <- create (Projects.ByUser sess.user.id) =<< duplicate sess.user.id now newDashId dashVM
       syncDashboardAndQueuePush pid newDashId
 
       let redirectURI = dashboardUrl pid newDashId Nothing []
@@ -2416,11 +2414,11 @@ data DashboardBulkActionForm = DashboardBulkActionForm
 
 dashboardBulkActionPostH :: Projects.ProjectId -> DashboardBulkAction -> DashboardBulkActionForm -> ATAuthCtx (RespHeaders NoContent)
 dashboardBulkActionPostH pid action DashboardBulkActionForm{..} = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   case action of
     BADelete -> do
       void $ monitorsNeedingMember pid $ any (`elem` itemId) . (.dashboardId)
-      _ <- Dashboards.deleteDashboardsByIds pid $ V.fromList itemId
+      _ <- Projects.auditedBulk (Projects.ByUser sess.user.id) pid Projects.AEDashboardDeleted itemId $ Dashboards.deleteDashboardsByIds pid $ V.fromList itemId
       addSuccessToast "Selected dashboards were deleted successfully" Nothing
       redirectCS $ dashboardsListUrl pid
     BAAddTeams -> updateTeams Dashboards.addTeamsToDashboards "Teams added to selected dashboards"
@@ -3053,7 +3051,7 @@ instance ToHtml DashboardYaml where
 -- | Save dashboard schema from YAML (validates and saves)
 dashboardYamlPutH :: Projects.ProjectId -> Dashboards.DashboardId -> YamlForm -> ATAuthCtx (RespHeaders (Done YamlSave))
 dashboardYamlPutH pid dashId form = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   (access, _, _) <- getDashWithAccess pid dashId Nothing
   done =<< case (access, GitSync.yamlToDashboard (encodeUtf8 form.yaml)) of
     (Left ReadOnly, _) -> pure YamlReadOnly
@@ -3062,7 +3060,7 @@ dashboardYamlPutH pid dashId form = do
       authorizeStoredSql pid $ foldMap (\w -> [w.sql, w.rollupSql]) (Dashboards.allWidgets dashboard) <> [(.statement) <$> v.sql | v <- fold dashboard.variables] <> [(.statement) <$> c.sql | c <- fold dashboard.constants]
       now <- Time.currentTime
       _ <- updateSchema ed dashboard (Just now)
-      whenJust dashboard.title $ void . updateTitle ed
+      whenJust dashboard.title $ updateTitle (Projects.ByUser sess.user.id) ed
       syncDashboardAndQueuePush pid dashId
       addTriggerEvent "closeModal" ""
       pure $ YamlSaved pid dashId dashboard

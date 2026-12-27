@@ -567,6 +567,13 @@ spec = around withTestResources do
     for_ @[] [void $ Settings.brings3PostH pid saved{Projects.bucket = "INVALID_bucket"}, void $ Settings.brings3RemoveH pid] \mutation ->
       runAuthHandler tr (catchError @ServantS.ServerError (mutation $> 200) (\_ err -> pure err.errHTTPCode)) `shouldReturn` (403 :: Int)
     bucketOf `shouldReturn` Just "fixture-bucket"
+    -- s3BucketRemoval_startsRetention_needsAnAdmin: without its bucket a project on a 30-day plan has its older
+    -- telemetry deleted by the next daily run, so an editor may change the connection but not drop it.
+    dbExec tr [sql|UPDATE projects.project_members SET permission = 'edit' WHERE project_id = ? AND user_id = ?|] (pid, uid)
+    editor <- renderT <$> call tr (Settings.bringS3GetH pid)
+    (T.isInfixOf "id=\"accessKey\"" editor, T.isInfixOf "remove-modal" editor) `shouldBe` (True, False)
+    httpStatus tr (void $ Settings.brings3RemoveH pid) `shouldReturn` 403
+    bucketOf `shouldReturn` Just "fixture-bucket"
     -- Save once skipped the membership check: anyone signed in could repoint another project's archive.
     victim <- createTestProject tr "victim"
     assertNonMemberDenied tr victim $ Settings.brings3PostH victim (realS3Form tr)
@@ -805,6 +812,17 @@ spec = around withTestResources do
     let extended = AE.object ["id" AE..= ("sub_billed" :: Text), "status" AE..= ("trialing" :: Text), "trial_end" AE..= (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
     snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" extended `shouldReturn` 200
     runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    -- stripeCheckout_unreadableSubscription_wasTakenAsBilled: Stripe not answering the read left no trial end, which
+    -- read as billed. It counts as the trial checkout grants until Stripe says otherwise.
+    let unread plan = snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_unread_" <> plan), "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["plan" AE..= (plan :: Text)]])
+        active subId = AE.object ["id" AE..= (subId :: Text), "status" AE..= ("active" :: Text), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_read" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
+    unread "GraduatedPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" (active "sub_unread_GraduatedPricing") `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
+    -- This plan is sold without a trial, so it is billed from the start.
+    unread "SystemsPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
 
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0

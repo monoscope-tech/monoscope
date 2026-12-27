@@ -4,6 +4,7 @@ import BackgroundJobs qualified as Jobs
 import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
+import Data.ByteString qualified as BS
 import Data.Effectful.Hasql qualified as Hasql
 import Data.List (lookup)
 import Data.Map.Strict qualified as Map
@@ -355,6 +356,20 @@ spec = around withTestResources $ describe "Shared demo guest" do
       `shouldReturn` [Nothing, Nothing, Nothing]
     let member = [(hCookie, "monoscope_session=" <> UUID.toASCIIBytes (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId)]
     traverse (fetch member . (demo <>) . (<> epoch)) ["/metrics/datapoints/counts", "/metrics/details/http.server.duration/exemplars"] `shouldReturn` [Nothing, Nothing]
+    -- demoReads_signedInVisitor_takeTheSlotOnEveryPage: the widget SQL pages and the API catalog read
+    -- TimeFusion unslotted for anyone signed in, a member of the demo or not.
+    other <- createTestProject tr "Not the demo either"
+    for_ @[] [testPid, other] \pid -> do
+      dbExec tr [sql|INSERT INTO apis.hosts (project_id, host, outgoing) VALUES (?, 'slot.test', false)|] (Only pid)
+      dbExec tr [sql|INSERT INTO apis.endpoints (project_id, url_path, method, host, hash, outgoing) VALUES (?, '/slot', 'GET', 'slot.test', ?, false)|] (pid, "slot-" <> pid.toText)
+    let cohort = "?since=1H&query=attributes.user.id%20in%20cohort(%22active-7d%22)"
+        statsOf = "?stats=true&service_scope=slot-test"
+        pages = ["/widget/sql-preview" <> cohort, "/widget/sql-text" <> cohort, "/api_catalog" <> statsOf, "/endpoints" <> statsOf <> "&host=slot.test"]
+        within limit pid path = timeout limit $ H.statusCode . WT.simpleStatus <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestHeaders = member} ("/p/" <> pid <> path))) app
+    traverse (within 20_000_000 (UUID.toASCIIBytes other.unUUIDId)) pages `shouldReturn` map (const $ Just 200) pages
+    traverse (within 3_000_000 (UUID.toASCIIBytes testPid.unUUIDId)) pages `shouldReturn` map (const Nothing) pages
+    -- The router decodes the project id, so an encoded one is the demo too.
+    within 3_000_000 ("%30" <> BS.drop 1 (UUID.toASCIIBytes testPid.unUUIDId)) ("/widget/sql-text" <> cohort) `shouldReturn` Nothing
     -- demoReads_cohortsAndDashboardParams_takeTheSlot: cohort() expansion ran on a TimeFusion handler of
     -- its own, and a dashboard's constant and variable SQL ran unslotted for signed-in visitors.
     fetch [] ("/chart_data?pid=" <> UUID.toASCIIBytes testPid.unUUIDId <> "&since=1H&query=attributes.user.id%20in%20cohort(%22active-7d%22)%20and%20attributes.user.id%20in%20cohort(%22zz-unknown%22)") `shouldReturn` Nothing
