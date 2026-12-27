@@ -1323,6 +1323,17 @@ spec = do
         fmap length <$> poll bVar countLimit `shouldReturn` Right expected
         (Map.lookup ("otlp_logs", 0) . (.cursor) <$> readTVarIO bVar) `shouldReturn` Just expected
 
+    -- A partition that went silent as its consumer joined held records unread until the next rebalance, and nothing said so.
+    it "watchPartitions_heldPartitionStopsDelivering_alertsNamingIt" \tr -> do
+      let topics = ["otlp_logs", "otlp_metrics", "otlp_traces"]
+      -- Logs are read to the end, metrics stopped at 2 of 5, traces never delivered.
+      bVar <- newTVarIO $ foldl' (\b t -> appendRecords t (K.headersFromList []) (offsets [0 .. 4]) b) emptyBroker{cursor = Map.fromList [(("otlp_logs", 0), 5), (("otlp_metrics", 0), 2)]} topics
+      let ends (K.TopicName t) _ = readTVarIO bVar <&> \b -> (K.Offset 0, K.Offset $ fromIntegral $ length $ Map.findWithDefault [] t b.logs)
+      (_, logs) <- withCapturedLogs tr \logged ->
+        timeout 1_000_000 $ runBackground logged.trLogger logged.trATCtx logged.trTracerProvider $ void $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer topics bVar $ Queue.watchPartitions 10_000 "test-client" ends
+      ordNub [(logField "topic" l, logField "partition" l, logField "lag" l) | l <- logsNamed "kafka.consumer.partition_silent" logs]
+        `shouldMatchList` [(Just "otlp_metrics", Just (AE.Number 0), Just (AE.Number 3)), (Just "otlp_traces", Just (AE.Number 0), Just (AE.Number 5))]
+
     it "kafka commits: contiguous watermark, DLQ flushed before commit, incomplete-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
       let committedTo n bVar = readTVar bVar >>= \b -> check (Map.lookup ("otlp_logs", 0) b.committed == Just n)
           ackAll tuples _ = pure (Right (map fst tuples, []))
@@ -1587,8 +1598,12 @@ runMockConsumer topics bVar = interpret \_ -> \case
   PausePartitions _ -> pass
   ResumePartitions _ -> pass
   Assignment -> pure $ Map.fromList [(K.TopicName t, [K.PartitionId 0]) | t <- topics]
+  Position tps -> readTVarIO bVar <&> \b -> offsetsIn (fromIntegral <$> b.cursor) tps
+  Committed _ tps -> readTVarIO bVar <&> \b -> offsetsIn b.committed tps
   _ -> error "runMockConsumer: unmocked consumer op"
   where
+    offsetsIn :: Map (Text, Int) Int64 -> [(K.TopicName, K.PartitionId)] -> [K.TopicPartition]
+    offsetsIn at tps = [K.TopicPartition t p $ maybe K.PartitionOffsetInvalid K.PartitionOffset $ Map.lookup (t.unTopicName, p.unPartitionId) at | (t, p) <- tps]
     pullBatch n = do
       batch <- atomically do
         b <- readTVar bVar
