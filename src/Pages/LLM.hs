@@ -87,6 +87,7 @@ import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Relude hiding (Reader, ask)
+import Relude.Extra.Tuple (fmapToFst)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Toast (..), ToastLevel (..), act, addRespHeaders, done, successToast)
 import Utils (LoadingSize (..), TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, htmxIndicator_, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
@@ -1225,7 +1226,7 @@ freshMessages calls = snd $ mapAccumL told M.empty source
       _ -> (left, Just m)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-    msgs c = map (\m -> (messageLine m, m)) . genAIMessages (unAesonTextMaybe c.attributes)
+    msgs c = fmapToFst messageLine . genAIMessages (unAesonTextMaybe c.attributes)
 
 
 -- | A message as a model reads it: (role, text).
