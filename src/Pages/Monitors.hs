@@ -191,7 +191,7 @@ minsToInterval = \case
 
 alertUpsertPostH :: Projects.ProjectId -> AlertUpsertForm -> ATAuthCtx (RespHeaders Alert)
 alertUpsertPostH pid form = do
-  (sess, project) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   everyoneM <- ManageMembers.getEveryoneTeam pid
   let alertId = form.alertId >>= UUID.fromText
       emailAll = null form.teams || maybe False (\team -> team.id `elem` form.teams) everyoneM
@@ -207,7 +207,7 @@ alertUpsertPostH pid form = do
   case monitorFromInput pid now queryMonitorId existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
     Left err -> addToast "error" "Monitor query is invalid" (Just err) Nothing >> addRespHeaders (AlertNoContent "")
     Right queryMonitor ->
-      Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) (isNothing existingMonitor) queryMonitor >>= \case
+      Monitors.monitorLimitBreach existingMonitor queryMonitor >>= \case
         Just breach -> addToast "error" "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach) Nothing >> addRespHeaders (AlertNoContent "")
         Nothing -> do
           _ <- Monitors.queryMonitorUpsert queryMonitor

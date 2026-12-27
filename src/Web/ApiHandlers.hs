@@ -613,8 +613,7 @@ saveMonitor who pid mid existingM inp = do
   when (inp.timeWindowMins <= 0) $ refuse NonPositiveTimeWindow
   now <- Time.currentTime
   mon <- either (refuse . InvalidMonitorQuery) pure $ monitorFromInput pid now mid existingM inp
-  limits <- Projects.planLimits . maybe "" (.paymentPlan) <$> Projects.projectById pid
-  whenJustM (Monitors.monitorLimitBreach limits (isNothing existingM) mon) (refuse . MonitorOverLimit)
+  whenJustM (Monitors.monitorLimitBreach existingM mon) (refuse . MonitorOverLimit)
   void $ Monitors.queryMonitorUpsert mon
   Projects.logAuditAs who pid Projects.AEMonitorSaved (Just $ Projects.AuditTarget Projects.ATMonitor mid.toText mon.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing existingM])
   apiMonitorGet pid mid

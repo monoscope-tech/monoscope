@@ -1113,7 +1113,7 @@ loadDashWithAccess pid dashId fileM = do
 
 
 -- | Every way a dashboard edit is refused; the edit routes declare it in their types.
-data EditRefusal = EditReadOnly | DashboardGone | TabGone Text | WidgetGone Text
+data EditRefusal = EditReadOnly | DashboardGone | TabGone Text | WidgetGone Text | AlertOverLimit Monitors.MonitorLimit
   deriving stock (Eq, Show)
 
 
@@ -1123,6 +1123,7 @@ instance Refusal EditRefusal where
     DashboardGone -> "This dashboard no longer exists. Reload to see the current list."
     TabGone _ -> "This tab no longer exists. Reload to see the current version."
     WidgetGone _ -> "This widget is no longer on the dashboard. Reload to see the current version."
+    AlertOverLimit l -> "The alert on this widget can't be copied. " <> Monitors.monitorLimitMessage l
 
 
 -- | Run a content edit; a missing or built-in read-only dashboard is refused.
@@ -1638,7 +1639,7 @@ data WidgetAlertForm = WidgetAlertForm
 
 
 -- | Refusals shared by the widget save and the widget monitor form.
-data WidgetMonitorRejection = RawSqlWidget | MissingThreshold | InvalidWarningThreshold | MonitorNeedsThreshold | MonitorQueryInvalid Text | WidgetNotFound | ReadOnlyDashboard
+data WidgetMonitorRejection = RawSqlWidget | MissingThreshold | InvalidWarningThreshold | MonitorNeedsThreshold | MonitorQueryInvalid Text | MonitorOverLimit Monitors.MonitorLimit | WidgetNotFound | ReadOnlyDashboard
   deriving stock (Eq, Show)
 
 
@@ -1649,11 +1650,12 @@ instance Refusal WidgetMonitorRejection where
     InvalidWarningThreshold -> "Warning threshold must be a number"
     MonitorNeedsThreshold -> "Set an alert threshold or remove the monitor before saving"
     MonitorQueryInvalid _ -> "Monitor query is invalid"
+    MonitorOverLimit l -> Monitors.monitorLimitMessage l
     WidgetNotFound -> "This widget is no longer on the dashboard. Reload to see the current version."
     ReadOnlyDashboard -> refusalMessage ReadOnly
   refusalDetail = \case
     MonitorQueryInvalid err -> Just err
-    RawSqlWidget; MissingThreshold; InvalidWarningThreshold; MonitorNeedsThreshold; WidgetNotFound; ReadOnlyDashboard -> Nothing
+    RawSqlWidget; MissingThreshold; InvalidWarningThreshold; MonitorNeedsThreshold; MonitorOverLimit _; WidgetNotFound; ReadOnlyDashboard -> Nothing
 
 
 newtype WidgetMonitorSaved = WidgetMonitorSaved (Maybe Widget.Widget)
@@ -1727,7 +1729,7 @@ widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
                     , -- Scoped as its chart is: a dashboard widget ignores the session's service.
                       service = session.service <* guard (isNothing dashboardIdM)
                     }
-        pure do
+        pure $ (monitor,) do
           savedWidgetM <- case chartWidgetM of
             Just ((dashId, ed), _, dash, tabSlugM, widget) -> do
               let widgetWithThresholds = widget{Widget.query = Just form.query, Widget.alertThreshold = Just chartThreshold, Widget.warningThreshold = warningThreshold, Widget.unit = unitM}
@@ -1738,7 +1740,9 @@ widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
             Nothing -> pure Nothing
           _ <- Monitors.queryMonitorUpsert monitor
           WidgetMonitorSaved savedWidgetM <$ addTriggerEvent "closeModal" ""
-  sequence planE
+  case planE of
+    Left refused -> pure $ Left refused
+    Right (monitor, save) -> Monitors.monitorLimitBreach existingMonitor monitor >>= maybe (Right <$> save) (pure . Left . MonitorOverLimit)
 
 
 data WidgetMonitorRemoved = WidgetMonitorRemoved
@@ -2460,34 +2464,33 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
   case (source, findWidgetInDashboard widgetId =<< source) of
     (Nothing, _) -> pure $ Left DashboardGone
     (_, Nothing) -> pure $ Left $ WidgetGone widgetId
-    (_, Just (tabSlugM, widgetToDuplicate)) -> withEditableDash pid targetDashId \targetEd targetVM targetDash ->
-      Right <$> do
-        newWidgetId <- UUID.genUUID <&> UUID.toText
-        now <- Time.currentTime
-        let titleSuffix = bool " (Copy)" "" isCrossDashboard
-            copiedTitle = (case maybeToMonoid widgetToDuplicate.title of "" -> "Widget"; t -> t) <> titleSuffix
+    (_, Just (tabSlugM, widgetToDuplicate)) -> withEditableDash pid targetDashId \targetEd targetVM targetDash -> do
+      newWidgetId <- UUID.genUUID <&> UUID.toText
+      now <- Time.currentTime
+      let titleSuffix = bool " (Copy)" "" isCrossDashboard
+          copiedTitle = (case maybeToMonoid widgetToDuplicate.title of "" -> "Widget"; t -> t) <> titleSuffix
 
-        -- Clone alert if original widget has one
-        existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
-        newAlertIdM <- forM existingMonitorM \monitor -> do
-          -- Cloning a widget's monitor needs a real member; the demo guest may copy plain widgets.
-          void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
-          newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
-          let newMonitor =
-                monitor
-                  { Monitors.id = newMonitorId
-                  , Monitors.createdAt = now
-                  , Monitors.updatedAt = now
-                  , Monitors.widgetId = Just newWidgetId
-                  , Monitors.dashboardId = Just targetDashId
-                  , Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle targetVM.title (Just copiedTitle)}
-                  , Monitors.alertLastTriggered = Nothing
-                  , Monitors.warningLastTriggered = Nothing
-                  , Monitors.currentStatus = Monitors.MSNormal
-                  }
-          void $ Monitors.queryMonitorUpsert newMonitor
-          pure newMonitorId.toText
-
+      -- Clone alert if original widget has one
+      existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
+      newMonitorM <- forM existingMonitorM \monitor -> do
+        -- Cloning a widget's monitor needs a real member; the demo guest may copy plain widgets.
+        void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+        newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
+        pure
+          monitor
+            { Monitors.id = newMonitorId
+            , Monitors.createdAt = now
+            , Monitors.updatedAt = now
+            , Monitors.widgetId = Just newWidgetId
+            , Monitors.dashboardId = Just targetDashId
+            , Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle targetVM.title (Just copiedTitle)}
+            , Monitors.alertLastTriggered = Nothing
+            , Monitors.warningLastTriggered = Nothing
+            , Monitors.currentStatus = Monitors.MSNormal
+            }
+      overLimit <- join <$> traverse (Monitors.monitorLimitBreach Nothing) newMonitorM
+      flip (`maybe` (pure . Left . AlertOverLimit)) overLimit $ Right <$> do
+        traverse_ Monitors.queryMonitorUpsert newMonitorM
         -- Target dashboard (might be the source); its title names the toast on a cross-dashboard copy
         let targetDashNameM = dashTitle targetVM.title <$ guard isCrossDashboard
             widgetCopy =
@@ -2496,7 +2499,7 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
                 , Widget.title = Just copiedTitle
                 , Widget._projectId = Just pid
                 , Widget._dashboardId = Just targetDashId.toText
-                , Widget.alertId = newAlertIdM
+                , Widget.alertId = (.id.toText) <$> newMonitorM
                 , Widget.alertStatus = Nothing
                 }
 

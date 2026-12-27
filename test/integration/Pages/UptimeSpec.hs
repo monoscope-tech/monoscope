@@ -111,7 +111,7 @@ spec = around withTestResources $ describe "Uptime and status pages" do
   it "uptime_checksCapped_claimFair_queueBounded" \tr -> do
     let checks pid n = dbExec tr [sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url, scrape_interval_seconds, extra_labels) SELECT ?, 'uptime', 'c' || g, 'https://example.com/' || g, 60, '{}' FROM generate_series(1, ?) g|] (pid, n :: Int)
         tick = runTestBg frozenTime tr $ Jobs.processBackgroundJob tr.trATCtx (Jobs.PrometheusScrapeTick frozenTime)
-        queued = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'PrometheusScrapeOne' AND status = 'queued'|] ()
+        queued = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'PrometheusScrapeProject' AND status = 'queued'|] ()
     free <- createTestProject tr "uptime-free"
     dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only free)
     checks free 19
@@ -127,8 +127,42 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     -- Nothing drained: once the interval passes again, the claims must not stack a second batch.
     dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = now() - interval '5 minutes'|] ()
     before <- queued
+    before `shouldBe` 3
     tick
     queued `shouldReturn` before
+    -- probeBacklog_ofOneProject_leavesOthersClaimable: a full backlog stopped every project's claims.
+    late <- createTestProject tr "uptime-late"
+    checks late 1
+    tick
+    dbOne @_ @Bool tr [sql|SELECT last_scraped_at IS NOT NULL FROM apis.prometheus_scrape_configs WHERE project_id = ?|] (Only late) `shouldReturn` True
+
+  it "scrapeBatch_probesEveryTarget_andRequeuesWhatTimeLeft" \tr -> do
+    pid <- createTestProject tr "uptime-batch"
+    dbExec tr [sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url, scrape_interval_seconds, extra_labels) SELECT ?, 'uptime', 'c' || g, 'http://127.0.0.1:1/' || g, 60, '{}' FROM generate_series(1, 25) g|] (Only pid)
+    ids <- map (.id) . toList <$> runQueryEffect tr (PromCfg.configsByProjectId pid PromCfg.CKUptime)
+    let probed = dbOne @_ @Int tr [sql|SELECT count(last_status)::int FROM apis.prometheus_scrape_configs WHERE project_id = ?|] (Only pid)
+        queued = dbQuery @_ @(Only Int) tr [sql|SELECT jsonb_array_length(payload->'contents'->1) FROM background_jobs WHERE payload->>'tag' = 'PrometheusScrapeProject' AND payload->'contents'->>0 = ?|] (Only pid.toText)
+    runTestBg frozenTime tr $ Jobs.processBackgroundJob tr.trATCtx (Jobs.PrometheusScrapeProject pid ids)
+    (,) <$> probed <*> queued `shouldReturn` (25, [])
+    dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_status = NULL WHERE project_id = ?|] (Only pid)
+    runTestBg frozenTime tr $ Jobs.scrapePrometheusProject tr.trATCtx 0 pid ids
+    (,) <$> probed <*> queued `shouldReturn` (5, [Only 20])
+    -- scrapeBatch_leftLockedByAStoppedWorker_holdsNobody: a batch in hand keeps its project's checks unclaimed.
+    dbExec tr [sql|UPDATE background_jobs SET status = 'locked', locked_by = 'stopped', locked_at = now() WHERE payload->>'tag' = 'PrometheusScrapeProject'|] ()
+    dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = NULL WHERE project_id = ?|] (Only pid)
+    let claimed = length <$> runQueryEffect tr (PromCfg.claimDueConfigs "eu-west" 50)
+    claimed `shouldReturn` 0
+    dbExec tr [sql|UPDATE background_jobs SET locked_at = now() - interval '3 minutes' WHERE payload->>'tag' = 'PrometheusScrapeProject'|] ()
+    claimed `shouldReturn` 25
+
+  -- One project's many cron monitors filled the claim, and the others waited their turn behind them.
+  it "cronClaim_takesEachProjectInTurn" \tr -> do
+    [crowded, few] <- traverse (createTestProject tr) ["cron-many", "cron-few"]
+    let add pid n due = dbExec tr [sql|INSERT INTO apis.cron_monitors (project_id, slug, name, interval_secs, grace_secs, created_at, next_eval_at) SELECT ?, 'j' || g, 'Job', 60, 60, now(), now() - make_interval(mins => ?) FROM generate_series(1, ?) g|] (pid, due :: Int, n :: Int)
+    add crowded 30 10
+    add few 1 5
+    claimed <- map (.projectId) <$> runQueryEffect tr (Monitors.claimDueCronMonitors 20)
+    (length claimed, length $ filter (== few) claimed) `shouldBe` (20, 1)
 
   it "a check sends its own request, searches the answer, and alerts only the teams it picked" \tr -> do
     pid <- createTestProject tr "Request"

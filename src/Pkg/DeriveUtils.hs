@@ -35,6 +35,7 @@ module Pkg.DeriveUtils (
   withPgHeartbeat,
   mkHasqlPoolWithIdleTimeout,
   rawSql,
+  fairClaimSql,
   liveProjectSql,
   SqlEnum (..),
   selectFrom,
@@ -534,6 +535,18 @@ rawSql = fromString . toString
 -- | The project @col@ names is live: active and not deleted. Rows a deleted project owns are dead.
 liveProjectSql :: Text -> HI.Sql
 liveProjectSql col = "EXISTS (SELECT 1 FROM projects.projects lp WHERE lp.id = " <> rawSql col <> " AND lp.active AND lp.deleted_at IS NULL)"
+
+
+-- | Ids of up to @limit@ rows of @table@ matching @due@ (which names the row @t@), locked for the
+-- caller to lease: one from each project in turn, each project's earliest @at@ first, so one
+-- project's many rows can't fill a claim ahead of the others. Checked again under the lock, as a
+-- concurrent claim may have just leased the row.
+fairClaimSql :: Text -> Text -> HI.Sql -> Int -> HI.Sql
+fairClaimSql (rawSql -> table) (rawSql -> at) due limit =
+  [HI.sql|SELECT id FROM ^{table} t WHERE ^{due} AND id IN (
+            SELECT id FROM (SELECT id, ^{at} AS at, row_number() OVER (PARTITION BY project_id ORDER BY ^{at} NULLS FIRST) AS turn FROM ^{table} t WHERE ^{due}) ranked
+            ORDER BY turn, at NULLS FIRST LIMIT #{limit})
+          FOR UPDATE SKIP LOCKED|]
 
 
 -- | An enum's stored spelling as an inline SQL string literal, so the query text keeps

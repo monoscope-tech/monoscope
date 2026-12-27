@@ -182,7 +182,7 @@ instance Refusal LibraryRejection where
   refusalMessage = \case
     NameInvalid -> "Enter a name of up to 80 characters, without slashes"
     TextInvalid -> "Enter some text, up to 100,000 characters"
-    DatasetFull -> "A dataset holds up to " <> show Library.maxCases <> " cases; delete some or start another"
+    DatasetFull -> "A dataset holds up to " <> show Library.maxCases <> " cases and " <> show (Library.maxDatasetBytes `div` (1024 * 1024)) <> " MB of text; delete some or start another"
     NotThere -> "It no longer exists. Reload the page."
 
 

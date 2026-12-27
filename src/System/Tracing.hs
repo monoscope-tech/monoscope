@@ -14,6 +14,7 @@ module System.Tracing (
 
   -- * Cross-thread context propagation
   forkWithCtx,
+  forConcurrentlyWithCtx,
   inRootSpan,
   forkBackground,
   forkBackgroundFor,
@@ -123,6 +124,11 @@ forkWithCtx scope action = do
       (liftIO $ Context.attachContext ctx)
       (liftIO . Context.detachContext)
       (const action)
+
+
+-- | 'forkWithCtx' for each item, waiting for them all.
+forConcurrentlyWithCtx :: (IOE :> es, Ki.StructuredConcurrency :> es, Traversable t) => t a -> (a -> Eff es b) -> Eff es (t b)
+forConcurrentlyWithCtx items act = Ki.scoped \scope -> traverse (forkWithCtx scope . act) items >>= traverse (Ki.atomically . Ki.await)
 
 
 -- | Run @action@ as a check-in for the Monoscope cron monitor with @slug@: a @cron.checkin@ span

@@ -1418,6 +1418,34 @@ spec = do
         renderT tokenSetup.content `shouldSatisfy` T.isInfixOf "Webhook secret"
 
     describe "Configuration folder" do
+      it "configurationFolder_newChecks_followPlanLimits" \tr -> do
+        free <- createTestProject tr "Synced limits"
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?" (Only free)
+        sync <- syncOf tr free Nothing "team" "limits" (GitSync.AppInstallation 42) ""
+        let push localId kind definition = do
+              let path = "monitors/" <> UUID.toText localId <> ".yaml"
+              runQueryEffect tr $ RepositorySync.registerResource free sync.id kind localId path
+              resource <- runQueryEffect tr (RepositorySync.resources free sync.id) >>= maybe (fail "resource missing") pure . find ((== localId) . (.localId))
+              seen <- runQueryEffect tr $ RepositorySync.resourceSnapshot resource
+              runQueryEffect tr $ RepositorySync.importDefinition resource seen (Just definition)
+            query window = RepositorySync.QueryDefinition def{MonitorDefinitions.title = "Errors", MonitorDefinitions.query = "status_code >= 500 | summarize count()", MonitorDefinitions.alertThreshold = 5, MonitorDefinitions.timeWindowMins = window, MonitorDefinitions.checkIntervalMins = 60}
+            uptime n = RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition n ("https://example.com/" <> T.replace " " "-" n) 60 200 True
+            new kind definition = UUID.nextRandom >>= \localId -> push localId kind definition
+        [monitor, check] <- replicateM 2 UUID.nextRandom
+        push monitor RepositorySync.Query (query 15) `shouldReturn` Right ()
+        push check RepositorySync.Uptime (uptime "Site") `shouldReturn` Right ()
+        new RepositorySync.Query (query 50000) `shouldReturn` Left "A monitor's time window is at most 43200 minutes"
+        dbExec tr "INSERT INTO monitors.query_monitors SELECT (jsonb_populate_record(NULL::monitors.query_monitors, to_jsonb(m) || jsonb_build_object('id', gen_random_uuid()))).* FROM monitors.query_monitors m, generate_series(1, 20) WHERE m.id = ?" (Only monitor)
+        dbExec tr "INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url, scrape_interval_seconds, extra_labels) SELECT ?, 'uptime', 'c' || g, 'https://example.com/' || g, 60, '{}' FROM generate_series(1, 20) g" (Only free)
+        new RepositorySync.Query (query 15) `shouldReturn` Left "This plan allows 20 monitors per project"
+        new RepositorySync.Uptime (uptime "One more") `shouldReturn` Left "This plan allows 20 uptime checks per project"
+        -- What is already saved still syncs, over the limit or not.
+        push monitor RepositorySync.Query (query 30) `shouldReturn` Right ()
+        push check RepositorySync.Uptime (uptime "Site renamed") `shouldReturn` Right ()
+        -- A removed monitor left the count, so bringing it back is a new one.
+        dbExec tr "UPDATE monitors.query_monitors SET deleted_at = now() WHERE id = ?" (Only monitor)
+        push monitor RepositorySync.Query (query 30) `shouldReturn` Left "This plan allows 20 monitors per project"
+
       it "configurationFolder_roundTripsDefinitionsWithoutClobberingRuntimeStateOrLaterEdits" \tr -> do
         sync <- syncOf tr testPid Nothing "team" "checkout" (GitSync.AppInstallation 42) ""
         let register pid sid kind path = do

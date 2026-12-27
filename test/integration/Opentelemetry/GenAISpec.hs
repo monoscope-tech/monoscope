@@ -24,6 +24,7 @@ import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Bots.Utils qualified as Bot
 import Pages.Components (Deferred (..))
+import Pages.GenAIMessages qualified as GenAIMessages
 import Pages.LLM qualified as LLM
 import Pages.LLMEvals qualified as Evals
 import Pages.LLMLibrary qualified as LLMLibrary
@@ -33,6 +34,7 @@ import Pages.Telemetry qualified as TelemetryPage
 import Pkg.AI qualified as AI
 import Pkg.Components.Table (Features (pagination), Pagination (..), Table (..))
 import Pkg.Decisions qualified as Decisions
+import Pkg.DeriveUtils (AesonText (..))
 import Pkg.GenAI qualified as GenAI
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
@@ -40,6 +42,7 @@ import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Timeout (timeout)
 import UnliftIO.Async (mapConcurrently)
 import Web.ApiHandlers qualified as Api
 import Web.ApiTypes qualified as ApiT
@@ -132,6 +135,27 @@ spec = around withTestResources do
       -- The trace view prices each step and totals the model calls only: $0.0035 + $0.000057 for gpt-4o-mini.
       [(trId, ts)] <- telemetryDbQuery tr [sql| SELECT context___trace_id, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'openinference llm' |] (Only pid)
       renderT <$> call tr (TelemetryPage.traceH pid trId (Just ts) Nothing Nothing Nothing Nothing) >>= (`shouldContainAll` ["1K → 100 tok · $0.0035", "LLM cost", "$0.0036", "View conversation", "/llm/conversations/conv-1"])
+
+    it "judgeHistory_repeatedHistory_isToldOnce" \tr -> do
+      pid <- createTestProject tr "Repeated history"
+      apiKey <- createTestAPIKey tr pid "repeated-history"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let turn n input output = ingestSpanLinked tr apiKey "ab13" ("d" <> show n) Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-again"), ("gen_ai.input.messages", saidAll "user" input), ("gen_ai.output.messages", said "assistant" output)] (addUTCTime (fromIntegral (n :: Int)) now)
+      turn 1 ["again"] "first"
+      turn 2 ["again", "again"] "second"
+      turn 3 ["again", "again", "other"] "third"
+      Right LLM.SignalCreated{} <- call tr $ LLM.llmSignalPostH pid (LLM.SignalForm Decisions.KindSignal "Repeats" "The user repeats a request.")
+      asked <- newIORef []
+      runTestBg (addUTCTime 1200 now) tr $ deciding (\d -> modifyIORef asked (d :) $> answeringAll 0.9 d) $ LLM.evaluateSignals pid
+      map (\d -> T.isInfixOf "user: again\nassistant: first\nuser: again\nassistant: second\nuser: other\nassistant: third\n" $ d.state ^. key "conversation" . _String) <$> readIORef asked `shouldReturn` [True]
+
+    -- Every message was searched for among all the messages before it.
+    it "judgeHistory_manyDistinctMessages_finishes" \_ -> do
+      let at n = addUTCTime (fromIntegral n) frozenTime
+          asked c = GenAIMessages.Call{id = show c, traceId = "t", timestamp = at c, duration = 1, failed = False, name = "chat", service = Nothing, operation = "chat", conversation = Nothing, agent = Nothing, model = Nothing, inputTokens = Nothing, outputTokens = Nothing, cost = Nothing, tool = Nothing, toolArgs = Nothing, preview = Nothing, finish = Nothing, user = Nothing, spanId = show c, parentId = Nothing, cacheRead = Nothing, attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= [show @Text c <> "-" <> show m | m <- [1 .. 1000 :: Int]]]])}
+          history = LLM.conversationHistory $ map asked [1 .. 150 :: Int]
+      timeout 20_000_000 (evaluateWHNF $ length history) `shouldReturn` Just 150_000
 
     it "keeps each trace-less Claude Code session its own conversation, and leaves look-alike app logs alone" \tr -> do
       pid <- createTestProject tr "Claude Code"
@@ -528,6 +552,13 @@ spec = around withTestResources do
       -- deleteCase_keepsOtherNames: runs are compared by case name, so a twin must not inherit the deleted one's.
       map (.name) . take 1 . (.cases) <$> toBaseServantResponse tr (Api.apiDatasetGet pid "refunds") >>= (`shouldBe` ["Where is order 12? (0fe372)"])
       call tr (LLMLibrary.datasetDeleteH pid "refunds") >>= (`shouldSatisfy` isRight)
+      -- datasetText_isBounded: an export reads every case at once, and only their number was limited.
+      save "large" "Where is order 12?" "It ships Monday." >>= (`shouldSatisfy` isRight)
+      dbExec tr [sql| INSERT INTO apis.llm_dataset_cases (dataset_id, input) SELECT id, n || repeat('x', 99000) FROM apis.llm_datasets, generate_series(1, 400) n WHERE project_id = ? AND name = 'large' |] (Only pid)
+      save "large" "One too many" "" >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
+      save "large" "Where is order 12?" (T.replicate 50_000 "x") >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
+      save "large" "Where is order 12?" "It ships Friday." >>= (`shouldSatisfy` isRight)
+      call tr (LLMLibrary.datasetDeleteH pid "large") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
 
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
@@ -608,6 +639,11 @@ spec = around withTestResources do
 
 -- | An explicit window around the ingested spans, which carry real timestamps.
 -- | One message as instrumentations record it.
+-- | One message per text.
+saidAll :: Text -> [Text] -> Text
+saidAll role texts = "[" <> T.intercalate "," (map (T.dropEnd 1 . T.drop 1 . said role) texts) <> "]"
+
+
 said :: Text -> Text -> Text
 said role text = "[{\"role\":\"" <> role <> "\",\"parts\":[{\"type\":\"text\",\"content\":\"" <> text <> "\"}]}]"
 
