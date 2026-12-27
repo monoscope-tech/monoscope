@@ -1216,16 +1216,16 @@ conversationHistory calls = [messageLine m | (_, input, output) <- freshMessages
 freshMessages :: [Call] -> [(Call, [AE.Value], [AE.Value])]
 freshMessages calls = snd $ mapAccumL told M.empty source
   where
-    told seen c = (foldl' (\m l -> M.insertWith (+) l (1 :: Int) m) seen $ map messageLine (input <> output), (c, input, output))
+    told seen c = (foldl' (\m (l, _) -> M.insertWith (+) l (1 :: Int) m) seen $ input <> output, (c, map snd input, map snd output))
       where
         input = catMaybes $ snd $ mapAccumL unlessSeen seen $ msgs c "input"
         output = msgs c "output"
-    unlessSeen left m = case M.lookup (messageLine m) left of
-      Just n | n > 0 -> (M.insert (messageLine m) (n - 1) left, Nothing)
+    unlessSeen left m@(l, _) = case M.lookup l left of
+      Just n | n > 0 -> (M.insert l (n - 1) left, Nothing)
       _ -> (left, Just m)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-    msgs c = genAIMessages (unAesonTextMaybe c.attributes)
+    msgs c = map (\m -> (messageLine m, m)) . genAIMessages (unAesonTextMaybe c.attributes)
 
 
 -- | A message as a model reads it: (role, text).

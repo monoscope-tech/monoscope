@@ -9,6 +9,8 @@ module System.Types (
   addRespHeaders,
   addTriggerEvent,
   addToast,
+  toastEvent,
+  triggerHeader,
   addSuccessToast,
   addErrorToast,
   toastError,
@@ -334,12 +336,16 @@ addRespHeaders resp = do
   redirectDest <- State.get @HXRedirectDest
   widgetJSON <- State.get @XWidgetJSON
   HXReswap reswap <- State.get @HXReswap
-  -- HTMX 4 passes object payloads through unchanged, including arrays.
   pure
-    $ addHeader (decodeUtf8 $ AE.encode $ Map.map (\values -> AE.object ["value" AE..= values]) triggerEvents)
+    $ addHeader (triggerHeader triggerEvents)
     $ maybe noHeader addHeader redirectDest
     $ maybe noHeader (\w -> addHeader w.unWidgetJSON) widgetJSON
     $ maybe noHeader addHeader reswap resp
+
+
+-- | The HX-Trigger header. HTMX 4 passes object payloads through unchanged, including arrays.
+triggerHeader :: TriggerEvents -> Text
+triggerHeader = decodeUtf8 . AE.encode . Map.map (\values -> AE.object ["value" AE..= values])
 
 
 -- redirectCS adds a header to the request, which in turn triggers a client side redirect via HTMX redirect header.
@@ -356,8 +362,12 @@ addTriggerEvent key value = State.modify $ \events ->
 
 
 -- | The wire shape the toast listener reads: @[type, title, detail, href]@, trailing fields optional.
+toastEvent :: Text -> Text -> Maybe Text -> Maybe Text -> AE.Value
+toastEvent toastType title descM hrefM = AE.toJSON $ [toastType, title] <> maybe (toList descM) (\h -> [fold descM, h]) hrefM
+
+
 addToast :: State.State TriggerEvents :> es => Text -> Text -> Maybe Text -> Maybe Text -> Eff es ()
-addToast toastType title descM hrefM = addTriggerEvent "triggerToast" $ AE.toJSON $ [toastType, title] <> maybe (toList descM) (\h -> [fold descM, h]) hrefM
+addToast toastType title descM hrefM = addTriggerEvent "triggerToast" $ toastEvent toastType title descM hrefM
 
 
 addSuccessToast :: State.State TriggerEvents :> es => Text -> Maybe Text -> Eff es ()

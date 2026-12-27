@@ -86,7 +86,7 @@ import Pkg.DeriveUtils (SqlEnum, UUIDId, WrappedEnumSC (..), selectFrom)
 import Relude
 import Servant (FromHttpApiData, Header, Headers, ServerError (errHeaders), err403)
 import System.Logging qualified as Log
-import System.Types (DB)
+import System.Types (DB, toastEvent, triggerHeader)
 import Web.Cookie (SetCookie)
 
 
@@ -269,7 +269,7 @@ sessionAndProjectAtLeast
   -> Eff es (Projects.Session, Projects.Project)
 sessionAndProjectAtLeast perm pid = do
   sp@(sess, _) <- Projects.sessionAndProject pid
-  unlessM (any (>= perm) <$> getSessionPermission pid sess.user.id) $ EffError.throwError $ refusal sess.user
+  unlessM (any (>= perm) <$> getSessionPermission pid sess.user.id) $ EffError.throwError $ bool err403 guestRefusal $ Projects.isDemoGuest sess.user
   pure sp
 
 
@@ -282,15 +282,15 @@ sessionAndProjectAtLeastMember
   -> Eff es (Projects.Session, Projects.Project)
 sessionAndProjectAtLeastMember perm pid = do
   sp@(sess, _) <- sessionAndProjectAtLeast perm pid
-  when (Projects.isDemoGuest sess.user) $ EffError.throwError $ refusal sess.user
+  when (Projects.isDemoGuest sess.user) $ EffError.throwError guestRefusal
   pure sp
 
 
 -- | The demo's guest is told how to get past it; a bare 403 leaves the button they pressed doing nothing.
-refusal :: Projects.User -> ServerError
-refusal user
-  | Projects.isDemoGuest user = err403{errHeaders = [("HX-Reswap", "none"), ("HX-Trigger", toStrict $ AE.encode $ AE.object ["triggerToast" AE..= AE.object ["value" AE..= ([["error", "Sign up to do this", "Visitors can look around the demo but not change this.", "/login?screen_hint=signup"]] :: [[Text]])]])]}
-  | otherwise = err403
+guestRefusal :: ServerError
+guestRefusal = err403{errHeaders = [("HX-Reswap", "none"), ("HX-Trigger", encodeUtf8 $ triggerHeader $ one ("triggerToast", [toast]))]}
+  where
+    toast = toastEvent "error" "Sign up to do this" (Just "Visitors can look around the demo but not change this.") (Just "/login?screen_hint=signup")
 
 
 updateProjectMembersPermissons :: DB es => [(ProjectMemberId, Permissions)] -> Eff es ()
