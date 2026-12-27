@@ -2538,7 +2538,8 @@ projectMemory context attempt authorized request = do
       Memory.Read page -> do
         history <- Memory.pageHistory pid page
         case viaNonEmpty head history of
-          Nothing -> pure $ Left "Wiki page not found"
+          -- An answer for the agent, not a tool error: pi-otel logs a tool error at ERROR.
+          Nothing -> pure $ Right $ AE.object ["notFound" AE..= ("No wiki page has this ID; list or search pages to find one" :: Text)]
           Just current -> visible $ AE.toJSON current
       Memory.Write edit -> AI.executeNativeOperation context (Catalog.WriteWiki $ Catalog.WikiWrite attempt edit) \case
         Catalog.WriteWiki write -> AI.AtomicOperation $ writeWiki context write

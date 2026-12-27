@@ -2,6 +2,7 @@
 -- message tagged with the calling thread's trace and span (see 'makeLogger').
 module System.Logging (
   makeLogger,
+  logUncaught,
   runLog,
   Log,
   Log.logInfo,
@@ -38,7 +39,9 @@ import Effectful.Log (Log)
 import Effectful.Log qualified as Log
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
+import GHC.Conc (getUncaughtExceptionHandler, setUncaughtExceptionHandler)
 import Log (LogLevel (..), Logger, showLogMessage)
+import Log qualified as LogBase
 import Log.Internal.Logger (Logger (..), withLogger)
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Context.ThreadLocal qualified as Context
@@ -46,6 +49,7 @@ import OpenTelemetry.Trace.Core qualified as Trace
 import OpenTelemetry.Trace.Id qualified as TraceId
 import Relude hiding (span, traceId)
 import System.Envy (ReadShowVar (..), Var)
+import System.IO (hSetEncoding, utf8)
 
 
 data LoggingDestination
@@ -78,10 +82,21 @@ makeLogger dest action = withRunInIO \unlift -> do
     StdOut -> bulk "stdout-bulk" (putTextLn . showLogMessage Nothing)
     Json -> bulk "stdout-bulk-json" (putLBSLn . jsonLine)
     JSONFile -> putBSLn ("Redirecting logs to " <> encodeUtf8 file) >> Log.mkLogger "file-json" (BSL.appendFile file . (<> "\n") . jsonLine)
-  withLogger (tolerantLogger logger) (unlift . action)
+  withLogger (tolerantLogger logger) \l -> logUncaught l (unlift $ action l)
   where
     file = "logs/monoscope.json"
     bulk name write = Log.mkBulkLogger name (\msgs -> traverse_ write msgs >> hFlush stdout) pass
+
+
+-- | Route exceptions that kill a thread to @logger@ instead of GHC's default stderr print, and make
+-- stdout/stderr UTF-8: in the container's ASCII locale that print threw on the first non-ASCII
+-- character ("hPutChar: invalid argument"), losing the original exception (2026-12-27).
+logUncaught :: Logger -> IO a -> IO a
+logUncaught logger act = do
+  traverse_ (`hSetEncoding` utf8) [stdout, stderr]
+  previous <- getUncaughtExceptionHandler
+  setUncaughtExceptionHandler (LogBase.runLogT "uncaught" logger LogAttention . LogBase.logAttention_ . ("Uncaught exception on a thread: " <>) . show)
+  act `Safe.finally` setUncaughtExceptionHandler previous
 
 
 -- | One JSON object per line. A message logged by 'logWarn' carries the @warn@ domain, which is

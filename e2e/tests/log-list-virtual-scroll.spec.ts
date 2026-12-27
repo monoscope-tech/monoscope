@@ -271,14 +271,25 @@ for (const viz of ['patterns', 'sessions']) test(`the ${viz} list keeps its plac
 test('filters hidden earlier stay hidden from the first frame', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('toggle-filter-checked', 'true');
-    const lefts: Set<number> = ((window as any).__lefts = new Set());
-    const look = () => { const list = document.getElementById('logs_list_container'); if (list) lefts.add(Math.round(list.getBoundingClientRect().left)); requestAnimationFrame(look); };
+    // One entry per distinct left, with the state that produced it, so a rare jump explains itself.
+    const frames: object[] = ((window as any).__frames = []), lefts = new Set<number>();
+    const look = () => {
+      const list = document.getElementById('logs_list_container');
+      const left = list && Math.round(list.getBoundingClientRect().left);
+      if (left !== null && !lefts.has(left)) {
+        lefts.add(left);
+        const facets = document.getElementById('facets-container');
+        frames.push({ left, checked: (document.getElementById('toggle-filters') as HTMLInputElement | null)?.checked, facetsMaxWidth: facets && getComputedStyle(facets).maxWidth, readyState: document.readyState });
+      }
+      requestAnimationFrame(look);
+    };
     look();
   });
   await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
   await expect(page.locator('#toggle-filters[data-hyperscript-powered]')).toBeChecked();
   await expect(page.locator('#facets-container')).toHaveCSS('width', '0px');
-  expect(await page.evaluate(() => [...(window as any).__lefts])).toHaveLength(1);
+  const frames = await page.evaluate(() => (window as any).__frames);
+  expect(frames, JSON.stringify(frames)).toHaveLength(1);
 });
 
 // Regression: the line chart showed until its script ran, then gave way to the heatmap.

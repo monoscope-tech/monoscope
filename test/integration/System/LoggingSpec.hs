@@ -2,6 +2,7 @@ module System.LoggingSpec (spec) where
 
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
+import Data.Text qualified as T
 import Effectful (runEff)
 import Log (LogLevel (..), LogMessage (..), mkLogger)
 import Log.Internal.Logger (Logger (..))
@@ -12,8 +13,12 @@ import OpenTelemetry.Trace.Id qualified as TraceId
 import Pages.Bots.Whatsapp (whatsappIncomingPostH)
 import Pkg.TestUtils
 import Servant.Server qualified as ServantS
-import System.Logging qualified as Logging
 import System.Config (AuthContext (config), EnvConfig (..))
+import System.IO (hGetEncoding)
+import System.IO.Error (userError)
+import System.Logging qualified as Logging
+import UnliftIO.Concurrent (forkIO, threadDelay)
+import UnliftIO.Exception (throwIO)
 import Web.FormUrlEncoded (Form (..))
 
 
@@ -38,6 +43,18 @@ spec = describe "System.Logging" do
       <$> readIORef seen
       `shouldReturn` [(Just "v", Nothing), (Just "v", Just expected)]
 
+  -- uncaughtException_nonAsciiMessage_reachesTheLogger: GHC printed a dead thread's exception to stderr in the
+  -- container's ASCII encoding, so an em dash threw "hPutChar: invalid argument" and lost the original (2026-12-27).
+  it "logs an uncaught thread exception, em dash and all, through the logger" do
+    seen <- newIORef []
+    logger <- mkLogger "capture" (\m -> modifyIORef' seen (m :))
+    Logging.logUncaught logger do
+      void $ forkIO $ throwIO $ userError "scrape failed — target unreachable"
+      threadDelay 200_000
+    loggerWaitForWrite logger
+    map (\m -> (m.lmLevel, "target unreachable" `T.isInfixOf` m.lmMessage)) <$> readIORef seen `shouldReturn` [(LogAttention, True)]
+    show @Text <$> hGetEncoding stderr `shouldReturn` "Just UTF-8"
+
   it "keeps a non-object payload under data, and a warning in the warn domain" do
     seen <- newIORef []
     logger <- Logging.tolerantLogger <$> mkLogger "capture" (\m -> modifyIORef' seen (m :))
@@ -47,7 +64,6 @@ spec = describe "System.Logging" do
       . reverse
       <$> readIORef seen
       `shouldReturn` [([], AE.object ["data" AE..= ("a" :: Text, 1 :: Int)]), (["warn"], AE.object ["data" AE..= ([] :: [Int])])]
-
 
   it "WhatsApp invalid signatures are warnings, not error issues" do
     withTestResources \tr -> do
