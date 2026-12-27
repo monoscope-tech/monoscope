@@ -745,22 +745,33 @@ instance Semigroup SessionAggRow where
       }
 
 
--- | Two-day pieces of a window, newest first, as today's is the slowest to read: each lower bound, and
--- the exclusive upper bound of all but the newest, which ends where the window does. An open window is
--- one piece.
+-- | A window cut into pieces, newest first: three hours each for the last twelve, which are the slowest to
+-- read, then the rest of that day, then two days each. Each piece is its lower bound and an exclusive upper
+-- bound, which the newest leaves out as it ends where the window does. An open window is one piece.
 --
 -- >>> import Data.Time (UTCTime (..))
--- >>> let day n = addUTCTime (n * 86400) (UTCTime (toEnum 60000) 0)
--- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 4, Nothing), (Just $ day 2, Just $ day 4), (Just $ day 0, Just $ day 2)]
+-- >>> let hour n = addUTCTime (n * 3600) (UTCTime (toEnum 60000) 0)
+-- >>> sessionPieces (Just $ hour 0, Just $ hour 5) == [(Just $ hour 2, Nothing), (Just $ hour 0, Just $ hour 2)]
 -- True
--- >>> map (length . sessionPieces) [(Just $ day 0, Just $ day 2), (Just $ day 0, Just $ day 0), (Nothing, Just $ day 9), (Just $ day 0, Nothing)]
--- [1,1,1,1]
+-- >>> map (length . sessionPieces . bimap (fmap hour) (fmap hour)) [(Just 0, Just 3), (Just 0, Just 24), (Just 0, Just 720), (Just 0, Just 0), (Nothing, Just 9), (Just 0, Nothing)]
+-- [1,5,20,1,1,1]
+-- >>> let pieces = sessionPieces (Just $ hour 0, Just $ hour 200) in map snd (drop 1 pieces) == map fst (take (length pieces - 1) pieces) && (fst <$> viaNonEmpty last pieces) == Just (Just $ hour 0)
+-- True
 sessionPieces :: (Maybe UTCTime, Maybe UTCTime) -> [(Maybe UTCTime, Maybe UTCTime)]
 sessionPieces = \case
   (Just from, Just to) ->
-    let cuts = takeWhile (< to) $ drop 1 $ iterate (addUTCTime 172800) from
-     in reverse $ zip (Just <$> from : cuts) $ map Just cuts <> [Nothing]
+    let cuts = map Just $ takeWhile (> from) $ map (\h -> addUTCTime (negate $ h * 3600) to) $ [3, 6, 9, 12] <> iterate (+ 48) 24
+     in zip (cuts <> [Just from]) (Nothing : cuts)
   (from, _) -> [(from, Nothing)]
+
+
+-- | The rows of a query over each of 'sessionPieces', newest piece first, four read at a time.
+readInPieces
+  :: (Concurrent :> es, HI.DecodeRow a, IOE :> es, Labeled "timefusion" Hasql :> es)
+  => (Maybe UTCTime, Maybe UTCTime) -> ((Maybe UTCTime, Maybe UTCTime) -> HI.Sql) -> Eff es [a]
+readInPieces range toSql = do
+  carry <- carryCtx
+  fold <$> pooledForConcurrentlyN 4 (sessionPieces range) (carry . Hasql.withHasqlTimefusion . Hasql.interp . toSql)
 
 
 -- | Build a WHERE body always scoped to the project, ANDed with the user
@@ -979,13 +990,9 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   -- serve it). Each session's services ride along for ~5% of the scan, which is cheaper than
   -- the separate full-window service scan the header used to fork beside it.
   -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
-  -- Read in pieces, four at a time: over twice as fast as one read of 30 days.
-  carryPiece <- carryCtx
-  let readPieces = pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
-        carryPiece
-          $ Hasql.withHasqlTimefusion
-          $ Hasql.interp
-          $ [HI.sql|SELECT |]
+  -- Read in pieces: over twice as fast as one read, for a day or for 30.
+  let readTotals = readInPieces dateRange \(from, before) ->
+        [HI.sql|SELECT |]
           <> keySql
           <> [HI.sql| AS session_id,
               MAX(attributes___user___id), MAX(attributes___user___email),
@@ -1017,8 +1024,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
                 WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
                   AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
           else pure []
-  (pieces, recordings) <- concurrentlyWithCtx readPieces readRecordings
-  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
+  (totals, recordings) <- concurrentlyWithCtx readTotals readRecordings
+  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- totals]
   let telemetryIds = S.fromList $ map (.sessionId) telemetry
       sessions = telemetry <> filter ((`S.notMember` telemetryIds) . (.sessionId)) recordings
   Log.logTrace "fetchSessions: query done" $ AE.object ["rows" AE..= length sessions]
@@ -1033,22 +1040,24 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
     case nonEmpty page of
       Nothing -> pure ([], [])
       Just rows ->
-        let onPage columns extra =
+        let pageSpan@(_, until) = (Just $ minimum1 $ fmap (.firstSeen) rows, Just $ maximum1 $ fmap (.lastSeen) rows)
+            onPage (from, before) columns extra =
               [HI.sql|SELECT |]
                 <> keySql
                 <> columns
                 <> [HI.sql| FROM otel_logs_and_spans WHERE |]
                 <> whereIn dateRange
-                <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
-                  AND |]
+                <> [HI.sql| AND timestamp >= #{from} AND |]
+                <> maybe [HI.sql|timestamp <= #{until}|] (\t -> [HI.sql|timestamp < #{t}|]) before
+                <> [HI.sql| AND |]
                 <> keySql
                 <> [HI.sql| = ANY(#{pageIds}::text[])|]
                 <> extra
                 <> [HI.sql| GROUP BY 1|]
          in concurrentlyWithCtx
-              ( Hasql.withHasqlTimefusion
-                  $ Hasql.interp
-                  $ onPage
+              ( readInPieces pageSpan \piece ->
+                  onPage
+                    piece
                     [HI.sql|,
                       FIRST_VALUE(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path <> ''),
                       FIRST_VALUE(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original <> '')|]
@@ -1057,20 +1066,22 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
               ( Hasql.withHasqlTimefusion
                   $ Hasql.interp
                   $ onPage
+                    (fst pageSpan, Nothing)
                     [HI.sql|, FIRST_VALUE(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp)
                       FILTER (WHERE COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL)|]
                     ([HI.sql| AND |] <> rawSql isErrorSql)
               )
+  -- Pieces come newest first, so a session's older piece is the later one and wins.
+  let contextById = HM.fromListWith (\(landing, agent) (landing', agent') -> (landing <|> landing', agent <|> agent')) [(sid, (landing, agent)) | (sid, landing, agent) <- context]
   -- Which of this page's sessions actually have a screen recording. Lives in
   -- Postgres (projects.replay_sessions), never in telemetry, so it's a second
   -- lookup over the page's ids only. Non-UUID session keys (sessions derived
   -- from user id/email) can never have a recording, so they're not even asked for.
   replayed <- replayedSessionIds pid (mapMaybe UUID.fromText pageIds)
-  unless (length context == length (filter ((`S.member` telemetryIds) . (.sessionId)) page))
+  unless (HM.size contextById == length (filter ((`S.member` telemetryIds) . (.sessionId)) page))
     $ Log.logAttention "fetchSessions: page rows without context"
-    $ AE.object ["project_id" AE..= pid, "page" AE..= length page, "context" AE..= length context]
-  let contextById = HM.fromList [(sid, (landing, agent)) | (sid, landing, agent) <- context]
-      errorById = HM.fromList firstErrors
+    $ AE.object ["project_id" AE..= pid, "page" AE..= length page, "context" AE..= HM.size contextById]
+  let errorById = HM.fromList firstErrors
       durations = V.fromList $ Relude.sort $ map durationNs sessions
       events = V.fromList $ Relude.sort $ map (.eventCount) sessions
       -- Densify the header's over-time buckets across the full picker range so
