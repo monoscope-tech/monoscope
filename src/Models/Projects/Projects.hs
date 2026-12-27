@@ -595,16 +595,17 @@ freeTierDailyMaxEvents = 10000
 
 
 -- | What a project may schedule on the workers every tenant shares, checked when a monitor or
--- uptime check is saved; rows saved before a limit existed keep running.
-data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int, uptimeChecks :: Int}
+-- check is saved; rows saved before a limit existed keep running. @checksPerKind@ counts uptime
+-- checks, cron monitors and Prometheus targets each on their own.
+data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int, checksPerKind :: Int}
   deriving stock (Eq, Show)
 
 
 planLimits :: Text -> PlanLimits
 planLimits plan = case parsePlan plan of
-  (Paid; OpenSource) -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
-  Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, uptimeChecks = 20}
-  Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, uptimeChecks = 20}
+  (Paid; OpenSource) -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, checksPerKind = 500}
+  Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, checksPerKind = 20}
+  Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, checksPerKind = 20}
 
 
 -- | The longest lookback a monitor's query may scan each evaluation.

@@ -410,7 +410,7 @@ instance Refusal UptimeRejection where
     BadHeader l -> "Headers are one \"Name: value\" per line; this one isn't: " <> l
     NoBodyToSearch -> "A HEAD response has no body to search; use GET or clear \"Response contains\""
     SecretHeadersMoved -> "Re-enter the masked header values to send them to a different host"
-    CheckLimitReached n -> PromCfg.uptimeLimitMessage n
+    CheckLimitReached n -> PromCfg.checkLimitMessage PromCfg.CKUptime n
 
 
 newtype UptimeList = UptimeList UptimeOverview
@@ -428,7 +428,7 @@ uptimeCheckPostH pid form = act do
   case validUptime form of
     Left r -> pure $ Left r
     Right v -> do
-      let cap = (Projects.planLimits project.paymentPlan).uptimeChecks
+      let cap = (Projects.planLimits project.paymentPlan).checksPerKind
       PromCfg.insertUptime cap pid v >>= \case
         0 -> pure $ Left $ CheckLimitReached cap
         _ -> do
@@ -736,7 +736,7 @@ data CronForm = CronForm {slug :: Text, name :: Text, interval :: Int, grace :: 
   deriving anyclass (FromForm)
 
 
-data CronRejection = MissingSlugOrName | InvalidSlug | DuplicateSlug Text
+data CronRejection = MissingSlugOrName | InvalidSlug | DuplicateSlug Text | CronLimitReached Int
   deriving stock (Eq, Show)
 
 
@@ -745,6 +745,7 @@ instance Refusal CronRejection where
     MissingSlugOrName -> "Slug and name are required"
     InvalidSlug -> "Slug may only contain a-z, 0-9, _, . and -"
     DuplicateSlug slug -> "A monitor with slug " <> slug <> " already exists"
+    CronLimitReached n -> "This plan allows " <> show n <> " cron monitors per project"
 
 
 newtype CronList = CronList CronOverview
@@ -758,12 +759,15 @@ instance ToHtml CronList where
 
 cronMonitorPostH :: Projects.ProjectId -> CronForm -> ATAuthCtx (ActionResult CronRejection CronList)
 cronMonitorPostH pid form = act do
-  _ <- requireEdit pid
+  (_, project) <- requireEdit pid
+  held <- length <$> Monitors.cronMonitorsByProject pid
   let slug = T.toLower (T.strip form.slug)
       name = T.strip form.name
+      cap = (Projects.planLimits project.paymentPlan).checksPerKind
   if
     | T.null slug || T.null name -> pure $ Left MissingSlugOrName
     | not (Monitors.isValidCronSlug slug) -> pure $ Left InvalidSlug
+    | held >= cap -> pure $ Left $ CronLimitReached cap
     | otherwise ->
         (Monitors.insertCronMonitor pid slug name (max 60 form.interval) (max 60 form.grace) =<< Time.currentTime) >>= \case
           0 -> pure $ Left $ DuplicateSlug slug

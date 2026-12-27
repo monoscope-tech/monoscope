@@ -301,7 +301,7 @@ importDefinition resource observed definition = runExceptT do
           let name = T.strip input.name
               url = T.strip input.url
           unless (PromCfg.safeScrapeUrl url && not (T.null name) && input.intervalSeconds >= 60 && input.expectedStatus >= 100 && input.expectedStatus <= 599) $ hoistEither $ Left "Uptime checks require a name, public HTTP URL, interval of at least 60 seconds, and HTTP status 100–599."
-          when (isNothing observed) $ lift (PromCfg.uptimeLimitBreach resource.projectId) >>= traverse_ (hoistEither . Left . PromCfg.uptimeLimitMessage)
+          when (isNothing observed) $ lift (PromCfg.checkLimitBreach resource.projectId PromCfg.CKUptime) >>= traverse_ (hoistEither . Left . PromCfg.checkLimitMessage PromCfg.CKUptime)
           pure
             ( [HI.sql| INSERT INTO apis.prometheus_scrape_configs (id, project_id, kind, name, url, scrape_interval_seconds, extra_labels, expected_status, enabled)
               VALUES (#{resource.localId}, #{resource.projectId}, 'uptime', #{name}, #{url}, #{input.intervalSeconds}, '{}', #{input.expectedStatus}, #{input.enabled})

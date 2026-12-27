@@ -6,8 +6,8 @@ module Models.Apis.PrometheusScrapeConfigs (
   UptimeSpec (..),
   insertUptime,
   ensureUptime,
-  uptimeLimitBreach,
-  uptimeLimitMessage,
+  checkLimitBreach,
+  checkLimitMessage,
   overdueConfigs,
   updateUptime,
   HttpMethod (..),
@@ -243,23 +243,23 @@ insertUptimeSql cap pid u =
     <> uptimeCols
     <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
     <> uptimeVals u
-    <> [HI.sql| WHERE (^{uptimeCountSql pid}) < #{cap}|]
+    <> [HI.sql| WHERE (^{countSql pid CKUptime}) < #{cap}|]
 
 
-uptimeCountSql :: Projects.ProjectId -> HI.Sql
-uptimeCountSql pid = [HI.sql|SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime'|]
+countSql :: Projects.ProjectId -> CheckKind -> HI.Sql
+countSql pid kind = [HI.sql|SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = #{kind}|]
 
 
--- | The plan's number of uptime checks, once the project holds that many.
-uptimeLimitBreach :: DB es => Projects.ProjectId -> Eff es (Maybe Int)
-uptimeLimitBreach pid = do
-  cap <- (.uptimeChecks) <$> projectLimits pid
-  n <- fromMaybe 0 <$> Hasql.interpOne (uptimeCountSql pid)
+-- | The plan's number of checks of this kind, once the project holds that many.
+checkLimitBreach :: DB es => Projects.ProjectId -> CheckKind -> Eff es (Maybe Int)
+checkLimitBreach pid kind = do
+  cap <- (.checksPerKind) <$> projectLimits pid
+  n <- fromMaybe 0 <$> Hasql.interpOne (countSql pid kind)
   pure $ cap <$ guard (n >= cap)
 
 
-uptimeLimitMessage :: Int -> Text
-uptimeLimitMessage n = "This plan allows " <> show n <> " uptime checks per project"
+checkLimitMessage :: CheckKind -> Int -> Text
+checkLimitMessage kind n = "This plan allows " <> show n <> " " <> (case kind of CKUptime -> "uptime checks"; CKPrometheus -> "Prometheus targets") <> " per project"
 
 
 -- | Edit an uptime check in place; history is keyed by id, so it carries over.

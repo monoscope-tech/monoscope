@@ -221,6 +221,21 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     httpStatus tr (Uptime.uptimeCheckGetH pid scrape Nothing) `shouldReturn` 404
     both `shouldReturn` before
 
+  it "a plan's number of cron monitors and of Prometheus targets stops new ones, not edits, each counted on its own" \tr -> do
+    pid <- createTestProject tr "Check limits"
+    dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?|] (Only pid)
+    let cron slug = void <$> call tr (Uptime.cronMonitorPostH pid $ Uptime.CronForm slug "Nightly" 3600 300)
+        target = Settings.PrometheusForm{name = "one-more", url = "https://metrics.example.com/m", scrapeInterval = Nothing, authHeader = Nothing, extraLabels = Nothing}
+        targets = V.toList <$> runQueryEffect tr (PromCfg.configsByProjectId pid PromCfg.CKPrometheus)
+    dbExec tr [sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url) SELECT ?, 'prometheus', 't' || g, 'https://example.com/' || g FROM generate_series(1, 20) g|] (Only pid)
+    cron "nightly" `shouldReturn` Right ()
+    dbExec tr [sql|INSERT INTO apis.cron_monitors (project_id, slug, name, interval_secs, grace_secs, created_at) SELECT ?, 'c' || g, 'c', 3600, 300, ? FROM generate_series(1, 19) g|] (pid, frozenTime)
+    cron "one-more" `shouldReturn` Left (Uptime.CronLimitReached 20)
+    (renderT <$> call tr (Settings.prometheusPostH pid target)) >>= (`shouldContainAll` ["This plan allows 20 Prometheus targets per project"])
+    saved <- maybe (fail "no target") pure . viaNonEmpty head =<< targets
+    void $ call tr $ Settings.prometheusUpdateH pid saved.id target
+    (\ts -> (length ts, "one-more" `elem` map (.name) ts)) <$> targets `shouldReturn` (20, True)
+
   it "a probe reads at most 1 MB of an answer, however large" \_ -> do
     (_, _, probe) <- Config.newProbeManagers Config.resolveHost (const False)
     (_, _, prodProbe) <- Config.newProbeManagers Config.resolveHost internalAddress

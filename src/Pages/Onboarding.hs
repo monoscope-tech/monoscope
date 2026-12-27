@@ -264,7 +264,7 @@ onboardingCreateUptimesPostH pid form = do
   let valid = mapMaybe selectedCheck form.selected
       distinct = ordNubOn (.url) valid
       selected = take Discovery.maxSuggestions distinct
-      cap = (Projects.planLimits project.paymentPlan).uptimeChecks
+      cap = (Projects.planLimits project.paymentPlan).checksPerKind
   forM_ selected $ PromCfg.ensureUptime cap pid
   checks <- PromCfg.configsByProjectId pid PromCfg.CKUptime
   let saved = mapMaybe (\s -> find (\c -> c.enabled && c.url == s.url) checks) selected
