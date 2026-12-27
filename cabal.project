@@ -98,6 +98,13 @@ source-repository-package
   subdir: instrumentation/postgresql-simple
   subdir: utils/exceptions
 
+-- 5.3.0 plus one commit: a consumer's partition could go silent when it joined, because the library paused
+-- and resumed it while its fetch was starting. Drop once upstream releases the fix.
+source-repository-package
+  type: git
+  location: https://github.com/tonyalaribe/hw-kafka-client
+  tag: 918a1084bac2ebdc5f86d22e5b819ddacfd1a054
+
 -- Kafka delivery callbacks; keep the remaining SDK packages at their existing pin.
 source-repository-package
   type: git
