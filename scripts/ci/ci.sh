@@ -532,6 +532,7 @@ run_integration() {
   for i in $(seq 0 $((shards - 1))); do
     ( rc=0 start=$(date +%s)
       [ -z "${TIMEFUSION_PG_TEST_URL:-}" ] || TIMEFUSION_PG_TEST_URL=$(shard_tf_url "$i")
+      echo "shard $i: TimeFusion ${TIMEFUSION_PG_TEST_URL##*@}"
       SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m env ${crash_so:+"LD_PRELOAD=$crash_so"} "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1 || rc=$?
       # Static functions have no dynamic symbol, so name the binary's own frames from their addresses.
       [ "$rc" -le 128 ] || sed -n "s|^$bin.*\[\(0x[0-9a-f]*\)\]\$|\1|p" "build-shard-$i.log" | addr2line -apfe "$bin" >> "build-shard-$i.log" || true

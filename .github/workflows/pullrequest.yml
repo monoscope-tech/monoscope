@@ -154,6 +154,7 @@ jobs:
         image: ghcr.io/monoscope-tech/timefusion:latest
         # TF's WAL uses io_uring, which Docker's default seccomp profile blocks
         # (WAL append_batch fails with EPERM). Unconfine this throwaway CI container.
+        # The bucket is an option because an aliased env below cannot override one key.
         options: --security-opt seccomp=unconfined -e AWS_S3_BUCKET=timefusion
         env: &tf-env
           PGWIRE_PORT: '5432'
