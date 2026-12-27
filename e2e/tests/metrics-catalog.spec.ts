@@ -154,6 +154,51 @@ test.describe('metrics catalog', () => {
     await expect(page.locator('.metric_filterble')).toContainText('All values');
   });
 
+  test('dragging across a chart zooms the page, a click does not, and a finger can still scroll', async ({ page, browser }) => {
+    const query = '?q=uxcatalogruntime.metric.01&since=1H';
+    const drawn = (p: typeof page) => expect.poll(() => p.evaluate(() => {
+      const el = document.querySelector('[data-chart-widget]');
+      return (window as any).echarts?.getInstanceByDom(el)?.getOption()?.dataset?.[0]?.source?.length ?? 0;
+    }), { timeout: 20000 }).toBeGreaterThan(1);
+    const chart = page.locator('[data-chart-widget]').first();
+    const range = () => { const q = new URL(page.url()).searchParams; return [q.get('from'), q.get('to')].map(t => Date.parse(t || '')); };
+    // Twice: the first zoom redraws the chart under the mouse, which must stay ready for the next.
+    const drag = async (from: number, to: number) => {
+      const box = (await chart.boundingBox())!;
+      await page.mouse.move(box.x + box.width * from, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * to, box.y + box.height / 2, { steps: 8 });
+      await page.mouse.up();
+    };
+    await page.goto(url + query);
+    await drawn(page);
+    await chart.click();
+    await page.waitForTimeout(300);
+    expect(new URL(page.url()).searchParams.get('since')).toBe('1H');
+    await drag(0.5, 0.9);
+    await expect.poll(() => range()[1] - range()[0]).toBeGreaterThan(10 * 60_000);
+    const first = range();
+    expect(first[1] - first[0]).toBeLessThan(45 * 60_000);
+    await expect(page.locator('[id$="-currentRange"]').first()).not.toContainText('Last');
+    await expect(chart).toHaveAttribute('aria-busy', 'false');
+    await drag(0.6, 0.8);
+    await expect.poll(() => range()[1] - range()[0]).toBeLessThan((first[1] - first[0]) / 2);
+
+    const touch = await browser.newContext({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 800 } });
+    const phone = await touch.newPage();
+    await phone.goto(url + query);
+    await drawn(phone);
+    const box = (await phone.locator('[data-chart-widget]').first().boundingBox())!;
+    const cdp = await touch.newCDPSession(phone);
+    const at = (x: number) => [{ x: box.x + box.width * x, y: box.y + box.height / 2 }];
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: at(0.3) });
+    for (const x of [0.4, 0.5, 0.6, 0.7]) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(x) });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await phone.waitForTimeout(500);
+    expect(new URL(phone.url()).searchParams.get('since')).toBe('1H');
+    await touch.close();
+  });
+
   test('a new search cancels an older scroll request', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
     let release!: () => void;
