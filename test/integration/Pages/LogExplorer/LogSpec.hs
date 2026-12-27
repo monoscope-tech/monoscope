@@ -843,12 +843,19 @@ spec = do
       _ <- LT.attachConn tr.trATCtx.liveTail.hub sub.id conn
       _ <- LT.refreshSubCache tr.trATCtx.liveTail.cache frozenTime [sub]
       apiKey <- createTestAPIKey tr testPid "live-tail-direct-ingest"
-      ingestLog tr apiKey "a log that arrived without a queue" frozenTime
+      ingestLog tr apiKey "a log that arrived without a queue" (addUTCTime 0.000123 frozenTime)
       LT.takeBatchWithin 2_000_000 conn >>= \case
         Just ([LT.LogRow row], _) -> do
           recordId <- maybe (fail "live row id was not a UUID") pure (UUID.fromText row.id)
           stored <- call tr $ LiveTailPage.liveTailRecordH testPid recordId row.timestamp
           (stored.id, case AE.toJSON stored of { AE.Object o -> length o > 10; _ -> False }) `shouldBe` (row.id, True)
+          -- "Investigate" links to Explorer with this target_event (live-tail.test.ts pins the shape). The page
+          -- requests it back, and the escaped timestamp has to decode to exactly this record.
+          let visit path = decodeUtf8 @Text . (.simpleBody) <$> WT.runSession (WT.srequest $ WT.SRequest (WT.setPath Wai.defaultRequest $ encodeUtf8 $ "/p/" <> testPid.toText <> "/log_explorer" <> path) "") (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+              timestamp = case AE.toJSON row.timestamp of AE.String t -> t; _ -> ""
+              target = row.id <> "/" <> T.replace ":" "%3A" timestamp <> "/detailed"
+          visit ("?target_event=" <> T.replace "/" "%2F" (T.replace "%" "%25" target)) >>= (`shouldContainAll` ["/log_explorer/" <> target])
+          visit ("/" <> target) >>= (`shouldContainAll` ["a log that arrived without a queue"])
         other -> fail ("expected one streamed log row, got " <> show (length . fst <$> other))
 
       -- Registration never checked membership: anyone could stream another project's logs by id.

@@ -686,7 +686,7 @@ export class LiveTail extends LitElement {
             ${STATE_LABEL[this.streamState]}${this.paused && this.streamState === 'live' ? ' — display paused' : ''}
           </span>
           <span class="text-textWeak tabular-nums">${this.rows.length.toLocaleString()} shown</span>
-          ${dropped > 0 ? html`<span class="text-textWarning">${dropped.toLocaleString()} dropped — narrow your filter</span>` : nothing}
+          ${dropped > 0 ? html`<span class="text-textWarning">${dropped.toLocaleString()} dropped — narrow your filter or open a record to investigate in Explorer</span>` : nothing}
           ${this.statusMessage ? html`<span class="text-textError">${this.statusMessage}</span>` : nothing}
           ${!this.stickToBottom
               ? html`<button
@@ -983,9 +983,12 @@ export class LiveTail extends LitElement {
   }
 
   private detailsTemplate(): TemplateResult {
-    const eventTime = Date.parse(this.selectedRow?.timestamp ?? '');
-    const investigationRadiusMs = 2 * 60 * 1000;
     const row = this.selectedRow;
+    const eventTime = Date.parse(row?.timestamp ?? '');
+    const investigationRadiusMs = 2 * 60 * 1000;
+    const from = Number.isFinite(eventTime) ? new Date(eventTime - investigationRadiusMs).toISOString() : '';
+    const to = Number.isFinite(eventTime) ? new Date(eventTime + investigationRadiusMs).toISOString() : '';
+    const showInvestigationRange = this.droppedServer + this.droppedClient > 0;
     const detailFields: Record<string, FieldValue> = row
       ? this.fullRecord
         ? { ...row.displayFields, ...flattenJson(this.fullRecord) }
@@ -1023,17 +1026,20 @@ export class LiveTail extends LitElement {
                 </div>
                 <h2 id="live-tail-detail-title" class="text-lg font-semibold text-textStrong">Record details</h2>
                 <p class="text-xs text-textWeak truncate">${row.service ?? 'Unknown service'}${row.name ? ` · ${row.name}` : ''}</p>
-                ${Number.isFinite(eventTime)
+                ${from
                   ? html`<a
-                      class="link link-hover text-xs text-textBrand"
+                      class=${showInvestigationRange ? 'btn btn-sm mt-2' : 'link link-hover text-xs text-textBrand'}
                       href=${`/p/${this.projectId}/log_explorer?${new URLSearchParams({
-                        from: new Date(eventTime - investigationRadiusMs).toISOString(),
-                        to: new Date(eventTime + investigationRadiusMs).toISOString(),
+                        from,
+                        to,
                         ...(row.service || this.service ? { service_scope: row.service || this.service } : {}),
                         ...(this.environment ? { environment: this.environment } : {}),
+                        ...(this.detailState.kind === 'ready' ? { target_event: `${row.id}/${encodeURIComponent(row.timestamp)}/detailed` } : {}),
                       })}`}
                       >Investigate ±2 min</a
-                    >`
+                    >${showInvestigationRange
+                      ? html`<p class="mt-1 text-xs text-textWeak">${from.replace('T', ' ').replace(/(?:\.000)?Z$/, '')} to ${to.replace('T', ' ').replace(/(?:\.000)?Z$/, '')} UTC</p>`
+                      : nothing}`
                   : nothing}
               </div>
               <button
