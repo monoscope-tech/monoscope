@@ -716,9 +716,10 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       , col "" (maybe (span_ [class_ "sr-only"] "No actions") (\s -> div_ [class_ "flex justify-end"] $ dialogTrigger_ (editDialog s) [class_ "btn btn-xs btn-ghost", Aria.label_ $ "Edit " <> s.name] (faSprite_ "pen-to-square" "regular" "h-3.5 w-3.5") >> deleteSignal_ pid s) . (.described)) & withAttrs [class_ "w-20 text-right"]
       ]
 
-    -- The examples tested on real conversations, added as they stand; one the project has is not offered.
+    -- Added as they stand, unless the project has them. "Answer is correct" is only an example: it did well on short
+    -- chats, but on agent runs longer than a judge reads ('conversationText') it was mostly unsure (2026-12-27).
     readyMade_ :: [Text] -> Html ()
-    readyMade_ existing = whenJust (nonEmpty [e | (_, _, rows) <- examples, e@(_, name, _) <- rows, name `elem` ["Answer is correct", "Request resolved"], T.toLower name `notElem` map T.toLower existing]) \ready ->
+    readyMade_ existing = whenJust (nonEmpty [e | (_, _, rows) <- examples, e@(_, name, _) <- rows, name == "Request resolved", T.toLower name `notElem` map T.toLower existing]) \ready ->
       div_ [class_ "flex flex-wrap items-center gap-2", role_ "group", Aria.label_ "Ready-made evals"] do
         span_ [class_ "text-xs font-medium text-textStrong"] "Ready-made"
         forM_ ready \(kind, name, description) ->

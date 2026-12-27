@@ -279,6 +279,8 @@ spec = around withTestResources do
       dbOne tr [sql| SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'signal_trial' |] (Only pid) >>= (`shouldSatisfy` \n -> n > (87 :: Int) && n <= 100)
       answers <$> draft resolved `shouldReturn` Left LLM.TrialsUsedUp
       dbOne tr [sql| SELECT count(*)::int FROM apis.llm_signals WHERE project_id = ? |] (Only pid) `shouldReturn` (0 :: Int)
+      LLM.LLMPage _ (PageCtx _ (DeferredBody offered)) <- view "evals"
+      renderT offered `shouldSatisfy` \html -> "Add Request resolved" `T.isInfixOf` html && not ("Add Answer is correct" `T.isInfixOf` html)
       Right created <- call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant gave the user what they asked for."
       created `shouldBe` LLM.SignalCreated pid
       replicateM_ 2 run
@@ -287,7 +289,7 @@ spec = around withTestResources do
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
       renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "Is not true", "New eval"]
       -- readyMade_isOneClick: a tested eval is added as it stands, and is not offered once the project has it.
-      renderT scoresBody `shouldSatisfy` \html -> "Add Answer is correct" `T.isInfixOf` html && not ("Add Request resolved" `T.isInfixOf` html)
+      renderT scoresBody `shouldSatisfy` not . T.isInfixOf "Add Request resolved"
       -- evalForm_saysWhatRuns: it promised "every conversation" and results "in a minute", while a run skips live conversations and stops at 20.
       renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"Every question the user asked had its answer.\""]
       -- runNow_outsideSummary: a button inside a summary is not a control of its own to assistive tech.
