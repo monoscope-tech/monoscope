@@ -2,18 +2,14 @@ module Main (main) where
 
 import Data.Effectful.CodeReview.Types (ReviewMode (..))
 import Data.Effectful.ReviewEvaluation qualified as Evaluation
-import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding, utf8)
 import Relude
 import Start (startApp)
-import System.IO (hSetEncoding)
+import System.Logging (useUtf8)
 
 
 main :: IO ()
 main = do
-  -- The image sets no locale, so text written to stdout/stderr was ASCII-encoded and an em dash threw
-  -- "hPutChar: invalid argument" (2026-12-27).
-  traverse_ ($ utf8) [setLocaleEncoding, setFileSystemEncoding, setForeignEncoding]
-  traverse_ (`hSetEncoding` utf8) [stdout, stderr]
+  useUtf8
   getArgs >>= \case
     [] -> startApp
     ["evaluate-impact", input, output] -> Evaluation.mainEvaluation (BoundedPatch :| [CheckoutHarness]) input output
