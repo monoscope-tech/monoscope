@@ -413,24 +413,20 @@ selectDashboardsSortedBy pid order key =
 
 
 -- | The columns a dashboard picker needs, without the widget schema: every page's nav loads it.
-data NavDashboard = NavDashboard {id :: DashboardId, title :: Text, starred :: Bool}
+data NavDashboard = NavDashboard {id :: DashboardId, title :: Text, starred :: Bool, baseTemplate :: Maybe Text, tags :: V.Vector Text}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
 selectNavDashboards :: DB es => Projects.ProjectId -> Eff es [NavDashboard]
-selectNavDashboards pid =
-  Hasql.interp
-    $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
-    <> listOrder
-    <> "title"
+selectNavDashboards pid = searchNavDashboards pid Nothing maxBound
 
 
 searchNavDashboards :: DB es => Projects.ProjectId -> Maybe Text -> Int -> Eff es [NavDashboard]
 searchNavDashboards pid qM lim =
   let pat = ("%" <>) . (<> "%") <$> mfilter (not . T.null) (T.strip <$> qM)
    in Hasql.interp
-        $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
+        $ [HI.sql| SELECT id, title, starred_since IS NOT NULL, base_template, tags FROM projects.dashboards WHERE project_id = #{pid} |]
         <> foldMap (\p -> [HI.sql| AND title ILIKE #{p} |]) pat
         <> listOrder
         <> [HI.sql| title LIMIT #{lim} |]
@@ -451,7 +447,7 @@ dashTitle t = t
 
 
 -- | The @read_only@ template a built-in dashboard renders, whatever its row stores, so every deploy reaches it.
-readOnlyTemplate :: [Dashboard] -> DashboardVM -> Maybe Dashboard
+readOnlyTemplate :: HasField "baseTemplate" row (Maybe Text) => [Dashboard] -> row -> Maybe Dashboard
 readOnlyTemplate templates vm = vm.baseTemplate >>= \file -> find (\t -> t.readOnly == Just True && t.file == Just file) templates
 
 
