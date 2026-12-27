@@ -245,11 +245,12 @@ data EnvConfig = EnvConfig
   -- ingested span and log by its @client.address@ when the SDK sent no @geo.*@. Empty disables the lookup.
   , kafkaDeadLetterTopic :: Text
   , rrwebDeadLetterTopic :: Text
-  -- ^ Separate dead-letter topic for rrweb session-replay poison. rrweb is NOT
-  -- an OTLP ce-type, so the DLQ-replay carousel can't re-process it (it would
-  -- loop as "unsupported ce-type"); replay poison lands here and simply sits —
-  -- no consumer, a quarantine for inspection. Kept off 'kafkaDeadLetterTopic'
-  -- so real OTLP DLQ tracking isn't drowned in rrweb noise.
+  -- ^ Quarantine for session-replay messages no retry can mend: undecodable or
+  -- oversized. No consumer; they sit there for inspection.
+  , rrwebRetryTopic :: Text
+  -- ^ Base of the retry tiers and parking topic ('Pkg.Queue.retryTiers') for replays
+  -- that were not stored, such as those a project's own bucket did not take. Kept off
+  -- 'kafkaDeadLetterTopic', whose consumer can only read OTLP.
   , enableKafkaDeadLetterService :: Bool
   -- ^ Consume 'kafkaDeadLetterTopic' back through processList under its own
   -- consumer group. Failures requeue to the DLQ tail with a bumped
@@ -399,6 +400,7 @@ instance DefConfig EnvConfig where
       , messagesPerPubsubPullBatch = 1000
       , rrwebTopics = ["rrweb-client"]
       , rrwebDeadLetterTopic = "rrweb_deadletter"
+      , rrwebRetryTopic = "rrweb_undelivered"
       , replayBatchSize = 0 -- 0 = derive at runtime as messagesPerPubsubPullBatch `div` 2
       , loggingDestination = Logging.StdOut
       , logLevel = LogInfo -- Default to Info level

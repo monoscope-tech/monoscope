@@ -1467,7 +1467,7 @@ checkKafkaHealth cfg
       now <- Time.currentTime
       producer <- liftIO $ getOrInitKafkaProducer cfg
       let timeout = KT.Timeout 10000
-          groups = [cfg.kafkaGroupId, cfg.kafkaGroupId <> "_dlq"]
+          groups = cfg.kafkaGroupId : map (Queue.consumerGroupFor cfg.kafkaGroupId Queue.KafkaDlqReplay) ("dlq" : ["replay_retry" | cfg.enableReplayService])
           dlq = cfg.kafkaDeadLetterTopic
           sinceMs = Millis (floor (utcTimeToPOSIXSeconds now) * 1000 - 90 * 60 * 1000) -- 90 min ago
           matching g = filter ((== g) . unConsumerGroupId . KM.giGroup . fst)
