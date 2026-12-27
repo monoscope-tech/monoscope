@@ -122,6 +122,25 @@ test('morphing from a dashboard never lays out the closed time picker inline', a
   }
 });
 
+test("a tagged dashboard opens from its product's menu", async ({ page }) => {
+  const dash = await makeDashboard(page, `E2E Tagged ${Date.now()}`);
+  try {
+    await page.locator('[aria-label="Open context menu"]').first().click();
+    await page.getByText('Edit details', { exact: true }).first().click();
+    await page.getByRole('textbox', { name: 'Tags' }).fill('checkout, rum');
+    await page.getByRole('textbox', { name: 'Tags' }).press('Enter');
+    const rum = page.locator('#main-sidenav .main-nav-link[aria-label="Real User Monitoring"]');
+    await expect(rum).toHaveAttribute('aria-current', 'page');
+    await page.goto(`${project}/monitors`);
+    await rum.hover();
+    await page.locator('#main-sidenav .nav-flyout').getByRole('link', { name: dash.title }).filter({ visible: true }).click();
+    await expect(page).toHaveURL(new RegExp(dash.id));
+    await expect(rum).toHaveAttribute('aria-current', 'page');
+  } finally {
+    await deleteDashboard(page, dash);
+  }
+});
+
 test('time picker releases its document click handler when HTMX removes it', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));

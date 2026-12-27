@@ -24,6 +24,7 @@ import Lucid.Hyperscript (__)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.DashboardTemplates (getDashboardTemplates, withCurrentTags)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (OnboardingStep (..))
@@ -59,13 +60,14 @@ mkPageCtxWithScope :: Bool -> Projects.ProjectId -> ATAuthCtx (Projects.Session,
 mkPageCtxWithScope withScope pid = do
   (sess, project, bw) <- mkAIPageCtx pid
   viewerPermission <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid sess.user.id
+  templates <- getDashboardTemplates bw.config
   let now = bw.shellNow
   ((facetsM, (navDashboards, navIssues)), (activationProgressM, conversations)) <-
     concurrently
       ( concurrently
           (if withScope then SchemaCatalog.getFacetSummary (Just [envField, serviceField]) pid "otel_logs_and_spans" now now else pure Nothing)
           ( concurrently
-              (Dashboards.searchNavDashboards pid Nothing (navFlyoutLimit + 1))
+              (Dashboards.selectNavDashboards pid)
               (Issues.searchNavIssues pid Nothing (navFlyoutLimit + 1))
           )
       )
@@ -74,7 +76,7 @@ mkPageCtxWithScope withScope pid = do
           (Issues.listVisibleConversations pid viewerPermission (Investigations.MemberViewer sess.user.id))
       )
   let options field = V.fromList $ sort [v.value | SchemaCatalog.FacetData m <- (.facetJson) <$> maybeToList facetsM, v <- HM.findWithDefault [] field m, not (T.null v.value)]
-  pure (sess, project, bw{activationProgressM, conversations, navDashboards, navIssues, envOptions = options envField, serviceOptions = options serviceField})
+  pure (sess, project, bw{activationProgressM, conversations, navDashboards = withCurrentTags templates <$> navDashboards, navIssues, envOptions = options envField, serviceOptions = options serviceField})
   where
     envField = "resource.deployment.environment.name"
     serviceField = "resource.service.name"
@@ -931,6 +933,8 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                 isIssues = sectionTitle == "Issues"
                 isSearchable = isDashboards || isIssues
                 standardItems = navFlyoutItems project.id sectionTitle
+                -- These products' own "Dashboard" link already opens the built-in one.
+                tagged = [d | d <- bcfg.navDashboards, dashboardSection (V.toList d.tags) == Just sectionTitle, d.baseTemplate `notElem` map Just ["rum.yaml", "product-analytics.yaml"]]
                 hasFlyout = if isDashboards then not (null bcfg.navDashboards) else isIssues || not (null standardItems)
             ( if hasFlyout
                 then
@@ -993,7 +997,13 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                           (navIssueRows_ project.id bcfg.navIssues)
                     | otherwise -> do
                         div_ [class_ "px-3 pt-2 pb-1 text-2xs font-medium text-textWeak"] $ toHtml mTitle
-                        div_ [class_ "overflow-y-auto overscroll-contain p-1 pt-0.5 flex flex-col gap-0.5"] $ mapM_ (flyoutLink . first toHtml) standardItems
+                        div_ [class_ "overflow-y-auto overscroll-contain p-1 pt-0.5 flex flex-col gap-0.5"] do
+                          mapM_ (flyoutLink . first toHtml) standardItems
+                          unless (null tagged) do
+                            div_ [class_ "px-2 pt-2 pb-1 text-2xs font-medium text-textWeak"] $ toHtml $ I18n.t sess.lang "nav.dashboards"
+                            forM_ tagged \d -> do
+                              let title = Dashboards.dashTitle d.title
+                              flyoutLink (navDashboardIcon_ d >> span_ [class_ "max-w-64 truncate", title_ title] (toHtml title), navDashboardUrl project.id d)
       let (primary, secondary) = splitAt 5 $ menu sess.lang project.id
       mapM_ (uncurry3 renderNavItem) primary
       div_ [class_ "border-t border-strokeWeak/50 my-1.5 mx-2"] ""
@@ -1464,6 +1474,14 @@ navFlyoutLimit :: Int
 navFlyoutLimit = 20
 
 
+navDashboardIcon_ :: Dashboards.NavDashboard -> Html ()
+navDashboardIcon_ d = if d.starred then faSprite_ "star" "solid" "size-3 shrink-0 text-iconWarning" else faSprite_ "dashboard" "regular" "size-3 shrink-0 text-iconNeutral"
+
+
+navDashboardUrl :: Projects.ProjectId -> Dashboards.NavDashboard -> Text
+navDashboardUrl pid d = urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing []
+
+
 navDashboardRows_ :: Projects.ProjectId -> [Dashboards.NavDashboard] -> Html ()
 navDashboardRows_ pid ds
   | null ds = Components.pickerNoMatches_ "No matching dashboards"
@@ -1475,10 +1493,10 @@ navDashboardRows_ pid ds
           def
             { Components.extraClass = "!py-1.5 !px-2.5"
             , Components.filterable = False
-            , Components.leading = if d.starred then faSprite_ "star" "solid" "size-3 shrink-0 text-iconWarning" else faSprite_ "dashboard" "regular" "size-3 shrink-0 text-iconNeutral"
+            , Components.leading = navDashboardIcon_ d
             }
           title
-          (href_ (urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing []) : title_ title : navTabAttrs)
+          (href_ (navDashboardUrl pid d) : title_ title : navTabAttrs)
       when (length ds > navFlyoutLimit)
         $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
 

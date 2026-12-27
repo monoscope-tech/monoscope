@@ -1488,6 +1488,18 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     void $ toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Dashboards.dashboardDuplicatePostH testPid rumId
     dbQuery tr "SELECT 'rum' = ANY(tags) FROM projects.dashboards WHERE project_id = ? AND id <> ?" (testPid, rumId) `shouldReturn` [Only True]
 
+  it "a product's menu lists the dashboards tagged for it, however many the project has" \tr -> do
+    vitals <- newDashboard tr testPid "" "Checkout vitals"
+    dbExec tr "UPDATE projects.dashboards SET tags = '{checkout,RUM}' WHERE id = ?" (Only vitals)
+    -- Built-ins follow their template's tags; RUM's own is already the product's "Dashboard" link.
+    dbExec tr "INSERT INTO projects.dashboards (project_id, created_by, title, base_template) SELECT project_id, created_by, f, f FROM projects.dashboards, unnest(ARRAY['rum.yaml', 'llm-observability.yaml']) f WHERE id = ?" (Only vitals)
+    dbExec tr "INSERT INTO projects.dashboards (project_id, created_by, title, starred_since) SELECT project_id, created_by, 'Filler ' || n, now() FROM projects.dashboards, generate_series(1, 25) n WHERE id = ?" (Only vitals)
+    page <- renderT <$> call tr (Dashboards.dashboardsGetH testPid Nothing Nothing Nothing Nothing Nothing Nothing (Dashboards.DashboardFilters []))
+    let flyout entry = fold $ find (T.isInfixOf $ "aria-label=\"" <> entry <> "\"") $ elementsWith ["relative group/flyout"] page
+        listed entry = [t | t <- ["Checkout vitals", "rum.yaml", "llm-observability.yaml"], (">" <> t <> "<") `T.isInfixOf` flyout entry]
+    map listed ["Real User Monitoring", "LLM &amp; Agents", "Product Analytics"] `shouldBe` [["Checkout vitals"], ["llm-observability.yaml"], []]
+    T.count ">Filler " (flyout "Dashboards") `shouldBe` 20
+
   it "built-in dashboards are read-only: render the shipped YAML over a frozen row, refuse every edit, duplicate into an editable copy" \tr -> do
     let status action = runAuthHandler tr $ catchError @Servant.ServerError (action $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)
         apiStatus action = toBaseServantResponse tr $ catchError @Servant.ServerError (action $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)

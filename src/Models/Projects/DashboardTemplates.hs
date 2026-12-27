@@ -1,16 +1,18 @@
 module Models.Projects.DashboardTemplates (Templates, askTemplates, templateList, getDashboardTemplates, loadDashboardFromVM, withCurrentTags, detach, create, duplicate, ReadOnly (..), Editable, editableIn, requireEditable, updateSchema, updateTitle, updateTags, dashboardTemplatesCompiled, templateTab) where
 
-import Control.Lens ((%~))
+import Control.Lens ((%~), (.~))
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.FileEmbed (embedDir)
 import Data.Generics.Labels ()
+import Data.Generics.Product.Fields (HasField', field')
 import Data.Map.Strict qualified as Map
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
 import Effectful (Eff, IOE, type (:>))
 import Effectful.Error.Static (Error)
 import Effectful.Reader.Static (Reader, ask)
+import GHC.Records (HasField)
 import Hasql.Interpolate qualified as HI
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.Projects qualified as Projects
@@ -30,8 +32,8 @@ loadDashboardFromVM templates dashVM = Dashboards.readOnlyTemplate templates das
 
 
 -- | A built-in's row keeps the tags it was created with; its template has today's.
-withCurrentTags :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Dashboards.DashboardVM
-withCurrentTags templates vm = maybe vm (\t -> vm{Dashboards.tags = V.fromList $ fold t.tags}) $ Dashboards.readOnlyTemplate templates vm
+withCurrentTags :: (HasField "baseTemplate" row (Maybe Text), HasField' "tags" row (V.Vector Text)) => [Dashboards.Dashboard] -> row -> row
+withCurrentTags templates row = maybe row (\t -> row & field' @"tags" .~ V.fromList (fold t.tags)) $ Dashboards.readOnlyTemplate templates row
 
 
 -- | An editable copy's row: the dashboard as it renders, cut loose from its template.
