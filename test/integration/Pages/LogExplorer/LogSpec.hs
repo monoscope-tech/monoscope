@@ -607,7 +607,7 @@ spec = do
             ELLM.CallAgenticChat history _ _ -> modifyIORef prompts (foldMap Chat.content history :) $> Right (ELLM.unmetered $ Chat.Message Chat.Assistant "{\"query\":\"attributes.http.request.method == \\\"POST\\\"\"}" Chat.defaultMessageData)
             request -> send @ELLM.LLM $ coerce request
       void $ runTestBg frozenTime tr $ deciding namesPost $ model $ AI.runNlSearch testPid tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"} Nothing "show POST requests"
-      readIORef prompts >>= (`shouldSatisfy` any ("attributes.http.request.method: \"POST\", \"GET\"" `T.isInfixOf`))
+      readIORef prompts >>= (`shouldSatisfy` any ("attributes.http.request.method: \\\"POST\\\", \\\"GET\\\"" `T.isInfixOf`))
 
     it "facets: seeded summaries, real-span flushes, narrowed reads, bulk refresh, API wire shape" \tr -> do
       let unknown = mkPid 9999

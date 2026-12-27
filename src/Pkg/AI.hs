@@ -1030,10 +1030,10 @@ keyFacetFields :: [Text]
 keyFacetFields = ["resource.service.name", "level", "status_code", "attributes.http.response.status_code", "attributes.http.request.method", "attributes.error.type", "kind", "name"]
 
 
-formatFacetContext :: Maybe FacetSummary -> Text
-formatFacetContext = foldMap \summary -> case facetLines (\(FacetValue v _) -> "\"" <> v <> "\"") summary of
-  [] -> ""
-  ls -> unlines ["", "PROJECT DATA CONTEXT (popular values for key fields):", T.intercalate "\n" ls, ""]
+formatFacetContext :: FacetSummary -> Maybe Text
+formatFacetContext summary = case facetLines (\(FacetValue v _) -> "\"" <> v <> "\"") summary of
+  [] -> Nothing
+  ls -> Just $ T.intercalate "\n" $ "PROJECT DATA CONTEXT (popular values for key fields):" : ls
 
 
 -- * Capability catalog
@@ -1265,7 +1265,6 @@ buildSystemPrompt config now =
         (MemberAccess{}; ServiceAccess; SlackAccess{}; SlackCommandAccess{}) -> (systemPrompt, "")
       basePrompt = fromMaybe defaultPrompt config.systemPromptOverride
       timezoneSection = "\nUSER TIMEZONE: " <> fromMaybe "UTC" config.timezone <> "\nCURRENT TIME (UTC): " <> show now <> "\n"
-      facetSection = formatFacetContext config.facetContext
       customSection = fromMaybe "" config.customContext
       slackSection = case config.access of
         SlackInvestigationAccess request -> slackRequest request.teamId request.channelId (Just request.threadTs)
@@ -1322,7 +1321,7 @@ buildSystemPrompt config now =
               , "Pages: " <> T.intercalate ", " (map (root <>) ["/log_explorer?query=<KQL>&since=1H", "/dashboards", "/dashboards/<dashboard id>", "/issues", "/issues/<issue id>", "/monitors", "/monitors/<monitor id>/overview", "/endpoints", "/metrics", "/service_map", "/infrastructure/hosts", "/settings"])
               ]
       actionsSection = bool "" "\nEXTERNAL ACTIONS\nUse action tools only when the user or the routine's defining conversation explicitly requests that action. Report the tool result accurately.\n" $ Issues.permitsActions (invocationPolicy config.invocationMode)
-   in basePrompt <> timezoneSection <> facetSection <> customSection <> slackSection <> projectSection <> investigationSection <> documentsSection <> copilotSection <> actionsSection <> slackFormat
+   in basePrompt <> timezoneSection <> customSection <> slackSection <> projectSection <> investigationSection <> documentsSection <> copilotSection <> actionsSection <> slackFormat
 
 
 runAgenticQuery :: ProjectToolCtx es => AgenticConfig -> Text -> Text -> Text -> Eff es (Either Text LLMResponse)
@@ -1338,7 +1337,7 @@ agenticSetup :: Time.Time :> es => AgenticConfig -> Text -> Text -> Eff es (LLM.
 agenticSetup config userQuery model =
   Time.currentTime <&> \now ->
     ( LLM.Message LLM.System (buildSystemPrompt config now) LLM.defaultMessageData
-    , LLM.Message LLM.User (foldMap dataBlock config.projectData <> userQuery) LLM.defaultMessageData
+    , LLM.Message LLM.User (foldMap dataBlock (catMaybes [config.facetContext >>= formatFacetContext, config.projectData]) <> userQuery) LLM.defaultMessageData
     , let (modelName, effort) = ELLM.modelAndEffort model
        in -- /v1/chat/completions rejects function tools with reasoning_effort other than "none"
           OpenAIV1._CreateChatCompletion

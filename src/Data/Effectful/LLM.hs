@@ -479,7 +479,7 @@ cacheKeyFromQuery messages hasTools =
       AE.String role -> role == "User"
       _ -> False
     userQuery = case find isUserMessage messages of
-      Just msg -> sanitizeForFilename $ LLMCore.content msg
+      Just msg -> sanitizeForFilename $ snd $ T.breakOnEnd "</project_data>\n\n" $ LLMCore.content msg -- the question, without the data sent beside it
       Nothing -> "unknown_query"
     -- Count messages to determine iteration (2=initial, 4=after tools, etc)
     iterNum = length messages
