@@ -1932,7 +1932,7 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 flushTelemetry :: TestResources -> IO ()
 flushTelemetry tr =
   try @SomeException (telemetryDbExec tr "FLUSH" ()) >>= \case
-    -- Shards share one TimeFusion, which refuses a flush within ten seconds of another.
+    -- TimeFusion refuses a flush within ten seconds of another.
     Left e | "rate-limited" `T.isInfixOf` show e -> threadDelay 10_000_000 >> flushTelemetry tr
     result -> either throwIO pure result
 

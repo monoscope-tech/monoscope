@@ -165,6 +165,7 @@ spec = around withTestResources $ describe "Error patterns" do
     sampleEmail "anon-hash" `shouldReturn` Just "a@b.c"
 
     -- The hourly job schedules baselines and spike detection for projects with fresh telemetry.
+    flushTelemetry tr
     bg tr $ BackgroundJobs.runHourlyJob frozenTime 0
     let errorJob = \case BackgroundJobs.ErrorBaselineCalculation p -> [("baseline" :: Text, p)]; BackgroundJobs.ErrorSpikeDetection p -> [("spike", p)]; _ -> []
     pending <- V.toList <$> getPendingBackgroundJobs tr.trATCtx

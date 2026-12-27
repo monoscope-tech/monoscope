@@ -586,6 +586,7 @@ spec = around withTestResources do
     runQueryEffect tr $ Hasql.interpExecute_ [HI.sql| UPDATE users.users SET attribution = jsonb_build_object('gclid', 'G2', 'clicked_at', extract(epoch FROM now())::bigint::text) WHERE id = #{owner} |]
     apiKey <- createTestAPIKey tr testPid "ad-activation"
     ingestTrace tr apiKey "ad-activation" (addUTCTime (-600) now)
+    flushTelemetry tr
     let hourly createdAt = do
           runQueryEffect tr $ Hasql.interpExecute_ [HI.sql| UPDATE projects.projects SET created_at = #{createdAt} WHERE id = #{testPid} |]
           runTestBg now tr $ BackgroundJobs.runHourlyJob now 0
