@@ -53,7 +53,6 @@ import Data.GeoIP2 qualified as GeoIP2
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
 import Data.IP (IP)
-import Data.Kind (Type)
 import Data.List qualified as L
 import Data.Map qualified as Map
 import Data.ProtoLens.Encoding (decodeMessage, encodeMessage)
