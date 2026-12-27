@@ -310,9 +310,10 @@ logQueryBox_ config = do
 
     -- Editable stand-in while the query-editor chunk loads. The component adopts
     -- its text, selection and focus when it upgrades, so early keystrokes are retained.
+    -- It grows with its text: one line tall, a long query pushed the page down as the editor arrived.
     queryEditorSkeleton_ =
       textarea_
-        [ class_ "w-full min-w-0 text-sm font-mono leading-5 bg-transparent resize-none py-1 outline-none no-focus-ring placeholder:opacity-60"
+        [ class_ "w-full min-w-0 field-sizing-content text-sm font-mono leading-5 bg-transparent resize-none py-1 outline-none no-focus-ring placeholder:opacity-60"
         , term "data-query-input" ""
         , Aria.label_ "Query"
         , rows_ "1"

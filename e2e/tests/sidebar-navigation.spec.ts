@@ -335,3 +335,18 @@ test("an Explorer chart that failed to load says so, and the next chart tab load
   await expect(chart.locator("#visualization-widget")).toBeVisible();
   await expect(chart).not.toContainText("Couldn't load this chart");
 });
+
+test("the page keeps its place when the editor takes over a query that wraps", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const height = () => page.locator("query-editor").first().evaluate(editor => editor.getBoundingClientRect().height);
+  let load!: () => void;
+  const held = new Promise<void>(resolve => { load = resolve; });
+  await page.route(/\.js(\?|$)/, async route => { await held; await route.continue(); });
+  await page.goto(`${project}/rum/sessions`, { waitUntil: "commit" });
+  await expect(page.locator("query-editor textarea[data-query-input]").first()).toBeVisible();
+  const before = await height();
+  expect(before).toBeGreaterThan(60);
+  load();
+  await expect(page.locator("query-editor .cm-content").first()).toBeVisible();
+  expect(Math.abs(await height() - before)).toBeLessThanOrEqual(4);
+});
