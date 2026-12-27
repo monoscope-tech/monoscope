@@ -121,7 +121,7 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
-import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, create, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, create, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTags, updateTitle, withCurrentTags)
 import Models.Projects.Dashboards (dashTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -480,10 +480,14 @@ dashboardPage_ pid dashId dash dashVM allParams = do
       renderTab = renderTabSlug >>= findTabBySlug allTabs <&> snd
   let readOnly = dash.readOnly == Just True
   unless readOnly
-    $ actionPickerModal_ "pageTitleModalId" "Rename dashboard" [hxPatch_ (urls.dashboardRenamePatch pid dashId), hxSwap_ "innerHTML", hxTarget_ "#pageTitleText"]
+    $ actionPickerModal_ "pageTitleModalId" "Edit details" [hxPatch_ (urls.dashboardRenamePatch pid dashId), hxSwap_ "innerHTML", hxTarget_ "#pageTitleText"]
     $ div_ [class_ "flex flex-col gap-3 p-3"] do
       actionPickerField_ "Dashboard title" "title" "Insert new title" (dashTitle dashVM.title) [autofocus_]
       actionPickerField_ "Folder" "fileDir" "reports/" (folderFromPath dashVM.filePath) []
+      actionPickerField_ "Tags" "tags" "rum, checkout" (T.intercalate ", " $ V.toList dashVM.tags) [Aria.describedby_ "dashboard-tags-help"]
+      p_ [id_ "dashboard-tags-help", class_ "text-xs text-textWeak text-pretty"] do
+        "Separate tags with commas. These also highlight a product in the menu: "
+        toHtml $ T.intercalate ", " (map fst dashboardSectionTags) <> "."
 
   when (isJust dash.tabs && not readOnly)
     $ actionPickerModal_ "tabRenameModalId" "Rename tab" [hxPatch_ (urls.dashboardTabRenamePatch pid dashId (fromMaybe "" activeTabSlug)), hxSwap_ "none"]
@@ -1109,7 +1113,7 @@ loadDashWithAccess pid dashId fileM = do
   manager <- (.scrapeManager) <$> ask @AuthContext
   Dashboards.getDashboardByProjectId pid dashId >>= traverse \dashVM -> do
     dash <- maybe (pure $ fromMaybe def (loadDashboardFromVM (templateList templates) dashVM)) (Dashboards.readDashboardEndpoint manager) fileM
-    pure (editableIn templates dashVM, dashVM, dash)
+    pure (editableIn templates dashVM, withCurrentTags (templateList templates) dashVM, dash)
 
 
 -- | Every way a dashboard edit is refused; the edit routes declare it in their types.
@@ -1137,11 +1141,12 @@ withEditableDash pid dashId k =
 -- | Page shell shared by the dashboard and dashboard-tab handlers.
 -- @tabM@ is @Just (slug, name)@ on tab pages, enabling the tab breadcrumb + rename modal.
 -- A read-only dashboard offers a copy in place of every edit.
-dashboardBWConf :: BWConfig -> Projects.ProjectId -> Dashboards.DashboardId -> Text -> Maybe (Text, Maybe Text) -> Maybe (Text, Text) -> Bool -> FreeTierStatus -> BWConfig
-dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
+dashboardBWConf :: BWConfig -> Projects.ProjectId -> Dashboards.DashboardVM -> Dashboards.Dashboard -> Maybe (Text, Maybe Text) -> Maybe (Text, Text) -> FreeTierStatus -> BWConfig
+dashboardBWConf bw pid dashVM dash tabM currentRange freeTierStatus =
   bw
     { prePageTitle = Just "Dashboards"
-    , pageTitle = dashTitle title
+    , menuItem = dashboardSection $ V.toList dashVM.tags
+    , pageTitle = dashTitle dashVM.title
     , -- The title switches dashboards; renames live in the ⋯ menu, and the tab strip names the tab.
       pageTitleSwitcherUrl = Just $ urls.dashboardSwitcherGet pid dashId
     , freeTierStatus = freeTierStatus
@@ -1152,6 +1157,8 @@ dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
     , docsLink = Just "https://monoscopehq.com/docs/dashboard/dashboard-pages/dashboard/"
     }
   where
+    dashId = dashVM.id
+    readOnly = dash.readOnly == Just True
     tabSlugM = fst <$> tabM
     duplicate_ cls = button_ [class_ cls, hxPost_ (urls.dashboardDuplicatePost pid dashId), hxSwap_ "none", data_ "tippy-content" "Creates a copy of this dashboard"]
     dashboardActions_ = bool editActions_ readOnlyActions_ readOnly
@@ -1179,7 +1186,7 @@ dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
           (faSprite_ "ellipsis" "regular" "w-4 h-4")
           [class_ "menu-md rounded-box p-2 w-52 leading-none"]
         $ do
-          li_ $ Components.dialogTrigger_ "pageTitleModalId" [class_ "p-2 w-full text-left"] "Rename dashboard"
+          li_ $ Components.dialogTrigger_ "pageTitleModalId" [class_ "p-2 w-full text-left"] "Edit details"
           when (isJust tabSlugM) $ li_ $ Components.dialogTrigger_ "tabRenameModalId" [class_ "p-2 w-full text-left"] "Rename tab"
           li_ $ duplicate_ "p-2 w-full text-left" "Duplicate dashboard"
           li_ $ label_ [Lucid.for_ "yaml-editor-drawer", class_ "p-2", data_ "tippy-content" "View and edit the dashboard schema as YAML"] "Edit YAML"
@@ -1244,7 +1251,7 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
               then pure dash'
               else forOf #widgets dash' $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants
 
-          bwconf <- dashboardBWConf bw pid dashId dashVM.title Nothing currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
+          bwconf <- dashboardBWConf bw pid dashVM dash Nothing currentRange <$> checkFreeTierStatus pid project.paymentPlan
           addRespHeaders $ PageCtx bwconf $ DashboardGet pid dashId dash'' dashVM allParamsWithConstants
 
 
@@ -2165,7 +2172,8 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       -- Build URL with current state (sort + existing filters) for proper multi-select
       baseUrl = dashboardsListUrl pid <> "?sort=" <> toUriStr currentSort <> foldMap (\t -> "&tag=" <> toUriStr t) filters.tag
 
-  (dashboards', teams) <-
+  templates <- getDashboardTemplates bw.config
+  (rows, teams) <-
     concurrently
       ( case teamIdM of
           Just teamId -> V.fromList <$> Dashboards.selectDashboardsByTeam pid teamId
@@ -2173,7 +2181,8 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       )
       (V.fromList <$> ManageMembers.getTeams pid)
 
-  let availableTags = ordNub $ concatMap (V.toList . (.tags)) (V.toList dashboards')
+  let dashboards' = withCurrentTags templates <$> rows
+      availableTags = ordNub $ concatMap (V.toList . (.tags)) (V.toList dashboards')
 
   let dashboards = if null filters.tag then dashboards' else V.filter (\d -> any (`elem` filters.tag) (V.toList d.tags)) dashboards'
 
@@ -2183,7 +2192,6 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       -- (an ad-hoc widget being added), not a reason to fall back to the plain list.
       copyMode = copyWidgetIdM <&> (,sourceDashIdM)
 
-  templates <- getDashboardTemplates bw.config
   if embedded || isTeamView
     then -- For embedded/team mode, use a minimal BWConfig that will still work with ToHtml instance
       addRespHeaders $ DashboardsGetSlim DashboardsGetD{dashboards, projectId = pid, embedded, hideActions = isTeamView, teams, tableActions = Nothing, filters, copyMode, dashTemplates = templates, showNew = False}
@@ -2321,13 +2329,13 @@ rumRedirectH pid segments params = case (filter (not . T.null) segments, param "
 data DashboardRenameForm = DashboardRenameForm
   { title :: Text
   , fileDir :: Maybe Text
+  , tags :: Maybe Text -- Comma separated; absent keeps the current ones.
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
 
--- | Handler for renaming a dashboard.
--- It updates the title and optionally the git file path.
+-- | Handler for a dashboard's details: its title and, when given, its tags and git file path.
 dashboardRenamePatchH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardRenameForm -> ATAuthCtx (ActionResult EditRefusal DashboardRenamed)
 dashboardRenamePatchH pid dashId form = act do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
@@ -2339,19 +2347,23 @@ dashboardRenamePatchH pid dashId form = act do
       when (form.title /= dashVM.title) $ forM_ monitors \monitor ->
         whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
           void $ Monitors.queryMonitorUpsert monitor{Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle form.title widget.title}}
-      let newPath = dashFilePath (fromMaybe "" form.fileDir) form.title
+      let oldTags = V.toList dashVM.tags
+          tags = maybe oldTags (ordNub . filter (not . T.null) . map T.strip . T.splitOn ",") form.tags
+          newPath = dashFilePath (fromMaybe "" form.fileDir) form.title
+      updateTags ed tags
       when (isNothing dashVM.gitSyncId && Just newPath /= dashVM.filePath) $ void $ GitSync.updateDashboardGitInfo [(dashId, newPath, "")]
       syncDashboardAndQueuePush pid dashId
       addTriggerEvent "closeModal" ""
-      pure $ DashboardRenamed form.title
+      pure DashboardRenamed{title = form.title, reloadUrl = dashboardUrl pid dashId Nothing [] <$ guard (dashboardSection tags /= dashboardSection oldTags)}
 
 
--- | The renamed title, swapped into the page heading.
-newtype DashboardRenamed = DashboardRenamed Text
+-- | The title is swapped into the page heading; a change of product reloads the page to move the menu highlight.
+data DashboardRenamed = DashboardRenamed {title :: Text, reloadUrl :: Maybe Text}
 
 
 instance Outcome DashboardRenamed where
-  outcomeBody (DashboardRenamed title) = toHtml $ dashTitle title
+  outcomeBody renamed = toHtml $ dashTitle renamed.title
+  outcomeRedirect = (.reloadUrl)
   outcomeToast _ = Just "Dashboard updated successfully"
 
 
@@ -2857,7 +2869,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
           else forOf (#tabs . _Just . ix activeTabIdx) dash' \tab ->
             forOf #widgets tab $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants . map (#_tabSlug ?~ tab.slug)
 
-      bwconf <- dashboardBWConf bw pid dashId dashVM.title (Just (tabSlug, activeTabName)) currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
+      bwconf <- dashboardBWConf bw pid dashVM dash (Just (tabSlug, activeTabName)) currentRange <$> checkFreeTierStatus pid project.paymentPlan
       -- Pass the active tab slug and computed constants in params for rendering
       -- Including constants allows HTMX tab switches to skip re-executing constant queries
       let paramsWithTab = (activeTabSlugKey, Just tabSlug) : allParamsWithConstants
@@ -3070,6 +3082,7 @@ dashboardYamlPutH pid dashId form = do
       now <- Time.currentTime
       _ <- updateSchema ed dashboard (Just now)
       whenJust dashboard.title $ updateTitle (Projects.ByUser sess.user.id) ed
+      whenJust dashboard.tags $ updateTags ed
       syncDashboardAndQueuePush pid dashId
       addTriggerEvent "closeModal" ""
       pure $ YamlSaved pid dashId dashboard

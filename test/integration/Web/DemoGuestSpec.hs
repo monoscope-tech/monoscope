@@ -124,7 +124,7 @@ spec = around withTestResources $ describe "Shared demo guest" do
     guest <- asDemoGuest tr
     let dashForm t = Dashboards.DashboardForm{Dashboards.title = t, Dashboards.file = "", Dashboards.teams = [], Dashboards.fileDir = Nothing, Dashboards.copyWidgetId = Nothing, Dashboards.sourceDashboardId = Nothing, Dashboards.widgetJson = Nothing}
         newDash t = testServant tr (Dashboards.dashboardsPostH testPid (dashForm t)) >> dbOne tr [sql|SELECT id FROM projects.dashboards WHERE project_id = ? AND title = ?|] (testPid, t)
-        rename d = Dashboards.dashboardRenamePatchH testPid d Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing}
+        rename d = Dashboards.dashboardRenamePatchH testPid d Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
     did <- newDash "Monitored"
     plain <- newDash "Plain"
     saved <- (.widget) . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid did Nothing Nothing def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "W", Widget.query = Just "name == \"x\""})

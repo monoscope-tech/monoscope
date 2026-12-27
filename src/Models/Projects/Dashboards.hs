@@ -39,7 +39,6 @@ module Models.Projects.Dashboards (
   SortOrder (..),
   readOnlyTemplate,
   dashTitle,
-  updateTags,
   updateStarredSince,
   getDashboardByBaseTemplate,
   autoProvisionedTemplates,
@@ -473,10 +472,6 @@ setSavedView pid did viewName variables =
 |]
   where
     replacement = foldMap (V.singleton . DashboardView viewName) variables
-
-
-updateTags :: DB es => Projects.ProjectId -> DashboardId -> V.Vector Text -> Eff es Int64
-updateTags pid dashId tags = Hasql.interpExecute [HI.sql| UPDATE projects.dashboards SET tags = #{tags} WHERE project_id = #{pid} AND id = #{dashId} |]
 
 
 updateStarredSince :: DB es => Projects.ProjectId -> DashboardId -> Maybe UTCTime -> Eff es Int64

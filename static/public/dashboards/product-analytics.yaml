@@ -1,5 +1,5 @@
 title: Product Analytics
-tags: [product, analytics, funnels, retention, users]
+tags: [product-analytics, analytics, funnels, retention, users]
 read_only: true
 icon: chart-line
 description: Trends, funnels, retention and user flows from the OpenTelemetry spans and logs you already send

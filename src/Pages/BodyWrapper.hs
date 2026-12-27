@@ -1,4 +1,4 @@
-module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
+module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, dashboardSectionTags, dashboardSection, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
 
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
@@ -140,6 +140,30 @@ menu lang pid =
   , (I18n.t lang "nav.api_catalog", apiCatalogUrl pid Nothing, "swap")
   , ("Repositories", urls.repositoriesGet pid Nothing Nothing, "code-branch")
   ]
+
+
+-- | The tags that file a dashboard under a product's 'menu' entry (named in English), most useful first.
+-- @database@ is what the shipped database templates carry.
+dashboardSectionTags :: [(Text, Text)]
+dashboardSectionTags =
+  [ ("rum", "Real User Monitoring")
+  , ("product-analytics", "Product Analytics")
+  , ("infrastructure", "Infrastructure")
+  , ("llm", "LLM & Agents")
+  , ("monitors", "Monitors")
+  , ("endpoints", "API Catalog")
+  , ("database", "Infrastructure")
+  ]
+
+
+-- | The product a dashboard belongs to: its first tag that names one.
+--
+-- >>> dashboardSection ["checkout", "RUM", "llm"]
+-- Just "Real User Monitoring"
+-- >>> dashboardSection ["overview", "http", "logs"]
+-- Nothing
+dashboardSection :: [Text] -> Maybe Text
+dashboardSection = listToMaybe . mapMaybe ((`lookup` dashboardSectionTags) . T.toLower)
 
 
 -- | Every GenAI span in the Explorer (charts, facets, columns, the span drawer), filtered on the
@@ -898,7 +922,11 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
             -- Page handlers name the section in English; labels may be translated.
             let sectionTitle = fromMaybe mTitle $ lookup mUrl [(url, title) | (title, url, _) <- menu I18n.En project.id]
                 isActive = fromMaybe pageTitle menuItem == sectionTitle
-                activeCls = bool "" " active" isActive
+                -- A dashboard filed under a product keeps Dashboards lit, quieter, beside it.
+                activeCls
+                  | isActive = " active"
+                  | bcfg.prePageTitle == Just sectionTitle = " bg-fillWeak text-textStrong font-medium active-parent"
+                  | otherwise = ""
                 isDashboards = sectionTitle == "Dashboards"
                 isIssues = sectionTitle == "Issues"
                 isSearchable = isDashboards || isIssues

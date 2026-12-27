@@ -148,7 +148,7 @@ import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
 import Models.Projects.ApiKeyScope (ApiKeyScope (..))
-import Models.Projects.DashboardTemplates (create, duplicate, requireEditable, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (askTemplates, create, duplicate, requireEditable, templateList, updateSchema, updateTags, updateTitle, withCurrentTags)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -751,7 +751,7 @@ apiDashboardsList pid sortM teamIdM = do
     Just teamId -> Dashboards.selectDashboardsByTeam pid teamId
     -- Titles read A-Z; dates newest first.
     Nothing -> Dashboards.selectDashboardsSortedBy pid (bool Dashboards.Desc Dashboards.Asc (sortM == Just Dashboards.DSTitle)) (fromMaybe Dashboards.DSUpdatedAt sortM)
-  pure $ toSummary <$> ds
+  askTemplates <&> \templates -> toSummary . withCurrentTags (templateList templates) <$> ds
 
 
 apiDashboardGet :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
@@ -759,7 +759,7 @@ apiDashboardGet pid did = toFull <$> dashboardVM pid did
 
 
 dashboardVM :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx Dashboards.DashboardVM
-dashboardVM pid did = notFoundOr RDashboard =<< Dashboards.getDashboardByProjectId pid did
+dashboardVM pid did = withCurrentTags . templateList <$> askTemplates <*> (notFoundOr RDashboard =<< Dashboards.getDashboardByProjectId pid did)
 
 
 -- | Insert a new dashboard row from an input.
@@ -802,7 +802,7 @@ apiDashboardApply who pid doc = do
       ed <- requireEditable existing
       _ <- updateSchema ed doc.schema (Just now)
       updateTitle who ed newTitle
-      whenJust doc.tags (void . Dashboards.updateTags pid existing.id . V.fromList)
+      whenJust doc.tags $ updateTags ed
       apiDashboardGet pid existing.id
     Nothing -> do
       did <- UUIDId <$> UUID.genUUID
@@ -818,11 +818,11 @@ apiDashboardPatch :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.Das
 apiDashboardPatch who pid did patch = do
   vm <- dashboardVM pid did
   now <- Time.currentTime
-  when (isJust patch.title || isJust patch.schema) do
+  when (isJust patch.title || isJust patch.schema || isJust patch.tags) do
     ed <- requireEditable vm
     whenJust patch.title $ updateTitle who ed
     whenJust patch.schema $ \s -> void $ updateSchema ed s (Just now)
-  whenJust patch.tags $ void . Dashboards.updateTags pid did . V.fromList
+    whenJust patch.tags $ updateTags ed
   apiDashboardGet pid did
 
 

@@ -259,7 +259,7 @@ spec = describe "Monitoring" do
       wid <- maybe (fail "the saved widget has no id") pure saved.id
       void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert def{Monitors.id = mid, Monitors.projectId = testPid, Monitors.logQuery = "status_code == 200", Monitors.alertThreshold = 1, Monitors.checkIntervalMins = 5, Monitors.timeWindowMins = 5}
       let widgetAlert = Dashboards.WidgetAlertForm{widgetId = wid, query = "name == \"x\"", vizType = Just "timeseries", unit = Nothing, alertThreshold = Just "1", warningThreshold = Nothing, direction = Issues.Above, alertRecoveryThreshold = Nothing, warningRecoveryThreshold = Nothing, frequency = Just "5m", timeWindow = Just "1h", severity = Nothing, subject = Nothing, message = Nothing, notifyAfterCheck = Nothing, notifyAfter = Nothing, stopAfterCheck = Nothing, stopAfter = Nothing, teams = [], widgetJson = Nothing, tabSlug = Nothing}
-          rename = Dashboards.dashboardRenamePatchH testPid did Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing}
+          rename = Dashboards.dashboardRenamePatchH testPid did Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
           writes =
             [ void $ Dashboards.dashboardsPostH testPid (dashForm "Viewer's own")
             , void $ Dashboards.dashboardWidgetPutH testPid did (Just wid) Nothing saved
@@ -351,7 +351,7 @@ spec = describe "Monitoring" do
       setupDiscordData tr testPid "G_MONITOR_SIM"
       putWidget savedWidget{Widget.title = Just "Checkout failures", Widget.alertThreshold = Just 1, Widget.unit = Just "events"}
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Widget Monitor Lifecycle"
-      void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing}
+      void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
       monitorId <- widgetMonitor testPid >>= maybe (fail "the widget monitor was not saved") (\m -> m.id <$ (m.alertConfig.title `shouldBe` "Checkout failures · Renamed Dashboard"))
       -- monitorOverview_discordRateLimit_stillRenders: a 429 on Discord's channel list escaped and 500'd the page (2026-12-17).
       setupDiscordData tr testPid "G_RATE_LIMITED"

@@ -16,7 +16,8 @@ const cases = [
   ['/manage_billing', '/settings'],
   ['/dashboards', '/dashboards'],
   ['/issues', '/issues'],
-  ['/rum', '/dashboards'],
+  ['/rum', '/rum'],
+  ['/product', '/product'],
   ['/monitors', '/monitors'],
 ];
 
