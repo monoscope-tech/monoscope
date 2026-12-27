@@ -13,6 +13,7 @@ module Pages.LLM (
   Unit (..),
   Topic (..),
   conversationsOf,
+  conversationHistory,
   topicsOf,
   evaluateSignals,
   trySignal,
@@ -44,7 +45,6 @@ import Data.Effectful.Sleep (Sleep)
 import Data.Foldable1 qualified as F1
 import Data.HashSet qualified as HS
 import Data.List (partition)
-import Data.List qualified as L
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -1218,8 +1218,14 @@ conversationText title history calls = unlines $ maybe [] (\t -> ["Opening reque
 -- | As (role, text). A call's input may repeat all, some or none of the history: only what is not there
 -- yet is added, counting repeats, so a request the user makes twice is there twice.
 conversationHistory :: [Call] -> [(Text, Text)]
-conversationHistory calls = foldl' (\seen c -> seen <> (map line (msgs c "input") L.\\ seen) <> map line (msgs c "output")) [] source
+conversationHistory calls = concat $ snd $ mapAccumL told M.empty source
   where
+    told seen c = (foldl' (\m l -> M.insertWith (+) l (1 :: Int) m) seen new, new)
+      where
+        new = catMaybes (snd $ mapAccumL unlessSeen seen $ map line $ msgs c "input") <> map line (msgs c "output")
+    unlessSeen left l = case M.lookup l left of
+      Just n | n > 0 -> (M.insert l (n - 1) left, Nothing)
+      _ -> (left, Just l)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
     msgs c = genAIMessages (unAesonTextMaybe c.attributes)
