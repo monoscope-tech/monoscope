@@ -579,7 +579,7 @@ instance ToHtml PrometheusGet where
 data PrometheusMut = PrometheusMut PrometheusSettings | PrometheusRejected ScrapeRejection
 
 
-data ScrapeRejection = ScrapeUrlRequired | ScrapeUrlNotPublic | ScrapeNameRequired | ScrapeTargetGone | ScrapeNameTaken Text | ScrapeSecretMoved
+data ScrapeRejection = ScrapeUrlRequired | ScrapeUrlNotPublic | ScrapeNameRequired | ScrapeTargetGone | ScrapeNameTaken Text | ScrapeSecretMoved | ScrapeLimitReached Int
   deriving stock (Eq, Show)
 
 
@@ -591,6 +591,7 @@ instance Refusal ScrapeRejection where
     ScrapeTargetGone -> "That Prometheus target no longer exists"
     ScrapeNameTaken name -> "A target named “" <> name <> "” already exists"
     ScrapeSecretMoved -> "Re-enter the authorization header to send it to a different host"
+    ScrapeLimitReached n -> PromCfg.checkLimitMessage PromCfg.CKPrometheus n
 
 
 instance ToHtml PrometheusMut where
@@ -720,7 +721,9 @@ validateScrapeUrl raw
 
 
 prometheusPostH :: Projects.ProjectId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
-prometheusPostH pid form = promSave pid form "Added" \t -> Right <$> PromCfg.insertConfig pid PromCfg.CKPrometheus t.name t.url t.interval t.authHeader t.labels Nothing
+prometheusPostH pid form = promSave pid form "Added" \t ->
+  PromCfg.checkLimitBreach pid PromCfg.CKPrometheus
+    >>= maybe (Right <$> PromCfg.insertConfig pid PromCfg.CKPrometheus t.name t.url t.interval t.authHeader t.labels Nothing) (pure . Left . ScrapeLimitReached)
 
 
 prometheusUpdateH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
