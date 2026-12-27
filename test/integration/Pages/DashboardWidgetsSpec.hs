@@ -1028,6 +1028,13 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       warm <- traverse (fetch window . even) [1 .. 10 :: Int]
       filter (/= cold.dataText) (map (.dataText) warm) `shouldBe` []
 
+    -- dashboardOpen_waitedForSlowTiles: a tile that cannot be filled in a second loads itself once the page is up.
+    slowDash <- newDashboard tr testPid "" "Slow tile"
+    let tile title seconds = "\n  - {type: stat, title: " <> title <> ", eager: true, db_source: postgres, sql: 'SELECT 7::double precision FROM (SELECT spec_wait(" <> seconds <> ")) w'}"
+    _ <- testServant tr $ Dashboards.dashboardYamlPutH testPid slowDash $ Dashboards.YamlForm $ "title: Slow tile\nwidgets:" <> tile "Quick" "0" <> tile "Slow" "3"
+    opened <- timeout 2_500_000 $ testServant tr $ Dashboards.dashboardGetH testPid slowDash Nothing Nothing Nothing Nothing Nothing []
+    (opened <&> \(_, PageCtx _ (Dashboards.DashboardGet _ _ dash _ _)) -> [(w.title, w.eager) | w <- dash.widgets]) `shouldBe` Just [(Just "Quick", Just True), (Just "Slow", Nothing)]
+
   it "table widgets sort on the server and resource tables group on the telemetry store" \tr' -> do
     now <- getTestTime tr'.trTestClock
     let backends = [Hasql.SqlTimefusion]

@@ -611,7 +611,7 @@ processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
         -- SECURITY: Use secured query execution with project_id filtering
         -- Budgeted for the same reason as the facet/dependent short-circuits above:
         -- an option list is never worth blocking the shell on.
-        withRenderBudget ("variable:" <> variable.key) variable
+        withRenderBudget renderQueryBudgetMicros ("variable:" <> variable.key) variable
           $ LogQueries.executeSecuredQuery pid sqlQuery 1000
           <&> \case
             Right queryResults -> variable{Dashboards.options = Just $ queryRowsToText queryResults}
@@ -696,13 +696,19 @@ variablePickerModal_ pid dashId activeTabSlug allParams var = do
 --
 -- This is per query, and render runs three sequential phases (constants, then
 -- variables, then widgets), each internally concurrent — so a total TF stall bounds
--- the shell at ~3x this, not 1x. Healthy TF is unaffected: these queries return in
+-- the shell at ~2x this plus 'widgetPrefillBudgetMicros', not 1x. Healthy TF is unaffected: these queries return in
 -- milliseconds and the timeout never fires.
 renderQueryBudgetMicros :: Int
 renderQueryBudgetMicros = 4_000_000
 
 
--- | Run a render-time query under 'renderQueryBudgetMicros', falling back to
+-- | A tile can load itself, so it gets less: on 30 days six demo dashboards stayed blank for the
+-- whole four seconds, only to have the tiles fetch their own data after all.
+widgetPrefillBudgetMicros :: Int
+widgetPrefillBudgetMicros = 1_000_000
+
+
+-- | Run a render-time query under @budget@ microseconds, falling back to
 -- @fallback@ when the budget is blown.
 --
 -- Every caller's fallback leaves the widget/variable/constant in its *un-prefilled*
@@ -714,9 +720,9 @@ renderQueryBudgetMicros = 4_000_000
 --
 -- Abandoning the query is safe: resource-pool destroys a connection whose borrower
 -- died, so we drop the connection rather than return a half-read one to the pool.
-withRenderBudget :: (IOE :> es, Log :> es) => Text -> a -> Eff es a -> Eff es a
-withRenderBudget label fallback action =
-  UnliftIO.timeout renderQueryBudgetMicros action >>= \case
+withRenderBudget :: (IOE :> es, Log :> es) => Int -> Text -> a -> Eff es a -> Eff es a
+withRenderBudget budget label fallback action =
+  UnliftIO.timeout budget action >>= \case
     Just a -> pure a
     Nothing ->
       Log.logWarn "Dashboard render query exceeded budget; degrading to client-side fetch" label $> fallback
@@ -831,7 +837,7 @@ processWidget prefill pid now timeRange allParams widgetBase = do
           -- Label by id, not title: untitled widgets would all log the same string.
           | widget.eager == Just True
           , prefill == PrefillWidgets ->
-              withRenderBudget ("widget:" <> maybeToMonoid widget.id) (lazyWidget widget)
+              withRenderBudget widgetPrefillBudgetMicros ("widget:" <> maybeToMonoid widget.id) (lazyWidget widget)
                 $ processEagerWidget pid now timeRange allParams widget
           | widget.eager == Just True -> pure $ lazyWidget widget
           | otherwise -> pure widget
@@ -2705,7 +2711,7 @@ processConstantsAndExtendParams pid now timeParams allParams haystack constants 
       -- A blown budget leaves the constant result-less, which renders as the same
       -- empty-sentinel params an unreferenced constant produces.
       | ("{{const-" <> c.key) `T.isInfixOf` haystack || ("{{" <> c.key <> "}}") `T.isInfixOf` haystack =
-          withRenderBudget ("constant:" <> c.key) c $ processConstant pid now timeParams allParams c
+          withRenderBudget renderQueryBudgetMicros ("constant:" <> c.key) c $ processConstant pid now timeParams allParams c
       | otherwise = pure c -- unreferenced: emit empty-sentinel params without running the query
 
 
