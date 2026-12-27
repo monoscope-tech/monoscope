@@ -691,8 +691,10 @@ spec = do
       send "cafebabe11223344cafebabe11223344" "spaneeee1111" "early-span" [] (addUTCTime (-300) base)
       send "cafebabe11223344cafebabe11223344" "spanffff2222" "late-span" [("session.id", "sess-backfill"), ("user.id", "usr-backfill")] (addUTCTime (-300) base)
       find (\(n, _, _) -> n == "early-span") <$> sessionAndUser "cafebabe11223344cafebabe11223344" `shouldReturn` Just ("early-span", Nothing, Nothing)
-      -- Its project list is a cross-project scan, which sees flushed rows only (prod's 2–17 min lag covers it).
+      -- Its project list is a cross-project scan, which sees flushed rows only (prod's 2–17 min lag covers it),
+      -- and reaches a FLUSH's commit a moment after FLUSH returns.
       flushTelemetry tr
+      void $ eventually (runTestBg base tr $ Hasql.withHasqlTimefusion $ BackgroundJobs.activeSessionProjects (addUTCTime (-600) base) base) (elem testPid)
       runTestBg base tr (BackgroundJobs.backfillSessionAttributes tr.trATCtx) `shouldReturn` 1
       find (\(n, _, _) -> n == "early-span") <$> sessionAndUser "cafebabe11223344cafebabe11223344" `shouldReturn` Just ("early-span", Just "sess-backfill", Just "usr-backfill")
 

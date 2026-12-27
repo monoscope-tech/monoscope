@@ -849,21 +849,10 @@ cmd_local() {
     compose rm -sf postgres minio timefusion >/dev/null 2>&1 || true
   fi
   if [ "$needs_tf" = true ]; then
-    # Pick up a native arm64 TimeFusion image when available (even under a Rosetta x86_64 shell),
-    # unless it is older than TimeFusion master: a stale build tested this suite against last week's TF.
-    local host_arm64=false built want
+    # Pick up a native arm64 TimeFusion image (even under a Rosetta x86_64 shell).
+    local host_arm64=false
     [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && host_arm64=true
-    if [ -z "${MONOSCOPE_CI_TF_IMAGE:-}" ] && [ "$host_arm64" = true ] \
-       && docker image inspect "$TF_LOCAL_IMAGE" >/dev/null 2>&1; then
-      built=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TF_LOCAL_IMAGE" 2>/dev/null || true)
-      want=$(timeout 15 git ls-remote "$TF_REMOTE" refs/heads/master 2>/dev/null | cut -f1 || true)
-      if [ -n "$want" ] && [ "$built" != "$want" ]; then
-        note "WARNING: $TF_LOCAL_IMAGE is from ${built:-an unlabelled build}, TimeFusion master is ${want:0:9}; using the published image (emulated, slower). \`make tf-image\` rebuilds it"
-      else
-        export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
-        note "using locally built $TF_LOCAL_IMAGE (native arm64)"
-      fi
-    fi
+    [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || [ "$host_arm64" = false ] || use_native_tf
     # compose never re-pulls a tag it already has: the published :latest stayed at its first pull (12-13), and
     # every sign-off tested master's 12-26 metric-point change against it (21 specs "tf-failed").
     [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || compose pull -q timefusion || note "WARNING: could not refresh the published TimeFusion image; using the local copy"
@@ -938,6 +927,27 @@ BUILDER=${MONOSCOPE_BUILDER-monoscope-local-amd64}
 # produces it; cmd_local picks it up on its own.
 TF_LOCAL_IMAGE=${MONOSCOPE_TF_LOCAL_IMAGE:-timefusion:local-arm64}
 TF_REMOTE=${MONOSCOPE_TF_REMOTE:-https://github.com/monoscope-tech/timefusion}
+
+# Use the native image, first rebuilding it when older than TimeFusion master (a stale build tests
+# against last week's TF). The published image runs emulated, too slow for the suite's TF writes.
+use_native_tf() {
+  local built want
+  tf_rev() { docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TF_LOCAL_IMAGE" 2>/dev/null || true; }
+  want=$(timeout 15 git ls-remote "$TF_REMOTE" refs/heads/master 2>/dev/null | cut -f1 || true)
+  built=$(tf_rev)
+  if [ -n "$want" ] && [ "$built" != "$want" ]; then
+    note "$TF_LOCAL_IMAGE is from ${built:-no build}, TimeFusion master is ${want:0:9}: rebuilding it (make tf-image)"
+    [ -d "${TF_REPO:-../timefusion}" ] && make -s tf-image >&2 || true
+    built=$(tf_rev)
+  fi
+  if [ -n "$built" ] && { [ -z "$want" ] || [ "$built" = "$want" ]; }; then
+    export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
+    note "using locally built $TF_LOCAL_IMAGE (native arm64)"
+  else
+    note "!!!!!!!! WARNING: no current $TF_LOCAL_IMAGE (\`make tf-image\` builds it from the TimeFusion checkout at TF_REPO, default ../timefusion)"
+    note "!!!!!!!! using the EMULATED amd64 TimeFusion image: expect integration-tests to fail with 'OTLP write failed: tf-failed'"
+  fi
+}
 
 image_exists() { docker manifest inspect "$IMAGE:$1" >/dev/null 2>&1; }
 
@@ -1386,6 +1396,18 @@ cmd_selftest() {
   printf '#!/bin/sh\necho "$*" >> "%s/calls"\n' "$BG_DIR" > "$BG_DIR/rpk" && chmod +x "$BG_DIR/rpk"
   assert "kafka-topics runs without SASL creds" ok "$(env -i PATH="$BG_DIR:$PATH" HOME="$HOME" KAFKA_BROKERS=stub:1 /bin/bash scripts/kafka-topics.sh >/dev/null 2>&1 && echo ok)"
   assert "kafka-topics converges live_tail" yes "$(grep -q 'alter-config live_tail' "$BG_DIR/calls" 2>/dev/null && echo yes || echo no)"
+  rm -rf "$BG_DIR"
+  # A stale native TimeFusion image is rebuilt, not swapped for the emulated one (2026-12-26:
+  # every shard failed "OTLP write failed: tf-failed"); stubs stand in for docker, git and make.
+  BG_DIR=$(mktemp -d -t ci-selftest-tf.XXXXXX)
+  printf '#!/bin/sh\ncat "%s/rev"\n' "$BG_DIR" > "$BG_DIR/docker"
+  printf '#!/bin/sh\nprintf "new\\trefs/heads/master\\n"\n' > "$BG_DIR/git"
+  printf '#!/bin/sh\n[ -z "$TF_FAIL" ] && echo new > "%s/rev"\n' "$BG_DIR" > "$BG_DIR/make"
+  chmod +x "$BG_DIR/docker" "$BG_DIR/git" "$BG_DIR/make"
+  echo old > "$BG_DIR/rev"
+  assert "stale native TF image is rebuilt and used" "$TF_LOCAL_IMAGE" "$(PATH="$BG_DIR:$PATH"; unset MONOSCOPE_CI_TF_IMAGE; use_native_tf 2>/dev/null; echo "${MONOSCOPE_CI_TF_IMAGE:-}")"
+  assert "unbuildable native TF image falls back loudly" "|1" \
+    "$(PATH="$BG_DIR:$PATH"; export TF_FAIL=1; unset MONOSCOPE_CI_TF_IMAGE; echo old > "$BG_DIR/rev"; use_native_tf 2> "$BG_DIR/err"; echo "${MONOSCOPE_CI_TF_IMAGE:-}|$(grep -c EMULATED "$BG_DIR/err")")"
   rm -rf "$BG_DIR"
   assert "a failed build stops the sweep" yes "$(stops_sweep build && echo yes || echo no)"
   assert "other failures continue it" no "$(stops_sweep weeder && echo yes || echo no)"
