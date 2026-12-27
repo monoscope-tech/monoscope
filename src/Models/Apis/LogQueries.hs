@@ -62,6 +62,8 @@ import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
+import Effectful.Concurrent (Concurrent)
+import Effectful.Concurrent.Async (pooledForConcurrentlyN)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Time qualified as Time
@@ -727,6 +729,39 @@ data SessionAggRow = SessionAggRow
   deriving anyclass (HI.DecodeRow)
 
 
+-- | One session seen from two pieces of a window: what a single read of both would have returned.
+instance Semigroup SessionAggRow where
+  a <> b =
+    SessionAggRow
+      { sessionId = a.sessionId
+      , userId = max a.userId b.userId
+      , userEmail = max a.userEmail b.userEmail
+      , userName = max a.userName b.userName
+      , eventCount = a.eventCount + b.eventCount
+      , errorCount = a.errorCount + b.errorCount
+      , firstSeen = min a.firstSeen b.firstSeen
+      , lastSeen = max a.lastSeen b.lastSeen
+      , services = V.fromList . ordNub . V.toList <$> a.services <> b.services
+      }
+
+
+-- | Two-day pieces of a window: each lower bound, and the exclusive upper bound of all but the last,
+-- which ends where the window does. An open window is one piece.
+--
+-- >>> import Data.Time (UTCTime (..))
+-- >>> let day n = addUTCTime (n * 86400) (UTCTime (toEnum 60000) 0)
+-- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 0, Just $ day 2), (Just $ day 2, Just $ day 4), (Just $ day 4, Nothing)]
+-- True
+-- >>> map (length . sessionPieces) [(Just $ day 0, Just $ day 2), (Just $ day 0, Just $ day 0), (Nothing, Just $ day 9), (Just $ day 0, Nothing)]
+-- [1,1,1,1]
+sessionPieces :: (Maybe UTCTime, Maybe UTCTime) -> [(Maybe UTCTime, Maybe UTCTime)]
+sessionPieces = \case
+  (Just from, Just to) ->
+    let cuts = takeWhile (< to) $ drop 1 $ iterate (addUTCTime 172800) from
+     in zip (Just <$> from : cuts) $ map Just cuts <> [Nothing]
+  (from, _) -> [(from, Nothing)]
+
+
 -- | Build a WHERE body always scoped to the project, ANDed with the user
 -- filters and the date-range clause. `QueryComponents.whereClause` carries only
 -- user-supplied filters (see `Pkg.Parser.sqlFromQueryComponents` where
@@ -930,21 +965,21 @@ sessionSortLabel ordering = T.toUpper (T.take 1 label) <> T.drop 1 label
     label = T.replace "_" " " $ display ordering
 
 
-fetchSessions :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
+fetchSessions :: (Concurrent :> es, DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
 fetchSessions pid queryAST dateRange environment service sortByM skip readKind = do
   now <- Time.currentTime
-  let scope = mkScopedQuery pid dateRange environment service
-      whereSql = rawSql $ scopedQueryWhere now (Just SSpans) scope queryAST
+  let whereIn range = rawSql $ scopedQueryWhere now (Just SSpans) (mkScopedQuery pid range environment service) queryAST
       keySql = rawSql sessionKeyExpr
       bucketW = bucketWidthSecs dateRange now
       ordering = fromMaybe SortLastSeen sortByM
   Log.logTrace "fetchSessions: start"
     $ AE.object ["project_id" AE..= pid, "skip" AE..= skip, "date_range" AE..= show dateRange, "sort_by" AE..= sortByM]
-  -- One raw scan of the window keyed by 'sessionKeyExpr' (an expression, so no rollup can
+  -- A raw scan of the window keyed by 'sessionKeyExpr' (an expression, so no rollup can
   -- serve it). Each session's services ride along for ~5% of the scan, which is cheaper than
   -- the separate full-window service scan the header used to fork beside it.
   -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
-  telemetry :: [SessionAggRow] <-
+  -- Read in pieces, four at a time: 30 days took 25s in one read and 10s this way.
+  pieces <- pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
     Hasql.withHasqlTimefusion
       $ Hasql.interp
       $ [HI.sql|SELECT |]
@@ -960,11 +995,13 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
           ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
         FROM otel_logs_and_spans
         WHERE |]
-      <> whereSql
+      <> whereIn (from, before <|> snd dateRange)
+      <> foldMap (\t -> [HI.sql| AND timestamp < #{t}|]) before
       <> [HI.sql| AND |]
       <> keySql
       <> [HI.sql| IS NOT NULL
         GROUP BY 1|]
+  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
   -- A recording whose spans never arrived is still a session a reader can replay. It carries no
   -- attributes, so only an unscoped list that is unfiltered or exactly browser-scoped holds it.
   let fromT = fromMaybe (addUTCTime (-3600) now) (fst dateRange)
@@ -1003,7 +1040,7 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
           <> [HI.sql|) AND COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL))[1]
           FROM otel_logs_and_spans
           WHERE |]
-          <> whereSql
+          <> whereIn dateRange
           <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
             AND |]
           <> keySql
