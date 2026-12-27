@@ -22,13 +22,31 @@ FROM base
 # Install system dependencies (combined into single layer)
 RUN apt-get update && apt-get install -y \
   curl ca-certificates lsb-release gnupg \
-  libssl-dev librdkafka-dev libsnappy-dev libgrpc-dev \
+  libssl-dev libsnappy-dev libgrpc-dev \
   libpq-dev libldap2-dev libsasl2-dev liblz4-dev libzstd-dev \
   pkg-config git wget unzip \
   && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg \
   && echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
   && apt-get update && apt-get install -y postgresql-client-16 \
   && rm -rf /var/lib/apt/lists/*
+
+# librdkafka 2.16.0 from Confluent, over Debian 12's 2.0.2 (-dev needs the C++ package). The runtime package is kept
+# for the production image, which must not run a newer library than this: hw-kafka-client takes its error codes from
+# these headers and throws on one it does not know.
+RUN arch="$(dpkg --print-architecture)" && mkdir -p /opt/librdkafka && cd /opt/librdkafka && \
+  for p in librdkafka1 librdkafka++1 librdkafka-dev; do \
+    curl -fsSL --retry 3 -o "${p}_${arch}.deb" "https://packages.confluent.io/clients/deb/pool/main/libr/librdkafka/$(echo "$p" | sed 's/+/%2B/g')_2.16.0-1.cflt~deb12_${arch}.deb" || exit 1; \
+  done && \
+  printf '%s\n' \
+    '2e2c435925de858698bb1b93bac8b08b4a5ba086053439f51265b8f72045e1cd  librdkafka1_amd64.deb' \
+    '300b138ba407796b489b9f791ce11a23dcea4e9da575e73933758563cf976d05  librdkafka++1_amd64.deb' \
+    '075ce61a5fa39b8108a69896c7d1c798158c84338ef8ed500b6a897772da91b4  librdkafka-dev_amd64.deb' \
+    '221f86c4b3d139a4b3c0eb28d35525e56a46687d99e58b42b0eb643fcd10b1b4  librdkafka1_arm64.deb' \
+    '57457bc45b98ea8266763430f020332476e15a6577576fbfefa85e93edd4b38d  librdkafka++1_arm64.deb' \
+    '36fe6b6fece72b78f16fe5d74be142806b5e36a130577ee3f8b77db79b318c8d  librdkafka-dev_arm64.deb' \
+    | grep "_${arch}.deb$" | sha256sum -c - && \
+  apt-get update && apt-get install -y ./*.deb && rm -rf /var/lib/apt/lists/* && \
+  mv "librdkafka1_${arch}.deb" librdkafka1.deb && rm ./*_"${arch}.deb"
 
 # Install protoc
 RUN PROTOC_VERSION=29.3 && \
