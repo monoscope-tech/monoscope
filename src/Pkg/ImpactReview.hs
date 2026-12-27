@@ -67,7 +67,7 @@ import Models.Projects.ImpactReviews qualified as Reviews
 import Models.Projects.IssueFixes qualified as Fixes
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
-import Models.Projects.Projects qualified as Projects (AIUsageSource (..), User (..), usersByProjectId, withinAIBudget)
+import Models.Projects.Projects qualified as Projects (AIUsageSource (..), User (..), unbilledDailyTokens, usersByProjectId, withinAIBudget)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import OpenAI.V1.Chat.Completions qualified as OpenAI
 import OpenTelemetry.Attributes qualified as OA
@@ -1404,11 +1404,13 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       when (canReview && context.id /= context.rootId)
         $ unlessM (canResume run.projectId (Usage.Review run.id) (Just context.rootId) saved)
         $ throwError NativeSessionLost
-      -- Anyone can open a pull request from a fork, so a review of one that no member asked for spends only what the
-      -- project's daily allowance has left, counting what reviews and fixes already spent.
-      when (canReview && forked && isNothing run.request && isNothing saved) do
-        spent <- Usage.tokensSince run.projectId . addUTCTime (-nominalDay) =<< Time.currentTime
-        unlessM (Projects.withinAIBudget spent run.projectId) $ throwError $ ReviewStopped "This project's daily AI allowance is used up, so pull requests from forks wait for a member to ask."
+      -- Anyone can open a pull request from a fork, so reviews of them that no member asked for share one daily
+      -- allowance on every plan, and on a capped plan also spend only what reviews, fixes and other AI use left of it.
+      when (canReview && unaskedFork && isNothing saved) do
+        (spent, onForks) <- Usage.tokensSince run.projectId . addUTCTime (-nominalDay) =<< Time.currentTime
+        unlessM ((&& onForks < Projects.unbilledDailyTokens) <$> Projects.withinAIBudget spent run.projectId)
+          $ throwError
+          $ ReviewStopped "The daily AI allowance for pull requests from forks is used up, so they wait for a member to ask."
       credentials <-
         if sourceOnly
           then pure []
@@ -1451,7 +1453,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
             unless sourceOnly do
               allowed <- authorizedServices lease mappings
               unless (all (`elem` allowed) serviceScope) $ throwError $ ReviewStopped "Review service access changed while loading the pull request"
-            attemptId <- maybe (throwError $ ReviewStopped "Review is no longer authorized to start an attempt") pure =<< Reviews.startAttempt lease initial.provider initial.model
+            attemptId <- maybe (throwError $ ReviewStopped "Review is no longer authorized to start an attempt") pure =<< Reviews.startAttempt lease (if unaskedFork then Usage.UnaskedForkReview else Usage.Review) initial.provider initial.model
             shape <- Reviews.checkShape run.projectId run.owner run.repo
             let recordedProofs :: DB es' => Eff es' [ProofLink]
                 recordedProofs = map (proofLink ctx run) <$> Reviews.proofSides run attemptId
@@ -1702,6 +1704,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         mappedServices = sort $ nubOrd $ mapMaybe (.service) mappings
         canReview = not (null mappedServices) || (not (null mappings) && needsProof)
         forked = pr.head.repo /= pr.base.repo
+        unaskedFork = forked && isNothing run.request
         serviceScope = if forked then [] else mappedServices
         sourceOnly = null serviceScope
         scopeRefusal = "This review cannot read or change production telemetry or project knowledge"

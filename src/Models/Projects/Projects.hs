@@ -125,6 +125,7 @@ module Models.Projects.Projects (
   getAIUsageTotals,
   aiDailyTokenCap,
   withinAIBudget,
+  unbilledDailyTokens,
   -- Usage report submissions (chunked provider submissions)
   UsageSubmission (..),
   UsageSubmissionId,
@@ -1366,7 +1367,12 @@ hourlyCallCap = \case
 -- >>> [aiDailyTokenCap pid plan trialing | (pid, plan, trialing) <- [(demoProjectId, Paid, False), (other, Free, False), (other, Onboarding, False), (other, Paid, True), (other, Paid, False)]]
 -- [Just 10000000,Just 10000000,Just 10000000,Just 10000000,Nothing]
 aiDailyTokenCap :: ProjectId -> Plan -> Bool -> Maybe Int
-aiDailyTokenCap pid plan trialing = 10_000_000 <$ guard (pid == demoProjectId || trialing || not (isPaidPlan plan))
+aiDailyTokenCap pid plan trialing = unbilledDailyTokens <$ guard (pid == demoProjectId || trialing || not (isPaidPlan plan))
+
+
+-- | Operator-key LLM tokens a rolling day allows a project nothing bills and, on every plan, its unasked reviews of forks.
+unbilledDailyTokens :: Int
+unbilledDailyTokens = 10_000_000
 
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
