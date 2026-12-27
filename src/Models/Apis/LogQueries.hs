@@ -63,7 +63,7 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
 import Effectful.Concurrent (Concurrent)
-import Effectful.Concurrent.Async (pooledForConcurrentlyN)
+import Effectful.Concurrent.Async (concurrently, pooledForConcurrentlyN)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Time qualified as Time
@@ -83,7 +83,7 @@ import Pkg.Parser.Stats (Section (TakeCommand), Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import System.Tracing (Tracing, withSpan_)
+import System.Tracing (Tracing, carryCtx, withSpan_)
 import Utils (listToIndexHashMap, lookupVecNonEmptyText, replaceAllFormats, truncateHour)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (FromHttpApiData (..))
@@ -966,7 +966,7 @@ sessionSortLabel ordering = T.toUpper (T.take 1 label) <> T.drop 1 label
     label = T.replace "_" " " $ display ordering
 
 
-fetchSessions :: (Concurrent :> es, DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
+fetchSessions :: (Concurrent :> es, DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
 fetchSessions pid queryAST dateRange environment service sortByM skip readKind = do
   now <- Time.currentTime
   let whereIn range = rawSql $ scopedQueryWhere now (Just SSpans) (mkScopedQuery pid range environment service) queryAST
@@ -981,43 +981,47 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   -- serve it). Each session's services ride along for ~5% of the scan, which is cheaper than
   -- the separate full-window service scan the header used to fork beside it.
   -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
-  -- Read in pieces, four at a time: 30 days took 25s in one read and 10s this way.
-  pieces <- pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
-    Hasql.withHasqlTimefusion
-      $ Hasql.interp
-      $ [HI.sql|SELECT |]
-      <> keySql
-      <> [HI.sql| AS session_id,
-          MAX(attributes___user___id), MAX(attributes___user___email),
-          MAX(COALESCE(NULLIF(attributes___user___full_name, ''), NULLIF(attributes___user___name, ''))),
-          COUNT(*)::BIGINT,
-          COUNT(*) FILTER (WHERE |]
-      <> rawSql isErrorSql
-      <> [HI.sql|)::BIGINT,
-          MIN(timestamp), MAX(GREATEST(timestamp, COALESCE(end_time, timestamp))),
-          ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
-        FROM otel_logs_and_spans
-        WHERE |]
-      <> whereIn (from, before <|> snd dateRange)
-      <> foldMap (\t -> [HI.sql| AND timestamp < #{t}|]) before
-      <> [HI.sql| AND |]
-      <> keySql
-      <> [HI.sql| IS NOT NULL
-        GROUP BY 1|]
-  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
+  -- Read in pieces, four at a time: over twice as fast as one read of 30 days.
+  carryPiece <- carryCtx
+  carryRecordings <- carryCtx
+  let readPieces = pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
+        carryPiece
+          $ Hasql.withHasqlTimefusion
+          $ Hasql.interp
+          $ [HI.sql|SELECT |]
+          <> keySql
+          <> [HI.sql| AS session_id,
+              MAX(attributes___user___id), MAX(attributes___user___email),
+              MAX(COALESCE(NULLIF(attributes___user___full_name, ''), NULLIF(attributes___user___name, ''))),
+              COUNT(*)::BIGINT,
+              COUNT(*) FILTER (WHERE |]
+          <> rawSql isErrorSql
+          <> [HI.sql|)::BIGINT,
+              MIN(timestamp), MAX(GREATEST(timestamp, COALESCE(end_time, timestamp))),
+              ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
+            FROM otel_logs_and_spans
+            WHERE |]
+          <> whereIn (from, before <|> snd dateRange)
+          <> foldMap (\t -> [HI.sql| AND timestamp < #{t}|]) before
+          <> [HI.sql| AND |]
+          <> keySql
+          <> [HI.sql| IS NOT NULL
+            GROUP BY 1|]
   -- A recording whose spans never arrived is still a session a reader can replay. It carries no
   -- attributes, so only an unscoped list that is unfiltered or exactly browser-scoped holds it.
   let fromT = fromMaybe (addUTCTime (-3600) now) (fst dateRange)
       toT = fromMaybe now (snd dateRange)
-  recordings :: [SessionAggRow] <-
-    if isNothing environment && isNothing service && (null queryAST || Right queryAST == browserAst)
-      then
-        Hasql.interp
-          [HI.sql| SELECT session_id::text, user_id, user_email, user_name, 0::bigint, 0::bigint, created_at, last_event_at, NULL::text[]
-            FROM projects.replay_sessions
-            WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
-              AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
-      else pure []
+      readRecordings =
+        if isNothing environment && isNothing service && (null queryAST || Right queryAST == browserAst)
+          then
+            Hasql.interp
+              [HI.sql| SELECT session_id::text, user_id, user_email, user_name, 0::bigint, 0::bigint, created_at, last_event_at, NULL::text[]
+                FROM projects.replay_sessions
+                WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
+                  AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
+          else pure []
+  (pieces, recordings) <- concurrently readPieces (carryRecordings readRecordings)
+  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
   let telemetryIds = S.fromList $ map (.sessionId) telemetry
       sessions = telemetry <> filter ((`S.notMember` telemetryIds) . (.sessionId)) recordings
   Log.logTrace "fetchSessions: query done" $ AE.object ["rows" AE..= length sessions]

@@ -13,6 +13,7 @@ module System.Tracing (
   SpanKind (..),
 
   -- * Cross-thread context propagation
+  carryCtx,
   forkWithCtx,
   forConcurrentlyWithCtx,
   inRootSpan,
@@ -109,21 +110,21 @@ withSpan_ :: Tracing :> es => Text -> [(Text, Attribute)] -> Eff es a -> Eff es 
 withSpan_ name attrs action = withSpan name attrs $ const action
 
 
--- | Effectful 'Ki.fork' that copies the OTel thread-local context into the
--- child fiber. Without this, hasql/inSpan spans emitted from the child have
--- no parent because 'Context.ThreadLocal' is keyed by 'ThreadId'. The detach
--- token returned by 'attachContext' is restored on exit so the entry doesn't
--- linger if the runtime ever pools fork threads.
+-- | A wrapper that runs an action on another thread under this thread's OTel context.
+-- Without it, hasql/inSpan spans emitted there have no parent because
+-- 'Context.ThreadLocal' is keyed by 'ThreadId'. The detach token returned by
+-- 'attachContext' is restored on exit so the entry doesn't linger on a pooled thread.
+carryCtx :: IOE :> es => Eff es (Eff es a -> Eff es a)
+carryCtx = do
+  ctx <- liftIO Context.getContext
+  pure $ bracket (liftIO $ Context.attachContext ctx) (liftIO . Context.detachContext) . const
+
+
+-- | Effectful 'Ki.fork' under the forking thread's OTel context.
 forkWithCtx
   :: (IOE :> es, Ki.StructuredConcurrency :> es)
   => Ki.Scope -> Eff es a -> Eff es (Ki.Thread a)
-forkWithCtx scope action = do
-  ctx <- liftIO Context.getContext
-  Ki.fork scope
-    $ bracket
-      (liftIO $ Context.attachContext ctx)
-      (liftIO . Context.detachContext)
-      (const action)
+forkWithCtx scope action = carryCtx >>= Ki.fork scope . ($ action)
 
 
 -- | 'forkWithCtx' for each item, waiting for them all.
