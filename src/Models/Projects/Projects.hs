@@ -125,6 +125,7 @@ module Models.Projects.Projects (
   getAIUsageTotals,
   aiDailyTokenCap,
   withinAIBudget,
+  unbilledDailyTokens,
   -- Usage report submissions (chunked provider submissions)
   UsageSubmission (..),
   UsageSubmissionId,
@@ -1366,7 +1367,12 @@ hourlyCallCap = \case
 -- >>> [aiDailyTokenCap pid plan trialing | (pid, plan, trialing) <- [(demoProjectId, Paid, False), (other, Free, False), (other, Onboarding, False), (other, Paid, True), (other, Paid, False)]]
 -- [Just 10000000,Just 10000000,Just 10000000,Just 10000000,Nothing]
 aiDailyTokenCap :: ProjectId -> Plan -> Bool -> Maybe Int
-aiDailyTokenCap pid plan trialing = 10_000_000 <$ guard (pid == demoProjectId || trialing || not (isPaidPlan plan))
+aiDailyTokenCap pid plan trialing = unbilledDailyTokens <$ guard (pid == demoProjectId || trialing || not (isPaidPlan plan))
+
+
+-- | Operator-key LLM tokens a rolling day allows a project nothing bills and, on every plan, its unasked reviews of forks.
+unbilledDailyTokens :: Int
+unbilledDailyTokens = 10_000_000
 
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
@@ -1647,15 +1653,14 @@ isByosPlan :: Text -> Bool
 isByosPlan = (== "bring your own storage") . T.toLower
 
 
--- | Projects whose logs and traces are kept for 30 days (metrics for 13 months) in our bucket.
--- Plans are listed rather than excluded, so an unlimited, self-hosted or unrecognised plan keeps its data.
--- The public demo and our own past3 project are opted in by id.
-thirtyDayRetentionProjects :: DB es => Eff es [ProjectId]
-thirtyDayRetentionProjects =
+-- | Projects whose logs and traces are kept for 30 days (metrics for 13 months) in our bucket, once that has applied
+-- to them for 30 days without a break. Migration 0377's trigger decides who is limited and since when.
+thirtyDayRetentionProjects :: (DB es, Time :> es) => Eff es [ProjectId]
+thirtyDayRetentionProjects = do
+  now <- currentTime
   EHasql.interp
     [HI.sql|SELECT p.id FROM projects.projects p
-           WHERE (lower(p.payment_plan) IN ('free', 'onboarding', 'graduatedpricing', 'bring nothing')
-                  OR p.id IN (#{demoProjectId}, '87576849-4941-49d3-a15d-680fef88a1a8')) AND p.s3_bucket IS NULL
+           WHERE p.retention_limited_since < #{addUTCTime (-(30 * nominalDay)) now}
              AND EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id)|]
 
 

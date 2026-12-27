@@ -18,6 +18,8 @@ import System.Types (DB)
 
 data Run kind where
   Review :: UUIDId "pr_review" -> Run "pr_review"
+  -- | A review of a pull request from a fork that no member asked for.
+  UnaskedForkReview :: UUIDId "pr_review" -> Run "pr_review"
   Fix :: UUIDId "issue_fix" -> Run "issue_fix"
 
 
@@ -27,17 +29,18 @@ data Scope kind where
 
 
 targetIds :: Run kind -> (Maybe (UUIDId "pr_review"), Maybe (UUIDId "issue_fix"))
-targetIds = \case Review rid -> (Just rid, Nothing); Fix fid -> (Nothing, Just fid)
+targetIds = \case Review rid -> (Just rid, Nothing); UnaskedForkReview rid -> (Just rid, Nothing); Fix fid -> (Nothing, Just fid)
 
 
 -- Pin billing before launching a worker, including attempts that return no usage.
 startAttempt :: DB es => ProjectId -> Run kind -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
 startAttempt pid target provider modelSpec = do
   let (rid, fid) = targetIds target
+      unaskedFork = case target of UnaskedForkReview _ -> True; Review _ -> False; Fix _ -> False
   Hasql.interpOne
     [HI.sql|
-    INSERT INTO projects.pr_review_attempts (run_id, fix_run_id, project_id, billing_provider, customer_id, provider, model_spec)
-    SELECT #{rid}, #{fid}, p.id, p.billing_provider, p.customer_id, #{provider}, #{modelSpec}
+    INSERT INTO projects.pr_review_attempts (run_id, fix_run_id, project_id, billing_provider, customer_id, provider, model_spec, unasked_fork)
+    SELECT #{rid}, #{fid}, p.id, p.billing_provider, p.customer_id, #{provider}, #{modelSpec}, #{unaskedFork}
     FROM projects.projects p WHERE p.id = #{pid} AND p.deleted_at IS NULL AND (
       EXISTS (SELECT 1 FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id WHERE r.id = #{rid} AND t.project_id = p.id)
       OR EXISTS (SELECT 1 FROM projects.issue_fix_runs f WHERE f.id = #{fid} AND f.project_id = p.id))
@@ -106,12 +109,15 @@ recordUsage pid target usage = do
   |]
 
 
--- | Tokens a project's reviews and fixes used since @since@.
-tokensSince :: DB es => ProjectId -> UTCTime -> Eff es Int
+-- | Tokens a project's reviews and fixes used since @since@, and how many of them unasked reviews of forks did.
+tokensSince :: DB es => ProjectId -> UTCTime -> Eff es (Int, Int)
 tokensSince pid since =
-  maybe 0 (fromIntegral @Int64)
-    <$> Hasql.interpScalar
-      [HI.sql| SELECT coalesce(sum((receipt->>'inputTokens')::bigint + (receipt->>'outputTokens')::bigint), 0)::bigint FROM projects.pr_review_usage WHERE project_id = #{pid} AND created_at > #{since} |]
+  fromMaybe (0, 0)
+    <$> Hasql.interpOne
+      [HI.sql| SELECT coalesce(sum(tokens), 0)::bigint, coalesce(sum(tokens) FILTER (WHERE unasked_fork), 0)::bigint FROM (
+        SELECT (u.receipt->>'inputTokens')::bigint + (u.receipt->>'outputTokens')::bigint AS tokens, a.unasked_fork
+        FROM projects.pr_review_usage u LEFT JOIN projects.pr_review_attempts a ON a.id = u.attempt_id
+        WHERE u.project_id = #{pid} AND u.created_at > #{since}) spent |]
 
 
 recordAllocation :: DB es => ProjectId -> Run kind -> Agent.AllocationReceipt -> Eff es Bool

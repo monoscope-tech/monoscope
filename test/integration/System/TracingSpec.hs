@@ -2,13 +2,14 @@ module System.TracingSpec (spec) where
 
 import BackgroundJobs qualified
 import BackgroundJobs.Types qualified as Jobs
-import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), bracket, throwIO, try)
 import Data.Effectful.Wreq qualified as W
 import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
 import Database.PostgreSQL.Simple qualified as PG
 import Effectful (runEff)
+import Effectful.Ki qualified as Ki
 import Network.HTTP.Client (defaultManagerSettings)
 import Network.HTTP.Types (status200, status400)
 import Network.Wai (defaultRequest, requestHeaders, responseLBS)
@@ -16,6 +17,7 @@ import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wai.Internal (ResponseReceived (..))
 import OpenTelemetry.Exporter.InMemory.Span (inMemoryListExporter)
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware)
+import OpenTelemetry.Internal.Logging (getGlobalErrorHandler, setGlobalErrorHandler)
 import OpenTelemetry.Propagator (setGlobalTextMapPropagator)
 import OpenTelemetry.Propagator.W3CTraceContext (w3cTraceContextPropagator)
 import OpenTelemetry.Trace (SpanKind (..), SpanStatus (..), createTracerProvider, emptyTracerProviderOptions)
@@ -69,6 +71,18 @@ spec = around withTestResources do
       mgr <- Tracing.newTracedManager defaultManagerSettings
       void $ try @SomeException $ runEff $ W.runHTTPWreqVia mgr $ W.get ("http://localhost:" <> show port <> "/x")
     [(textAttr h "error.type", hotStatus h) | (Client, h) <- spans] `shouldBe` [(Just "400", Error "Bad Request from localhost")]
+
+  -- 2026-12-27: http-client leaves a context of its own on the thread, so putting the thread's back warned on stderr,
+  -- which failed every uptime job where stderr could not encode the message.
+  it "an outbound request in a forked or root span puts the thread's context back without a warning" \_ -> do
+    warnings <- newIORef []
+    void $ withCapturedSpans \tp -> Warp.testWithApplication (pure \_ respond -> respond $ responseLBS status200 [] "ok") \port -> do
+      mgr <- Tracing.newTracedManager defaultManagerSettings
+      let request = void $ runEff $ W.runHTTPWreqVia mgr $ W.get $ "http://localhost:" <> show port
+      bracket (getGlobalErrorHandler <* setGlobalErrorHandler (modifyIORef' warnings . (:))) setGlobalErrorHandler \_ -> do
+        runEff $ Ki.runStructuredConcurrency $ void $ Tracing.forConcurrentlyWithCtx [(), ()] $ const $ liftIO request
+        Tracing.inRootSpan tp "tick" request
+    readIORef warnings `shouldReturn` []
 
   -- 2026-11-29: every deploy cancelled in-flight ticks, and each tick's root span became an error.
   it "a root span cancelled by shutdown is not an error; a failing one still is" \_ -> do

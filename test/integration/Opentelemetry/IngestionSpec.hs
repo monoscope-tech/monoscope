@@ -54,9 +54,10 @@ import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
 import Network.GRPC.Common.Protobuf (Proto (..))
 import Network.GRPC.Server.Run (InsecureConfig (..), ServerConfig (..), runServerWithHandlers)
-import Network.HTTP.Types (status200, statusCode)
+import Network.HTTP.Types (status200, status503, statusCode)
 import Network.Socket qualified as NS
 import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
+import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import OpenTelemetry.Trace (SpanKind (Consumer))
@@ -1296,7 +1297,7 @@ spec = do
                     FlushProducer | failFlush -> throwError unavailable
                     other -> passthrough handlerEnv other
                 )
-              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+              $ Queue.pubsubBatchAcks (Queue.retried "otlp_deadletter") "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
@@ -1398,6 +1399,31 @@ spec = do
         sort <$> readTVarIO receivedVar `shouldReturn` sort (map (encodeUtf8 . show) [0 .. 9 :: Int64])
         -- Due 2s in with a 15s backstop: Nothing here is the stranding bug.
         wait aloneWorker >>= \a -> Map.lookup ("otlp_deadletter", 0) a.committed `shouldBe` Just 5
+
+    -- replayStorage_ownBucketFailure_leavesThePartition: such messages used to be held for redelivery.
+    it "kafka replay: recordings a project's own bucket did not take move to the retry tiers and are stored once it recovers" \tr -> do
+      pid <- createTestProject tr "replay-retry-bucket"
+      sid <- UUIDV4.nextRandom
+      up <- newIORef False
+      let serve _ respond = readIORef up >>= \ok -> respond $ responseLBS (bool status503 status200 ok) [("ETag", "\"e\"")] ""
+          recording = toStrict $ AE.encode $ AE.object ["events" AE..= V.singleton (AE.object ["type" AE..= (3 :: Int), "timestamp" AE..= (1 :: Int)]), "sessionId" AE..= sid, "projectId" AE..= pid, "timestamp" AE..= frozenTime]
+          tiers = map fst $ Queue.retryTiers "rrweb_undelivered"
+          run bVar topics role topic n = do
+            b <- driveWith (Replay.replayDeadLetters tr.trATCtx.config) tr bVar topics role Replay.processReplayEvents (readTVar bVar >>= \s -> check (Map.lookup (topic, 0) s.committed == Just n))
+            pure (Map.lookup (topic, 0) b.committed, [(t, map (.crValue) rs) | (t, rs) <- Map.toList b.logs, t /= "rrweb-client"])
+          stored = length <$> runQueryEffect tr (Replay.sessionFileKeys pid sid)
+      Warp.testWithApplication (pure serve) \port -> do
+        void $ runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
+        bVar <- newTVarIO $ appendRecords "rrweb-client" (K.headersFromList []) [recording, "{"] emptyBroker
+        run bVar ["rrweb-client"] Queue.KafkaPrimary "rrweb-client" 2 `shouldReturn` (Just 2, [("rrweb_deadletter", [Just "{"]), ("rrweb_undelivered", [Just recording])])
+        -- A message the last tier could not deliver is parked; an undecodable one never enters the tiers.
+        exhausted <- newTVarIO $ appendRecords "rrweb_undelivered-retry-600s" (K.headersFromList [("monoscope-attempt-count", "3")]) [recording, "{"] emptyBroker
+        (_, parked) <- run exhausted tiers Queue.KafkaDlqReplay "rrweb_undelivered-retry-600s" 2
+        filter ((/= "rrweb_undelivered-retry-600s") . fst) parked `shouldBe` [("rrweb_deadletter", [Just "{"]), ("rrweb_undelivered-parking", [Just recording])]
+        stored `shouldReturn` 0
+        writeIORef up True
+        (fst <$> run bVar tiers Queue.KafkaDlqReplay "rrweb_undelivered" 1) `shouldReturn` Just 1
+        stored `shouldReturn` 1
 
 
 testTimeRange :: (Text, Text)
@@ -1585,8 +1611,12 @@ runMockConsumer topics bVar = interpret \_ -> \case
 
 -- | Run decoupledLoop against the in-memory broker until @done@ fires (15s backstop); returns the final broker.
 drive :: TestResources -> TVar Broker -> [Text] -> Queue.KafkaRole -> ([(Text, ByteString)] -> HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> STM () -> IO Broker
-drive tr bVar topics role fn done = do
-  let loop = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ void $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer topics bVar $ Queue.decoupledLoop tr.trATCtx role 1000 "test-client" "otlp_deadletter" fn
+drive = driveWith (Queue.retried "otlp_deadletter")
+
+
+driveWith :: Queue.DeadLetters -> TestResources -> TVar Broker -> [Text] -> Queue.KafkaRole -> ([(Text, ByteString)] -> HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> STM () -> IO Broker
+driveWith deadLetters tr bVar topics role fn done = do
+  let loop = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider $ void $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer topics bVar $ Queue.decoupledLoop tr.trATCtx role 1000 "test-client" deadLetters fn
   void $ timeout 15_000_000 $ race_ loop (atomically done)
   readTVarIO bVar
 

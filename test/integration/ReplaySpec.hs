@@ -32,6 +32,7 @@ import Pages.Replay (RawJson (..), ReplayManifest (..), ReplayPayload (..), Repl
 import Pkg.Metrics (wireTypeErrorsRef)
 import Pkg.Minio qualified as Storage
 import Pkg.TestUtils
+import System.Config qualified as Config
 import System.Mem (performGC)
 import System.Timeout (timeout)
 
@@ -164,8 +165,8 @@ spec = around withTestResources do
       keys <- runQueryEffect tr $ sessionFileKeys testPid sid
       (length keys, all (replayObjectPrefix testPid (atSec (0 :: Int)) sid `T.isPrefixOf`) keys) `shouldBe` (1, True)
       readBack sid `shouldReturn` Just (AE.toJSON events)
-    -- Separate kafka batches merge in event-time order.
-    for_ @[] [(1, 10), (2, 20)] \(i, t) -> ingest twoBatches (i :: Int) [ev t []]
+    -- Separate kafka batches merge in event-time order, also when a retried one arrives last.
+    for_ @[] [(1, 20), (2, 10)] \(i, t) -> ingest twoBatches (i :: Int) [ev t []]
     timestamps twoBatches `shouldReturn` [10, 20]
 
     -- 2026-08-26: a session holding more files than one pass consumes was marked merged after
@@ -193,6 +194,11 @@ spec = around withTestResources do
     RawJson raw <- runTestBg frozen tr $ fetchReplayShard project sealed (Just shard0)
     length <$> AE.decode @[AE.Value] raw `shouldBe` Just 2
     timestamps sealed `shouldReturn` [10, 20, 30]
+    -- One that arrives after its neighbours were sealed gets its own shard, placed by its first event. The player
+    -- orders the events of overlapping shards itself.
+    void $ ingest sealed 4 [ev 15 []]
+    void $ runTestBg frozen tr $ mergeReplaySession testPid sealed
+    map (.firstTs) . (.segments) <$> runTestBg frozen tr (buildReplayManifest project sealed) `shouldReturn` [10, 15, 30]
 
     -- Nothing recorded: a well-formed empty answer, not an exception.
     readBack absent `shouldReturn` Just (AE.Array V.empty)
@@ -269,18 +275,17 @@ spec = around withTestResources do
           pure (outcome, filter ((== "Failed to save replay events to MinIO") . (.lmMessage)) logs)
         isAttention (LogMessage _ _ _ LogAttention _ _) = True
         isAttention _ = False
-        noAcks = \case Right ([], []) -> True; _ -> False
+        deadLettered = \case Right ([], [("ack", _, _)]) -> True; _ -> False
     Warp.testWithApplication (pure serve) \port -> do
       _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
       transientSid <- nextRandom
       (transientOutcome, transientLogs) <- runCase transientSid
-      transientOutcome `shouldSatisfy` noAcks
+      transientOutcome `shouldSatisfy` deadLettered
       unless (not (null transientLogs) && all (elem "warn" . (.lmDomain)) transientLogs) $ expectationFailure "transient replay storage failure was not logged as warning"
       writeIORef responseCode status403
       permanentSid <- nextRandom
       (permanentOutcome, permanentLogs) <- runCase permanentSid
-      -- replayStorage_refusedByTheProjectsBucket_holdsThePartition: nothing ends such a retry but the project.
-      permanentOutcome `shouldSatisfy` \case Right ([], [("ack", _, _)]) -> True; _ -> False
+      permanentOutcome `shouldSatisfy` deadLettered
       unless (not (null permanentLogs) && all isAttention permanentLogs) $ expectationFailure "permanent replay storage failure lost attention severity"
 
   it "one project's failing bucket costs its batch one upload, and leaves the other projects' replays saved" \tr -> do
@@ -299,12 +304,14 @@ spec = around withTestResources do
       for_ (zip [failing, healthy] ["failing", "healthy" :: Text]) \(pid, bucket) ->
         runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket, endpointUrl = "http://127.0.0.1:" <> show port}
       run `shouldReturn` (Just (["healthy"], ["failing-1", "failing-2"]), 1)
-      -- An outage may end, so those replays are held for another delivery; one upload is three attempts.
+      -- One upload to a bucket that is down is three attempts.
       writeIORef responseCode status503
-      run `shouldReturn` (Just (["healthy"], []), 3)
+      run `shouldReturn` (Just (["healthy"], ["failing-1", "failing-2"]), 3)
+      -- Our own bucket being down holds the batch instead, and
       -- replayPoison_inAHeldBatch_isDeadLetteredOnEveryPass: a held message brings its whole batch back.
-      held <- message "failing" failing
-      let poisonOf batch = either (const Nothing) (Just . map (\(a, _, _) -> a) . snd) <$> runTestBg frozenTime tr (processReplayEvents batch HM.empty)
+      held <- message "ours" =<< createTestProject tr "replay-default-bucket"
+      let ours = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.s3Endpoint = "http://127.0.0.1:" <> show port}}}
+          poisonOf batch = either (const Nothing) (Just . map (\(a, _, _) -> a) . snd) <$> runTestBg frozenTime ours (processReplayEvents batch HM.empty)
       poisonOf [("undecodable", "{"), held] `shouldReturn` Just []
       poisonOf [("undecodable", "{")] `shouldReturn` Just ["undecodable"]
 

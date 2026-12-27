@@ -1046,10 +1046,10 @@ supersedeRun :: DB es => ReviewRun -> Eff es ()
 supersedeRun run = Hasql.interpExecute_ [HI.sql|UPDATE projects.pr_review_runs SET state = #{Superseded}, finished_at = now() WHERE id = #{run.id}|]
 
 
-startAttempt :: DB es => Lease -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
-startAttempt lease@(Lease run _) provider modelSpec = do
+startAttempt :: DB es => Lease -> (ReviewId -> Usage.Run "pr_review") -> Text -> Text -> Eff es (Maybe (UUIDId "agent_attempt"))
+startAttempt lease@(Lease run _) kind provider modelSpec = do
   authorized <- withCurrentRun lease $ unless (setupOnly run) $ Hasql.executeTx [HI.sql|UPDATE projects.pr_review_runs SET proof_progress = '[]' WHERE id = #{run.id}|]
-  if isJust authorized then Usage.startAttempt run.projectId (Usage.Review run.id) provider modelSpec else pure Nothing
+  if isJust authorized then Usage.startAttempt run.projectId (kind run.id) provider modelSpec else pure Nothing
 
 
 recordUsage :: DB es => ReviewRun -> Agent.ModelUsage -> Eff es Bool

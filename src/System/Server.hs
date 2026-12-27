@@ -47,7 +47,7 @@ import OpenTelemetry.Trace (TracerProvider)
 import OpenTelemetry.Trace.Core (SpanStatus (Ok), addAttributes, setStatus)
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (frontendBuild)
-import Pages.Replay (processReplayEvents)
+import Pages.Replay (processReplayEvents, replayDeadLetters)
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
@@ -544,12 +544,13 @@ runServer appLogger env tp = do
               -- broker splits the partitions between them and the node gets a second
               -- independent poll/decode/insert pipeline. Not a copy-paste — deleting either
               -- line halves this node's ingest throughput.
-              guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
-            , guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" env.config.kafkaDeadLetterTopic env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
+              guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" (Queue.retried env.config.kafkaDeadLetterTopic) env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
+            , guard (env.config.enableKafkaService && not (any T.null env.config.kafkaTopics)) $> fiber "kafka" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "ingest" (Queue.retried env.config.kafkaDeadLetterTopic) env.config.kafkaTopics env.config.messagesPerPubsubPullBatch OtlpServer.processList)
             , -- Small batch: DLQ replay is a retry carousel, not steady-state ingest;
               -- a poison-heavy batch should not stall a large offset window.
-              guard (env.config.enableKafkaService && env.config.enableKafkaDeadLetterService && not (T.null env.config.kafkaDeadLetterTopic)) $> fiber "kafka-dlq" (Queue.kafkaService appLogger env tp Queue.KafkaDlqReplay "dlq" env.config.kafkaDeadLetterTopic (map fst (Queue.retryTiers env.config.kafkaDeadLetterTopic)) 1000 OtlpServer.processList)
-            , guard env.config.enableReplayService $> fiber "kafka-replay" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "replay" env.config.rrwebDeadLetterTopic env.config.rrwebTopics effectiveReplayBatch processReplayEvents)
+              guard (env.config.enableKafkaService && env.config.enableKafkaDeadLetterService && not (T.null env.config.kafkaDeadLetterTopic)) $> fiber "kafka-dlq" (Queue.kafkaService appLogger env tp Queue.KafkaDlqReplay "dlq" (Queue.retried env.config.kafkaDeadLetterTopic) (map fst (Queue.retryTiers env.config.kafkaDeadLetterTopic)) 1000 OtlpServer.processList)
+            , guard env.config.enableReplayService $> fiber "kafka-replay" (Queue.kafkaService appLogger env tp Queue.KafkaPrimary "replay" (replayDeadLetters env.config) env.config.rrwebTopics effectiveReplayBatch processReplayEvents)
+            , guard env.config.enableReplayService $> fiber "kafka-replay-retry" (Queue.kafkaService appLogger env tp Queue.KafkaDlqReplay "replay_retry" (replayDeadLetters env.config) (map fst (Queue.retryTiers env.config.rrwebRetryTopic)) effectiveReplayBatch processReplayEvents)
             , guard (rtsIsProfiled /= 0) $> fiber "cpu-profiler" (cpuProfileCycler profilingOn)
             , -- Matching happens wherever telemetry lands, and every process is a place telemetry
               -- can land — OTLP/HTTP needs no ingest flag at all. Unconditional beats guessing.

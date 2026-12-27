@@ -1,4 +1,4 @@
-module Pages.Replay (SessionMeta (..), sessionMetadata, replayPostH, ReplayPost (..), processReplayEvents, replaySessionGetH, fetchReplaySession, ReplaySessionResp (..), RawJson (..), compressAndMergeReplaySessions, mergeReplaySession, expireOldReplayData, replayObjectPrefix, migratedReplayKey, concatRawJsonArrays, sessionFileKeys, splitReplayPayload, ReplayPayload (..), firstEventTimestampRaw, claimMergeLease, releaseMergeLease, ReplayManifest (..), ReplaySegment (..), replaySessionManifestGetH, replaySessionShardGetH, buildReplayManifest, fetchReplayShard, projectMinioConn) where
+module Pages.Replay (SessionMeta (..), sessionMetadata, replayPostH, ReplayPost (..), processReplayEvents, replayDeadLetters, replaySessionGetH, fetchReplaySession, ReplaySessionResp (..), RawJson (..), compressAndMergeReplaySessions, mergeReplaySession, expireOldReplayData, replayObjectPrefix, migratedReplayKey, concatRawJsonArrays, sessionFileKeys, splitReplayPayload, ReplayPayload (..), firstEventTimestampRaw, claimMergeLease, releaseMergeLease, ReplayManifest (..), ReplaySegment (..), replaySessionManifestGetH, replaySessionShardGetH, buildReplayManifest, fetchReplayShard, projectMinioConn) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Codec.Compression.GZip qualified as GZip
@@ -42,7 +42,7 @@ import Network.Minio qualified as Minio
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.Metrics qualified as Metrics
 import Pkg.Minio qualified as Storage
-import Pkg.Queue (chunksByBytes, publishRawToKafka, runSharedProducer)
+import Pkg.Queue (DeadLetters (..), chunksByBytes, publishRawToKafka, runSharedProducer)
 import ProcessMessage (fetchProjectCache, overFreeTierQuota)
 import Relude
 import Relude.Extra.Bifunctor (bimapF)
@@ -330,15 +330,15 @@ skipStringBody = do
 -- Replay doesn't dual-write so it can't surface a 'Telemetry.WriteFailure'.
 -- Oversize + decode-failed messages are returned as 'PoisonMsg' so Pkg.Queue
 -- can DLQ their raw bytes before committing offsets (no silent drop), as are those
--- a project's own bucket refuses. After any other storage failure a message is in
--- neither list, so the batch is delivered again.
+-- a project's own bucket did not take ('replayDeadLetters' tells them apart). When our
+-- bucket fails a message is in neither list, so the batch is delivered again.
 processReplayEvents :: [(Text, ByteString)] -> HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
 processReplayEvents [] _ = pure (Right ([], []))
 processReplayEvents msgs _attrs = do
   ctx <- Effectful.Reader.Static.ask @AuthContext
   let (oversized, valid) = partition (\(_, b) -> BS.length b > maxReplayMessageBytes) msgs
-      oversizePoison = [(ackId, body, "replay:oversize_message") | (ackId, body) <- oversized]
-  replicateM_ (length oversized) $ Metrics.bumpErrorCounter "replay:oversize_message"
+      oversizePoison = [(ackId, body, replayOversized) | (ackId, body) <- oversized]
+  replicateM_ (length oversized) $ Metrics.bumpErrorCounter replayOversized
   (acks, poison) <- evaluatingStateT mempty $ foldMapM (handleChunk ctx) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
   let deadLetters = oversizePoison <> poison
   -- A held message replays its whole chunk, which would dead-letter the others again on every pass.
@@ -349,15 +349,25 @@ processReplayEvents msgs _attrs = do
     handleChunk ctx = foldMapM \(!ackId, !body) ->
       case splitReplayPayload (stripJsonNullEscapes body) of
         Left err -> do
-          Metrics.bumpErrorCounter "replay:decode_error"
-          pure ([], [(ackId, body, "replay:decode_error: " <> toText err)])
+          Metrics.bumpErrorCounter replayUndecodable
+          pure ([], [(ackId, body, replayUndecodable <> ": " <> toText err)])
         Right payload -> do
           failed <- gets $ HM.lookup payload.projectId
           lift (saveReplayMinio ctx failed payload) >>= \case
             Nothing -> pure ([ackId], [])
             Just failure -> do
               modify' $ HM.insert payload.projectId failure
-              pure ([], [(ackId, body, "replay:storage_refused") | failure == StorageRefused])
+              pure ([], [(ackId, body, "replay:storage_failed") | failure == OwnBucketFailed])
+
+
+replayOversized, replayUndecodable :: Text
+replayOversized = "replay:oversize_message"
+replayUndecodable = "replay:decode_error"
+
+
+-- | Replays that were not stored are retried under 'processReplayEvents' itself; those no retry can mend are quarantined.
+replayDeadLetters :: EnvConfig -> DeadLetters
+replayDeadLetters cfg = DeadLetters{tierBase = cfg.rrwebRetryTopic, quarantine = \reason -> cfg.rrwebDeadLetterTopic <$ guard (any (`T.isPrefixOf` reason) [replayOversized, replayUndecodable])}
 
 
 -- | True if the Minio error represents a missing object (safe to treat as empty).
@@ -778,8 +788,8 @@ maxFilesPerMerge :: Int
 maxFilesPerMerge = 25
 
 
--- | Why a replay was not stored: its project's own bucket refused it, or storage may yet recover.
-data StorageFailure = StorageRefused | StorageDown
+-- | Whose bucket did not take a replay.
+data StorageFailure = OwnBucketFailed | OurBucketFailed
   deriving stock (Eq)
 
 
@@ -848,8 +858,8 @@ saveReplayMinio ctx failed payload =
               (if Storage.isTransientError err then Log.logWarn else Log.logAttention)
                 "Failed to save replay events to MinIO"
                 (Log.withError err $ HM.fromList [("session", session), ("projectId", payload.projectId.toText)])
-              -- Ours refusing is our fault to fix, and would dead-letter every project's replays.
-              pure $ Just $ bool StorageDown StorageRefused (isJust p.s3Bucket && Storage.isRefusal err)
+              -- Ours failing would dead-letter every project's replays.
+              pure $ Just $ bool OurBucketFailed OwnBucketFailed $ isJust p.s3Bucket
 
 
 replaySessionGetH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (RespHeaders ReplaySessionResp)

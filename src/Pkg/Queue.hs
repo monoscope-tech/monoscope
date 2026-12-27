@@ -4,6 +4,9 @@ module Pkg.Queue (
   BatchAcks (..),
   kafkaService,
   KafkaRole (..),
+  consumerGroupFor,
+  DeadLetters (..),
+  retried,
   decoupledLoop,
   pollKafkaBatch,
   parseKafkaFetchQueues,
@@ -333,7 +336,7 @@ pubsubService appLogger appCtx tp topics fn = checkpoint "pubsubService" do
             >>= \batchRes ->
               liftIO
                 $ fromRight []
-                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks appCtx.config.kafkaDeadLetterTopic topic [(a, b) | (a, b, _) <- validMsgs] msgAttrs batchRes)))
+                <$> runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (pubsubBatchAcks (retried appCtx.config.kafkaDeadLetterTopic) topic [(a, b) | (a, b, _) <- validMsgs] msgAttrs batchRes)))
 
         unless (null msgIds)
           $ void
@@ -384,14 +387,34 @@ publishRawToKafka topicName messageData attributes =
       }
 
 
--- | Which consumer loop this is. 'KafkaDlqReplay' consumes the dead-letter
--- topic under its own consumer group (\"\<kafkaGroupId\>_dlq\" — a shared group
--- would rebalance DLQ partitions onto primary consumers). Failures there
+-- | Which consumer loop this is. 'KafkaDlqReplay' consumes a family of retry
+-- topics under its own consumer group ('consumerGroupFor'). Failures there
 -- republish to the DLQ tail with a bumped @monoscope-attempt-count@ header and
 -- commit, so every message retries in a loop and none is ever dropped; a
 -- growing DLQ with rising attempt counts is the signal for an engineer to
 -- inspect and prune manually.
 data KafkaRole = KafkaPrimary | KafkaDlqReplay
+
+
+-- | A replay consumer's group is named by its label: in a shared group the broker would rebalance
+-- one consumer's partitions onto another.
+--
+-- >>> map (uncurry $ consumerGroupFor "g") [(KafkaPrimary, "ingest"), (KafkaPrimary, "replay"), (KafkaDlqReplay, "dlq"), (KafkaDlqReplay, "replay_retry")]
+-- ["g","g","g_dlq","g_replay_retry"]
+consumerGroupFor :: Text -> KafkaRole -> Text -> Text
+consumerGroupFor base role label = case role of
+  KafkaPrimary -> base
+  KafkaDlqReplay -> base <> "_" <> label
+
+
+-- | Where a consumer's failed messages go: up the 'retryTiers' of @tierBase@, except those whose error
+-- reason @quarantine@ gives a topic for, which stay there unread.
+data DeadLetters = DeadLetters {tierBase :: Text, quarantine :: Text -> Maybe Text}
+
+
+-- | Every failure is retried.
+retried :: Text -> DeadLetters
+retried tierBase = DeadLetters{tierBase, quarantine = const Nothing}
 
 
 -- | Greedy split of an offset-ordered group into sub-chunks whose serialized
@@ -538,8 +561,8 @@ committableCommits tracker committed = (map partitionAt advanced, Map.fromList a
     advanced = [(tp, b) | (tp, PartProgress b _) <- Map.toList tracker, b > 0, b > Map.findWithDefault (-1) tp committed]
 
 
-kafkaService :: Log.Logger -> AuthContext -> TracerProvider -> KafkaRole -> Text -> Text -> [Text] -> Int -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
-kafkaService appLogger appCtx tp role label dlqBase kafkaTopics batchSize fn = checkpoint "kafkaService" do
+kafkaService :: Log.Logger -> AuthContext -> TracerProvider -> KafkaRole -> Text -> DeadLetters -> [Text] -> Int -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))) -> IO ()
+kafkaService appLogger appCtx tp role label dlq kafkaTopics batchSize fn = checkpoint "kafkaService" do
   -- client.id: a human-readable label (which consumer this is) plus a short
   -- nonce to keep the two identical in-process ingest consumers distinct.
   -- This is the CLIENT-ID `rpk group describe` shows; the broker appends its
@@ -564,11 +587,9 @@ kafkaService appLogger appCtx tp role label dlqBase kafkaTopics batchSize fn = c
         -- Left from runErrorNoCallStack and is rethrown to the supervisor.
         liftIO
           $ either throwIO pure
-          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (decoupledLoop appCtx role batchSize clientId dlqBase fn))))
+          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (decoupledLoop appCtx role batchSize clientId dlq fn))))
   where
-    groupId = case role of
-      KafkaPrimary -> appCtx.config.kafkaGroupId
-      KafkaDlqReplay -> appCtx.config.kafkaGroupId <> "_dlq"
+    groupId = consumerGroupFor appCtx.config.kafkaGroupId role label
 
     consumerProps :: EnvConfig -> Text -> K.ConsumerProperties
     consumerProps cfg clientId =
@@ -739,11 +760,10 @@ decoupledLoop
   -> KafkaRole
   -> Int
   -> Text
-  -> Text
-  -- ^ dead-letter base topic (per-service: OTLP DLQ vs rrweb DLQ)
+  -> DeadLetters
   -> ([(Text, ByteString)] -> HM.HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg])))
   -> ConsumerEff ()
-decoupledLoop appCtx role batchSize clientId dlqBase fn = do
+decoupledLoop appCtx role batchSize clientId dlq fn = do
   workQ <- newTBQueueIO workQueueBound
   trackerVar <- newTVarIO (Map.empty :: Map PartKey PartProgress)
   inflightVar <- newTVarIO (0 :: Int)
@@ -770,7 +790,7 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
                 attrs
                 [("messaging.client.id", OA.toAttribute clientId)]
                 (fn payloads attrs)
-          completion <- routeBatchOutcome dlqBase "kafka-service" topic payloads attrs result
+          completion <- routeBatchOutcome dlq "kafka-service" topic payloads attrs result
           let acknowledged = S.fromList completion.ackIds
           atomically do
             -- A partial acknowledgement holds the whole chunk for replay.
@@ -824,7 +844,7 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
         nowEpoch <- floor . utcTimeToPOSIXSeconds <$> Time.currentTime
         let byTP = Map.fromListWith (<>) [((r.crTopic.unTopicName, r.crPartition), r :| []) | r <- rs]
             -- A chunk decodes under one ce-type.
-            dlqGroupKey r = ceTypeFor dlqBase r.crTopic.unTopicName (consumerRecordHeadersToHashMap r)
+            dlqGroupKey r = ceTypeFor dlq.tierBase r.crTopic.unTopicName (consumerRecordHeadersToHashMap r)
             subChunks = subChunksFor (kafkaChunkTargetBytes appCtx.config.kafkaGroupConcurrency) role dlqGroupKey nowEpoch byTP
         for_ subChunks \work ->
           atomically do
@@ -849,7 +869,7 @@ decoupledLoop appCtx role batchSize clientId dlqBase fn = do
     attrsFor :: Text -> K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HM.HashMap Text Text
     attrsFor topic r =
       let h = HM.insertWith (\_ old -> old) "original-topic" topic (consumerRecordHeadersToHashMap r)
-       in HM.insert "ce-type" (ceTypeFor dlqBase topic h) h
+       in HM.insert "ce-type" (ceTypeFor dlq.tierBase topic h) h
 
     consumerRecordHeadersToHashMap :: K.ConsumerRecord (Maybe ByteString) (Maybe ByteString) -> HashMap Text Text
     consumerRecordHeadersToHashMap record = HM.fromList $ map (bimap decodeUtf8 decodeUtf8) (K.headersToList record.crHeaders)
@@ -975,10 +995,10 @@ data BatchAcks = AckReady {ackIds :: [Text]} | AckBuffered {ackIds :: [Text]}
 -- get DLQ'd again, duplicating in DLQ. The trade — duplicate DLQ entries
 -- vs. losing poison data — favors duplicates: DLQ is rare and replay tooling
 -- can dedupe by 'original-ack-id'.
-publishToDeadLetterQueue :: (KE.KafkaProducer :> es, Time.Time :> es) => Text -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es ()
-publishToDeadLetterQueue base messages attributes = do
-  let tiers = retryTiers base
-      park = parkingTopicFor base
+publishToDeadLetterQueue :: (KE.KafkaProducer :> es, Time.Time :> es) => DeadLetters -> [Telemetry.PoisonMsg] -> HM.HashMap Text Text -> Eff es ()
+publishToDeadLetterQueue dlq messages attributes = do
+  let tiers = retryTiers dlq.tierBase
+      park = parkingTopicFor dlq.tierBase
   currentTime <- Time.currentTime
   let nowEpoch = floor (utcTimeToPOSIXSeconds currentTime) :: Int
   -- Throws K.KafkaError on the first enqueue failure (via the producer
@@ -992,9 +1012,10 @@ publishToDeadLetterQueue base messages attributes = do
         -- Raw message bytes verbatim — NEVER JSON-encoded, which would
         -- JSON-string-encode the binary protobuf into an undecodable, re-escaping blob.
         publish t = publishRawToKafka t msgData
-    case retryDestination tiers park attempt of
-      RetryTier t delay -> publish t (HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
-      Parking t -> publish t baseAttrs
+    case (dlq.quarantine errorReason, retryDestination tiers park attempt) of
+      (Just t, _) -> publish t baseAttrs
+      (Nothing, RetryTier t delay) -> publish t (HM.insert "monoscope-next-due-at" (show (nowEpoch + delay)) baseAttrs)
+      (Nothing, Parking t) -> publish t baseAttrs
   where
     -- \| Headers stamped on every DLQ publish. Left-biased '<>' keeps first-failure
     -- forensics (original-topic, original-ack-id, failed-at) intact across
@@ -1026,14 +1047,14 @@ publishToDeadLetterQueue base messages attributes = do
 -- | Source acknowledgements selected by the Pub/Sub batch path.
 pubsubBatchAcks
   :: (Error K.KafkaError :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
-  => Text
+  => DeadLetters
   -> Text
   -> [(Text, ByteString)]
   -> HM.HashMap Text Text
   -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
   -> Eff es [Text]
-pubsubBatchAcks dlqBase topic messages attrs outcome =
-  routeBatchOutcome dlqBase "pubsub-service" topic messages attrs outcome >>= \case
+pubsubBatchAcks dlq topic messages attrs outcome =
+  routeBatchOutcome dlq "pubsub-service" topic messages attrs outcome >>= \case
     AckReady ids -> pure ids
     AckBuffered ids -> ids <$ KE.flushProducer
 
@@ -1051,8 +1072,7 @@ pubsubBatchAcks dlqBase topic messages attrs outcome =
 --     Otherwise: DLQ the whole batch as opaque poison; commit only if DLQ accepted.
 routeBatchOutcome
   :: (Error K.KafkaError :> es, KE.KafkaProducer :> es, Log :> es, Time.Time :> es)
-  => Text
-  -- ^ dead-letter base topic (per-service: OTLP DLQ vs rrweb DLQ)
+  => DeadLetters
   -> Text
   -- ^ service name for log context ("pubsub-service" / "kafka-service")
   -> Text
@@ -1063,7 +1083,7 @@ routeBatchOutcome
   -- ^ base attrs (ce-type etc.)
   -> Either SomeException (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
   -> Eff es BatchAcks
-routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
+routeBatchOutcome dlq svc topic validMsgs attrs = \case
   Right (Right (writeAcks, [])) -> pure $ AckReady writeAcks
   Right (Right (writeAcks, poison)) -> do
     let firstReason = maybe "" (\(_, _, r) -> r) (listToMaybe poison)
@@ -1086,5 +1106,5 @@ routeBatchOutcome dlqBase svc topic validMsgs attrs = \case
     -- DLQ publish throws KafkaError on enqueue failure; on failure commit nothing
     -- → broker redelivers (writes repeated on retry; need idempotency downstream).
     dlqThen msgs dlqAttrs acks =
-      tryError @K.KafkaError (publishToDeadLetterQueue dlqBase msgs dlqAttrs) <&> either (const $ AckReady []) (const $ AckBuffered acks)
+      tryError @K.KafkaError (publishToDeadLetterQueue dlq msgs dlqAttrs) <&> either (const $ AckReady []) (const $ AckBuffered acks)
     withReason reason = map \(ackId, raw) -> (ackId, raw, reason)

@@ -8,6 +8,10 @@
 # segment never rolls and rows for tails closed days ago stay forever (2026-10-19: oldest was
 # 9.3 days). segment.ms=10min is Redpanda's floor (log_segment_ms_min), so a row lives <= ~20min.
 #
+# rrweb_undelivered*: replays not stored, on their way to another attempt, then parked. These must exist
+# before the server that publishes to them is deployed: until they do, it holds the whole replay batch.
+# max.message.bytes matches the producer's message.max.bytes; a replay can be tens of MB.
+#
 # Credentials: KAFKA_BROKERS / KAFKA_USERNAME / KAFKA_PASSWORD from the environment or .env.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,3 +40,7 @@ converge() { # <topic> <partitions> <key=value>...
 }
 
 converge live_tail 6 retention.ms=600000 retention.bytes=67108864 segment.ms=600000 segment.bytes=16777216 cleanup.policy=delete
+for topic in rrweb_undelivered rrweb_undelivered-retry-60s rrweb_undelivered-retry-600s; do
+  converge "$topic" 3 retention.ms=604800000 max.message.bytes=125829120 cleanup.policy=delete
+done
+converge rrweb_undelivered-parking 3 retention.ms=2592000000 max.message.bytes=125829120 cleanup.policy=delete

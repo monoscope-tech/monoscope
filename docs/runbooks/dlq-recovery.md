@@ -22,6 +22,15 @@ Topic/group names (defaults): mainline group `apitoolkit_eu`, DLQ-replay group
 `apitoolkit_eu_dlq`, base DLQ `otlp_deadletter`, retry tiers
 `otlp_deadletter-retry-60s` / `-retry-600s`, terminal `otlp_deadletter-parking`.
 
+Session replays use the same ladder on their own topics: group
+`apitoolkit_eu_replay_retry`, base `rrweb_undelivered`, its two retry tiers and
+`rrweb_undelivered-parking`. A replay lands there when its project's own bucket did
+not take it, and is parked after about 11 minutes of attempts. The health check alerts
+on that parking topic too, but the re-drive in section 4 does not cover it.
+Undecodable and oversized replays go to `rrweb_deadletter`, which nothing consumes.
+`make kafka-topics` creates the `rrweb_undelivered*` topics; run it before deploying a
+server that needs them.
+
 ## 1. How you'll know
 
 `InfraHealthCheck` posts to the admin Discord webhook (hourly) on any of:

@@ -11,6 +11,7 @@ import OpenTelemetry.Metric (initializeGlobalMeterProvider, shutdownMeterProvide
 import OpenTelemetry.Trace (Tracer, TracerOptions (..), getGlobalTracerProvider, initializeGlobalTracerProvider, makeTracer, shutdownTracerProvider)
 import Relude
 import System.Environment (setEnv)
+import System.IO (hSetEncoding, utf8)
 import System.Server qualified as Server
 
 
@@ -37,6 +38,8 @@ buildAttributes environment commit attrs = case mkRevision commit of
 
 startApp :: IO ()
 startApp = do
+  -- A locale that is not UTF-8 otherwise makes writing a "—" throw, which fails whatever was logging.
+  traverse_ (`hSetEncoding` utf8) [stdout, stderr]
   _ <- Safe.try (Dotenv.loadFile Dotenv.defaultConfig) :: IO (Either SomeException ())
   whenJustM (lookupEnv "GIT_HASH") \commit -> do
     let name = "OTEL_RESOURCE_ATTRIBUTES"

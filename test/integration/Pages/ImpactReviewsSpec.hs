@@ -295,11 +295,15 @@ repositoryReview answer = interpose @Agent.CodeReview \env -> \case
 -- | An automatic review of the fixture pull request, run again for each head it is given, with the prompt each
 -- agent got. @files@ are GitHub's changed files; none stands for one changed source file.
 promptedReview :: TestResources -> [AE.Value] -> IO (Reviews.ReviewRun, AE.Value -> IO [(Text, LByteString)], IORef [Text])
-promptedReview tr files = do
-  setup tr
+promptedReview tr = promptedReviewFor tr testPid
+
+
+promptedReviewFor :: TestResources -> Projects.ProjectId -> [AE.Value] -> IO (Reviews.ReviewRun, AE.Value -> IO [(Text, LByteString)], IORef [Text])
+promptedReviewFor tr pid files = do
+  setupProject tr pid
   app <- githubApp tr
   void $ deliver tr $ payload "opened" revision "2025-01-01T00:00:00Z"
-  [run] <- runQueryEffect tr $ Reviews.latestRuns testPid
+  [run] <- runQueryEffect tr $ Reviews.latestRuns pid
   prompts <- newIORef []
   let changed = if null files then [AE.object ["filename" AE..= ("checkout.hs" :: Text), "status" AE..= ("modified" :: Text), "patch" AE..= ("@@ -1 +1 @@\n-old\n+new" :: Text)]] else files
       cfg = app{impactReviewUsageDir = Just "fixture-usage", impactReviewCacheDir = Just "fixture-cache", impactReviewProvider = "fixture", openaiModel = "fixture"}
@@ -3540,7 +3544,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr $ Reviews.finishRun expired (Just (999, "obsolete"))
     runQueryEffect tr $ Reviews.setProgressComment expired 999
     runQueryEffect tr (Reviews.recordProgress expired $ Agent.Planned ("obsolete" :| [])) `shouldReturn` Nothing
-    runQueryEffect tr (Reviews.startAttempt expired "fixture" "fixture") `shouldReturn` Nothing
+    runQueryEffect tr (Reviews.startAttempt expired Usage.Review "fixture" "fixture") `shouldReturn` Nothing
     let media = Proof.ProofMedia{side = Agent.Head, revision, exitCode = Just 0, cast = "cast", gif = "gif", mp4 = "mp4", browser = False, shots = [], chapters = [], setup = Nothing}
     runQueryEffect tr (Reviews.saveProofs expired (UUIDId UUID.nil) True "test-worker" (Agent.ProofScript "obsolete" "true" Nothing Nothing Nothing Nothing Nothing) Agent.PullRequest (media :| [])) `shouldReturn` Left "Review authorization is no longer available"
     runQueryEffect tr $ Reviews.releaseRun expired
@@ -3849,6 +3853,20 @@ spec = around withTestResources $ describe "Production impact reviews" do
     dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ Reviews.Ask "ada" Reviews.Review Nothing Nothing Nothing, run.id)
     void $ review fork
     length <$> readIORef prompts `shouldReturn` 3
+    -- A paid plan's other AI use never counts against forks; what their unasked reviews spent does.
+    paidPid <- createTestProject tr "Paid fork reviews"
+    (paidRun, reviewPaid, paidPrompts) <- promptedReviewFor tr paidPid []
+    let own = pullRequestFrom "impact-org/checkout" (T.replicate 40 "d") revision 1
+        spendLatest = dbExec tr "INSERT INTO projects.pr_review_usage (id, run_id, project_id, billing_provider, receipt, created_at, attempt_id) SELECT gen_random_uuid(), run_id, project_id, 'fixture', ?, ?, id FROM projects.pr_review_attempts WHERE run_id = ? ORDER BY started_at DESC LIMIT 1" (Aeson $ AE.object ["inputTokens" AE..= (9_999_999 :: Int), "outputTokens" AE..= (1 :: Int)], frozenTime, paidRun.id)
+        reviewsAfter pr = reviewPaid pr >> length <$> readIORef paidPrompts
+    reviewsAfter own `shouldReturn` 1
+    spendLatest
+    reviewsAfter fork `shouldReturn` 2
+    spendLatest
+    reviewsAfter fork `shouldReturn` 2
+    reviewsAfter own `shouldReturn` 3
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ Reviews.Ask "ada" Reviews.Review Nothing Nothing Nothing, paidRun.id)
+    reviewsAfter fork `shouldReturn` 4
 
   it "botPullRequest_isReviewedFromItsDiffUnlessItsAppIsTrusted" \tr -> do
     (_, review, prompts) <- promptedReview tr []
@@ -6497,7 +6515,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
     runQueryEffect tr (Usage.recordCall testPid (Usage.Fix fid) lateCall) `shouldReturn` True
     runQueryEffect tr (Usage.recordUsage testPid (Usage.Fix fid) receipt{Agent.id = uid 900, Agent.attemptId = lateAttempt, Agent.callId = Just lateCall.id, Agent.costNanousd = Nothing, Agent.succeeded = False}) `shouldReturn` True
     Just reviewLease <- runQueryEffect tr $ Reviews.claimRun (slots 100) review
-    reviewAttempt <- maybe (fail "Review attempt missing") pure =<< runQueryEffect tr (Reviews.startAttempt reviewLease "fixture" "gpt-5.6-luna#high")
+    reviewAttempt <- maybe (fail "Review attempt missing") pure =<< runQueryEffect tr (Reviews.startAttempt reviewLease Usage.Review "fixture" "gpt-5.6-luna#high")
     let reviewCall = Agent.ModelCall{id = uid 903, attemptId = reviewAttempt, provider = receipt.provider, model = receipt.model}
     runQueryEffect tr (Usage.recordCall testPid (Usage.Review review.id) reviewCall) `shouldReturn` True
     runQueryEffect tr (Reviews.recordUsage review receipt{Agent.id = uid 901, Agent.attemptId = reviewAttempt, Agent.callId = Just reviewCall.id}) `shouldReturn` True
