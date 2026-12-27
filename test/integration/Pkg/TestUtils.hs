@@ -165,7 +165,7 @@ import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types (KeyValue (..))
 import Data.Base64.Types (extractBase64)
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS

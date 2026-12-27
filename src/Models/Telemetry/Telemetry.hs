@@ -134,7 +134,7 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as KEM
 import Data.Aeson.Types qualified as AET
 import Data.Bits (shiftL, (.&.), (.|.))
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
 import Data.Default (Default (..))

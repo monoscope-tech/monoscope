@@ -56,7 +56,7 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (ToJSON)
 import Data.Bits (shiftR, (.&.))
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAlphaNum)

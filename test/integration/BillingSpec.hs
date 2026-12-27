@@ -14,7 +14,7 @@ import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEKey
 import Data.Aeson.KeyMap qualified as AEKM
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql

@@ -9,7 +9,7 @@ import Data.Aeson.Key qualified as KEM
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, values, _Array, _Bool, _String)
 import Data.Aeson.Types qualified as AE
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.Default (Default (def))
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUID

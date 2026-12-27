@@ -127,7 +127,7 @@ import Data.Aeson.Extra.Merge (lodashMerge)
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.Types qualified as AET
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit)
 import Data.Default (Default (..))
 import Data.Digest.XXHash (xxHash)

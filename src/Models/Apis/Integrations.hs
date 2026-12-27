@@ -81,7 +81,7 @@ import Control.Lens ((.~), (^.))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types qualified as Aeson
 import Data.Base64.Types (extractBase64)
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Effectful.Hasql qualified as Hasql

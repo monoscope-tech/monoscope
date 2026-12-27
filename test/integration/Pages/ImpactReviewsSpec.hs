@@ -14,7 +14,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens qualified as AEL
 import Data.Aeson.Types qualified as AET
 import Data.Base64.Types (extractBase64)
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.ByteString.Base16 qualified as B16
 import Data.ByteString.Base64 qualified as B64

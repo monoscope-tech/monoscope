@@ -72,7 +72,7 @@ module Pages.Settings (
 import Control.Lens ((.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.Types (parseMaybe)
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI

@@ -185,7 +185,7 @@ requestEmbeddings mgr config texts = do
       status = statusCode $ HC.responseStatus response
   pure
     $ if status >= 200 && status < 300
-      then bimap (("Embedding response: " <>) . toText) (map snd . sortOn fst) $ AE.eitherDecode body >>= AET.parseEither vectors
+      then bimap (("Embedding response: " <>) . toText) (map snd . sortWith fst) $ AE.eitherDecode body >>= AET.parseEither vectors
       else Left $ "Embedding API error: " <> show status <> " " <> decodeUtf8 body
   where
     vectors = AE.withObject "embeddings" \o -> o AE..: "data" >>= traverse \e -> (,) <$> (e AE..:? "index" :: AET.Parser (Maybe Int)) <*> e AE..: "embedding"

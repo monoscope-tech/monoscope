@@ -4,7 +4,7 @@ import Control.Lens ((.~), (?~), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as KEYM
 import Data.Aeson.Lens qualified as AEL
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.Effectful.Wreq qualified as Wreq
 import Data.HashMap.Strict qualified as HM
 import Data.Text qualified as T

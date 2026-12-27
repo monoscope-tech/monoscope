@@ -31,7 +31,7 @@ where
 import Control.Exception (throwIO)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64T
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.Char (isAlphaNum, isAscii)
