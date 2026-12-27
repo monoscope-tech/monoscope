@@ -81,7 +81,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
 import Data.List (lookup)
 import Data.Text qualified as T
-import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, utc, utcToZonedTime)
+import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, nominalDay, utc, utcToZonedTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
@@ -1898,8 +1898,12 @@ handleStripeCheckout envConfig obj = do
             whenJust projectM $ cancelProjectSubscription envConfig
             subDetails <- BJ.getStripeSubDetails envConfig.stripeSecretKey subId
             when (isNothing subDetails) $ Log.logAttention "Stripe sub fetch failed after checkout" (pid.toText, subId)
+            now <- Time.currentTime
             let subItemId = maybe "" (.subItemId) subDetails
-            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) (posixSecondsToUTCTime . fromIntegral <$> (subDetails >>= (.trialEnd)))
+                -- Unread, it counts as the trial this checkout may have granted until subscription.updated tells.
+                unreadTrialEnd = addUTCTime (30 * nominalDay) now <$ guard (grantsTrial (null settledInvoices) plan)
+                trialEnd = maybe unreadTrialEnd (fmap (posixSecondsToUTCTime . fromIntegral) . (.trialEnd)) subDetails
+            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) trialEnd
             void $ ProjectMembers.activateAllMembers pid
             case subDetails of
               Just BJ.StripeSubDetails{trialEnd = Just epoch} -> BJ.scheduleTrialReminders pid epoch

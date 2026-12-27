@@ -805,6 +805,17 @@ spec = around withTestResources do
     let extended = AE.object ["id" AE..= ("sub_billed" :: Text), "status" AE..= ("trialing" :: Text), "trial_end" AE..= (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
     snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" extended `shouldReturn` 200
     runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    -- stripeCheckout_unreadableSubscription_wasTakenAsBilled: Stripe not answering the read left no trial end, which
+    -- read as billed. It counts as the trial checkout grants until Stripe says otherwise.
+    let unread plan = snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_unread_" <> plan), "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["plan" AE..= (plan :: Text)]])
+        active subId = AE.object ["id" AE..= (subId :: Text), "status" AE..= ("active" :: Text), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_read" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
+    unread "GraduatedPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" (active "sub_unread_GraduatedPricing") `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
+    -- This plan is sold without a trial, so it is billed from the start.
+    unread "SystemsPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
 
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0
