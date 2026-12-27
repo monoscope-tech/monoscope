@@ -505,6 +505,7 @@ spec = around withTestResources do
         ingestSpanLinked tr apiKey trId ("m" <> trId) (guard (trId == "e2") $> "c21") "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] (addUTCTime at now)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       map (.key) (toList asked.rows) `shouldBe` ["asked-by-user"]
+      renderT <$> call tr (LLM.conversationGetH pid "asked-by-run" from to Nothing) >>= (`shouldSatisfy` not . T.isInfixOf "No spans for this conversation")
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       [(e.name, e.dataset, e.cases, e.passRate, e.crashed) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67, 1), ("run e3", Just "other", Just 1, Just 1, 0), ("run e1", Just "refunds", Just 3, Just 0.5, 0)]
       detail <- open (pad "c2") Nothing

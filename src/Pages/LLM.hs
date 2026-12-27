@@ -859,7 +859,8 @@ conversationGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Ma
 conversationGetH pid key fromP toP sinceP = do
   (sess, _, bw) <- mkPageCtx pid
   window <- mkWindowOr "24H" fromP toP sinceP
-  unscored <- find ((== key) . (.key)) . conversationsOf <$> windowUnits pid window
+  -- Not 'windowUnits': a link to an experiment's trace, which no list shows, still opens it.
+  unscored <- find ((== key) . (.key)) . conversationsOf <$> tierUnits pid (unitsStart window) window.toTime
   now <- Time.currentTime
   verdicts <- selectVerdicts pid $ map (.key) $ toList unscored
   -- A conversation may be scored long after its last span, and after the window being viewed.
