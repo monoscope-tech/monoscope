@@ -794,7 +794,7 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
                               pure merged
                           )
                           (emptyMetricsFor now start end)
-                          (QC.chartChunks key.binInterval (a, b))
+                          (QC.chartChunks (fromMaybe SSpans $ source <|> listToMaybe [s | Source s <- ast']) key.binInterval (a, b))
                       pure result{from = floor . utcTimeToPOSIXSeconds <$> Just a, to = floor . utcTimeToPOSIXSeconds <$> Just b}
                     -- One aggregate query sends its rows in one burst once grouping finishes; framing
                     -- that burst as partials only redraws the chart. The chunked path has real progress.

@@ -372,26 +372,31 @@ replaceTimeseriesRange cached fresh start end =
   mergeTimeseriesData (filterByTimestamp (\ts -> ts < toPosix start || ts >= toPosix end) cached) fresh
 
 
--- | Recent buckets first. Grow to six hours of work, or one wider bucket, per
--- query. Adjacent chunks have exclusive upper bounds, so boundary events occur
--- exactly once. The original request keeps its inclusive final endpoint.
+-- | Recent buckets first. Grow to six hours of events or ten days of metrics, or one
+-- wider bucket, per query. A day of events can time out; metrics are cheap to read, but
+-- each cold query has a fixed cost of about a second, so small pieces add up. Adjacent
+-- chunks have exclusive upper bounds, so boundary events occur exactly once. The original
+-- request keeps its inclusive final endpoint.
 --
--- >>> chartChunks "1 hour" (mkTime 17, mkTime 20000) == [(mkTime 14400, mkTime 20000, InclusiveEnd), (mkTime 17, mkTime 14400, ExclusiveEnd)]
+-- >>> chartChunks SSpans "1 hour" (mkTime 17, mkTime 20000) == [(mkTime 14400, mkTime 20000, InclusiveEnd), (mkTime 17, mkTime 14400, ExclusiveEnd)]
 -- True
--- >>> chartChunks "1 hour" (mkTime 0, mkTime 0)
+-- >>> chartChunks SSpans "1 hour" (mkTime 0, mkTime 0)
 -- []
--- >>> let ok iv = let cs = chartChunks iv (mkTime 17, mkTime 864000) in all (\(lo, hi, _) -> (lo == mkTime 17 || bucketStart iv lo == lo) && (hi == mkTime 864000 || bucketStart iv hi == hi)) cs && map (\(lo, _, _) -> lo) (take (length cs - 1) cs) == map (\(_, hi, _) -> hi) (drop 1 cs)
--- >>> all ok (["5h", "7h"] :: [Text])
+-- >>> [length $ chartChunks source "2h" (mkTime 0, mkTime $ 30 * 86400) | source <- [SSpans, SMetrics]]
+-- [121,7]
+-- >>> let ok (source, iv) = let cs = chartChunks source iv (mkTime 17, mkTime 864000) in all (\(lo, hi, _) -> (lo == mkTime 17 || bucketStart iv lo == lo) && (hi == mkTime 864000 || bucketStart iv hi == hi)) cs && map (\(lo, _, _) -> lo) (take (length cs - 1) cs) == map (\(_, hi, _) -> hi) (drop 1 cs)
+-- >>> all ok ((,) <$> [SSpans, SMetrics] <*> (["5h", "7h"] :: [Text]))
 -- True
-chartChunks :: Text -> (UTCTime, UTCTime) -> [(UTCTime, UTCTime, RangeEnd)]
-chartChunks interval (start, end) = go 1 end InclusiveEnd
+chartChunks :: Sources -> Text -> (UTCTime, UTCTime) -> [(UTCTime, UTCTime, RangeEnd)]
+chartChunks source interval (start, end) = go 1 end InclusiveEnd
   where
     width = max 1 $ parseBinIntervalToSeconds interval
+    longest = case source of SSpans -> 21600; SMetrics -> 864000
     go buckets upper endMode
       | upper <= start = []
       | otherwise =
           let lower = max start $ addUTCTime (negate $ fromIntegral $ width * buckets) $ bucketStart interval upper
-              next = min (max 1 $ 21600 `div` width) (buckets * 4)
+              next = min (max 1 $ longest `div` width) (buckets * 4)
            in (lower, upper, endMode) : go next lower ExclusiveEnd
 
 
