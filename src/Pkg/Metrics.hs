@@ -404,7 +404,8 @@ otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothi
 {-# NOINLINE otlpOversizeRejected #-}
 
 
--- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit'.
+-- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit', or
+-- (gRPC) because the export was not fully received in time.
 otlpDecodeBusyRejected :: Counter Int64
 otlpDecodeBusyRejected = mkCounter "monoscope.ingest.otlp.decode_busy_rejected" Nothing
 {-# NOINLINE otlpDecodeBusyRejected #-}
