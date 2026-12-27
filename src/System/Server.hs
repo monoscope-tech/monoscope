@@ -296,6 +296,7 @@ liveTailConsumer appLogger env tp topic = do
           <> KC.clientId (KC.ClientId ("mono-live-tail-" <> nonce))
           <> KC.noAutoCommit
           <> foldMap (uncurry KC.extraProp) (Queue.kafkaSaslExtraProps env.config)
+          <> Queue.singlePoll
       sub = KC.topics [KT.TopicName topic] <> KC.offsetReset KC.Latest
   Safe.bracket (KC.newConsumer props sub) (either (const pass) (void . KC.closeConsumer)) \case
     Left e -> liveTailLog appLogger "live_tail: consumer failed to start" (AE.object ["error" AE..= show @Text e])

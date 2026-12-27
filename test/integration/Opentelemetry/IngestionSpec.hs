@@ -1231,7 +1231,7 @@ spec = do
         address <- toText <$> IO.hGetLine (Process.getStdout broker)
         let props = K.brokersList [K.BrokerAddress address] <> K.groupId (K.ConsumerGroupId "parking-delivery-regression") <> K.logLevel K.KafkaLogEmerg <> K.noAutoCommit <> K.extraProp "session.timeout.ms" "6000" <> K.extraProp "heartbeat.interval.ms" "1000"
             withConsumer :: Text -> (K.KafkaConsumer -> IO a) -> IO a
-            withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify")) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
+            withConsumer topic = bracket (either throwIO pure =<< K.newConsumer (props <> K.groupId (K.ConsumerGroupId $ "parking-delivery-regression" <> if topic == parking then "" else "-verify") <> K.callbackPollMode K.CallbackPollModeSync) (K.topics [K.TopicName topic] <> K.offsetReset K.Earliest)) (void . K.closeConsumer)
             -- Each probe joins and abandons the replay's group mid-join; the mock coordinator then holds the next
             -- join (and this probe's offset fetch) until that ghost member's session expires.
             committed = withConsumer parking \consumer -> map (.tpOffset) <$> (either throwIO pure =<< K.committed consumer (K.Timeout 15000) [(K.TopicName parking, K.PartitionId 0)])
@@ -1248,9 +1248,7 @@ spec = do
         bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
           publish "first"
           control "fail"
-          -- A replay that polled nothing never attempted the delivery this checks (CI, 272621731).
-          let attempt = timeout 20_000_000 (run producer 1)
-          outcome <- attempt >>= \result -> if result == Just (Right 0) then attempt else pure result
+          outcome <- timeout 20_000_000 $ run producer 1
           committed `shouldReturn` [K.PartitionOffsetInvalid]
           outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
           control "allow"
