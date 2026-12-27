@@ -114,12 +114,15 @@ withSpan_ name attrs action = withSpan name attrs $ const action
 
 -- | A wrapper that runs an action on another thread under this thread's OTel context.
 -- Without it, hasql/inSpan spans emitted there have no parent because
--- 'Context.ThreadLocal' is keyed by 'ThreadId'. The detach token returned by
--- 'attachContext' is restored on exit so the entry doesn't linger on a pooled thread.
+-- 'Context.ThreadLocal' is keyed by 'ThreadId'.
 carryCtx :: IOE :> es => Eff es (Eff es a -> Eff es a)
-carryCtx = do
-  ctx <- liftIO Context.getContext
-  pure $ bracket (liftIO $ Context.attachContext ctx) (liftIO . Context.detachContext) . const
+carryCtx = underCtx <$> liftIO Context.getContext
+
+
+-- | Run an action under @ctx@, then put the thread's own context back. Not attach/detach: a traced http-client
+-- request attaches twice and detaches once, so the detach here would report a mismatch.
+underCtx :: MonadUnliftIO m => Context.Context -> m a -> m a
+underCtx ctx = bracket (Context.getAndAdjustContext $ const ctx) (Context.adjustContext . const) . const
 
 
 -- | 'concurrently', both under this thread's OTel context.
@@ -156,9 +159,7 @@ cronCheckin slug action = withSpan "cron.checkin" [("monitor.slug", OA.toAttribu
 -- as an N+1. The fiber's own context is restored afterwards.
 inRootSpan :: TracerProvider -> Text -> IO a -> NotInstrumented (IO a)
 inRootSpan tp name act =
-  bracket (Context.attachContext Context.empty) Context.detachContext
-    $ const
-    $ spanIO tp Internal name [] (const act)
+  underCtx Context.empty $ spanIO tp Internal name [] (const act)
 
 
 -- | Fire-and-forget a task that must outlive the current request (e.g. Slack/Twilio
