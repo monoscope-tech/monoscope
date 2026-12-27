@@ -492,6 +492,11 @@ spec = around withTestResources do
       -- A crashed case has no scores, so the SDK's pass rate leaves it out; the run must still say so.
       ingestSpanReq tr $ mkSpanRequest "e2" "c2f" (Just "c2") "case: {case_name}" [] (Just $ defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR & PTF.message .~ "context length exceeded") [mkAttr "case_name" "crashes", mkAttr "inputs" "x"] (mkResource apiKey []) (addUTCTime (-59) now)
       run "e3" "c3" "other" (addUTCTime (-90) now) "1" [("steady", "42", exact "true", recall "1")]
+      -- conversations_leaveOutExperiments: an instrumented agent's calls join the run's trace, which read as one conversation asking every case.
+      forM_ ([("e2", "asked-by-run", -58), ("t9", "asked-by-user", -57)] :: [(Text, Text, NominalDiffTime)]) \(trId, conv, at) ->
+        ingestSpanLinked tr apiKey trId ("m" <> trId) (guard (trId == "e2") $> "c21") "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] (addUTCTime at now)
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      map (.key) (toList asked.rows) `shouldBe` ["asked-by-user"]
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       [(e.name, e.dataset, e.cases, e.passRate, e.crashed) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67, 1), ("run e3", Just "other", Just 1, Just 1, 0), ("run e1", Just "refunds", Just 3, Just 0.5, 0)]
       detail <- open (pad "c2") Nothing

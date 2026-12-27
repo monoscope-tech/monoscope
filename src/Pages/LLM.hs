@@ -224,8 +224,14 @@ wholeHourWindow = 6 * 3600
 -- | The window's units, one per trace. A window of six hours or more starts on its hour: its oldest
 -- partial hour would otherwise be read raw on every refresh, and a week back that is a 10-60s scan
 -- of cold storage (2026-11-22's burst).
-windowUnits :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> TimePicker.TimeWindow -> Eff es [Unit]
-windowUnits pid window = tierUnits pid (unitsStart window) window.toTime
+--
+-- An experiment's trace holds every case it asked, so it would read as one long conversation.
+windowUnits :: (Concurrent :> es, Labeled "timefusion" Hasql :> es) => Projects.ProjectId -> TimePicker.TimeWindow -> Eff es [Unit]
+windowUnits pid window = do
+  (units, experiments) <- concurrently (tierUnits pid start window.toTime) (Evals.experimentTraces pid start window.toTime)
+  pure $ filter (not . (`S.member` experiments) . (.unit)) units
+  where
+    start = unitsStart window
 
 
 unitsStart :: TimePicker.TimeWindow -> UTCTime
@@ -1118,7 +1124,7 @@ selectVerdicts pid keys =
 -- off), then one decision request per conversation,
 -- asking every eval pending for it at once. A conversation waits until it has gone quiet, since it is
 -- checked once. Verdicts are sent as events, for monitors and dashboards to read.
-evaluateSignals :: (DB es, ELLM.LLM :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Sleep :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
+evaluateSignals :: (Concurrent :> es, DB es, ELLM.LLM :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Sleep :> es, Time.Time :> es) => Projects.ProjectId -> Eff es ()
 evaluateSignals pid = do
   signals <- selectSignals pid
   now <- Time.currentTime
