@@ -177,16 +177,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     tar -xzf "$archive" --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_${arch}/bin/gh" && \
     gh pr edit --help | grep -- --attach >/dev/null
 
+# Debian 12's librdkafka 2.0.2 can skip messages when a batch consumer pauses and resumes (fixed in 2.1.0).
+# Same soname, so only the runtime changes: the server still compiles against Debian's headers.
+FROM scratch AS librdkafka-amd64
+ADD --checksum=sha256:2e2c435925de858698bb1b93bac8b08b4a5ba086053439f51265b8f72045e1cd https://packages.confluent.io/clients/deb/pool/main/libr/librdkafka/librdkafka1_2.16.0-1.cflt~deb12_amd64.deb /librdkafka1.deb
+FROM scratch AS librdkafka-arm64
+ADD --checksum=sha256:221f86c4b3d139a4b3c0eb28d35525e56a46687d99e58b42b0eb643fcd10b1b4 https://packages.confluent.io/clients/deb/pool/main/libr/librdkafka/librdkafka1_2.16.0-1.cflt~deb12_arm64.deb /librdkafka1.deb
+# hadolint ignore=DL3006
+FROM librdkafka-${TARGETARCH} AS librdkafka
+
 # Default server runtime; VM dependencies are only in the optional target below.
 FROM ${RUNTIME_IMAGE} AS runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install runtime dependencies
 # Graphics libs needed for @napi-rs/canvas in chart-cli
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=from=librdkafka,target=/pkg apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates \
   libgmp10 \
-  librdkafka1 \
+  /pkg/librdkafka1.deb \
   libpq5 \
   libsnappy1v5 \
   liblz4-1 \
