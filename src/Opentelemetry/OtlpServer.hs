@@ -255,7 +255,7 @@ ingestOtelRecords appCtx caches records = do
   -- so retry IDs stay independent of the current endpoint-template cache.
   -- Sample before hashing: hashes for rows sampling drops are wasted work.
   -- Placed after minting: a refreshed GeoIP database must not change a replayed record's id.
-  minted <- placeRecords appCtx.geoDb . stampHashesAtIngest caches <$> sampleSpans caches (Telemetry.mintOtelLogIds stamped)
+  minted <- placeRecords appCtx.geoDb . stampHashesAtIngest caches <$> sampleSpans appCtx.ingestBudget caches (Telemetry.mintOtelLogIds stamped)
   -- Live Tail, before the durable write: the whole point is that a browser sees the log
   -- sooner than a query could return it. Runs after minting so the streamed row carries the
   -- same id the stored row will, and so "open the full record" resolves once the write lands.
@@ -273,7 +273,7 @@ insertMetrics
   -> HM.HashMap Projects.ProjectId Projects.ProjectCache
   -> V.Vector Telemetry.MetricRecord
   -> Eff es (Either Telemetry.WriteFailure ())
-insertMetrics appCtx caches = Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes <=< sampleMetrics caches
+insertMetrics appCtx caches = Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes <=< sampleMetrics appCtx.ingestBudget caches
 
 
 -- | Hand each project's records to its active Live Tail subscriptions.

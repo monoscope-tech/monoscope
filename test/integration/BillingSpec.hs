@@ -74,6 +74,7 @@ import Servant.API.UVerb (matchUnion)
 import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
+import System.Timeout qualified as Timeout
 import System.Types (ATBackgroundCtx, Done (..), RespHeaders, atAuthToBaseTest)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
@@ -1113,6 +1114,26 @@ spec = around withTestResources do
     let ghost = UUIDId (fromMaybe UUID.nil $ UUID.fromString "00000000-0000-4000-8000-00000000dead")
     runQueryEffect tr $ Projects.sampleUnderLock frozenTime [] (const ((), [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]))
     dbQuery tr [sql|SELECT SUM(seen)::INT, SUM(kept)::INT FROM projects.ingest_sampling WHERE project_id = ?|] (Only real) `shouldReturn` [(1 :: Int, 1)]
+
+  -- samplingLock_waitersHoldThePool: every batch of a busy capped project waited for its lock on a connection of the
+  -- pool the web and every other project use.
+  it "batches of one capped project waiting to be sampled hold one connection between them" \tr0 -> do
+    (trC, pid, key) <- cappedExpecting tr0 0
+    let send tr body = runTestBg frozenTime tr $ OtlpServer.processLogsRequest Nothing (createOtelLogAtTime key [body] frozenTime)
+    send trC "first"
+    bracket (mkHasqlPool 2 trC.trConnStr) OHasql.release \pool -> do
+      let tr = trC{trATCtx = trC.trATCtx{Config.hasqlPool = pool}}
+          waiting = dbOne @_ @Int tr "SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory' AND NOT granted" ()
+      withAsync (withResource tr.trPool \c -> PGS.withTransaction c do
+        _ :: [Only Text] <- PGS.query c "SELECT pg_advisory_xact_lock(hashtextextended('ingest_sampling:' || ?::text, 0))::text" (Only pid)
+        threadDelay 8_000_000) \_ -> do
+        threadDelay 500_000
+        withAsync (concurrently (send tr "second") (send tr "third")) \both -> do
+          eventually waiting (> 0) >>= (`shouldSatisfy` (> 0))
+          threadDelay 1_000_000
+          Timeout.timeout 3_000_000 (runQueryEffect tr $ Projects.samplingToday testPid frozenTime) >>= (`shouldSatisfy` isJust)
+          void $ wait both
+    logCount trC pid `shouldReturn` 3
 
   -- Past its budget a capped project keeps a share paced across the day, each kept record
   -- weighted by how many it stands for. The bounds are statistical.

@@ -157,7 +157,7 @@ processMessages msgs attrs =
     case mWrite of
       Nothing -> pure $ Right (rAckIds, poison)
       Just (projectCaches, paired) -> Metrics.timed Metrics.ingestWriteHist [] do
-        rows <- stampHashesAtIngest projectCaches <$> sampleSpans projectCaches (V.map (\(_, _, s) -> s) paired)
+        rows <- stampHashesAtIngest projectCaches <$> sampleSpans appCtx.ingestBudget projectCaches (V.map (\(_, _, s) -> s) paired)
         let write = Telemetry.insertAndHandOff appCtx.timefusionWrite appCtx.extractionWorker projectCaches
         writeIsolating "pubsub" (rAckIds, poison) (write rows) [(ackId, raw, write $ V.filter ((== s.id) . (.id)) rows) | (ackId, raw, s) <- V.toList paired]
 
@@ -190,18 +190,19 @@ overFreeTierQuota cache = any ((cache.row.dailyUsage >=) . IngestBudget.hardCap)
 -- what it stands for can be counted back up.
 sampleCapped
   :: (DB es, IOE :> es, Time :> es)
-  => (r -> Text)
+  => IngestBudget.IngestBudget
+  -> (r -> Text)
   -> (r -> Bool)
   -> (r -> Text)
   -> (Double -> r -> r)
   -> HM.HashMap Projects.ProjectId Projects.ProjectCache
   -> V.Vector r
   -> Eff es (V.Vector r)
-sampleCapped projectOf isError keyOf stamp caches records
+sampleCapped ingest projectOf isError keyOf stamp caches records
   | HM.null capped = pure records
   | otherwise = do
       now <- currentTime
-      (judged, total) <- Projects.sampleUnderLock now (V.fromList $ HM.keys capped) \tallies ->
+      (judged, total) <- IngestBudget.samplingAlone ingest (HashSet.map (.unwrap) $ HM.keysSet capped) $ Projects.sampleUnderLock now (V.fromList $ HM.keys capped) \tallies ->
         let pools pid = (HM.findWithDefault def (pid, False) tallies, HM.findWithDefault def (pid, True) tallies)
             -- Keyed by the id's text, which records carry, so uncapped records cost one lookup.
             rateOf = HM.fromList [(pid.toText, (pid, IngestBudget.rates now budget cache.row.dailyUsage (pools pid))) | (pid, (cache, budget)) <- HM.toList capped]
@@ -223,9 +224,10 @@ sampleCapped projectOf isError keyOf stamp caches records
 
 -- | 'sampleCapped' for spans and logs: a trace is kept or dropped whole, and a kept record
 -- carries @monoscope.sample_weight@.
-sampleSpans :: (DB es, IOE :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.OtelLogsAndSpans -> Eff es (V.Vector Telemetry.OtelLogsAndSpans)
-sampleSpans =
+sampleSpans :: (DB es, IOE :> es, Time :> es) => IngestBudget.IngestBudget -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.OtelLogsAndSpans -> Eff es (V.Vector Telemetry.OtelLogsAndSpans)
+sampleSpans ingest =
   sampleCapped
+    ingest
     (.project_id)
     Telemetry.isErrorRecord
     (\r -> fromMaybe r.id (Telemetry.traceIdOf r))
@@ -235,8 +237,8 @@ sampleSpans =
 -- | 'sampleCapped' for metrics: a series is kept or dropped whole, so no kept series has holes.
 -- Points carry no weight; a series stands for itself. Metrics share the events pool with
 -- non-error logs and spans.
-sampleMetrics :: (DB es, IOE :> es, Time :> es) => HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.MetricRecord -> Eff es (V.Vector Telemetry.MetricRecord)
-sampleMetrics = sampleCapped (UUID.toText . (.projectId)) (const False) Telemetry.metricSeriesId (\_ r -> r)
+sampleMetrics :: (DB es, IOE :> es, Time :> es) => IngestBudget.IngestBudget -> HM.HashMap Projects.ProjectId Projects.ProjectCache -> V.Vector Telemetry.MetricRecord -> Eff es (V.Vector Telemetry.MetricRecord)
+sampleMetrics ingest = sampleCapped ingest (UUID.toText . (.projectId)) (const False) Telemetry.metricSeriesId (\_ r -> r)
 
 
 -- | Project cache lookup, memoized in the shared cache. A capped entry expires after 5 minutes
