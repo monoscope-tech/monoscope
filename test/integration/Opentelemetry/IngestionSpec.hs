@@ -526,8 +526,8 @@ spec = do
           stamp = Just . toText . iso8601Show . daysAgo
           event d attrs isError = ingestSessionEvent tr key "GET /long" (("session.id", "long") : attrs) ("error" <$ guard isError) (daysAgo d)
           sessionsOver from = call tr (Log.logSessionsH spid Nothing Nothing (stamp from) (stamp 0) Nothing Nothing Nothing)
-      event 5 [("user.id", "u1")] False
-      event 3 [] True
+      event 5 [("user.id", "u1"), ("url.path", "/first")] False
+      event 3 [("url.path", "/later"), ("user_agent.original", "Mozilla/5.0 Later")] True
       event 2.5 [("user.email", "long@example.com")] False
       event 0 [] True
       ingestSessionEvent tr key "GET /short" [("session.id", "short")] Nothing (daysAgo 1)
@@ -536,6 +536,8 @@ spec = do
       (total, (.totalEvents) <$> summaryM, (.erroredSessions) <$> summaryM) `shouldBe` (2, Just 5, Just 1)
       [(r.eventCount, r.errorCount, r.userId, r.userEmail, r.firstSeen, length r.services) | r <- V.toList rows, r.sessionId == "long"]
         `shouldBe` [(4, 2, Just "u1", Just "long@example.com", daysAgo 5, 1)]
+      -- First values come from the oldest piece that has one.
+      [(r.landingUrl, r.userAgent) | r <- V.toList rows, r.sessionId == "long"] `shouldBe` [(Just "/first", Just "Mozilla/5.0 Later")]
       Log.SessionsView _ short _ <- sessionsOver 1.5
       sort (V.toList $ (\r -> (r.sessionId, r.eventCount)) <$> short) `shouldBe` [("long", 1), ("short", 1)]
 
