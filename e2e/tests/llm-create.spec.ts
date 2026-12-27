@@ -48,6 +48,20 @@ test('a demo visitor who tries or creates an eval is offered sign-up, and keeps 
   await expect(about).toHaveValue('Every reply is kind.');
 });
 
+test('a ready-made eval is added with one click', async ({ page, baseURL }) => {
+  test.skip(!process.env.E2E_BASE_URL, 'Requires a disposable fixture database');
+  await asDemoAdmin(page, baseURL!);
+  const wipe = () => sql(`DELETE FROM apis.llm_signals WHERE project_id='${DEMO_PROJECT}' AND name='Answer is correct'`);
+  wipe();
+  try {
+    await page.goto(llm('evals'));
+    const add = page.getByRole('button', { name: 'Add Answer is correct' });
+    await add.click();
+    await expect(page.getByRole('button', { name: 'Edit Answer is correct' })).toBeVisible();
+    await expect(add).toBeHidden();
+  } finally { wipe(); }
+});
+
 test('a starter prompt fills its name and template', async ({ page }) => {
   await page.goto(llm('prompts'));
   await page.locator('#prompt-name').waitFor({ state: 'attached' });
