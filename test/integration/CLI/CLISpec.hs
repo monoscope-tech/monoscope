@@ -181,7 +181,8 @@ spec = around withCliResources $ describe "CLI" do
             ]
             \(args, message) -> do
               (ec, _, err) <- run args
-              (args, ec == ExitSuccess, message `T.isInfixOf` err) `shouldBe` (args, False, True)
+              (args, ec) `shouldSatisfy` ((/= ExitSuccess) . snd)
+              err `shouldSatisfy` T.isInfixOf message
           schema <- runJson ["schema"]
           let fields = foldMap KM.toList (schema ^? key "fields" . _Object)
           map fst fields `shouldSatisfy` elem "resource.service.name"
@@ -190,7 +191,8 @@ spec = around withCliResources $ describe "CLI" do
           serviceFacets <- runJson ["facets", "resource.service.name", "--top", "3"]
           foldMap KM.keys (serviceFacets ^? _Object) `shouldSatisfy` all (`elem` ["resource.service.name", "source"])
           length (serviceFacets ^.. key "resource.service.name" . values) `shouldSatisfy` (<= 3)
-    lookupEnv "MONOSCOPE_API_KEY" >>= \case
+    -- A pull request from a fork gets the secret as an empty string.
+    mfilter (not . null) <$> lookupEnv "MONOSCOPE_API_KEY" >>= \case
       Nothing -> do
         apiKey <- createTestAPIKey tr testPid "binary-e2e"
         withLiveServer tr \port -> walk ("http://127.0.0.1:" <> show port) (toString apiKey) (UUID.toString UUID.nil)
