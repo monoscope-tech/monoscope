@@ -1334,6 +1334,18 @@ spec = do
       ordNub [(logField "topic" l, logField "partition" l, logField "lag" l) | l <- logsNamed "kafka.consumer.partition_silent" logs]
         `shouldMatchList` [(Just "otlp_metrics", Just (AE.Number 0), Just (AE.Number 3)), (Just "otlp_traces", Just (AE.Number 0), Just (AE.Number 5))]
 
+    -- The Error effect throws asynchronously, so a handler for ordinary exceptions let it end the consumer.
+    it "watchPartitions_kafkaLookupFails_keepsWatching" \tr -> do
+      bVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList []) (offsets [0 .. 4]) emptyBroker
+      asked <- newTVarIO (0 :: Int)
+      let ends _ _ = do
+            n <- atomically $ stateTVar asked \n -> (n, n + 1)
+            if n == 0 then throwError K.KafkaInvalidReturnValue else pure (K.Offset 0, K.Offset 5)
+      (_, logs) <- withCapturedLogs tr \logged ->
+        timeout 1_000_000 $ runBackground logged.trLogger logged.trATCtx logged.trTracerProvider $ void $ runErrorNoCallStack @K.KafkaError $ runMockProducer bVar $ runMockConsumer ["otlp_logs"] bVar $ Queue.watchPartitions 10_000 "test-client" ends
+      length (logsNamed "kafka.consumer.partition_watch_failed" logs) `shouldBe` 1
+      logsNamed "kafka.consumer.partition_silent" logs `shouldSatisfy` not . null
+
     it "kafka commits: contiguous watermark, DLQ flushed before commit, incomplete-ack chunks reseeked, chunks concurrent, capacity shared across consumers" \tr -> do
       let committedTo n bVar = readTVar bVar >>= \b -> check (Map.lookup ("otlp_logs", 0) b.committed == Just n)
           ackAll tuples _ = pure (Right (map fst tuples, []))
