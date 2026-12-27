@@ -177,9 +177,12 @@ spec = around withTestResources do
           history = LLM.conversationHistory $ map asked [1 .. 150 :: Int]
       timeout 20_000_000 (evaluateWHNF $ length history) `shouldReturn` Just 150_000
       -- judge_seesWhatTheToolsReturned: results were cut at 200 characters, so no eval could tell a true reply from a false one.
-      let returned count = LLM.conversationHistory [(asked 1){GenAIMessages.attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= AE.toJSON @[AE.Value] [AE.object ["role" AE..= ("tool" :: Text), "parts" AE..= AE.toJSON @[AE.Value] [AE.object ["type" AE..= ("tool_call_response" :: Text), "response" AE..= (T.replicate 5000 "x" <> "END" <> show @Text n)]]] | n <- [1 .. count :: Int]]]])}]
+      let carrying replies n = (asked n){GenAIMessages.attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= AE.toJSON @[AE.Value] [AE.object ["role" AE..= ("tool" :: Text), "parts" AE..= AE.toJSON @[AE.Value] [AE.object ["type" AE..= ("tool_call_response" :: Text), "response" AE..= (T.replicate 5000 "x" <> "END" <> r)]]] | r <- replies]]])}
+          returned count = LLM.conversationHistory [carrying (map show [1 .. count :: Int]) 1]
           whole = length . filter (T.isInfixOf "END" . snd)
       (whole $ returned 3, sum $ map (T.length . snd) $ returned 100) `shouldSatisfy` \(shown, crowded) -> shown == 3 && crowded < 25_000
+      -- distinctResults_sameOpening_areBothShown: a price list in euros was hidden as a repeat of the one in dollars.
+      whole (LLM.conversationHistory [carrying ["USD"] 1, carrying ["EUR"] 2]) `shouldBe` 2
 
     it "keeps each trace-less Claude Code session its own conversation, and leaves look-alike app logs alone" \tr -> do
       pid <- createTestProject tr "Claude Code"
