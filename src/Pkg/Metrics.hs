@@ -58,6 +58,7 @@ module Pkg.Metrics (
   mcpOAuthGrants,
   mcpRelayCalls,
   drainFlushesCompleted,
+  drainFlushesDropped,
   drainSpansFlushed,
   drainPatternsPersisted,
 
@@ -493,6 +494,12 @@ apiKeyInvalidationListenerFailed = mkCounter "monoscope.api_key.invalidation_lis
 drainFlushesCompleted :: Counter Int64
 drainFlushesCompleted = mkCounter "monoscope.drain.flushes.completed" Nothing
 {-# NOINLINE drainFlushesCompleted #-}
+
+
+-- | Buffers refused by a full drain queue; their spans stay stored without a pattern.
+drainFlushesDropped :: Counter Int64
+drainFlushesDropped = mkCounter "monoscope.drain.flushes.dropped" Nothing
+{-# NOINLINE drainFlushesDropped #-}
 
 
 drainSpansFlushed :: Counter Int64

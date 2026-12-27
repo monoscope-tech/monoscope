@@ -196,8 +196,7 @@ spec = around withTestResources do
     shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
     let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
         task pid = ExtractionWorker.DrainFlushTask{projectId = pid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
-    -- One project may hold only half the queue, so two fill it.
-    for_ [testPid, UUIDId (UUID.fromWords 1 2 3 4)] \pid -> replicateM_ 16 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ (task pid)) `shouldReturn` True
+    for_ [1 .. 32] \n -> atomically (ExtractionWorker.enqueueWork shard.drainFlushQ (task $ UUIDId $ UUID.fromWords 1 2 3 n)) `shouldReturn` True
     let refill = ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
     refill
     atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining
@@ -216,6 +215,32 @@ spec = around withTestResources do
     readTVarIO processed `shouldReturn` 72
     readIORef worker.droppedFlushTasks `shouldReturn` 40
     HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
+
+  -- extractionQueue_twoBusyProjects_refuseAThird: each could hold half the queue, so two filled it.
+  it "extraction queues keep room for a project holding nothing, and one project may hold half" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let pid = UUIDId . UUID.fromWords 1 2 3
+        offer p = atomically $ ExtractionWorker.enqueueWork shard.drainFlushQ ExtractionWorker.DrainFlushTask{projectId = p, serviceName = "s", spans = [], flushedAt = frozenTime}
+    replicateM 17 (offer $ pid 1) `shouldReturn` (replicate 16 True <> [False])
+    replicateM_ 16 $ offer $ pid 2
+    offer (pid 3) `shouldReturn` True
+
+  -- drainBuffers_futureTimestamps_escapeTheBound: a buffer aged from its spans' own times, and the bound gave up at
+  -- the first refused flush, so spans dated ahead stayed in memory.
+  it "drain buffers age from arrival, and the span bound holds while the flush queue is full" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let ahead = ExtractionWorker.BufferedSpan{eventId = "e", spanCtxId = "s", traceId = "t", timestamp = addUTCTime 3600 frozenTime, summary = "ahead", isError = False}
+        buffer pid n = ExtractionWorker.appendBufferedSpans shard pid 1000 frozenTime worker.droppedFlushTasks [("service-" <> show i, ahead) | i <- [1 .. n :: Int]]
+        held = sum . map (.spanCount) . HM.elems <$> readIORef shard.drainBuffers
+    buffer testPid 1
+    ExtractionWorker.collectAgedFlushes worker 60 (addUTCTime 120 frozenTime)
+    held `shouldReturn` 0
+    buffer testPid 40
+    ExtractionWorker.enforceBufferBound worker 10 frozenTime
+    held `shouldReturn` 10
+    readIORef worker.droppedFlushTasks >>= (`shouldSatisfy` (> 0))
 
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs
   -- from before the restart stayed locked for the job timeout, stalling every review waiting on them.
