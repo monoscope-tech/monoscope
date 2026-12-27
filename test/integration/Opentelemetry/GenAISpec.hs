@@ -286,6 +286,8 @@ spec = around withTestResources do
       -- Judged once; the running and message-less conversations are not scored, and a coin flip is not a failure.
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
       renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "Is not true", "New eval"]
+      -- readyMade_isOneClick: a tested eval is added as it stands, and is not offered once the project has it.
+      renderT scoresBody `shouldSatisfy` \html -> "Add Answer is correct" `T.isInfixOf` html && not ("Add Request resolved" `T.isInfixOf` html)
       -- evalForm_saysWhatRuns: it promised "every conversation" and results "in a minute", while a run skips live conversations and stops at 20.
       renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"Every question the user asked had its answer.\""]
       -- runNow_outsideSummary: a button inside a summary is not a control of its own to assistive tech.

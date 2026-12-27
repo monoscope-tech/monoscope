@@ -632,7 +632,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , rows = V.fromList $ sortWith (Down . (.flagged)) $ rows <> builtIn
               , features =
                   base.features
-                    { header = base.features.header <> Just (div_ [class_ "mt-3"] $ newEval_ (null rows) (null described) >> mapM_ editEval_ described)
+                    { header = base.features.header <> Just (div_ [class_ "mt-3 flex flex-col gap-3"] $ readyMade_ (map (.name) described) >> newEval_ (null rows) (null described) >> mapM_ editEval_ described)
                     , rowLink = Just (.url)
                     , resultSummary = Just $ countNoun (length rows + length builtIn) "eval" <> " · " <> countNoun (length conversations) "conversation" <> capped
                     }
@@ -716,6 +716,17 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       , col "" (maybe (span_ [class_ "sr-only"] "No actions") (\s -> div_ [class_ "flex justify-end"] $ dialogTrigger_ (editDialog s) [class_ "btn btn-xs btn-ghost", Aria.label_ $ "Edit " <> s.name] (faSprite_ "pen-to-square" "regular" "h-3.5 w-3.5") >> deleteSignal_ pid s) . (.described)) & withAttrs [class_ "w-20 text-right"]
       ]
 
+    -- The examples tested on real conversations, added as they stand; one the project has is not offered.
+    readyMade_ :: [Text] -> Html ()
+    readyMade_ existing = whenJust (nonEmpty [e | (_, _, rows) <- examples, e@(_, name, _) <- rows, name `elem` ["Answer is correct", "Request resolved"], T.toLower name `notElem` map T.toLower existing]) \ready ->
+      div_ [class_ "flex flex-wrap items-center gap-2", role_ "group", Aria.label_ "Ready-made evals"] do
+        span_ [class_ "text-xs font-medium text-textStrong"] "Ready-made"
+        forM_ ready \(kind, name, description) ->
+          button_ [type_ "button", class_ "btn btn-sm", Aria.label_ $ "Add " <> name, data_ "tippy-content" description, hxPost_ (urls.traces pid).llmSignalPost, hxVals_ $ encodeText $ M.fromList [("kind" :: Text, toUrlPiece kind), ("name", name), ("description", description)], hxSwap_ "none", term "hx-disable" "this"]
+            $ faSprite_ "plus" "regular" "h-3 w-3"
+            >> toHtml name
+        infoTip_ "ready-usage" "ready-made evals" "Flags conversations that fail the check, from the next run on. Each result counts as one event towards your plan."
+
     -- The form that describes an eval, with examples that fill it; the project's first (@isFirst@) has nothing to run yet.
     newEval_ :: Bool -> Bool -> Html ()
     newEval_ open isFirst = div_ [class_ "relative"] do
@@ -780,7 +791,8 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         ( "What the assistant says"
         , "sm:col-span-2 sm:grid-cols-2"
         ,
-          [ (Decisions.KindJudge, "Request resolved", "By the end of the conversation, every question the user asked had its answer and every request was carried out. Asking the user for more details, or offering to help later, does not count.")
+          [ (Decisions.KindJudge, "Answer is correct", "What the assistant tells the user is true: it agrees with the results its tools returned and with the rest of its own reply.")
+          , (Decisions.KindJudge, "Request resolved", "By the end of the conversation, every question the user asked had its answer and every request was carried out. Asking the user for more details, or offering to help later, does not count.")
           , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
           , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
           , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
