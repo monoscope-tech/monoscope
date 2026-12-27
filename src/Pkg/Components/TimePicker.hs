@@ -15,6 +15,7 @@ module Pkg.Components.TimePicker (
 ) where
 
 import Data.Aeson qualified as AE
+import Data.Default (Default)
 import Data.List (lookup)
 import Data.Map qualified as Map
 import Data.Text qualified as T
@@ -46,7 +47,7 @@ data TimePicker = TimePicker
   , to :: Maybe Text
   }
   deriving (Generic, Show, THS.Lift)
-  deriving anyclass (NFData)
+  deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake TimePicker
 
 

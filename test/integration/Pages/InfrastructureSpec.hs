@@ -509,7 +509,7 @@ spec = do
       goldenParts "service-map-page"
         . ordNub
         $ tagsWith ["data-service-map", "global-service-map-data", "global-service-map-colors", "aria-label=\"Service colors\"", "data-service-color=", "data-menu-action=\"repositories\"", "aria-label=\"Filter services\""] mapHtml
-        <> tagsWith ["?env="] envHtml
+        <> tagsWith ["env="] envHtml
 
       -- An endpoint's map is a rollup read with one synthetic entry and its direct edge only.
       (ep, epKey) <- seeded "endpoint dependency rollup"
