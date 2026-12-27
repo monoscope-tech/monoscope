@@ -787,9 +787,11 @@ watchStep progress@(position, committed) (low, end) prev = PartitionWatch{progre
 watchPartitions :: Int -> Text -> (K.TopicName -> K.PartitionId -> ConsumerEff (K.Offset, K.Offset)) -> ConsumerEff Void
 watchPartitions interval clientId bounds = flip fix mempty \next seen -> do
   threadDelay interval
-  -- A failed sample must not end the consumer it watches.
-  next =<< handleAny (\e -> seen <$ LogBase.logAttention "kafka.consumer.partition_watch_failed" (AE.object ["client_id" AE..= clientId, "error" AE..= show @Text e])) (sample seen)
+  -- A failed sample must not end the consumer it watches. 'handleAny' misses the Error effect, which throws asynchronously.
+  next =<< handleAny (failed seen) (either (failed seen . snd) pure =<< tryError @K.KafkaError (sample seen))
   where
+    failed :: Show e => Map PartKey PartitionWatch -> e -> ConsumerEff (Map PartKey PartitionWatch)
+    failed seen e = seen <$ LogBase.logAttention "kafka.consumer.partition_watch_failed" (AE.object ["client_id" AE..= clientId, "error" AE..= show @Text e])
     offsetsOf tps = Map.fromList [((t.unTopicName, p), o) | K.TopicPartition t p (K.PartitionOffset o) <- tps]
     sample :: Map PartKey PartitionWatch -> ConsumerEff (Map PartKey PartitionWatch)
     sample seen = do
