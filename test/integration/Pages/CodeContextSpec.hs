@@ -1731,7 +1731,7 @@ spec = do
         pendingJobs tr >>= \queued -> [sid | BackgroundJobs.GitSyncPushRepository pid sid <- queued, pid == testPid] `shouldBe` [sync.id]
         firstRequests <- push "open"
         ((,) <$> (.pullRequestNumber) <*> (.lastError)) <$> syncById tr sync `shouldReturn` (Just 17, Nothing)
-        void $ call tr $ DashboardPage.dashboardRenamePatchH testPid did (DashboardPage.DashboardRenameForm "Updated overview" Nothing)
+        void $ call tr $ DashboardPage.dashboardRenamePatchH testPid did (DashboardPage.DashboardRenameForm "Updated overview" Nothing Nothing)
         secondRequests <- push "open"
         (.pullRequestNumber) <$> syncById tr sync `shouldReturn` Just 17
         length [() | (url, _) <- firstRequests <> secondRequests, "/pulls" `T.isSuffixOf` url] `shouldBe` 1

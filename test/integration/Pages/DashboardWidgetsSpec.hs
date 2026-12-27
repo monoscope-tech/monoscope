@@ -1388,7 +1388,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     void $ runTestBg frozenTime tr $ DashboardModel.deleteDashboardsByIds testPid [tagged]
 
     renamed <- titled "Test Dashboard"
-    void <$> call tr (Dashboards.dashboardRenamePatchH testPid renamed.id Dashboards.DashboardRenameForm{Dashboards.title = "Updated Dashboard", Dashboards.fileDir = Nothing}) `shouldReturn` Right ()
+    void <$> call tr (Dashboards.dashboardRenamePatchH testPid renamed.id Dashboards.DashboardRenameForm{Dashboards.title = "Updated Dashboard", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}) `shouldReturn` Right ()
     removed <- titled "Dashboard 1"
     show @Text <$> call tr (Dashboards.dashboardDeleteH testPid removed.id) `shouldReturn` "DashboardNoContent"
     _ <- titled "Updated Dashboard" >>= testServant tr . Dashboards.dashboardDuplicatePostH testPid . (.id)
@@ -1455,10 +1455,43 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     page `shouldContainAll` ["popovertarget=\"page-title-switcher\"", "/dashboards/" <> overview.toText <> "/switcher", "id=\"dashboards-modal\"", "id=\"projectsContainer\""]
     page `shouldNotSatisfy` T.isInfixOf "pageTitleSuffixText"
 
+  it "a dashboard tagged for a product lights that product in the sidebar, and Dashboards beside it" \tr -> do
+    dashId <- newDashboard tr testPid "" "Checkout vitals"
+    -- (current page, quieter parent) by menu label.
+    let lit page = (labels " active\"" page, labels " active-parent\"" page)
+        labels cls page = [T.replace "&amp;" "&" $ T.takeWhile (/= '"') $ snd $ T.breakOnEnd "aria-label=\"" tag | tag <- tagsWith [cls] page, "main-nav-link" `T.isInfixOf` tag]
+        opened = lit . renderT <$> call tr (Dashboards.dashboardGetH testPid dashId Nothing Nothing Nothing (Just "24H") Nothing [])
+        details tags = void <$> call tr (Dashboards.dashboardRenamePatchH testPid dashId Dashboards.DashboardRenameForm{Dashboards.title = "Checkout vitals", Dashboards.fileDir = Nothing, Dashboards.tags})
+        yaml tags = void $ testServant tr $ Dashboards.dashboardYamlPutH testPid dashId $ Dashboards.YamlForm $ "title: Checkout vitals\ntags: " <> tags <> "\nwidgets: []\n"
+        rum = (["Real User Monitoring"], ["Dashboards"])
+    opened `shouldReturn` (["Dashboards"], [])
+    details (Just " checkout, RUM,, checkout") `shouldReturn` Right ()
+    opened `shouldReturn` rum
+    details Nothing `shouldReturn` Right ()
+    opened `shouldReturn` rum
+    yaml "[llm, rum]"
+    opened `shouldReturn` (["LLM & Agents"], ["Dashboards"])
+    yaml "[]"
+    opened `shouldReturn` (["Dashboards"], [])
+    -- Every section tag names a real menu entry.
+    for_ BodyWrapper.dashboardSectionTags \(tag, section) -> do
+      details (Just tag) `shouldReturn` Right ()
+      opened `shouldReturn` ([section], ["Dashboards"])
+    -- A built-in dashboard follows its template's tags, whatever its row was created with.
+    rumId <- newDashboard tr testPid "" "RUM"
+    dbExec tr "UPDATE projects.dashboards SET base_template = 'rum.yaml', schema = NULL, tags = '{}' WHERE id = ?" (Only rumId)
+    lit . renderT <$> getTab tr rumId "overview" Nothing [] `shouldReturn` rum
+    listed <- renderT <$> call tr (Dashboards.dashboardsGetH testPid Nothing (Just "true") Nothing Nothing Nothing Nothing (Dashboards.DashboardFilters ["rum"]))
+    listed `shouldSatisfy` T.isInfixOf rumId.toText
+    summary <- toBaseServantResponse tr $ Api.apiDashboardGet testPid rumId
+    V.toList summary.summary.tags `shouldContain` ["rum"]
+    void $ toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Dashboards.dashboardDuplicatePostH testPid rumId
+    dbQuery tr "SELECT 'rum' = ANY(tags) FROM projects.dashboards WHERE project_id = ? AND id <> ?" (testPid, rumId) `shouldReturn` [Only True]
+
   it "built-in dashboards are read-only: render the shipped YAML over a frozen row, refuse every edit, duplicate into an editable copy" \tr -> do
     let status action = runAuthHandler tr $ catchError @Servant.ServerError (action $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)
         apiStatus action = toBaseServantResponse tr $ catchError @Servant.ServerError (action $> (200 :: Int)) (\_ err -> pure err.errHTTPCode)
-        renameForm = Dashboards.DashboardRenameForm{Dashboards.title = "Mine", Dashboards.fileDir = Nothing}
+        renameForm = Dashboards.DashboardRenameForm{Dashboards.title = "Mine", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
         tabWidgets = length . DashboardModel.allWidgets
         freeze did = dbExec tr "UPDATE projects.dashboards SET schema = '{\"title\":\"Frozen\",\"widgets\":[]}'::jsonb WHERE id = ?" (Only did)
     template <- maybe (fail "missing _overview.yaml") pure $ find ((== Just "_overview.yaml") . (.file)) dashboardTemplatesCompiled
@@ -1472,7 +1505,7 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     (shown.title, tabWidgets shown) `shouldBe` (template.title, tabWidgets template)
     page <- renderT <$> getTab tr did "overview" Nothing []
     page `shouldContainAll` [" data-read-only>", "Duplicate to edit"]
-    for_ ["Edit YAML", "Rename dashboard", "Add a new widget", "widget-order-trigger"] \t -> page `shouldNotSatisfy` T.isInfixOf t
+    for_ ["Edit YAML", "Edit details", "Add a new widget", "widget-order-trigger"] \t -> page `shouldNotSatisfy` T.isInfixOf t
     -- Its widget drawer reads the query but offers no save, and no monitor (refused below), even asked for it.
     drawer <- renderT <$> call tr (Dashboards.dashboardWidgetExpandGetH testPid did "errors-by-service" (Just "alerts"))
     drawer `shouldContainAll` [">Query</label>", "Read-only"]
@@ -1491,8 +1524,9 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     -- The YAML drawer's route never refuses: its status area says why nothing was saved.
     Done yamlSave <- call tr $ Dashboards.dashboardYamlPutH testPid did (Dashboards.YamlForm "title: Mine\nwidgets: []\n")
     yamlSave `shouldSatisfy` \case Dashboards.YamlReadOnly -> True; _ -> False
-    traverse apiStatus [void $ Api.apiDashboardPatch (Projects.ByApi "test") testPid did ApiTypes.DashboardPatch{ApiTypes.title = Just "Mine", ApiTypes.tags = Nothing, ApiTypes.teams = Nothing, ApiTypes.filePath = Nothing, ApiTypes.schema = Nothing}, void $ Api.apiDashboardWidgetUpsert testPid did (widgetOf Widget.WTStat "Nope")]
-      `shouldReturn` [403, 403]
+    let apiPatch title tags = void $ Api.apiDashboardPatch (Projects.ByApi "test") testPid did ApiTypes.DashboardPatch{ApiTypes.title, ApiTypes.tags, ApiTypes.teams = Nothing, ApiTypes.filePath = Nothing, ApiTypes.schema = Nothing}
+    traverse apiStatus [apiPatch (Just "Mine") Nothing, apiPatch Nothing (Just ["mine"]), void $ Api.apiDashboardWidgetUpsert testPid did (widgetOf Widget.WTStat "Nope")]
+      `shouldReturn` [403, 403, 403]
     -- Starring and saved views are not edits.
     _ <- testServant tr $ Dashboards.dashboardStarPostH testPid did
     void $ call tr $ Dashboards.dashboardViewPostH testPid did (Dashboards.DashboardViewForm "Mine" [])

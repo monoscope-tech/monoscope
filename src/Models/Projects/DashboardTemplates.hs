@@ -1,4 +1,4 @@
-module Models.Projects.DashboardTemplates (Templates, askTemplates, templateList, getDashboardTemplates, loadDashboardFromVM, detach, create, duplicate, ReadOnly (..), Editable, editableIn, requireEditable, updateSchema, updateTitle, dashboardTemplatesCompiled, templateTab) where
+module Models.Projects.DashboardTemplates (Templates, askTemplates, templateList, getDashboardTemplates, loadDashboardFromVM, withCurrentTags, detach, create, duplicate, ReadOnly (..), Editable, editableIn, requireEditable, updateSchema, updateTitle, updateTags, dashboardTemplatesCompiled, templateTab) where
 
 import Control.Lens ((%~))
 import Data.Aeson qualified as AE
@@ -7,6 +7,7 @@ import Data.FileEmbed (embedDir)
 import Data.Generics.Labels ()
 import Data.Map.Strict qualified as Map
 import Data.Time (UTCTime)
+import Data.Vector qualified as V
 import Effectful (Eff, IOE, type (:>))
 import Effectful.Error.Static (Error)
 import Effectful.Reader.Static (Reader, ask)
@@ -28,9 +29,14 @@ loadDashboardFromVM :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Maybe
 loadDashboardFromVM templates dashVM = Dashboards.readOnlyTemplate templates dashVM <|> (dashVM.schema <&> \d -> d{Dashboards.readOnly = Nothing}) <|> find (\d -> d.file == dashVM.baseTemplate) templates
 
 
+-- | A built-in's row keeps the tags it was created with; its template has today's.
+withCurrentTags :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Dashboards.DashboardVM
+withCurrentTags templates vm = maybe vm (\t -> vm{Dashboards.tags = V.fromList $ fold t.tags}) $ Dashboards.readOnlyTemplate templates vm
+
+
 -- | An editable copy's row: the dashboard as it renders, cut loose from its template.
 detach :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Dashboards.DashboardVM
-detach templates vm = vm{Dashboards.baseTemplate = Nothing, Dashboards.schema = loadDashboardFromVM templates vm <&> \d -> d{Dashboards.readOnly = Nothing}}
+detach templates vm = (withCurrentTags templates vm){Dashboards.baseTemplate = Nothing, Dashboards.schema = loadDashboardFromVM templates vm <&> \d -> d{Dashboards.readOnly = Nothing}}
 
 
 -- | The copier's own detached copy, outside any repository: a shared (repository, file) key is unique.
@@ -104,6 +110,10 @@ updateTitle :: DB es => Projects.AuditActor -> Editable -> Text -> Eff es ()
 updateTitle who (Editable vm) title = when (title /= vm.title) do
   Hasql.interpExecute_ [HI.sql| UPDATE projects.dashboards SET title = #{title} WHERE id = #{vm.id} |]
   Projects.logAuditAs who vm.projectId Projects.AEDashboardRenamed (Just $ Projects.AuditTarget Projects.ATDashboard vm.id.toText title) (Just $ AE.object ["from" AE..= vm.title])
+
+
+updateTags :: DB es => Editable -> [Text] -> Eff es ()
+updateTags (Editable vm) (V.fromList -> tags) = when (tags /= vm.tags) $ Hasql.interpExecute_ [HI.sql| UPDATE projects.dashboards SET tags = #{tags} WHERE id = #{vm.id} |]
 
 
 -- Embedded raw and decoded at runtime: a home-module splice here would have to link every page.
