@@ -410,7 +410,7 @@ instance Refusal UptimeRejection where
     BadHeader l -> "Headers are one \"Name: value\" per line; this one isn't: " <> l
     NoBodyToSearch -> "A HEAD response has no body to search; use GET or clear \"Response contains\""
     SecretHeadersMoved -> "Re-enter the masked header values to send them to a different host"
-    CheckLimitReached n -> "This plan allows " <> show n <> " uptime checks per project"
+    CheckLimitReached n -> PromCfg.uptimeLimitMessage n
 
 
 newtype UptimeList = UptimeList UptimeOverview

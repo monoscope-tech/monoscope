@@ -63,7 +63,7 @@ import System.Environment (setEnv, unsetEnv)
 import System.IO.Error (IOError, userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Server qualified as Server
-import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
+import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), Refusal (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
 import UnliftIO.Exception qualified as UnliftIO
 import Web.ApiHandlers qualified as ApiH
@@ -435,6 +435,25 @@ spec = describe "API v1" do
       runB (ApiH.apiMonitorCreate keyActor free (input 60 15)) `shouldThrow` anyException
       -- Past the cap, existing monitors still save.
       void $ runB $ ApiH.apiMonitorUpdate keyActor free hourly.id (input 120 15)
+      -- monitorLimits_holdOnEveryWritePath: the widget alert form and a widget copy saved past the plan.
+      let widgetAlert schedule = fmap (bimap refusalMessage (const ())) $ call tr $ DashPage.widgetAlertUpsertH free "w" Nothing $ fromRightShow $ Form.urlDecodeAsForm $ "widgetId=w&query=summarize%20count()&alertThreshold=1&direction=above" <> schedule
+      kept <- count free
+      widgetAlert "&frequency=60m&timeWindow=15m" `shouldReturn` Left "This plan allows 20 monitors per project"
+      board <- runB $ ApiH.apiDashboardApply keyActor free ApiT.DashboardYAMLDoc{ApiT.filePath = "limits.yaml", ApiT.title = Just "Limits", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def{Dashboards.widgets = [def{Widget.id = Just "w1", Widget.wType = Widget.WTTimeseries, Widget.title = Just "Calls", Widget.query = Just "summarize count()"}]}}
+      dbExec tr [sql|UPDATE monitors.query_monitors SET widget_id = 'w1', dashboard_id = ? WHERE id = ?|] (board.summary.id, hourly.id)
+      let copyWidget = bimap refusalMessage (const ()) <$> call tr (DashPage.dashboardDuplicateWidgetPostH free board.summary.id "w1" Nothing)
+      copyWidget `shouldReturn` Left "The alert on this widget can't be copied. This plan allows 20 monitors per project"
+      count free `shouldReturn` kept
+      dbExec tr [sql|DELETE FROM monitors.query_monitors WHERE project_id = ? AND id <> ?|] (free, hourly.id)
+      copyWidget `shouldReturn` Right ()
+      widgetAlert "&frequency=5m&timeWindow=15m" `shouldReturn` Left "This plan checks a monitor at most every 60 minutes"
+      widgetAlert "&frequency=60m&timeWindow=50000m" `shouldReturn` Left "A monitor's time window is at most 43200 minutes"
+      widgetAlert "&frequency=60m&timeWindow=15m" `shouldReturn` Right ()
+      -- A schedule saved before the limit still takes other edits, but not another one past it.
+      dbExec tr [sql|UPDATE monitors.query_monitors SET time_window_mins = 50000 WHERE id = ?|] (Only hourly.id)
+      void $ runB $ ApiH.apiMonitorUpdate keyActor free hourly.id (input 60 50000)
+      runB (ApiH.apiMonitorUpdate keyActor free hourly.id (input 60 50001)) `shouldThrow` anyException
+      runB (ApiH.apiMonitorUpdate keyActor free hourly.id (input 5 50000)) `shouldThrow` anyException
       -- 40 due monitors in one project don't push another project's one due monitor behind them.
       busy <- createTestProject tr "monitors-busy"
       quiet <- createTestProject tr "monitors-quiet"

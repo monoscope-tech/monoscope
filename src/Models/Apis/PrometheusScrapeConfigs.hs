@@ -6,6 +6,8 @@ module Models.Apis.PrometheusScrapeConfigs (
   UptimeSpec (..),
   insertUptime,
   ensureUptime,
+  uptimeLimitBreach,
+  uptimeLimitMessage,
   overdueConfigs,
   updateUptime,
   HttpMethod (..),
@@ -56,6 +58,7 @@ import Effectful.Time (Time)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers (TeamId)
+import Models.Projects.Projects (PlanLimits (..), projectLimits)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.HTTP.Client (Manager)
 import Network.Wreq (defaults, header)
@@ -240,7 +243,23 @@ insertUptimeSql cap pid u =
     <> uptimeCols
     <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
     <> uptimeVals u
-    <> [HI.sql| WHERE (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime') < #{cap}|]
+    <> [HI.sql| WHERE (^{uptimeCountSql pid}) < #{cap}|]
+
+
+uptimeCountSql :: Projects.ProjectId -> HI.Sql
+uptimeCountSql pid = [HI.sql|SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime'|]
+
+
+-- | The plan's number of uptime checks, once the project holds that many.
+uptimeLimitBreach :: DB es => Projects.ProjectId -> Eff es (Maybe Int)
+uptimeLimitBreach pid = do
+  cap <- (.uptimeChecks) <$> projectLimits pid
+  n <- fromMaybe 0 <$> Hasql.interpOne (uptimeCountSql pid)
+  pure $ cap <$ guard (n >= cap)
+
+
+uptimeLimitMessage :: Int -> Text
+uptimeLimitMessage n = "This plan allows " <> show n <> " uptime checks per project"
 
 
 -- | Edit an uptime check in place; history is keyed by id, so it carries over.

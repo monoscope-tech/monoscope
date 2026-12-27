@@ -73,6 +73,7 @@ module Models.Projects.Projects (
   freeTierDailyMaxEvents,
   PlanLimits (..),
   planLimits,
+  projectLimits,
   maxMonitorWindowMins,
   freeTierExceededMessage,
   freeTierDailyReplayBytes,
@@ -685,6 +686,10 @@ projectCols = columnsAs @Project "p"
 -- 'activeProjectById' is what those want.
 projectById :: DB es => ProjectId -> Eff es (Maybe Project)
 projectById pid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where id=#{pid}|]
+
+
+projectLimits :: DB es => ProjectId -> Eff es PlanLimits
+projectLimits pid = planLimits . maybe "" (.paymentPlan) <$> projectById pid
 
 
 -- | User identity in alerts is intentionally opt-out. The fallback keeps old

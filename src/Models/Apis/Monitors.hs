@@ -79,7 +79,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), logAuditAs, maxMonitorWindowMins, planLimits, PlanLimits (..))
+import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), logAuditAs, maxMonitorWindowMins, planLimits, PlanLimits (..), projectLimits)
 import Pkg.DeriveUtils (fairClaimSql, liveProjectSql, selectFrom, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..))
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
@@ -259,15 +259,21 @@ monitorLimitMessage = \case
   MonitorCapReached n -> "This plan allows " <> show n <> " monitors per project"
 
 
--- | The schedule is checked on every save, the count only for a new monitor.
-monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe MonitorLimit)
-monitorLimitBreach limits isNew qm
-  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
-  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just WindowTooLong
-  | not isNew = pure Nothing
-  | otherwise = do
-      n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
-      pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
+-- | What stops @qm@ being saved over @existing@. A schedule value saved before its limit stays until
+-- it is changed, and only a new monitor (or a deleted one brought back) counts against the plan.
+monitorLimitBreach :: DB es => Maybe QueryMonitor -> QueryMonitor -> Eff es (Maybe MonitorLimit)
+monitorLimitBreach existing qm = do
+  limits <- projectLimits qm.projectId
+  if
+    | changed (.checkIntervalMins), qm.checkIntervalMins < limits.minCheckIntervalMins -> pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
+    | changed (.timeWindowMins), qm.timeWindowMins > maxMonitorWindowMins -> pure $ Just WindowTooLong
+    | isJust saved -> pure Nothing
+    | otherwise -> do
+        n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
+        pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
+  where
+    saved = mfilter (isNothing . (.deletedAt)) existing
+    changed field = (field <$> saved) /= Just (field qm)
 
 
 resetEvaluationSql :: HI.Sql
