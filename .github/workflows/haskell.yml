@@ -119,8 +119,8 @@ jobs:
         env:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin
-          # timefusion bucket must exist before TF opens its Delta table.
-          MINIO_DEFAULT_BUCKETS: monoscope-test,timefusion
+          # timefusion buckets must exist before TF opens its Delta table.
+          MINIO_DEFAULT_BUCKETS: monoscope-test,timefusion,timefusion1,timefusion2,timefusion3
         options: >-
           --health-cmd="curl -fsS http://localhost:9000/minio/health/live"
           --health-interval=5s
@@ -132,13 +132,14 @@ jobs:
       timefusion:
         # TF's deploy workflow publishes :latest on every master build.
         image: ghcr.io/monoscope-tech/timefusion:latest
-        credentials:
+        credentials: &tf-credentials
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GH_TOKEN }}
         # TF's WAL uses io_uring, which Docker's default seccomp profile blocks
         # (WAL append_batch fails with EPERM). Unconfine this throwaway CI container.
-        options: --security-opt seccomp=unconfined
-        env:
+        # The bucket is an option because an aliased env below cannot override one key.
+        options: --security-opt seccomp=unconfined -e AWS_S3_BUCKET=timefusion
+        env: &tf-env
           PGWIRE_PORT: '5432'
           # pgwire auth: TF checks the client password against PGWIRE_PASSWORD;
           # insecure mode alone expects an EMPTY password and rejects the test's
@@ -146,7 +147,6 @@ jobs:
           PGWIRE_PASSWORD: postgres
           # Still needed so TF's gRPC ingest server starts without a GRPC_TOKEN.
           TIMEFUSION_ALLOW_INSECURE_AUTH: 'true'
-          AWS_S3_BUCKET: timefusion
           AWS_S3_ENDPOINT: http://minio:9000
           AWS_ACCESS_KEY_ID: minioadmin
           AWS_SECRET_ACCESS_KEY: minioadmin
@@ -163,6 +163,23 @@ jobs:
           TIMEFUSION_FOYER_DISABLED: 'true'
           TIMEFUSION_BUFFER_MAX_MEMORY_MB: '512'
           OTEL_TRACES_EXPORTER: none
+      # One each for shards 1-3 (ci.sh points them here): specs reuse fixed project ids, and a booted
+      # server sweeps every project, so shards sharing one TimeFusion read and rewrote each other's rows.
+      timefusion1:
+        image: ghcr.io/monoscope-tech/timefusion:latest
+        credentials: *tf-credentials
+        options: --security-opt seccomp=unconfined -e AWS_S3_BUCKET=timefusion1
+        env: *tf-env
+      timefusion2:
+        image: ghcr.io/monoscope-tech/timefusion:latest
+        credentials: *tf-credentials
+        options: --security-opt seccomp=unconfined -e AWS_S3_BUCKET=timefusion2
+        env: *tf-env
+      timefusion3:
+        image: ghcr.io/monoscope-tech/timefusion:latest
+        credentials: *tf-credentials
+        options: --security-opt seccomp=unconfined -e AWS_S3_BUCKET=timefusion3
+        env: *tf-env
     env: &hs-env
       # Every step below runs through scripts/ci/ci.sh, which reads these both to
       # decide the environment's capabilities and to point the suite at the services.

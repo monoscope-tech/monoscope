@@ -480,6 +480,13 @@ for root, _, files in os.walk(sys.argv[1]):
   esac
 }
 
+# Shard N reads its own TimeFusion (timefusionN) where the stack runs one, else the shared one.
+shard_tf_url() { # "<shard>"
+  local own=${TIMEFUSION_PG_TEST_URL/@timefusion:/@timefusion$1:}
+  # shellcheck disable=SC2046
+  if [ "$1" -gt 0 ] && probe_tcp $(url_hostport "$own"); then echo "$own"; else echo "$TIMEFUSION_PG_TEST_URL"; fi
+}
+
 # Process-sharded: N copies of the binary, each its own RTS running a disjoint
 # shard sequentially. In-process hspec `parallel` deadlocks on the per-test
 # resource-pool lifecycle (see test/integration/Main.hs). Keep shards * ~9 conns
@@ -523,7 +530,10 @@ run_integration() {
   crash_so=/tmp/crash-backtrace.so
   gcc -shared -fPIC -O1 -o "$crash_so" scripts/ci/crash-backtrace.c || crash_so=''
   for i in $(seq 0 $((shards - 1))); do
-    ( rc=0 start=$(date +%s); SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m env ${crash_so:+"LD_PRELOAD=$crash_so"} "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1 || rc=$?
+    ( rc=0 start=$(date +%s)
+      [ -z "${TIMEFUSION_PG_TEST_URL:-}" ] || TIMEFUSION_PG_TEST_URL=$(shard_tf_url "$i")
+      echo "shard $i: TimeFusion ${TIMEFUSION_PG_TEST_URL##*@}"
+      SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m env ${crash_so:+"LD_PRELOAD=$crash_so"} "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1 || rc=$?
       # Static functions have no dynamic symbol, so name the binary's own frames from their addresses.
       [ "$rc" -le 128 ] || sed -n "s|^$bin.*\[\(0x[0-9a-f]*\)\]\$|\1|p" "build-shard-$i.log" | addr2line -apfe "$bin" >> "build-shard-$i.log" || true
       echo "[shard-time] $(( $(date +%s) - start ))s" >> "build-shard-$i.log"
@@ -741,6 +751,7 @@ cmd_gc() {
 # ---------------------------------------------------------------- local docker
 
 COMPOSE_FILE=ci/compose.yml
+TF_SERVICES=(timefusion timefusion1 timefusion2 timefusion3)
 COMPOSE_PROJECT="monoscope-ci-$(printf '%s' "$ROOT" | sha256 | cut -c1-12)"
 # dist-newstyle is incremental against whichever tree last wrote it, so interleaved sessions on
 # different branches undid each other's builds. A branch hashes to one of three dist volumes (the
@@ -846,7 +857,7 @@ cmd_local() {
   if [ "$needs_integration" = true ]; then
     needs_tf=true
     note "resetting ephemeral integration services"
-    compose rm -sf postgres minio timefusion >/dev/null 2>&1 || true
+    compose rm -sf postgres minio "${TF_SERVICES[@]}" >/dev/null 2>&1 || true
   fi
   if [ "$needs_tf" = true ]; then
     # Pick up a native arm64 TimeFusion image (even under a Rosetta x86_64 shell).
@@ -857,7 +868,7 @@ cmd_local() {
     # every sign-off tested master's 12-26 metric-point change against it (21 specs "tf-failed").
     [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || compose pull -q timefusion || note "WARNING: could not refresh the published TimeFusion image; using the local copy"
     note "starting Postgres and TimeFusion…"
-    compose up -d postgres timefusion || note "TimeFusion did not start — integration-tests will report missing capabilities"
+    compose up -d postgres "${TF_SERVICES[@]}" || note "TimeFusion did not start — integration-tests will report missing capabilities"
   fi
   if [ -n "$host_pid" ]; then
     wait "$host_pid" || host_rc=$?
@@ -892,7 +903,7 @@ cmd_local() {
   collect_host "$release_pid" "$release_log" || host_rc=$?
   # A retry starts with `make ci-down`, which takes the services' logs with it; keep them first.
   if [ "$rc" -ne 0 ]; then
-    compose logs --no-color --timestamps --tail 2000 postgres minio timefusion > .ci/services-failed.log 2>&1 || true
+    compose logs --no-color --timestamps --tail 2000 postgres minio "${TF_SERVICES[@]}" > .ci/services-failed.log 2>&1 || true
     note "local CI failed (exit $rc); service logs saved to .ci/services-failed.log; services left up for debugging — \`make ci-down\` to clean up"
   fi
   [ "$host_rc" -eq 0 ] || return "$host_rc"
