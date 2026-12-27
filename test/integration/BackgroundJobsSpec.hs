@@ -425,15 +425,30 @@ spec = around withTestResources do
     expireAfter 2 `shouldReturn` (1, 0)
     expireAfter 2 `shouldReturn` (0, 0)
 
-  it "telemetry expires only for the demo and plans that advertise 30 days, never for a project on its own bucket" \tr -> do
-    pids <- forM @[] [("free", False), ("GraduatedPricing", False), ("Bring nothing", False), ("Free", True), ("SystemsPricing", False), ("Open Source", False), ("Some future plan", False)] \(plan, ownBucket) -> do
+  it "telemetry expires only after 30 unbroken days on a plan that advertises 30, never for a project on its own bucket" \tr -> do
+    let onPlan pid (plan, ownBucket) = dbExec tr [sql|UPDATE projects.projects SET payment_plan = ?, s3_bucket = CASE WHEN ? THEN '{}'::jsonb END WHERE id = ?|] (plan :: Text, ownBucket, pid)
+    runTestBg frozenTime tr pass
+    pids@[lapsed, _, _, bucketed, unlimited, _, _] <- forM [("free", False), ("GraduatedPricing", False), ("Bring nothing", False), ("Free", True), ("SystemsPricing", False), ("Open Source", False), ("Some future plan", False)] \(plan, ownBucket) -> do
       pid <- createTestProject tr $ "retention-" <> plan <> show ownBucket
-      dbExec tr [sql|UPDATE projects.projects SET payment_plan = ?, s3_bucket = CASE WHEN ? THEN '{}'::jsonb END WHERE id = ?|] (plan :: Text, ownBucket, pid)
+      -- The fixture's own plan is limited, and its clock is the wall's.
+      for_ @[] [("Open Source", False), (plan, ownBucket)] $ onPlan pid
       dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 1, ?)|] (pid, frozenTime)
       pure pid
     dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 1, ?)|] (Projects.demoProjectId, frozenTime)
-    expiring <- runTestBg frozenTime tr Projects.thirtyDayRetentionProjects
-    filter (`elem` expiring) (Projects.demoProjectId : pids) `shouldBe` Projects.demoProjectId : take 3 pids
+    let everyone = Projects.demoProjectId : pids
+        expiringAfter days = do
+          advanceDays tr days
+          expiring <- runTestBgNoReset tr Projects.thirtyDayRetentionProjects
+          pure [i | (i, pid) <- zip [0 :: Int ..] everyone, pid `elem` expiring]
+    -- Migration 0377's backfill: already limited means long limited, and the others are not limited at all.
+    for_ @[] [Projects.demoProjectId, unlimited] $ dbExec tr [sql|UPDATE projects.projects SET retention_limited_since = 'epoch' WHERE id = ?|] . Only
+    expiringAfter 0 `shouldReturn` [0]
+    expiringAfter 20 `shouldReturn` [0]
+    -- Paying again, then lapsing again, starts over; so does removing the bucket.
+    for_ @[] [("SystemsPricing", False), ("Free", False)] $ onPlan lapsed
+    onPlan bucketed ("Free", False)
+    expiringAfter 11 `shouldReturn` [0, 2, 3]
+    expiringAfter 20 `shouldReturn` [0 .. 4]
 
   it "auto-provision creates a dashboard per detected namespace once, adopts a manual one, and respects deletion" \tr -> do
     let seedMetric name = dbExec tr [sql|INSERT INTO otel_metrics_meta (project_id, metric_name, metric_type, first_seen_at, last_seen_at, first_timestamp, last_timestamp) VALUES (?, ?, 'SUM', now(), now(), now(), now()) ON CONFLICT DO NOTHING|] (testPid, name :: Text)

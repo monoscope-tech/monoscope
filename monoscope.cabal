@@ -380,6 +380,7 @@ extra-source-files:
     static/migrations/0373_rate_existing_errors.sql
     static/migrations/0375_mcp_oauth_refresh_rotation.sql
     static/migrations/0376_session_basic_credential.sql
+    static/migrations/0377_plan_retention_grace.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
