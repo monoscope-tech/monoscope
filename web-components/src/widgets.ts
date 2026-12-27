@@ -7,7 +7,7 @@ import { getSeriesColor, invalidateLogLevelColors, isDarkTheme, otherBucketLabel
 import { shouldReloadForStaleChunk } from './stale-chunk-reload';
 import { formatNumber, formatBytes, convertToNanoseconds, formatDuration, durationAxisFormatter, DURATION_UNITS, statScalar, formatStatValue } from './stat-value';
 import { echartsUrls } from './assets';
-import { copyParams, getDashboardConstants } from './time-range-utils';
+import { copyParams, getDashboardConstants, parseChartZoom } from './time-range-utils';
 import { legendLayout } from './chart-legend';
 import { dayBarsOptions } from './day-bars';
 import { reviveFunctions } from './chart-functions';
@@ -876,6 +876,28 @@ export const drawSized = (chart: any, el: HTMLElement | null, options: any, unit
   drawnLayouts.set(chart, key);
   const selected = legendSelections.get(chart);
   chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), { lazyUpdate: true, ...(notMerge && { replaceMerge: REPLACED_ON_REDRAW }) });
+  zoomArmers.get(chart)?.();
+};
+// Dragging across a time chart sets the page's time range. It arms under a mouse only: a touch drag
+// scrolls the page. A redraw drops the drag cursor, so it re-arms. The log explorer wires its own.
+const zoomArmers = new WeakMap<object, () => void>();
+const enableDragZoom = (chart: any, el: HTMLElement, isTimeChart: () => boolean, signal: AbortSignal) => {
+  if ($('log_explorer_form') || !document.querySelector('[id$="-currentRange"]')) return;
+  let hovered = false;
+  const arm = () => {
+    if (!hovered || !isTimeChart() || chart.isDisposed()) return;
+    chart.setOption({ toolbox: { feature: { dataZoom: { yAxisIndex: 'none', icon: { zoom: 'none', back: 'none' }, brushStyle: { color: getChartStyles().brandColor, opacity: 0.2, borderWidth: 0 } } } } });
+    chart.dispatchAction({ type: 'takeGlobalCursor', key: 'dataZoomSelect', dataZoomSelectActive: true });
+  };
+  zoomArmers.set(chart, arm);
+  el.addEventListener('pointerenter', (e) => { hovered = e.pointerType === 'mouse'; arm(); }, { signal });
+  el.addEventListener('pointerleave', () => (hovered = false), { signal });
+  chart.on('datazoom', ({ batch }: { batch?: { startValue: string; endValue: string }[] }) => {
+    const range = parseChartZoom(batch);
+    if (!range) return;
+    window.updateTimePicker(range);
+    window.dispatchQueryUpdate();
+  });
 };
 // A chart builds its tooltip on first hover. Built up front, each chart scrolled past measured the
 // page once for it (1.8s over eight screens of metrics), and most are never hovered.
@@ -1402,6 +1424,7 @@ export const chartWidget = (raw: WidGetData) => {
     drawnResponse.delete(chart);
     chartRefreshState.set(chart, { url: chartDataUrl(widgetData), hasData: (opt.dataset.source?.length ?? 0) > 1, failures: 0, retryAt: 0 });
   };
+  if (chartEl) enableDragZoom(chart, chartEl, () => opt.xAxis?.type === 'time', controller.signal);
   render();
   (chartEl as any).applyThresholds = (thresholds: Record<string, number>) => applyThresholds(chart, thresholds, widgetData.unit ?? '');
   chartUpdaters.set(chartId, (next) => {
