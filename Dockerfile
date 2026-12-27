@@ -183,10 +183,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install runtime dependencies
 # Graphics libs needed for @napi-rs/canvas in chart-cli
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=from=dependencies,source=/opt/librdkafka,target=/opt/librdkafka \
+  apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates \
   libgmp10 \
-  librdkafka1 \
+  /opt/librdkafka/librdkafka1.deb \
   libpq5 \
   libsnappy1v5 \
   liblz4-1 \
