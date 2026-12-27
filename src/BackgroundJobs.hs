@@ -5086,7 +5086,7 @@ dispatchPrometheusScrapes authCtx = do
   unless (null due) $ Log.logInfo "Dispatching Prometheus scrapes" (length due)
   enqueueScrapes authCtx [(cfg.projectId, [cfg.id]) | cfg <- due]
   overdue <- PromCfg.overdueConfigs authCtx.config.uptimeProbeRegion
-  unless (null overdue) $ Log.logAttention "Due scrapes left for a later tick: their project's last batch is still running, or this tick's is full" $ Map.fromList $ map (first (.toText)) overdue
+  unless (null overdue) $ Log.logAttention "Due scrapes left for a later tick: their project's last batch is still running, or this tick's is full" $ mostDeferred overdue
 
 
 -- | Each enqueue is guarded: the targets are already leased (last_scraped_at bumped), so a
@@ -5107,9 +5107,9 @@ scrapePrometheusProject authCtx budget pid cids = do
     enqueueScrapes authCtx [(pid, rest)]
 
 
-scrapeBudgetNs, monitorBudgetNs :: Int64
+scrapeBudgetNs, runBudgetNs :: Int64
 scrapeBudgetNs = 30 * 1_000_000_000
-monitorBudgetNs = 55 * 1_000_000_000 -- the next run starts a minute after this one
+runBudgetNs = 55 * 1_000_000_000 -- the next run of the monitors starts a minute after this one
 
 
 elapsedNs :: IOE :> es => Eff es () -> Eff es Int64
@@ -5202,9 +5202,20 @@ evaluateCronMonitors = do
   now <- Time.currentTime
   due <- Monitors.claimDueCronMonitors cronClaimLimit
   when (length due >= cronClaimLimit) $ Log.logAttention "Cron monitor claim is full; the rest stay due for a later tick" cronClaimLimit
-  traverse_ (evaluateCronMonitor now) due
+  -- In a new order each run, so the ones time ran out on are not the same every time.
+  leftover <- fairRun runBudgetNs (.projectId) (elapsedNs . evaluateCronMonitor now) $ sortOn (\m -> Hashable.hash (m.id, show @Text now)) due
+  logLeftover "Cron monitor run ran out of time; the rest are due again in a minute" $ map (.projectId) leftover
   where
     cronClaimLimit = 200
+
+
+-- | How many of each project's monitors a run left for a later one.
+logLeftover :: Text -> [Projects.ProjectId] -> ATBackgroundCtx ()
+logLeftover message leftover = unless (null leftover) $ Log.logAttention message $ mostDeferred $ Map.toList $ Map.fromListWith (+) $ map (,1) leftover
+
+
+mostDeferred :: [(Projects.ProjectId, Int64)] -> AE.Value
+mostDeferred perProject = AE.object ["deferred" AE..= sum (map snd perProject), "projects" AE..= length perProject, "most" AE..= take 10 (sortWith (Down . snd) perProject)]
 
 
 -- | Act on the check-ins newer than the last one recorded: a newer @ok@ records it and
@@ -5339,7 +5350,7 @@ checkTriggeredQueryMonitors :: ATBackgroundCtx ()
 checkTriggeredQueryMonitors = do
   Log.logTrace "Checking query monitors" ()
   monitors <- Monitors.getActiveQueryMonitors =<< Time.currentTime
-  leftover <- flip (fairRun monitorBudgetNs (.projectId)) monitors \monitor -> elapsedNs do
+  leftover <- flip (fairRun runBudgetNs (.projectId)) monitors \monitor -> elapsedNs do
     startWall <- Time.currentTime
     Log.logInfo "Evaluating query monitor" (monitor.id, monitor.alertConfig.title)
     -- Record failed attempts with their incident update so retry cadence does
@@ -5354,7 +5365,7 @@ checkTriggeredQueryMonitors = do
         | otherwise -> do
             Log.logAttention "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
             tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
-  unless (null leftover) $ Log.logAttention "Query monitor run out of time; the rest stay due for the next run" $ Map.fromListWith (+) [(m.projectId.toText, 1 :: Int) | m <- leftover]
+  logLeftover "Query monitor run ran out of time; the rest stay due for the next run" $ map (.projectId) leftover
   tryStep "slack-incident-delivery" runSlackIncidentDeliveries
 
 

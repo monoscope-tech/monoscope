@@ -337,9 +337,10 @@ claimDueConfigs region limit =
     )
   where
     -- A lease lasts one interval, so a batch still in hand past it would be leased and queued again.
+    -- No batch runs two minutes: one locked that long belongs to a worker that stopped.
     notInHand =
       [HI.sql| AND t.project_id::text <> ALL (ARRAY(
-                 SELECT payload->'contents'->>0 FROM background_jobs WHERE status IN ('queued', 'retry', 'locked') AND payload->>'tag' = 'PrometheusScrapeProject'))|]
+                 SELECT payload->'contents'->>0 FROM background_jobs WHERE (status IN ('queued', 'retry') OR status = 'locked' AND locked_at > now() - interval '2 minutes') AND payload->>'tag' = 'PrometheusScrapeProject'))|]
 
 
 -- | How many targets of each project a claim left behind, still due.
