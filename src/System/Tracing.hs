@@ -115,7 +115,7 @@ withSpan_ name attrs action = withSpan name attrs $ const action
 -- | A wrapper that runs an action on another thread under this thread's OTel context.
 -- Without it, hasql/inSpan spans emitted there have no parent because
 -- 'Context.ThreadLocal' is keyed by 'ThreadId'.
-carryCtx :: IOE :> es => Eff es (Eff es a -> Eff es a)
+carryCtx :: MonadUnliftIO m => m (m a -> m a)
 carryCtx = underCtx <$> liftIO Context.getContext
 
 

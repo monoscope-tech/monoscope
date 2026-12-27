@@ -14,6 +14,7 @@ import Data.ByteString qualified as BS
 import Data.Default
 import Data.Effectful.Hasql (SqlSource (..), runHasqlPool)
 import Data.List (lookup)
+import Data.List.Extra (chunksOf)
 import Data.Map.Strict qualified as M
 import Data.Pool (Pool, destroyAllResources, withResource)
 import Data.Scientific (Scientific)
@@ -59,7 +60,7 @@ import Servant.Types.SourceT (SourceT (..), StepT (..))
 import System.Config (AuthContext (..), withDemoSlot, withDemoSlotEff)
 import System.IO.Error (ioeGetLocation)
 import System.Logging qualified as Log
-import System.Tracing (Tracing, withSpan_)
+import System.Tracing (Tracing, carryCtx, withSpan_)
 import System.Types (Mime)
 import Text.Megaparsec (parseMaybe)
 import UnliftIO.Async (withAsync)
@@ -779,22 +780,23 @@ queryMetricsStream dbSource dataTypeM pidM queryM querySQLM sinceM fromM toM sou
                       key = QC.generateCacheKey pid source ast' cfg'
                       fixed = QC.rewriteBinAutoToFixed key.binInterval ast'
                       readMetrics callback statement lower upper = liftIO $ fetchMetricsDataWithProgress Nothing callback actual statement now lower upper authCtx pid dbSource
-                      runChunk chunkCfg = do
-                        let (chunkFrom, chunkTo) = chunkCfg.dateRange
-                        result <- readMetrics Nothing (kqlChartSQL actual chunkCfg fixed) chunkFrom chunkTo
-                        either throwIO pure result
+                      runChunk (lower, upper, endMode) =
+                        fetchMetricsDataWithProgress Nothing Nothing actual (kqlChartSQL actual cfg'{dateRange = (Just lower, Just upper), rangeEnd = endMode} fixed) now (Just lower) (Just upper) authCtx pid dbSource
+                          >>= either throwIO pure
                   case (actual, chunkableChart ast', start, end) of
                     (DTMetric, True, Just a, Just b) | QC.chunkIntervalSupported key.binInterval && b > addUTCTime 86400 a -> do
+                      carry <- liftIO carryCtx
+                      -- Two at a time halves a long chart; every chart on a server shares eight connections.
                       result <-
                         foldM
-                          ( \acc (lower, upper, endMode) -> do
-                              chunk <- runChunk cfg'{dateRange = (Just lower, Just upper), rangeEnd = endMode}
-                              let merged = (QC.mergeTimeseriesData acc chunk){from = acc.from, to = acc.to}
+                          ( \acc pair -> do
+                              chunks <- liftIO $ UnliftIO.Async.forConcurrently pair $ carry . runChunk
+                              let merged = (foldl' QC.mergeTimeseriesData acc chunks){from = acc.from, to = acc.to}
                               liftIO $ forM_ progress ($ merged)
                               pure merged
                           )
                           (emptyMetricsFor now start end)
-                          (QC.chartChunks (fromMaybe SSpans $ source <|> listToMaybe [s | Source s <- ast']) key.binInterval (a, b))
+                          (chunksOf 2 $ QC.chartChunks (fromMaybe SSpans $ source <|> listToMaybe [s | Source s <- ast']) key.binInterval (a, b))
                       pure result{from = floor . utcTimeToPOSIXSeconds <$> Just a, to = floor . utcTimeToPOSIXSeconds <$> Just b}
                     -- One aggregate query sends its rows in one burst once grouping finishes; framing
                     -- that burst as partials only redraws the chart. The chunked path has real progress.
