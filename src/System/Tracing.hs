@@ -14,6 +14,7 @@ module System.Tracing (
 
   -- * Cross-thread context propagation
   carryCtx,
+  concurrentlyWithCtx,
   forkWithCtx,
   forConcurrentlyWithCtx,
   inRootSpan,
@@ -39,6 +40,7 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Effectful
 import Effectful.Concurrent (Concurrent, forkIO)
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Dispatch.Dynamic
 import Effectful.Ki qualified as Ki
 import Effectful.Log (Log)
@@ -118,6 +120,14 @@ carryCtx :: IOE :> es => Eff es (Eff es a -> Eff es a)
 carryCtx = do
   ctx <- liftIO Context.getContext
   pure $ bracket (liftIO $ Context.attachContext ctx) (liftIO . Context.detachContext) . const
+
+
+-- | 'concurrently', both under this thread's OTel context.
+concurrentlyWithCtx :: (Concurrent :> es, IOE :> es) => Eff es a -> Eff es b -> Eff es (a, b)
+concurrentlyWithCtx a b = do
+  carryA <- carryCtx
+  carryB <- carryCtx
+  concurrently (carryA a) (carryB b)
 
 
 -- | Effectful 'Ki.fork' under the forking thread's OTel context.

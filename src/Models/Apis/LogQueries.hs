@@ -63,7 +63,7 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
 import Effectful.Concurrent (Concurrent)
-import Effectful.Concurrent.Async (concurrently, pooledForConcurrentlyN)
+import Effectful.Concurrent.Async (pooledForConcurrentlyN)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Time qualified as Time
@@ -83,7 +83,7 @@ import Pkg.Parser.Stats (Section (TakeCommand), Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import System.Tracing (Tracing, carryCtx, withSpan_)
+import System.Tracing (Tracing, carryCtx, concurrentlyWithCtx, withSpan_)
 import Utils (listToIndexHashMap, lookupVecNonEmptyText, replaceAllFormats, truncateHour)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (FromHttpApiData (..))
@@ -971,8 +971,6 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   now <- Time.currentTime
   let whereIn range = rawSql $ scopedQueryWhere now (Just SSpans) (mkScopedQuery pid range environment service) queryAST
       keySql = rawSql sessionKeyExpr
-      -- The CASE keeps bodies unread on every other row: they are most of what this costs.
-      errorText = [HI.sql|CASE WHEN |] <> rawSql isErrorSql <> [HI.sql| THEN COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) END|]
       bucketW = bucketWidthSecs dateRange now
       ordering = fromMaybe SortLastSeen sortByM
   Log.logTrace "fetchSessions: start"
@@ -983,7 +981,6 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
   -- Read in pieces, four at a time: over twice as fast as one read of 30 days.
   carryPiece <- carryCtx
-  carryRecordings <- carryCtx
   let readPieces = pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
         carryPiece
           $ Hasql.withHasqlTimefusion
@@ -1020,7 +1017,7 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
                 WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
                   AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
           else pure []
-  (pieces, recordings) <- concurrently readPieces (carryRecordings readRecordings)
+  (pieces, recordings) <- concurrentlyWithCtx readPieces readRecordings
   let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
   let telemetryIds = S.fromList $ map (.sessionId) telemetry
       sessions = telemetry <> filter ((`S.notMember` telemetryIds) . (.sessionId)) recordings
@@ -1031,30 +1028,39 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
       pageIds = map (.sessionId) page
   -- First-observed context for the page only, bounded to the page's own span: a session's rows
   -- all lie inside it. Ordered first-values for every session in the window cost ~65% more scan.
-  context :: [(Text, Maybe Text, Maybe Text, Maybe Text)] <-
+  -- Errors are read apart: few rows match, and testing for them in the first query doubled its cost.
+  (context :: [(Text, Maybe Text, Maybe Text)], firstErrors :: [(Text, Maybe Text)]) <-
     case nonEmpty page of
-      Nothing -> pure []
+      Nothing -> pure ([], [])
       Just rows ->
-        Hasql.withHasqlTimefusion
-          $ Hasql.interp
-          $ [HI.sql|SELECT |]
-          <> keySql
-          <> [HI.sql|,
-            FIRST_VALUE(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path <> ''),
-            FIRST_VALUE(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original <> ''),
-            FIRST_VALUE(|]
-          <> errorText
-          <> [HI.sql| ORDER BY timestamp) FILTER (WHERE |]
-          <> errorText
-          <> [HI.sql| IS NOT NULL)
-          FROM otel_logs_and_spans
-          WHERE |]
-          <> whereIn dateRange
-          <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
-            AND |]
-          <> keySql
-          <> [HI.sql| = ANY(#{pageIds}::text[])
-          GROUP BY 1|]
+        let onPage columns extra =
+              [HI.sql|SELECT |]
+                <> keySql
+                <> columns
+                <> [HI.sql| FROM otel_logs_and_spans WHERE |]
+                <> whereIn dateRange
+                <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
+                  AND |]
+                <> keySql
+                <> [HI.sql| = ANY(#{pageIds}::text[])|]
+                <> extra
+                <> [HI.sql| GROUP BY 1|]
+         in concurrentlyWithCtx
+              ( Hasql.withHasqlTimefusion
+                  $ Hasql.interp
+                  $ onPage
+                    [HI.sql|,
+                      FIRST_VALUE(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path <> ''),
+                      FIRST_VALUE(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original <> '')|]
+                    mempty
+              )
+              ( Hasql.withHasqlTimefusion
+                  $ Hasql.interp
+                  $ onPage
+                    [HI.sql|, FIRST_VALUE(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp)
+                      FILTER (WHERE COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL)|]
+                    ([HI.sql| AND |] <> rawSql isErrorSql)
+              )
   -- Which of this page's sessions actually have a screen recording. Lives in
   -- Postgres (projects.replay_sessions), never in telemetry, so it's a second
   -- lookup over the page's ids only. Non-UUID session keys (sessions derived
@@ -1063,7 +1069,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   unless (length context == length (filter ((`S.member` telemetryIds) . (.sessionId)) page))
     $ Log.logAttention "fetchSessions: page rows without context"
     $ AE.object ["project_id" AE..= pid, "page" AE..= length page, "context" AE..= length context]
-  let contextById = HM.fromList [(sid, (landing, agent, firstError)) | (sid, landing, agent, firstError) <- context]
+  let contextById = HM.fromList [(sid, (landing, agent)) | (sid, landing, agent) <- context]
+      errorById = HM.fromList firstErrors
       durations = V.fromList $ Relude.sort $ map durationNs sessions
       events = V.fromList $ Relude.sort $ map (.eventCount) sessions
       -- Densify the header's over-time buckets across the full picker range so
@@ -1089,7 +1096,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
             , errored = buckets True
             }
       toRow r@SessionAggRow{..} =
-        let (landingUrl, userAgent, firstError) = fromMaybe (Nothing, Nothing, Nothing) $ HM.lookup sessionId contextById
+        let (landingUrl, userAgent) = fromMaybe (Nothing, Nothing) $ HM.lookup sessionId contextById
+            firstError = join $ HM.lookup sessionId errorById
          in SessionRow{durationNs = durationNs r, services = fold services, hasReplay = maybe False (`S.member` replayed) (UUID.fromText sessionId), ..}
   pure (summary, length sessions, map toRow page)
 
