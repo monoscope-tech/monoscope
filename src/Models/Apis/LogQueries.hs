@@ -748,6 +748,7 @@ instance Semigroup SessionAggRow where
 -- | Two-day pieces of a window: each lower bound, and the exclusive upper bound of all but the last,
 -- which ends where the window does. An open window is one piece.
 --
+-- >>> import Data.Time (UTCTime (..))
 -- >>> let day n = addUTCTime (n * 86400) (UTCTime (toEnum 60000) 0)
 -- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 0, Just $ day 2), (Just $ day 2, Just $ day 4), (Just $ day 4, Nothing)]
 -- True
