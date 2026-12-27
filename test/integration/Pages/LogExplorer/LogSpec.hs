@@ -307,6 +307,8 @@ spec = do
       map (\r -> (null r.traces, r.viz, V.length r.logsData == r.queryResultCount)) aggs `shouldBe` [(True, Just VizTopList, True), (True, Just VizTimeseries, True), (True, Just VizTimeseries, True)]
       page.viz `shouldBe` Nothing
       ((.error) <$> fetch (span' (-60) 60){Log.query = Just "summarize count() by kind | where count_ > 1"}) `shouldReturn` Nothing
+      -- having_aliasInsideLiteral_staysText: the alias was replaced by its expression inside a quoted value too.
+      ((.error) <$> fetch (span' (-60) 60){Log.query = Just "summarize n = countif(name == \"a\") by kind | where n >= 0 or kind == \"n\""}) `shouldReturn` Nothing
       ((.error) <$> fetch def{Log.query = Just "summarize count() by kind | where nosuchalias > 1"}) >>= (`shouldSatisfy` maybe False (T.isInfixOf "Unknown field"))
 
       apiKey <- createTestAPIKey tr pid "metric-summary-key"

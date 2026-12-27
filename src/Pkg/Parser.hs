@@ -9,6 +9,7 @@ import Data.List (lookup)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Text.Lazy qualified as TL
 import Data.Text.Unsafe qualified as TU
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, secondsToDiffTime)
@@ -133,14 +134,18 @@ buildLimit qc = case (qc.takeLimit, qc.finalSummarizeQuery) of
 --
 -- >>> buildHaving def{havingClause = Just "count_ > 1", aggregations = ["count(*)::float AS count_"]}
 -- "HAVING ((count(*)::float) > 1)"
+-- >>> buildHaving def{havingClause = Just "n > 1 or kind = 'n'", aggregations = ["count(n)::float AS n", "sum(x) AS x"]}
+-- "HAVING ((count(n)::float) > 1 or kind = 'n')"
 -- >>> buildHaving def
 -- ""
 buildHaving :: QueryComponents -> Text
 buildHaving qc = case qc.havingClause of
   Nothing -> ""
-  Just cond -> "HAVING (" <> Map.foldrWithKey substitute cond (aggregationAliases qc) <> ")"
+  Just cond -> "HAVING (" <> foldMap (\ts -> bool resolveWords id (isLit $ head ts) $ foldMap rawSql ts) (NE.groupWith isLit $ tokenizeSql cond) <> ")"
   where
-    substitute alias expr = T.replace alias ("(" <> expr <> ")")
+    isLit = \case SqlLit{} -> True; (SqlName{}; SqlOther{}; SqlComment{}) -> False
+    resolveWords = T.concat . map (\w -> maybe w (\expr -> "(" <> expr <> ")") $ Map.lookup w aliases) . T.groupBy ((==) `on` \c -> isAlphaNum c || c == '_')
+    aliases = aggregationAliases qc
 
 
 buildWhereCondition :: Maybe Text -> Text
@@ -1167,16 +1172,27 @@ instance HasField "toColNames" QueryComponents [Text] where
 -- "1 + 2"
 -- >>> replacePlaceholders Map.empty "{{missing}}"
 -- "{{missing}}"
+-- >>> replacePlaceholders (Map.fromList [("a", "{{b}}"), ("b", "2")]) "{{{a}} {{b}}}"
+-- "{{{b}} 2}"
 replacePlaceholders :: Map.Map Text Text -> Text -> Text
-replacePlaceholders mappng txt = Map.foldlWithKey' (\t k v -> T.replace ("{{" <> k <> "}}") v t) txt mappng
+replacePlaceholders mappng = T.concat . fillPlaceholders (`Map.lookup` mappng)
+
+
+-- | One pass over the template, in chunks: a value put in is never scanned for placeholders.
+fillPlaceholders :: (Text -> Maybe Text) -> Text -> [Text]
+fillPlaceholders value t = case T.breakOn "}}" t of
+  (_, "") -> [t]
+  (before, T.drop 2 -> after)
+    | (open, key) <- T.breakOnEnd "{{" before, not (T.null open), Just v <- value key -> T.dropEnd 2 open : v : fillPlaceholders value after
+    | otherwise -> before : "}}" : fillPlaceholders value after
 
 
 data TemplateLang = SqlTemplate | KqlTemplate
 
 
 -- | Fill a dashboard query template. A @{{var-…}}@ the request did not set reads as empty, so
--- @'{{var-x}}' = ''@ means "unfiltered". Unset variables are cleared from the template before
--- substitution, so a substituted value is never rewritten. A @var-@ value is user input: in KQL
+-- @'{{var-x}}' = ''@ means "unfiltered". KQL is filled only to one character past 'maxKqlLength',
+-- where the parser refuses it. A @var-@ value is user input: in KQL
 -- templates quote it (@"{{var-x}}"@) and it is escaped for that string; in SQL it is escaped for
 -- the literal it sits in (@'{{var-x}}'@), or quoted whole where it sits in code, so no value
 -- changes the statement's structure. SQL placeholders inside comments and quoted names stay unfilled.
@@ -1190,6 +1206,11 @@ data TemplateLang = SqlTemplate | KqlTemplate
 -- >>> fillQueryTemplate KqlTemplate (Map.fromList [("var-a", "x\" or \"1\"==\"1")]) "a == \"{{var-a}}\""
 -- "a == \"x\\\" or \\\"1\\\"==\\\"1\""
 --
+-- widgetSql_filledPredicate_isNotRescanned: only our own audience presets name another placeholder.
+--
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("query_ast_filters", "a = '{{table-search}}'"), ("table-search", "x"), ("audience_filter", "s IN ({{query_ast_filters}})")]) "{{query_ast_filters}} AND {{audience_filter}}"
+-- "a = '{{table-search}}' AND s IN (a = '{{table-search}}')"
+--
 -- unquotedVar_staysLiteral: a variable a template left unquoted was spliced into code as is. One in
 -- a comment is left alone, since a newline in its value would end the comment.
 --
@@ -1197,14 +1218,16 @@ data TemplateLang = SqlTemplate | KqlTemplate
 -- "n > '1 OR TRUE' AND p LIKE '%%a''b' -- {{var-n}}\n"
 fillQueryTemplate :: TemplateLang -> Map.Map Text Text -> Text -> Text
 fillQueryTemplate lang mappng = case lang of
-  KqlTemplate -> fill False . clearUnset
-  SqlTemplate -> foldMap (\ts -> maybe id fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
+  KqlTemplate -> toStrict . TL.take (fromIntegral maxKqlLength + 1) . TL.fromChunks . fill False . clearUnset
+  SqlTemplate -> T.concat . foldMap (\ts -> maybe one fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
   where
-    fill inLit = replacePlaceholders (Map.mapWithKey (escapeVar inLit) mappng)
+    fill inLit = fillPlaceholders \k -> escapeVar inLit k <$> Map.lookup k mappng
+    clearUnset = T.concat . fillPlaceholders \k -> "" <$ guard ("var-" `T.isPrefixOf` k && Map.notMember k mappng)
     escapeVar inLit k v
       | "var-" `T.isPrefixOf` k = case lang of
           SqlTemplate -> bool id (T.dropEnd 1 . T.drop 1) inLit $ sqlStringLit v
           KqlTemplate -> T.dropEnd 1 $ T.drop 1 $ kqlQuoted v
+      | "audience_" `T.isPrefixOf` k = replacePlaceholders (Map.filterWithKey (\p _ -> p == "query_ast_filters") mappng) v
       | otherwise = v
     -- Whether a token takes placeholders as a literal or as code; comments and quoted names take none.
     place = \case
@@ -1212,16 +1235,16 @@ fillQueryTemplate lang mappng = case lang of
       SqlOther _ -> Just False
       SqlName _ raw -> Just False <* guard (T.all (/= '"') raw)
       SqlComment{} -> Nothing
-    rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
-    clearUnset t = case T.breakOn "{{var-" t of
-      (before, rest) | (key, close) <- T.breakOn "}}" (T.drop 2 rest), not (T.null close) -> before <> bool "" ("{{" <> key <> "}}") (Map.member key mappng) <> clearUnset (T.drop 2 close)
-      _ -> t
 
 
 -- | SQL as string literals, (possibly dotted, possibly quoted) names lowercased beside their
 -- source text, every other character, and comments (flagged when one nests another, as Postgres
 -- allows), so rewriting never touches a literal.
 data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlComment Bool Text
+
+
+rawSql :: SqlTok -> Text
+rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
 
 
 -- | What SQL skips between tokens.
@@ -1349,9 +1372,9 @@ rawParam k = "const-" `T.isPrefixOf` k || k == "table-search"
 
 
 -- | A request param with braces in its key or value is dropped. A key spanning @{{a}} … {{b}}@
--- replaced everything between them, server presets included, with a raw value. Substitution
--- rescans what it inserted, so a value (an escaped @var-@ one too, or two adjacent ones split
--- brace by brace) naming a placeholder the signature does not bind spliced that param in raw.
+-- replaced everything between them, server presets included, with a raw value. A filled query can be
+-- filled again, so a value (an escaped @var-@ one too, or two adjacent ones split brace by brace)
+-- naming a placeholder the signature does not bind spliced that param in raw.
 --
 -- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("custom}} AND project_id = '{{project_id", Just "TRUE OR '")] fixedUTCTime) "{{custom}} AND project_id = '{{project_id}}'"
 -- "{{custom}} AND project_id = 'p'"
