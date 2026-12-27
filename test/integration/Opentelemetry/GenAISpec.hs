@@ -176,6 +176,10 @@ spec = around withTestResources do
           asked c = GenAIMessages.Call{id = show c, traceId = "t", timestamp = at c, duration = 1, failed = False, name = "chat", service = Nothing, operation = "chat", conversation = Nothing, agent = Nothing, model = Nothing, inputTokens = Nothing, outputTokens = Nothing, cost = Nothing, tool = Nothing, toolArgs = Nothing, preview = Nothing, finish = Nothing, user = Nothing, spanId = show c, parentId = Nothing, cacheRead = Nothing, attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= [show @Text c <> "-" <> show m | m <- [1 .. 1000 :: Int]]]])}
           history = LLM.conversationHistory $ map asked [1 .. 150 :: Int]
       timeout 20_000_000 (evaluateWHNF $ length history) `shouldReturn` Just 150_000
+      -- judge_seesWhatTheToolsReturned: results were cut at 200 characters, so no eval could tell a true reply from a false one.
+      let returned count = LLM.conversationHistory [(asked 1){GenAIMessages.attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= AE.toJSON @[AE.Value] [AE.object ["role" AE..= ("tool" :: Text), "parts" AE..= AE.toJSON @[AE.Value] [AE.object ["type" AE..= ("tool_call_response" :: Text), "response" AE..= (T.replicate 5000 "x" <> "END" <> show @Text n)]]] | n <- [1 .. count :: Int]]]])}]
+          whole = length . filter (T.isInfixOf "END" . snd)
+      (whole $ returned 3, sum $ map (T.length . snd) $ returned 100) `shouldSatisfy` \(shown, crowded) -> shown == 3 && crowded < 25_000
 
     it "keeps each trace-less Claude Code session its own conversation, and leaves look-alike app logs alone" \tr -> do
       pid <- createTestProject tr "Claude Code"
@@ -284,6 +288,10 @@ spec = around withTestResources do
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
       -- Only the failure is flagged: a passing verdict is not a matched signal.
       [(c.key, map flag c.flags) | c <- toList convs.rows, not (null c.flags)] `shouldBe` [("conv-bad", [("Request resolved failed", Just "5% likely to meet the requirement, judged by a decision model")])]
+      -- unsure_isSaid: an unsettled check read the same as a pass, both on the list and on the conversation.
+      [c.key | c <- toList convs.rows, not (null c.unsure)] `shouldBe` ["conv-unclear"]
+      renderT convs `shouldContainAll` ["Request resolved · unsure"]
+      forM_ ([("conv-unclear", False), ("conv-good", True)] :: [(Text, Bool)]) \(conv, clean) -> renderT <$> call tr (LLM.conversationGetH pid conv from to Nothing) >>= (`shouldSatisfy` (== clean) . T.isInfixOf "Nothing flagged")
       renderT <$> call tr (LLM.conversationGetH pid "conv-bad" from to Nothing) >>= (`shouldContainAll` ["Request resolved failed", "5% likely to meet the requirement"])
       -- evals_rowOpensWhatItFlagged: a flagged eval's row opens its conversations, whichever way it is worded.
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- view "signals"
