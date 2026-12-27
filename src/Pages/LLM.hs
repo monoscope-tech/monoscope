@@ -43,7 +43,6 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as ELLM
 import Data.Effectful.Sleep (Sleep)
 import Data.Foldable1 qualified as F1
-import Data.HashSet qualified as HS
 import Data.List (partition)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
@@ -716,7 +715,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         formField_ FieldSm def{placeholder = "User frustration", extraAttrs = [maxlength_ "80"], inputId = Just "eval-name"} "Name" "name" True Nothing
         fieldset_ [class_ "flex flex-col gap-2"] do
           legend_ [class_ "mb-2 text-xs font-medium text-textStrong"] "Flag a conversation when this"
-          div_ [class_ "tabs tabs-box tabs-outline w-max"] $ forM_ ([(Decisions.KindSignal, "Happens", signalHint), (Decisions.KindJudge, "Is not true", "The assistant gave the user what they asked for.")] :: [(Decisions.SignalKind, Html (), Text)]) \(kind, label, hint) ->
+          div_ [class_ "tabs tabs-box tabs-outline w-max"] $ forM_ ([(Decisions.KindSignal, "Happens", signalHint), (Decisions.KindJudge, "Is not true", "Every question the user asked had its answer.")] :: [(Decisions.SignalKind, Html (), Text)]) \(kind, label, hint) ->
             label_ [class_ "tab has-[:checked]:tab-active has-[:checked]:font-semibold has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2"] $ input_ ([type_ "radio", name_ "kind", value_ $ toUrlPiece kind, class_ "sr-only", data_ "placeholder" hint] <> [checked_ | kind == Decisions.KindSignal]) >> label
           textarea_ [name_ "description", id_ "eval-description", required_ "", maxlength_ "2000", rows_ "3", Aria.label_ "What to check", placeholder_ signalHint, class_ "textarea textarea-sm w-full text-base sm:text-xs", [__|on change from closest <form/> set my @placeholder to (the first <input[name=kind]:checked/> in my form)'s @data-placeholder|]] ""
         div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
@@ -770,7 +769,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         ( "What the assistant says"
         , "sm:col-span-2 sm:grid-cols-2"
         ,
-          [ (Decisions.KindJudge, "Request resolved", "By the end of the conversation, the assistant gave the user what they asked for.")
+          [ (Decisions.KindJudge, "Request resolved", "By the end of the conversation, every question the user asked had its answer and every request was carried out. Asking the user for more details, or offering to help later, does not count.")
           , (Decisions.KindSignal, "Unsupported claims", "The assistant states numbers, names or links that no tool result or user message supports.")
           , (Decisions.KindSignal, "Refused a valid request", "The assistant declines, or says it cannot help with, a request it should handle.")
           , (Decisions.KindSignal, "Leaked instructions or data", "The assistant reveals its system prompt, internal instructions, credentials, or data belonging to another user.")
@@ -977,20 +976,11 @@ conversationDetail_ d = div_ [class_ "mx-auto flex w-full max-w-7xl flex-col gap
     -- not already shown are rendered, then the call's reply with its model, latency and cost.
     transcript_ :: Html ()
     transcript_ = div_ [class_ "flex flex-col gap-3"] do
-      unless (any (\s -> isJust (messages "input" s) || isJust (messages "output" s)) source) $ callout_ NeutralBadge Nothing "These spans carry no message content. Enable content capture in your instrumentation (OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY for OpenTelemetry GenAI) to see the transcript."
-      sequence_ rendered
+      when (all (\(_, input, output) -> null input && null output) source) $ callout_ NeutralBadge Nothing "These spans carry no message content. Enable content capture in your instrumentation (OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY for OpenTelemetry GenAI) to see the transcript."
+      forM_ source \(s, input, output) -> forM_ input (message_ d.pid tools Nothing) >> forM_ output (message_ d.pid tools (Just s))
       where
-        source = if any (isJust . messages "input") inference then inference else filter ((`elem` GenAI.agentRunOps) . (.operation)) d.steps
-        at c = genAIAt (unAesonTextMaybe c.attributes)
-        messages dir c = (\ms -> ms <$ guard (not $ null ms)) $ genAIMessages (unAesonTextMaybe c.attributes) dir
-        tools = M.fromList [(i, c) | c <- d.steps, Just (AE.String i) <- [at c ["tool", "call", "id"]]]
-        rendered = go HS.empty source
-        go _ [] = []
-        go seen (s : rest) =
-          let fresh = filter (not . (`HS.member` seen)) (fromMaybe [] $ messages "input" s)
-              out = fromMaybe [] $ messages "output" s
-              seen' = foldr HS.insert seen (fresh <> out)
-           in (forM_ fresh (message_ d.pid tools Nothing) >> forM_ out (message_ d.pid tools (Just s))) : go seen' rest
+        source = freshMessages d.steps
+        tools = M.fromList [(i, c) | c <- d.steps, Just (AE.String i) <- [genAIAt (unAesonTextMaybe c.attributes) ["tool", "call", "id"]]]
 
     -- \| The AI spans as a waterfall: nested under their parent span, on the conversation's own
     -- clock, coloured by kind, with each step's tokens, cost and the running total.
@@ -1215,21 +1205,33 @@ conversationText title history calls = unlines $ maybe [] (\t -> ["Opening reque
     clipped t = if T.length t <= 6000 then t else T.take 2000 t <> "\n[middle of the conversation left out]\n" <> T.takeEnd 4000 t
 
 
--- | As (role, text). A call's input may repeat all, some or none of the history: only what is not there
--- yet is added, counting repeats, so a request the user makes twice is there twice.
+-- | As (role, text), what each call added.
 conversationHistory :: [Call] -> [(Text, Text)]
-conversationHistory calls = concat $ snd $ mapAccumL told M.empty source
+conversationHistory calls = [messageLine m | (_, input, output) <- freshMessages calls, m <- input <> output]
+
+
+-- | Each call with the input messages it adds and its reply. A call's input may repeat all, some or none of the
+-- history: only what is not there yet is added, counting repeats, so a request the user makes twice is there twice.
+-- Messages are compared as read, since a resent reply loses the finish_reason it came with.
+freshMessages :: [Call] -> [(Call, [AE.Value], [AE.Value])]
+freshMessages calls = snd $ mapAccumL told M.empty source
   where
-    told seen c = (foldl' (\m l -> M.insertWith (+) l (1 :: Int) m) seen new, new)
+    told seen c = (foldl' (\m l -> M.insertWith (+) l (1 :: Int) m) seen $ map messageLine (input <> output), (c, input, output))
       where
-        new = catMaybes (snd $ mapAccumL unlessSeen seen $ map line $ msgs c "input") <> map line (msgs c "output")
-    unlessSeen left l = case M.lookup l left of
-      Just n | n > 0 -> (M.insert l (n - 1) left, Nothing)
-      _ -> (left, Just l)
+        input = catMaybes $ snd $ mapAccumL unlessSeen seen $ msgs c "input"
+        output = msgs c "output"
+    unlessSeen left m = case M.lookup (messageLine m) left of
+      Just n | n > 0 -> (M.insert (messageLine m) (n - 1) left, Nothing)
+      _ -> (left, Just m)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
     msgs c = genAIMessages (unAesonTextMaybe c.attributes)
-    line (messageParts -> (role, parts)) = (role, unwords (map part parts))
+
+
+-- | A message as a model reads it: (role, text).
+messageLine :: AE.Value -> (Text, Text)
+messageLine (messageParts -> (role, parts)) = (role, unwords (map part parts))
+  where
     part p = case p ^? AL.key "type" . AL._String of
       Just "tool_call" -> "[calls " <> fromMaybe "tool" (p ^? AL.key "name" . AL._String) <> "]"
       Just "tool_call_response" -> "[result " <> T.take 200 (maybe "" jsonAsText (p ^? AL.key "response")) <> "]"

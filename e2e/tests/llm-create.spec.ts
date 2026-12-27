@@ -14,7 +14,7 @@ test('an eval example fills the form, and gives back what it replaced', async ({
   // The hint follows the switch: under "Is not true" it named a problem, which flags the opposite.
   await expect(about).toHaveAttribute('placeholder', /repeats a request/);
   await form.getByText('Is not true').click();
-  await expect(about).toHaveAttribute('placeholder', /what they asked for/);
+  await expect(about).toHaveAttribute('placeholder', /had its answer/);
 
   // One example over another is not a loss; over typed text it is.
   await form.getByRole('button', { name: /^Asks for a human/ }).click();
@@ -30,6 +30,22 @@ test('an eval example fills the form, and gives back what it replaced', async ({
   await expect(about).toHaveValue('Every reply is kind.');
   await expect(form.getByRole('radio', { name: 'Is not true' })).toBeChecked();
   await expect(undo).toBeHidden();
+});
+
+test('a demo visitor who tries or creates an eval is offered sign-up, and keeps what they typed', async ({ page }) => {
+  await page.goto(llm('evals'));
+  const about = page.locator('#eval-description');
+  await about.waitFor({ state: 'attached' });
+  if (!(await about.isVisible())) await page.getByText('New eval', { exact: true }).click();
+  await page.locator('#eval-name').fill('Polite');
+  await about.fill('Every reply is kind.');
+  const offers = page.locator('#toastsParent').getByText('Sign up to do this');
+  await page.getByRole('button', { name: /^Try on/ }).click();
+  await expect(offers).toHaveCount(1);
+  await page.getByRole('button', { name: 'Create eval' }).click();
+  await expect(offers).toHaveCount(2);
+  await expect(page.locator('#toastsParent a[href="/login?screen_hint=signup"]').first()).toBeVisible();
+  await expect(about).toHaveValue('Every reply is kind.');
 });
 
 test('a starter prompt fills its name and template', async ({ page }) => {

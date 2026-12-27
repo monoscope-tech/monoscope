@@ -14,6 +14,7 @@ import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime, fromGregorian, getCurrentTime, nominalDay)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
+import Effectful.Error.Static (catchError)
 import Hasql.Interpolate qualified as HI
 import Ki qualified
 import Log qualified as LogBase
@@ -355,6 +356,10 @@ spec = around withTestResources do
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]
     -- demoGuest_cannotSpendOperatorLLMOrGitCredential: auto-instrument acts through that credential; signals judge on the operator's LLM key.
     traverse (httpStatus asGuest) [void $ Onboarding.onboardingStartInstrumentPostH demoPid (Onboarding.StartInstrumentForm "acme/api" Nothing Nothing Nothing), void $ Onboarding.onboardingServiceRootsGetH demoPid (Just "acme/api"), void $ LLM.llmSignalPostH demoPid (LLM.SignalForm Decisions.KindJudge "Guest signal" "Anything"), void $ LLM.llmSignalRunPostH demoPid, void $ LLM.llmSignalDeleteH demoPid (UUIDId UUID.nil)] `shouldReturn` [403, 403, 403, 403, 403]
+    -- demoGuest_refusal_offersSignUp: a bare 403 left the button the guest pressed doing nothing at all.
+    refused <- runAuthHandler asGuest $ catchError @Servant.ServerError ([] <$ LLM.llmSignalRunPostH demoPid) (\_ err -> pure err.errHeaders)
+    L.lookup "HX-Reswap" refused `shouldBe` Just "none"
+    foldMap decodeUtf8 (L.lookup "HX-Trigger" refused) `shouldSatisfy` (\h -> all (`T.isInfixOf` h) ["triggerToast", "Sign up", "/login?screen_hint=signup"])
     -- Chat stays open to the guest: its turn is admitted and runs, read-only.
     call asGuest (AIThreads.startThreadPostHWithTools Nothing demoPid $ fromRightShow $ urlDecodeAsForm "query=What+failed%3F&mode=chat") >>= (`shouldSatisfy` isRight)
     runId <- dbOne tr [sql| SELECT id FROM apis.ai_routine_runs WHERE project_id = ? AND requested_by = ? |] (demoPid, (getResponse guest).user.id)
