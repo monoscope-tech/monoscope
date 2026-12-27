@@ -864,6 +864,7 @@ const drawnResponse = new WeakMap<object, string>();
 const baseYFormatters = new WeakMap<object, unknown>();
 // The layout each chart last drew, so a resize redraws only when its insets or legend change.
 const drawnLayouts = new WeakMap<object, string>();
+const drawnSeriesCounts = new WeakMap<object, number>();
 // Legend toggles, which a replacing redraw would otherwise reset on every live tick.
 const legendSelections = new WeakMap<object, Record<string, boolean>>();
 export const drawSized = (chart: any, el: HTMLElement | null, options: any, unit = '', notMerge = false, onlyIfChanged = false) => {
@@ -874,6 +875,10 @@ export const drawSized = (chart: any, el: HTMLElement | null, options: any, unit
   const key = JSON.stringify([layout.grid, layout.legend, layout.xAxis?.axisLabel]);
   if (onlyIfChanged && drawnLayouts.get(chart) === key) return;
   drawnLayouts.set(chart, key);
+  // After a redraw echarts shows an open tooltip again from its old data, which throws for a series that has gone.
+  const seriesCount = layout.series?.length ?? 0;
+  if (seriesCount < (drawnSeriesCounts.get(chart) ?? 0)) chart.dispatchAction({ type: 'hideTip' });
+  drawnSeriesCounts.set(chart, seriesCount);
   const selected = legendSelections.get(chart);
   chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), { lazyUpdate: true, ...(notMerge && { replaceMerge: REPLACED_ON_REDRAW }) });
   zoomArmers.get(chart)?.();

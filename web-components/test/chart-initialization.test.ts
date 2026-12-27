@@ -111,6 +111,23 @@ test('drawSized_buildsTheTooltipOnHoverAndKeepsItAcrossRedraws', () => {
   chart.dispose();
 });
 
+// Zooming RUM threw "reading 'getDataParams'": echarts re-showed the open tooltip for a series the new range had lost.
+test('drawSized_closesAnOpenTooltipWhenASeriesGoes', async () => {
+  const el = document.createElement('div');
+  Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 200 } });
+  const chart = echarts.init(el);
+  const actions = vi.spyOn(chart, 'dispatchAction');
+  const draw = (count: number) => drawSized(chart, el, { tooltip: { trigger: 'axis' }, xAxis: { type: 'time' }, yAxis: { type: 'value' },
+    dataset: { source: [['t', 'a', 'b'], [0, 1, 2]] }, series: Array.from({ length: count }, (_, i) => ({ type: 'bar', encode: { x: 0, y: i + 1 } })) }, '', true);
+  const closed = () => actions.mock.calls.filter(([action]) => (action as any).type === 'hideTip').length;
+  draw(2);
+  draw(2);
+  expect(closed()).toBe(0); // a live refresh keeps the tooltip being read
+  draw(1);
+  expect(closed()).toBe(1);
+  chart.dispose();
+});
+
 // 80 series drew a 1,950px tooltip with its first rows above the screen and no way to scroll to them.
 test('drawSized_scrollsATallTooltipAndLeavesShortOnesClickThrough', () => {
   const el = document.createElement('div');
