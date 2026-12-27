@@ -221,7 +221,7 @@ updateConfig pid cid name url interval authHeader extraLabels =
   Hasql.interpExecute
     [HI.sql|UPDATE apis.prometheus_scrape_configs
             SET name = #{name}, url = #{url}, scrape_interval_seconds = #{interval}, auth_header = #{authHeader}, extra_labels = #{extraLabels}
-            WHERE id = #{cid} AND project_id = #{pid}|]
+            WHERE id = #{cid} AND project_id = #{pid} AND kind = 'prometheus'|]
 
 
 -- | Inserts nothing (0 rows) once the project holds @cap@ checks.
@@ -279,13 +279,14 @@ getConfig cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid}|])
 
 
 -- | Project-scoped lookup for request handlers, so a foreign id can never load another
--- project's row (and its auth token) into the request context.
-getConfigByProject :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es (Maybe PrometheusScrapeConfig)
-getConfigByProject pid cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid} AND project_id = #{pid}|])
+-- project's row (and its auth token) into the request context. Both kinds of check share the
+-- table and the id type, so a handler names the kind it serves here and in the writes below.
+getConfigByProject :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es (Maybe PrometheusScrapeConfig)
+getConfigByProject pid kind cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|])
 
 
-deleteConfig :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es Int64
-deleteConfig pid cid = Hasql.interpExecute [HI.sql|DELETE FROM apis.prometheus_scrape_configs WHERE id = #{cid} AND project_id = #{pid}|]
+deleteConfig :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es Int64
+deleteConfig pid kind cid = Hasql.interpExecute [HI.sql|DELETE FROM apis.prometheus_scrape_configs WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|]
 
 
 setEnabled :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Bool -> Eff es Int64
@@ -294,8 +295,8 @@ setEnabled pid cid en = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrap
 
 -- | Flip enabled atomically in one statement — two concurrent toggles can't read the
 -- same value and cancel out (the read-modify-write race a getConfig+setEnabled would have).
-toggleEnabled :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es Int64
-toggleEnabled pid cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrape_configs SET enabled = NOT enabled WHERE id = #{cid} AND project_id = #{pid}|]
+toggleEnabled :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es Int64
+toggleEnabled pid kind cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrape_configs SET enabled = NOT enabled WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|]
 
 
 -- | Atomically claim up to @limit@ enabled targets whose interval has elapsed (or that

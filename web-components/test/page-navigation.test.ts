@@ -6,6 +6,7 @@ import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 const htmxSource = readFileSync(join(__dirname, '../../static/public/assets/deps/htmx/htmx-4.0.0.min.js'), 'utf8');
 const P = '/p/11111111-1111-1111-1111-111111111111';
 const page = (body: string) => `<nav id="main-sidenav">${body}</nav><main id="main-content">${body}</main>`;
+const respond = (body: string, type = 'text/html;charset=utf-8') => new Response(body, { headers: { 'Content-Type': type } });
 const settle = () => new Promise((r) => setTimeout(r, 30));
 let htmx: any;
 
@@ -28,7 +29,7 @@ const mount = (links: string) => {
 const answer = (delay: (url: string) => number = () => 0) => {
   const fetch = vi.fn((url: string, { signal }: RequestInit) => new Promise<Response>((resolve, reject) => {
     signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
-    setTimeout(() => resolve(new Response(page(url))), delay(url));
+    setTimeout(() => resolve(respond(page(url))), delay(url));
   }));
   vi.stubGlobal('fetch', fetch);
   return fetch;
@@ -64,11 +65,11 @@ test('a link inside an element with its own request opens the link, not that req
   document.getElementById('x')!.click();
   await settle();
   expect(fetch.mock.calls.map(([url]) => url)).toEqual([P + '/monitors']);
-  expect((fetch.mock.calls[0][1].headers as Record<string, string>)['HX-Request']).toBe('true');
+  expect(fetch.mock.calls[0][1]).toMatchObject({ mode: 'same-origin', headers: { 'HX-Request': 'true', Accept: 'text/html' } });
 });
 
 test('the address bar shows where a redirect ended, and keeps the anchor asked for', async () => {
-  vi.stubGlobal('fetch', async () => Object.defineProperty(new Response(page('new')), 'url', { value: location.origin + P + '/dashboards/1/tab/overview' }));
+  vi.stubGlobal('fetch', async () => Object.defineProperty(respond(page('new')), 'url', { value: location.origin + P + '/dashboards/1/tab/overview' }));
   mount(`<a id="x" href="${P}/rum#errors">go</a>`);
   document.getElementById('x')!.click();
   await settle();
@@ -98,9 +99,32 @@ test('an element that renders itself is rendered again when its page is swapped 
     connectedCallback() { this.textContent = `for ${location.search}`; }
   }
   customElements.define('x-rendered', Rendered);
-  vi.stubGlobal('fetch', async () => new Response(page('<x-rendered></x-rendered>')));
+  vi.stubGlobal('fetch', async () => respond(page('<x-rendered></x-rendered>')));
   mount(`<x-rendered></x-rendered><a id="x" href="${P}/issues?env=b">go</a>`);
   document.getElementById('x')!.click();
   await settle();
   expect(document.querySelector('#main-content x-rendered')!.textContent).toBe('for ?env=b');
+});
+
+test.each([['text/plain;charset=utf-8'], ['application/json'], ['text/html-sandboxed']])('a %s answer is opened, never swapped, whatever it contains', async (type) => {
+  vi.stubGlobal('fetch', async () => respond(page('swapped'), type));
+  mount(`<a id="x" href="${P}/widget/sql-text?query=1">go</a>`);
+  const { href, origin, pathname, search } = location;
+  const assign = vi.fn();
+  vi.stubGlobal('location', { href, origin, pathname, search, assign });
+  document.getElementById('x')!.click();
+  await settle();
+  expect(document.getElementById('main-content')!.textContent).toBe('goold');
+  expect(assign.mock.calls).toEqual([[`${P}/widget/sql-text?query=1`]]);
+});
+
+test('a page that cannot be fetched, such as one that redirects to another site, is opened instead', async () => {
+  vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
+  mount(`<a id="x" href="${P}/monitors">go</a>`);
+  const { href, origin, pathname, search } = location;
+  const assign = vi.fn();
+  vi.stubGlobal('location', { href, origin, pathname, search, assign });
+  document.getElementById('x')!.click();
+  await settle();
+  expect(assign.mock.calls).toEqual([[`${P}/monitors`]]);
 });

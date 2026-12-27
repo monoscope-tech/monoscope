@@ -458,7 +458,7 @@ spec = around withTestResources $ describe "Issues" do
         span' (sid, parent, name, q, durNs, dt) = ingestSpanReq tr . withSpanDuration durNs $ mkSpanRequest "0e7f0000000000000000000000000001" sid parent name [] Nothing (mkAttr "db.system.name" "postgresql" : [mkAttr "db.query.text" q' | Just q' <- [q]]) (mkResource apiKey [mkAttr "service.name" "catalog"]) (at dt)
         click (name, sid, label, dt) = do
           spanId <- T.replace "-" "" . DataUUID.toText <$> UUID.nextRandom
-          ingestSpanLinked tr apiKey spanId spanId Nothing name [("session.id", sid), ("page.url", "https://shop.example.com/checkout"), ("monoscope.display.label", label), ("target.tag_name", "button"), ("target.id", "place-order")] (at dt)
+          ingestSpanLinked tr apiKey spanId spanId Nothing name [("session.id", sid), ("page.url", if name == "dead_click" then "javascript:void(0)" else "https://shop.example.com/checkout"), ("monoscope.display.label", label), ("target.tag_name", "button"), ("target.id", "place-order")] (at dt)
         feedback tid msg = ingestSpanLinked tr apiKey tid tid Nothing "user.feedback" [("feedback.message", msg), ("feedback.contact_email", "ada@example.com"), ("user.name", "Ada"), ("url.full", "https://shop.example.com/cart")] (at (-60))
         detect job ty = runTestBg frozenTime tr (job testPid) >> issuesOfType tr ty :: IO [(Issues.IssueId, Text)]
     span' ("1", Nothing, "GET /products", Nothing, 900_000_000, -60)
@@ -485,6 +485,9 @@ spec = around withTestResources $ describe "Issues" do
     map (T.takeWhile (/= ':') . snd) perf `shouldBe` ["N+1 Query", "Slow DB Query"]
     map snd frontend `shouldBe` ["Dead Click: Apply coupon", "Rage Click: Place order"]
     map snd fb `shouldBe` ["Feedback: The cart button does nothing"]
+    -- frontendIssue_nonWebPageUrl_isInert: the page address is telemetry, so it was linked whatever its scheme.
+    deadClick <- foldMap renderT <$> forM (map fst $ take 1 frontend) (detail tr)
+    (T.isInfixOf "javascript:void(0)" deadClick, T.isInfixOf "href=\"javascript:" deadClick) `shouldBe` (True, False)
     pages <- forM (map fst $ take 1 perf <> drop 1 frontend <> fb) (detail tr)
     goldenHtml "issue-detail-detected" $ traverse_ toHtml pages
 

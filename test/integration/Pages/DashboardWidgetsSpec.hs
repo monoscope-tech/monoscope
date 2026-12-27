@@ -263,6 +263,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     body <- renderT . Done . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid dashId Nothing Nothing (widgetOf Widget.WTStat "Body Check"))
     ("data-widget=" `T.isInfixOf` body, "Body Check" `T.isInfixOf` body) `shouldBe` (True, True)
 
+  it "dashboardTabLink_nonWebTarget_isInert" \tr -> do
+    dashId <- newDashboard tr testPid "overview.yaml" "Linked tabs"
+    void $ testServant tr $ Dashboards.dashboardYamlPutH testPid dashId $ Dashboards.YamlForm "title: Linked\nwidgets: []\ntabs:\n  - {name: Main, widgets: []}\n  - {name: Script, widgets: [], link: 'javascript:void(0)'}\n  - {name: Issues, widgets: [], link: '/p/{{project_id}}/issues'}\n"
+    html <- renderT <$> getTab tr dashId "main" Nothing []
+    (T.isInfixOf "javascript:void" html, T.isInfixOf ("href=\"/p/" <> testPid.toText <> "/issues\" class=\"tab ") html) `shouldBe` (False, True)
+
   it "tabs and groups: every write lands on the canvas it addresses; the list counts them" \tr -> do
     dashId <- newDashboard tr testPid "overview.yaml" "Tabbed"
     let yaml = void . testServant tr . Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm
@@ -773,6 +779,19 @@ spec = around withTestResources $ describe "Dashboard widgets" do
       (.error) <$> chart Hasql.SqlTimefusion signed `shouldReturn` Nothing
       -- signedSql_otherStore_refused: the store was not signed, so a viewer could move signed SQL onto the other pool.
       E.try @E.SomeException (chart Hasql.SqlPostgres signed) >>= (`shouldSatisfy` isLeft)
+      -- widgetSql_filledPredicate_isNotRescanned: a placeholder inside the generated predicate was filled again.
+      let scoped = "SELECT DISTINCT resource___service___name FROM otel_logs_and_spans WHERE {{query_ast_filters}} ORDER BY 1"
+          scopedSig = Widget.sqlSignature tr.trATCtx.config.apiKeyEncryptionSecretKey testPid [] def{Widget.sql = Just scoped, Widget.dbSource = Just Hasql.SqlTimefusion}
+          scopedChart q env ps = rows <$> toBaseServantResponse tr (atAuthToBase tr.trSessAndHeader $ Routes.chartsDataGetH (Just Hasql.SqlTimefusion) (Just Charts.DTText) (Just testPid) (Just q) (Just scoped) (Just "24H") Nothing Nothing Nothing Nothing (("sql_sig", Just scopedSig) : ("pinned_scope", Just $ "{\"environment\":\"" <> env <> "\",\"service\":\"catalog\"}") : ps))
+          value = Just "x' OR name <> 'x"
+      scopedChart "" "staging" [("table-search", value)] `shouldReturn` (Nothing, V.singleton (V.singleton "catalog"))
+      scopedChart "" "{{table-search}}" [("table-search", value)] `shouldReturn` (Nothing, V.empty)
+      scopedChart "name == \"\\x7b{table-search}}\"" "staging" [("table-search", value)] `shouldReturn` (Nothing, V.empty)
+      scopedChart "name == \"\\x7b{var-zz}}\"" "staging" [("var-zz", value)] `shouldReturn` (Nothing, V.empty)
+    let filled = Map.fromList [("query_ast_filters", "name = '{{table-search}}'"), ("table-search", "a' OR 'b' = 'b")]
+    fillQueryTemplate SqlTemplate filled "WHERE {{query_ast_filters}} {{{table-search}}}" `shouldBe` "WHERE name = '{{table-search}}' {a' OR 'b' = 'b}"
+    -- The audience presets are templates of ours, so the predicate they name is still filled.
+    fill "{{audience_sessions}} {{audience_filter}}" `shouldSatisfy` (not . T.isInfixOf "{{")
 
     -- Dashboard variables reached widget SQL verbatim, so a quote ended the literal and the rest ran
     -- as SQL; and request params merged after the server presets could re-point `project_id`.

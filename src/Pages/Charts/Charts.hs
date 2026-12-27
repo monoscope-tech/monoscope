@@ -177,12 +177,9 @@ prepareChartQuery requested pid now timePicker sourceM densityM queryM querySQLM
     sql = Utils.nonEmptyT querySQLM
     kql = fillQueryTemplate KqlTemplate mappingKQL query
     parsed = maybe kqlParsed Left (sql >>= rawSqlScopeError config.environment config.service . fillQueryTemplate SqlTemplate mapping)
-    -- Rendering nested KQL functions costs depth times length, and /widget inflates up to 1 MiB.
-    kqlParsed
-      | T.compareLength kql 65536 == GT = Left $ "Query is " <> show (T.length kql) <> " characters; the limit is 65536."
-      | otherwise = do
-          ast <- first queryErrorText $ parseQueryDiagnosed source kql
-          if isNothing sql then validateNumericChart requested ast else Right ast
+    kqlParsed = do
+      ast <- first queryErrorText $ parseQueryDiagnosed source kql
+      if isNothing sql then validateNumericChart requested ast else Right ast
     liveRange = maybe False (T.null . snd) currentRange
 
 

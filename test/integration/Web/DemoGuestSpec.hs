@@ -5,6 +5,8 @@ import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
+import Data.List (lookup)
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time (addUTCTime)
@@ -40,8 +42,9 @@ import Pages.Settings qualified as Settings
 import Pages.Share qualified as Share
 import Pages.Uptime qualified as Uptime
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Parser (QueryComponents (finalSqlQuery), TemplateLang (..), defSqlQueryCfg, fillQueryTemplate, parseQueryToAST, parseQueryToComponents)
 import Pkg.Parser.Expr (Expr (And, FreeText), Subject (..), ToQueryText (toQText), pExpr)
-import Pkg.Parser.Stats (AggFunction (Count), ArithOp (Add), ScalarExpr (SAgg, SArith))
+import Pkg.Parser.Stats (AggFunction (Count), ArithOp (Add), ScalarExpr (SAgg, SArith), definedNames)
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService_Fields qualified as LSF
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
@@ -317,3 +320,48 @@ spec = around withTestResources $ describe "Shared demo guest" do
     -- /widget and /chart_data took KQL of any length.
     md <- runQueryEffect tr $ Charts.queryMetrics Nothing Nothing (Just testPid) (Just $ unwords $ replicate 50000 "a") Nothing (Just "1h") Nothing Nothing Nothing Nothing []
     (("the limit is" `T.isInfixOf`) <$> md.error) `shouldBe` Just True
+
+  it "copySql_isTextToEveryReader" \tr -> do
+    let copySql accept = WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestHeaders = [(H.hAccept, accept)]} ("/p/" <> UUID.toASCIIBytes testPid.unUUIDId <> "/widget/sql-text?query=name%20%3D%3D%20%22%3Cb%3E%22"))) $ Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider
+        typed r = (H.statusCode $ WT.simpleStatus r, lookup H.hContentType $ WT.simpleHeaders r, lookup "X-Content-Type-Options" $ WT.simpleHeaders r)
+    typed <$> copySql "*/*" `shouldReturn` (200, Just "text/plain;charset=utf-8", Just "nosniff")
+    (\(status, _, _) -> status) . typed <$> copySql "text/html" `shouldReturn` 406
+
+  -- One limit, at the parser: /widget parsed and re-rendered a query before the chart limit read it.
+  it "kql_overTheLimit_isRefusedBeforeParse" \_ -> do
+    let grouped = "summarize count() by" <> T.replicate 65536 " " <> "kind"
+    parseQueryToAST grouped `shouldSatisfy` overLimit
+    Widget.chartQuery (seriesOf grouped) `shouldBe` (Just grouped, Charts.DTMetric)
+
+  -- Every placeholder multiplied its value before the limit read the result.
+  it "queryVariables_filledLength_isBounded" \tr -> do
+    let long = T.replicate 1000 "a"
+        filled = fillQueryTemplate KqlTemplate (Map.fromList [("var-a", long)]) $ T.replicate 1000 "{{var-a}}"
+    T.length filled `shouldBe` 65537
+    parseQueryToAST filled `shouldSatisfy` overLimit
+    md <- runQueryEffect tr $ runConcurrent $ Dashboards.widgetMetrics testPid (Just "1h", Nothing, Nothing) [("var-a", Just long)] (seriesOf $ "name == \"" <> T.replicate 1000 "{{var-a}}" <> "\"")
+    maybe (Right ()) Left md.error `shouldSatisfy` overLimit
+
+  -- Each step doubled the expression every later pass walks.
+  it "extendAliases_doublingChain_isRefused" \_ -> do
+    let doubling base n = "summarize x0 = " <> base <> T.concat [" | extend x" <> show i <> " = x" <> show (i - 1) <> " + x" <> show (i - 1) | i <- [1 .. n :: Int]]
+    parseQueryToAST (doubling "count()" 5) `shouldSatisfy` isRight
+    for_ ["count()", "strcat(\"a\", \"b\")"] \base -> timeout 5_000_000 (evaluateWHNF $ isLeft $ parseQueryToAST $ doubling base 40) `shouldReturn` Just True
+    -- Only a summarize takes other steps into itself; elsewhere a chain is refused or stays as small as it was written.
+    let sized q = either (const True) ((< 100_000) . T.length . (.finalSqlQuery) . snd) $ parseQueryToComponents (defSqlQueryCfg testPid frozenTime Nothing Nothing) q
+    for_ [T.replace "extend" "project" $ doubling "count()" 40, T.replace "summarize x0 = count()" "extend x0 = duration" $ doubling "count()" 40] \q -> timeout 10_000_000 (evaluateWHNF $ sized q) `shouldReturn` Just True
+
+  -- The longest query the parser takes, nested as deep as it goes, still renders.
+  it "kql_nestedUpToTheLimit_renders" \_ -> do
+    let nested (open, inner) = let n = (65536 - 40) `div` (T.length open + 1) in "where " <> T.replicate n open <> inner <> T.replicate n ")"
+        rendered = second (T.length . toQText) . parseQueryToAST . nested
+    for_ ([("isempty(", "name"), ("(", "name == \"a\"")] :: [(Text, Text)]) \shape -> timeout 60_000_000 (evaluateNF $ rendered shape) >>= (`shouldSatisfy` maybe False (either (const False) (> 60_000)))
+
+  -- Every repeat searched the suffixes from the start.
+  it "repeatedAggregates_areNamedInLinearTime" \_ -> do
+    let names n = definedNames <$> parseQueryToAST ("summarize count_3 = count(), " <> T.intercalate "," (replicate n "count()"))
+    names 4 `shouldBe` Right ["count_3", "count_", "count_1", "count_2", "count_4"]
+    timeout 5_000_000 (evaluateNF $ either (const Nothing) (viaNonEmpty last) $ names 8_000) `shouldReturn` Just (Just "count_8000")
+  where
+    overLimit = either ("the limit is 65536" `T.isInfixOf`) (const False)
+    seriesOf q = def{Widget.wType = Widget.WTTimeseries, Widget.query = Just q}

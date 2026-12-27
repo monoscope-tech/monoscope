@@ -2876,7 +2876,7 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
         <> extraAttrs
     )
     $ forM_ [(idx, tab) | (idx, tab) <- zip [0 ..] tabs, idx == activeTabIdx || all (isJust . picked) tab.shownWhen] \(idx, tab) -> case tab.link of
-      Just link -> a_ [href_ $ T.replace "{{project_id}}" pid.toText link, class_ "tab flex items-center gap-2 whitespace-nowrap text-textWeak"] do
+      Just link -> a_ [href_ $ Widget.safeHref $ T.replace "{{project_id}}" pid.toText link, class_ "tab flex items-center gap-2 whitespace-nowrap text-textWeak"] do
         whenJust tab.icon \icon -> faSprite_ icon "regular" "w-4 h-4"
         toHtml tab.name
         faSprite_ "arrow-up-right" "regular" "w-3 h-3"

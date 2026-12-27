@@ -460,11 +460,11 @@ validUptime form
 
 -- | Pause or resume; answered by reloading whichever page asked, list or dashboard.
 uptimeCheckToggleH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders (Done Redirected))
-uptimeCheckToggleH pid cid = requireEdit pid >> PromCfg.toggleEnabled pid cid >> done (Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check updated")
+uptimeCheckToggleH pid cid = requireEdit pid >> PromCfg.toggleEnabled pid PromCfg.CKUptime cid >> done (Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check updated")
 
 
 uptimeCheckDeleteH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders (Done Redirected))
-uptimeCheckDeleteH pid cid = requireEdit pid >> PromCfg.deleteConfig pid cid >> done (Redirected (urls.monitors pid).uptimeGet "Check deleted")
+uptimeCheckDeleteH pid cid = requireEdit pid >> PromCfg.deleteConfig pid PromCfg.CKUptime cid >> done (Redirected (urls.monitors pid).uptimeGet "Check deleted")
 
 
 -- | A change, answered by sending the browser to the page that shows its result.
@@ -638,7 +638,7 @@ requestFields_ teams checkM = div_ [class_ "group/req space-y-3"] do
 
 uptimeCheckGetH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> Maybe Text -> ATAuthCtx (RespHeaders UptimeCheckPage)
 uptimeCheckGetH pid cid sinceM = do
-  check <- PromCfg.getConfigByProject pid cid >>= maybe (throwError Servant.err404) pure
+  check <- PromCfg.getConfigByProject pid PromCfg.CKUptime cid >>= maybe (throwError Servant.err404) pure
   now <- Time.currentTime
   region <- (.config.uptimeProbeRegion) <$> ask @AuthContext
   let uid = cid.unUUIDId
@@ -661,7 +661,7 @@ uptimeCheckEditH pid cid form = act do
   case validUptime form >>= \v -> maybe (Right v) (Left . UnservedRegion) (find (`notElem` served) v.regions) of
     Left r -> pure $ Left r
     Right v -> do
-      storedM <- PromCfg.getConfigByProject pid cid
+      storedM <- PromCfg.getConfigByProject pid PromCfg.CKUptime cid
       let PromCfg.RequestHeaders submitted = v.headers
       if any (\s -> PromCfg.movesMaskedSecret s v.url (map snd submitted)) storedM
         then pure $ Left SecretHeadersMoved

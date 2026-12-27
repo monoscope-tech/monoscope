@@ -38,7 +38,7 @@ const swapPage = (path: string, extra: object, headers: Record<string, string>, 
   abortCurrent?.(); // htmx queues requests made from script behind each other
   const aborter = new AbortController();
   return (window as any).htmx
-    .ajax('GET', path, { ...PAGE, ...extra, request: { headers, anchor, signal: aborter.signal, abort: () => aborter.abort() } })
+    .ajax('GET', path, { ...PAGE, ...extra, request: { headers: { Accept: 'text/html', ...headers }, mode: 'same-origin', anchor, signal: aborter.signal, abort: () => aborter.abort() } })
     .then(() => !aborter.signal.aborted) as Promise<boolean>;
 };
 
@@ -95,10 +95,11 @@ document.addEventListener('htmx:before:history:update', (e) => {
   htmx_before_swap(_elt: Element, { ctx }: any) {
     if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => (el as any).renderRoot === el && el.remove());
   },
-  // An error page, a download or a page with another shell cannot be swapped in; go there instead.
+  // An error page, a download, text or a page with another shell cannot be swapped in; go there instead.
   htmx_after_request(_elt: Element, { ctx }: any) {
     if (!isPageSwap(ctx) || ctx.response.headers.get('HX-Redirect')) return;
-    if (ctx.response.status < 400 && ctx.text.includes('id="main-sidenav"')) return;
+    const html = /^text\/html\s*(;|$)/i.test(ctx.response.headers.get('Content-Type') ?? '');
+    if (html && ctx.response.status < 400 && ctx.text.includes('id="main-sidenav"')) return;
     location.assign(ctx.response.raw.url || ctx.request.action);
     return false;
   },
