@@ -302,6 +302,11 @@ spec = around withTestResources do
       -- An outage may end, so those replays are held for another delivery; one upload is three attempts.
       writeIORef responseCode status503
       run `shouldReturn` (Just (["healthy"], []), 3)
+      -- replayPoison_inAHeldBatch_isDeadLetteredOnEveryPass: a held message brings its whole batch back.
+      held <- message "failing" failing
+      let poisonOf batch = either (const Nothing) (Just . map (\(a, _, _) -> a) . snd) <$> runTestBg frozenTime tr (processReplayEvents batch HM.empty)
+      poisonOf [("undecodable", "{"), held] `shouldReturn` Just []
+      poisonOf [("undecodable", "{")] `shouldReturn` Just ["undecodable"]
 
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid

@@ -340,7 +340,9 @@ processReplayEvents msgs _attrs = do
       oversizePoison = [(ackId, body, "replay:oversize_message") | (ackId, body) <- oversized]
   replicateM_ (length oversized) $ Metrics.bumpErrorCounter "replay:oversize_message"
   (acks, poison) <- evaluatingStateT mempty $ foldMapM (handleChunk ctx) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
-  pure $ Right (acks, oversizePoison <> poison)
+  let deadLetters = oversizePoison <> poison
+  -- A held message replays its whole chunk, which would dead-letter the others again on every pass.
+  pure $ Right (acks, if length acks + length deadLetters < length msgs then [] else deadLetters)
   where
     -- Returns @(acks, poison)@ for one chunk so the caller can DLQ poison and
     -- ack only the successfully-saved + DLQ'd ackIds.
