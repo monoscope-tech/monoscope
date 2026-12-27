@@ -1482,7 +1482,7 @@ checkKafkaHealth cfg
       -- hw-kafka-client 'error's on states it predates (librdkafka's CompletingRebalance); read those as transient.
       gi <- liftIO $ KM.allConsumerGroupsInfo producer timeout >>= traverse (traverse \i -> (i,) . rightToMaybe <$> try @_ @CE.ErrorCall (evaluateWHNF (KM.giState i)))
       let (groupAlerts, groupInfo) = either (\e -> (["⚠️ list consumer groups failed: " <> show e], [])) mkGroups gi
-      (parkAlert, parkInfo) <- liftIO $ topicInflow producer timeout sinceMs (dlq <> "-parking") True
+      (parkAlert, parkInfo) <- liftIO $ foldMapM (\base -> topicInflow producer timeout sinceMs (Queue.parkingTopicFor base) True) (dlq : [cfg.rrwebRetryTopic | cfg.enableReplayService])
       (dlqAlert, dlqInfo) <- liftIO $ topicInflow producer timeout sinceMs dlq False
       pure (groupAlerts <> parkAlert <> dlqAlert, groupInfo <> parkInfo <> dlqInfo)
 
@@ -1504,7 +1504,7 @@ topicInflow producer timeout sinceMs topic isParking = do
     $ if isParking
       then
         ( ["🔴 " <> show fresh <> " messages PARKED in the last 90m (backlog " <> show backlog <> ") — data is silently waiting for a human in " <> topic | fresh > 0]
-        , ["parking: " <> show fresh <> " new, backlog " <> show backlog]
+        , [topic <> ": " <> show fresh <> " new, backlog " <> show backlog]
         )
       else
         ( ["🔴 " <> show fresh <> " messages were dead-lettered to " <> topic <> " in the last 90m (>" <> show dlqRate <> "/window) — failed writes or undeliverable payloads; each record's error-reason header says which" | fresh > dlqRate]
