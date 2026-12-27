@@ -1225,7 +1225,7 @@ issueAggregate_ v@IssueView{..} = do
       contextCard_ "Failing check" $ div_ [class_ "p-4 flex items-start gap-8"] $ figures_ [("Status", maybe "\x2014" show d.statusCode), ("Expected", show d.expectedStatus), ("Response", show d.durationMs <> " ms")]
     Just (Issues.FrontendP d) ->
       contextCard_ "Where it happened" $ div_ [class_ "p-4 flex flex-col gap-2"] do
-        whenJust d.pageUrl \u -> a_ [href_ u, target_ "_blank", rel_ "noopener", class_ "text-sm text-textBrand break-all hover:underline"] $ toHtml u
+        whenJust d.pageUrl \u -> a_ [href_ $ Widget.safeHref u, target_ "_blank", rel_ "noopener", class_ "text-sm text-textBrand break-all hover:underline"] $ toHtml u
         detailRow_ [("arrow-pointer", "text-iconBrand", "Clicks in the burst", show d.clickCount)]
     Just (Issues.RuntimeExceptionP d) ->
       sideBySide_ (issueVolumeChart_ "Error Frequency")

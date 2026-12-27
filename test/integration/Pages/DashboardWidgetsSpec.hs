@@ -263,6 +263,12 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     body <- renderT . Done . fromRightShow <$> call tr (Dashboards.dashboardWidgetPutH testPid dashId Nothing Nothing (widgetOf Widget.WTStat "Body Check"))
     ("data-widget=" `T.isInfixOf` body, "Body Check" `T.isInfixOf` body) `shouldBe` (True, True)
 
+  it "dashboardTabLink_nonWebTarget_isInert" \tr -> do
+    dashId <- newDashboard tr testPid "overview.yaml" "Linked tabs"
+    void $ testServant tr $ Dashboards.dashboardYamlPutH testPid dashId $ Dashboards.YamlForm "title: Linked\nwidgets: []\ntabs:\n  - {name: Main, widgets: []}\n  - {name: Script, widgets: [], link: 'javascript:void(0)'}\n  - {name: Issues, widgets: [], link: '/p/{{project_id}}/issues'}\n"
+    html <- renderT <$> getTab tr dashId "main" Nothing []
+    (T.isInfixOf "javascript:void" html, T.isInfixOf ("href=\"/p/" <> testPid.toText <> "/issues\" class=\"tab ") html) `shouldBe` (False, True)
+
   it "tabs and groups: every write lands on the canvas it addresses; the list counts them" \tr -> do
     dashId <- newDashboard tr testPid "overview.yaml" "Tabbed"
     let yaml = void . testServant tr . Dashboards.dashboardYamlPutH testPid dashId . Dashboards.YamlForm

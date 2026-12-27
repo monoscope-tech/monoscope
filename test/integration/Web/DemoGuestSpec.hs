@@ -5,6 +5,7 @@ import Control.Concurrent.QSem (newQSem)
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
+import Data.List (lookup)
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time (addUTCTime)
@@ -317,3 +318,9 @@ spec = around withTestResources $ describe "Shared demo guest" do
     -- /widget and /chart_data took KQL of any length.
     md <- runQueryEffect tr $ Charts.queryMetrics Nothing Nothing (Just testPid) (Just $ unwords $ replicate 50000 "a") Nothing (Just "1h") Nothing Nothing Nothing Nothing []
     (("the limit is" `T.isInfixOf`) <$> md.error) `shouldBe` Just True
+
+  it "copySql_isTextToEveryReader" \tr -> do
+    let copySql accept = WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestHeaders = [(H.hAccept, accept)]} ("/p/" <> UUID.toASCIIBytes testPid.unUUIDId <> "/widget/sql-text?query=name%20%3D%3D%20%22%3Cb%3E%22"))) $ Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider
+        typed r = (H.statusCode $ WT.simpleStatus r, lookup H.hContentType $ WT.simpleHeaders r, lookup "X-Content-Type-Options" $ WT.simpleHeaders r)
+    typed <$> copySql "*/*" `shouldReturn` (200, Just "text/plain;charset=utf-8", Just "nosniff")
+    (\(status, _, _) -> status) . typed <$> copySql "text/html" `shouldReturn` 406
