@@ -1,6 +1,6 @@
 module MonitoringSpec (spec) where
 
-import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, fairRun, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
+import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, fairLanes, fairRun, lanesOf, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
 import BackgroundJobs qualified as Jobs
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception (ErrorCall (..), bracket_)
@@ -69,6 +69,7 @@ import ProcessMessage (processMessages)
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import System.Config qualified as Config
+import System.Timeout (timeout)
 import System.Tracing qualified as Tracing
 import System.Types (ATBackgroundCtx)
 import UnliftIO.Async (concurrently)
@@ -485,6 +486,18 @@ spec = describe "Monitoring" do
       -- Out of time, each project has still had a turn and the rest are handed back.
       run 120 `shouldBe` ([('a', 2), ('a', 3)], [1, 4, 5])
       run 0 `shouldBe` ([('b', 5), ('a', 2), ('a', 3)], [1, 4])
+
+    it "scheduler robustness: a monitor runs without waiting for another project's slow one" \tr -> do
+      lanesOf 4 fst [('a', 1), ('b', 2), ('c', 3), ('a', 4), ('d', 5), ('e', 6 :: Int)] `shouldBe` [[('a', 1), ('a', 4), ('e', 6)], [('b', 2)], [('c', 3)], [('d', 5)]]
+      quickDone <- newEmptyMVar
+      sawQuick <- newIORef Nothing
+      let visit = \case
+            ('s', 1 :: Int) -> liftIO $ timeout 5_000_000 (readMVar quickDone) >>= writeIORef sawQuick
+            ('q', _) -> putMVar quickDone ()
+            _ -> pass
+      -- Out of budget, so the slow project's second monitor is handed back.
+      runTestBg t0 tr (fairLanes 0 fst visit [('s', 1), ('q', 1), ('s', 2)]) `shouldReturn` [('s', 2)]
+      readIORef sawQuick `shouldReturn` Just ()
 
     it "scheduler robustness: intervals respected, broken and never-evaluated monitors neither loop nor blind the rest, missing telemetry invents nothing, metrics evaluate" \tr -> do
       let skip = Monitors.QueryMonitorId [uuid|44444444-4444-4444-4444-444444444444|]

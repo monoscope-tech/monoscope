@@ -1,6 +1,6 @@
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (fairRun, scrapePrometheusProject, notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (fairRun, fairLanes, lanesOf, scrapePrometheusProject, notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
@@ -155,7 +155,7 @@ import System.Logging qualified as Log
 import System.Posix.Process (getProcessID)
 import System.Posix.Unistd (SystemID (nodeName), getSystemID)
 import System.Random (randomRIO)
-import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, cronCheckin, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
+import System.Tracing (MessagingOp (Process), MessagingSystem (OddJobs), NotInstrumented, SpanKind (Consumer), SpanStatus (..), Tracing, addEvent, cronCheckin, forConcurrentlyWithCtx, forkWithCtx, inRootSpan, messagingAttrs, setStatus, withSpan, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
@@ -5124,14 +5124,31 @@ elapsedNs act = do
 -- far, so a slow group waits on its own items and not the others. Past @budget@ a group's first item
 -- still runs; the items left over are returned.
 fairRun :: (Monad m, Ord k) => Int64 -> (a -> k) -> (a -> m Int64) -> [a] -> m [a]
-fairRun budget groupOf run items = go 0 $ Map.fromList $ zipWith (\i g -> ((0, i), g)) [0 :: Int ..] $ groupsInOrder items
+fairRun budget groupOf run items = go 0 $ Map.fromList $ zipWith (\i g -> ((0, i), g)) [0 :: Int ..] $ groupsInOrder groupOf items
   where
-    groupsInOrder = map (fmap snd) . sortOn (fst . head) . NE.groupAllWith (groupOf . snd) . zip [0 :: Int ..]
     go total queue = case Map.minViewWithKey queue of
       Just (((spent, i), x :| xs), others) | spent == 0 || total < budget -> do
         cost <- max 1 <$> run x
         go (total + cost) $ maybe id (Map.insert (spent + cost, i)) (nonEmpty xs) others
       _ -> pure $ concatMap toList queue
+
+
+groupsInOrder :: Ord k => (a -> k) -> [a] -> [NonEmpty a]
+groupsInOrder groupOf = map (fmap snd) . sortOn (fst . head) . NE.groupAllWith (groupOf . snd) . zip [0 :: Int ..]
+
+
+-- | Items dealt out a group at a time, so a group is whole in one lane.
+--
+-- >>> lanesOf 2 fst [('a', 1), ('b', 2), ('a', 3), ('c', 4)]
+-- [[('a',1),('a',3),('c',4)],[('b',2)]]
+lanesOf :: Ord k => Int -> (a -> k) -> [a] -> [[a]]
+lanesOf n groupOf = map concat . transpose . chunksOf n . map toList . groupsInOrder groupOf
+
+
+-- | 'fairRun' in four lanes at once, each with the whole @budget@: a run keeps up with four times
+-- the work of one lane, and a group still never runs beside itself.
+fairLanes :: Ord k => Int64 -> (a -> k) -> (a -> ATBackgroundCtx ()) -> [a] -> ATBackgroundCtx [a]
+fairLanes budget groupOf act items = concat <$> forConcurrentlyWithCtx (lanesOf 4 groupOf items) (fairRun budget groupOf $ elapsedNs . act)
 
 
 -- | Worker (PrometheusScrapeOne). Scrapes one target with a hard HTTP timeout, parses the
@@ -5203,7 +5220,7 @@ evaluateCronMonitors = do
   due <- Monitors.claimDueCronMonitors cronClaimLimit
   when (length due >= cronClaimLimit) $ Log.logAttention "Cron monitor claim is full; the rest stay due for a later tick" cronClaimLimit
   -- In a new order each run, so the ones time ran out on are not the same every time.
-  leftover <- fairRun runBudgetNs (.projectId) (elapsedNs . evaluateCronMonitor now) $ sortOn (\m -> Hashable.hash (m.id, show @Text now)) due
+  leftover <- fairLanes runBudgetNs (.projectId) (tryStep "cron-monitor" . evaluateCronMonitor now) $ sortOn (\m -> Hashable.hash (m.id, show @Text now)) due
   logLeftover "Cron monitor run ran out of time; the rest are due again in a minute" $ map (.projectId) leftover
   where
     cronClaimLimit = 200
@@ -5350,7 +5367,7 @@ checkTriggeredQueryMonitors :: ATBackgroundCtx ()
 checkTriggeredQueryMonitors = do
   Log.logTrace "Checking query monitors" ()
   monitors <- Monitors.getActiveQueryMonitors =<< Time.currentTime
-  leftover <- flip (fairRun runBudgetNs (.projectId)) monitors \monitor -> elapsedNs do
+  leftover <- flip (fairLanes runBudgetNs (.projectId)) monitors \monitor -> do
     startWall <- Time.currentTime
     Log.logInfo "Evaluating query monitor" (monitor.id, monitor.alertConfig.title)
     -- Record failed attempts with their incident update so retry cadence does
