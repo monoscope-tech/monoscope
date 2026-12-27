@@ -2099,6 +2099,8 @@ data Session = Session
   , service :: Maybe Text
   -- ^ Sticky service selection, read from the @service@ cookie. 'Nothing' means every
   -- service, including rows without a promoted service column.
+  , readsDemo :: Bool
+  -- ^ The request is for the public demo project, whoever makes it.
   }
   deriving stock (Generic, Show)
 

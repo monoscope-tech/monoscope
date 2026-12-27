@@ -296,6 +296,7 @@ sessionByID mbPersistentSessionId requestID isSidebarClosed theme lang environme
   persistentSession <- maybe guest pure . join =<< traverse Projects.getPersistentSession mbPersistentSessionId
   let user = persistentSession.user.getUser
       sessionId = persistentSession.id
+      readsDemo = maybe False targetsDemoProject url
   pure $ Projects.addCookie (Projects.craftSessionCookie sessionId False) (Projects.Session{persistentSession, ..})
   where
     guest = case url of
@@ -327,12 +328,17 @@ sessionByID mbPersistentSessionId requestID isSidebarClosed theme lang environme
 -- [True,True]
 -- >>> map targetsDemoProject ["/p/0a1b2c3d-0000-4000-8000-000000000000/widget?pid=00000000-0000-0000-0000-000000000000", "/p/new?pid=00000000-0000-0000-0000-000000000000", "/x?q=/p/00000000-0000-0000-0000-000000000000", "/p/00000000-0000-0000-0000-0000000000001"]
 -- [False,False,False,False]
+--
+-- Segments are decoded as the router decodes them:
+--
+-- >>> targetsDemoProject "/p/%300000000-0000-0000-0000-000000000000/log_explorer"
+-- True
 targetsDemoProject :: ByteString -> Bool
-targetsDemoProject url = case filter (not . T.null) (T.splitOn "/" path) of
+targetsDemoProject url = case filter (not . T.null) (decodePathSegments path) of
   "p" : project : _ -> project == demo
-  _ -> any (\(k, v) -> k == "pid" && v == Just demo) (parseQueryText $ encodeUtf8 query)
+  _ -> any (\(k, v) -> k == "pid" && v == Just demo) (parseQueryText query)
   where
-    (path, query) = T.breakOn "?" $ decodeUtf8 url
+    (path, query) = BS.breakSubstring "?" url
     demo = Projects.demoProjectId.toText
 
 
