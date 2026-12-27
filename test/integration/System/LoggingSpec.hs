@@ -2,7 +2,6 @@ module System.LoggingSpec (spec) where
 
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
-import Data.Text qualified as T
 import Effectful (runEff)
 import Log (LogLevel (..), LogMessage (..), mkLogger)
 import Log.Internal.Logger (Logger (..))
@@ -14,11 +13,11 @@ import Pages.Bots.Whatsapp (whatsappIncomingPostH)
 import Pkg.TestUtils
 import Servant.Server qualified as ServantS
 import System.Config (AuthContext (config), EnvConfig (..))
-import System.IO (hGetEncoding)
 import System.IO.Error (userError)
 import System.Logging qualified as Logging
-import UnliftIO.Concurrent (forkIO, threadDelay)
+import UnliftIO.Concurrent (forkIO)
 import UnliftIO.Exception (throwIO)
+import UnliftIO.Timeout (timeout)
 import Web.FormUrlEncoded (Form (..))
 
 
@@ -43,17 +42,15 @@ spec = describe "System.Logging" do
       <$> readIORef seen
       `shouldReturn` [(Just "v", Nothing), (Just "v", Just expected)]
 
-  -- uncaughtException_nonAsciiMessage_reachesTheLogger: GHC printed a dead thread's exception to stderr in the
-  -- container's ASCII encoding, so an em dash threw "hPutChar: invalid argument" and lost the original (2026-12-27).
-  it "logs an uncaught thread exception, em dash and all, through the logger" do
-    seen <- newIORef []
-    logger <- mkLogger "capture" (\m -> modifyIORef' seen (m :))
+  -- uncaughtException_reachesTheLogger: a dead thread's exception went to stderr, outside structured logs; in
+  -- the container's ASCII locale an em dash in it threw "hPutChar: invalid argument" instead (2026-12-27).
+  it "logs an uncaught thread exception through the logger" do
+    seen <- newEmptyMVar
+    logger <- mkLogger "capture" (void . tryPutMVar seen)
     Logging.logUncaught logger do
       void $ forkIO $ throwIO $ userError "scrape failed — target unreachable"
-      threadDelay 200_000
-    loggerWaitForWrite logger
-    map (\m -> (m.lmLevel, "target unreachable" `T.isInfixOf` m.lmMessage)) <$> readIORef seen `shouldReturn` [(LogAttention, True)]
-    show @Text <$> hGetEncoding stderr `shouldReturn` "Just UTF-8"
+      (fmap (\m -> (m.lmLevel, m.lmMessage, m.lmData)) <$> timeout 10_000_000 (readMVar seen))
+        `shouldReturn` Just (LogAttention, "Uncaught exception on a thread", AE.object ["error" AE..= ("user error (scrape failed — target unreachable)" :: Text)])
 
   it "keeps a non-object payload under data, and a warning in the warn domain" do
     seen <- newIORef []

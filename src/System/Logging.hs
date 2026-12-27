@@ -49,7 +49,6 @@ import OpenTelemetry.Trace.Core qualified as Trace
 import OpenTelemetry.Trace.Id qualified as TraceId
 import Relude hiding (span, traceId)
 import System.Envy (ReadShowVar (..), Var)
-import System.IO (hSetEncoding, utf8)
 
 
 data LoggingDestination
@@ -88,14 +87,14 @@ makeLogger dest action = withRunInIO \unlift -> do
     bulk name write = Log.mkBulkLogger name (\msgs -> traverse_ write msgs >> hFlush stdout) pass
 
 
--- | Route exceptions that kill a thread to @logger@ instead of GHC's default stderr print, and make
--- stdout/stderr UTF-8: in the container's ASCII locale that print threw on the first non-ASCII
--- character ("hPutChar: invalid argument"), losing the original exception (2026-12-27).
+-- | Report exceptions that kill a thread through @logger@ instead of GHC's default stderr print. If
+-- logging itself throws, GHC would hand that exception back to this handler, so it falls back to the
+-- previous handler instead.
 logUncaught :: Logger -> IO a -> IO a
 logUncaught logger act = do
-  traverse_ (`hSetEncoding` utf8) [stdout, stderr]
   previous <- getUncaughtExceptionHandler
-  setUncaughtExceptionHandler (LogBase.runLogT "uncaught" logger LogAttention . LogBase.logAttention_ . ("Uncaught exception on a thread: " <>) . show)
+  let report e = LogBase.runLogT "uncaught" logger LogAttention $ LogBase.logAttention "Uncaught exception on a thread" (AE.object ["error" AE..= displayException e])
+  setUncaughtExceptionHandler \e -> report e `Safe.catchAny` const (previous e)
   act `Safe.finally` setUncaughtExceptionHandler previous
 
 
