@@ -40,6 +40,7 @@ test.each([
   ['a redirect within the app: once, on the page it opens', { ...trigger, 'HX-Redirect': '/p/1/monitors' }, [toast]],
   ['no redirect: this page showed it', trigger, []],
   ['a redirect to another site: nothing waits for the next visit', { ...trigger, 'HX-Redirect': 'https://checkout.example/' }, []],
+  ['a redirect whose trigger is a bare event name', { 'HX-Redirect': '/', 'HX-Trigger': 'closeModal' }, []],
   ['a redirect with no toast', { 'HX-Redirect': '/', 'HX-Trigger': '{}' }, []],
 ])('%s', async (_name, headers, expected) => {
   expect(await shownOnNextPage(headers as Record<string, string>)).toEqual(expected);

@@ -4,7 +4,7 @@ const KEY = 'monoscope:redirect-toasts';
 
 document.addEventListener('htmx:after:request', (event) => {
   const { redirect, trigger } = (event as CustomEvent).detail.ctx.hx;
-  if (!redirect || !trigger || new URL(redirect, location.href).origin !== location.origin) return;
+  if (!redirect || !trigger?.startsWith('{') || new URL(redirect, location.href).origin !== location.origin) return;
   const { triggerToast } = JSON.parse(trigger);
   if (triggerToast) sessionStorage.setItem(KEY, JSON.stringify(triggerToast));
 });
