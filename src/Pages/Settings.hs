@@ -216,7 +216,8 @@ brings3PostH pid submitted = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  -- An admin, as for the plan: without its own bucket a project falls under its plan's retention, which deletes.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PAdmin pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -259,7 +260,7 @@ instance ToHtml StorageGet where
               button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-1"] do
                 "Validate & Save"
                 htmxIndicator_ "indicator" LdXS
-            when (isJust page.savedBucket) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
+            when (isJust page.savedBucket && page.permission == Just ProjectMembers.PAdmin) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket. If your plan limits retention, telemetry older than that is then deleted from Monoscope." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
     where
       pid = page.projectId
       canEdit = maybe False (>= ProjectMembers.PEdit) page.permission

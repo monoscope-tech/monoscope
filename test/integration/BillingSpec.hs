@@ -567,6 +567,13 @@ spec = around withTestResources do
     for_ @[] [void $ Settings.brings3PostH pid saved{Projects.bucket = "INVALID_bucket"}, void $ Settings.brings3RemoveH pid] \mutation ->
       runAuthHandler tr (catchError @ServantS.ServerError (mutation $> 200) (\_ err -> pure err.errHTTPCode)) `shouldReturn` (403 :: Int)
     bucketOf `shouldReturn` Just "fixture-bucket"
+    -- s3BucketRemoval_startsRetention_needsAnAdmin: without its bucket a project on a 30-day plan has its older
+    -- telemetry deleted by the next daily run, so an editor may change the connection but not drop it.
+    dbExec tr [sql|UPDATE projects.project_members SET permission = 'edit' WHERE project_id = ? AND user_id = ?|] (pid, uid)
+    editor <- renderT <$> call tr (Settings.bringS3GetH pid)
+    (T.isInfixOf "id=\"accessKey\"" editor, T.isInfixOf "remove-modal" editor) `shouldBe` (True, False)
+    httpStatus tr (void $ Settings.brings3RemoveH pid) `shouldReturn` 403
+    bucketOf `shouldReturn` Just "fixture-bucket"
     -- Save once skipped the membership check: anyone signed in could repoint another project's archive.
     victim <- createTestProject tr "victim"
     assertNonMemberDenied tr victim $ Settings.brings3PostH victim (realS3Form tr)
