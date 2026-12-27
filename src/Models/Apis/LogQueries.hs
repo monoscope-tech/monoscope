@@ -745,12 +745,13 @@ instance Semigroup SessionAggRow where
       }
 
 
--- | Two-day pieces of a window: each lower bound, and the exclusive upper bound of all but the last,
--- which ends where the window does. An open window is one piece.
+-- | Two-day pieces of a window, newest first, as today's is the slowest to read: each lower bound, and
+-- the exclusive upper bound of all but the newest, which ends where the window does. An open window is
+-- one piece.
 --
 -- >>> import Data.Time (UTCTime (..))
 -- >>> let day n = addUTCTime (n * 86400) (UTCTime (toEnum 60000) 0)
--- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 0, Just $ day 2), (Just $ day 2, Just $ day 4), (Just $ day 4, Nothing)]
+-- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 4, Nothing), (Just $ day 2, Just $ day 4), (Just $ day 0, Just $ day 2)]
 -- True
 -- >>> map (length . sessionPieces) [(Just $ day 0, Just $ day 2), (Just $ day 0, Just $ day 0), (Nothing, Just $ day 9), (Just $ day 0, Nothing)]
 -- [1,1,1,1]
@@ -758,7 +759,7 @@ sessionPieces :: (Maybe UTCTime, Maybe UTCTime) -> [(Maybe UTCTime, Maybe UTCTim
 sessionPieces = \case
   (Just from, Just to) ->
     let cuts = takeWhile (< to) $ drop 1 $ iterate (addUTCTime 172800) from
-     in zip (Just <$> from : cuts) $ map Just cuts <> [Nothing]
+     in reverse $ zip (Just <$> from : cuts) $ map Just cuts <> [Nothing]
   (from, _) -> [(from, Nothing)]
 
 
@@ -970,6 +971,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   now <- Time.currentTime
   let whereIn range = rawSql $ scopedQueryWhere now (Just SSpans) (mkScopedQuery pid range environment service) queryAST
       keySql = rawSql sessionKeyExpr
+      -- The CASE keeps bodies unread on every other row: they are most of what this costs.
+      errorText = [HI.sql|CASE WHEN |] <> rawSql isErrorSql <> [HI.sql| THEN COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) END|]
       bucketW = bucketWidthSecs dateRange now
       ordering = fromMaybe SortLastSeen sortByM
   Log.logTrace "fetchSessions: start"
@@ -1033,11 +1036,13 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
           $ [HI.sql|SELECT |]
           <> keySql
           <> [HI.sql|,
-            (ARRAY_AGG(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL AND attributes___url___path <> ''))[1],
-            (ARRAY_AGG(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original IS NOT NULL AND attributes___user_agent___original <> ''))[1],
-            (ARRAY_AGG(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp) FILTER (WHERE (|]
-          <> rawSql isErrorSql
-          <> [HI.sql|) AND COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL))[1]
+            FIRST_VALUE(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path <> ''),
+            FIRST_VALUE(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original <> ''),
+            FIRST_VALUE(|]
+          <> errorText
+          <> [HI.sql| ORDER BY timestamp) FILTER (WHERE |]
+          <> errorText
+          <> [HI.sql| IS NOT NULL)
           FROM otel_logs_and_spans
           WHERE |]
           <> whereIn dateRange
