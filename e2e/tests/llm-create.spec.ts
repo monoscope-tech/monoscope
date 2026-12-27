@@ -51,13 +51,13 @@ test('a demo visitor who tries or creates an eval is offered sign-up, and keeps 
 test('a ready-made eval is added with one click', async ({ page, baseURL }) => {
   test.skip(!process.env.E2E_BASE_URL, 'Requires a disposable fixture database');
   await asDemoAdmin(page, baseURL!);
-  const wipe = () => sql(`DELETE FROM apis.llm_signals WHERE project_id='${DEMO_PROJECT}' AND name='Answer is correct'`);
+  const wipe = () => sql(`DELETE FROM apis.llm_signals WHERE project_id='${DEMO_PROJECT}' AND name='Request resolved'`);
   wipe();
   try {
     await page.goto(llm('evals'));
-    const add = page.getByRole('button', { name: 'Add Answer is correct' });
+    const add = page.getByRole('button', { name: 'Add Request resolved' });
     await add.click();
-    await expect(page.getByRole('button', { name: 'Edit Answer is correct' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit Request resolved' })).toBeVisible();
     await expect(add).toBeHidden();
   } finally { wipe(); }
 });
