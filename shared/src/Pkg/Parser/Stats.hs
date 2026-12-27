@@ -1713,7 +1713,7 @@ maxKqlLength = 65536
 parseQueryDiagnosed :: Maybe Sources -> Text -> Either QueryError [Section]
 parseQueryDiagnosed srcM raw@(T.strip -> q) = do
   let tooLarge what = Left QueryError{message = what <> " is too large; the limit is " <> show maxKqlLength <> " characters", column = 1, width = 1, hint = Nothing}
-  when (T.length raw > maxKqlLength) $ tooLarge "The query"
+  when (T.compareLength raw maxKqlLength > EQ) $ tooLarge "The query"
   ast <- first (renderParseError q) (parse parseQuery "" q)
   -- An extend that reads another inlines it, so a short chain can stand for a tree no later pass
   -- could finish walking. Written out in full, a query has fewer fields and values than characters.
