@@ -322,3 +322,16 @@ test("a swap onto the same page keeps the time zone list and hidden columns", as
   await expect(page.locator("#containersContainer:not([data-deferred-shell])")).toBeVisible();
   await expect(page.locator("[data-column-toggle][data-forced]"), "a choice made on Hosts moved to a Containers column").toHaveCount(0);
 });
+
+test("an Explorer chart that failed to load says so, and the next chart tab loads it", async ({ page }) => {
+  let refuse = true;
+  await page.route(/\/widget\?/, route => refuse ? route.fulfill({ status: 403, body: "" }) : route.continue());
+  await page.goto(`${project}/log_explorer?since=1H`);
+  const chart = page.locator("#visualization-widget-container");
+  await page.locator("label:has(#viz-timeseries)").click();
+  await expect(chart).toContainText("Couldn't load this chart");
+  refuse = false;
+  await page.locator("label:has(#viz-timeseries_line)").click();
+  await expect(chart.locator("#visualization-widget")).toBeVisible();
+  await expect(chart).not.toContainText("Couldn't load this chart");
+});

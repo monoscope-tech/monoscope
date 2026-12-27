@@ -1602,6 +1602,9 @@ apiLogsPage page = do
         , hxInclude_ "#visualizationTabs input:checked"
         , hxExt_ "json-enc,forward-page-params"
         , term "hx-sync" "this:replace"
+        , -- An empty container means the first load is still pending, so a failed one must not stay
+          -- empty: the tabs would never ask again.
+          [__|on htmx:response:error or htmx:error put "Couldn't load this chart. Pick a chart type to try again." into me|]
         ]
         $ when isChart (Widget.widget_ page.vizChart)
 

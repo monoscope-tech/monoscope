@@ -43,6 +43,7 @@ import Models.Apis.LogQueries qualified as LogQueries (ExplorerUrl (..), LogEndp
 import Models.Apis.Monitors qualified as Monitors
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects qualified as ProjectRows
 import NeatInterpolation
 import Pages.Charts.Charts qualified as Charts
 import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_, toneCls, toneDot_)
@@ -715,12 +716,15 @@ maxWidgetJsonBytes = 1024 * 1024
 -- | Sign a widget for @pid@ so it renders through the public @widget.png@ route.
 --
 -- That HMAC is the only authorization the route applies and it runs the widget's query against
--- @pid@, so minting one for a project the caller cannot see would be a cross-tenant read.
+-- @pid@, so minting one for a project the caller cannot see would be a cross-tenant read. Anyone
+-- may view the public demo without being a member: they get the chart, with no signed link.
 widgetPostH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> ATAuthCtx (RespHeaders Widget)
 widgetPostH pid sinceM fromM toM widget = do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PView pid
+  (sess, _) <- ProjectRows.sessionAndProject pid
+  member <- any (>= ProjectMembers.PView) <$> ProjectMembers.getSessionPermission pid sess.user.id
   authCtx <- Effectful.Reader.Static.ask @AuthContext
-  addRespHeaders =<< stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM (widget & #_projectId ?~ pid)
+  let own = widget & #_projectId ?~ pid & #pngUrl .~ Nothing
+  addRespHeaders =<< if member then stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM own else pure own
 
 
 -- | Nothing when the URL would exceed 8000 chars (logged), since chat/email clients reject it.

@@ -103,6 +103,16 @@ spec = around withTestResources $ describe "Shared demo guest" do
       refused <- open headers
       (H.statusCode $ WT.simpleStatus refused, body refused) `shouldBe` (403, "")
 
+  -- demoChartTabs_wereBlank: in production the guest has no membership row on the demo, and asking for a
+  -- chart was refused outright because its PNG link may only be signed for a member (#1167).
+  it "demoGuest_getsTheChartWithoutASignedPngLink" \tr -> do
+    guest <- asDemoGuest tr
+    dbExec tr [sql|DELETE FROM projects.project_members WHERE user_id = (SELECT id FROM users.users WHERE email = ?)|] (Only Projects.demoGuestEmail)
+    dbExec tr [sql|UPDATE users.users SET is_sudo = FALSE WHERE email = ?|] (Only Projects.demoGuestEmail)
+    let chart who = (\w -> (w.title, isJust w.pngUrl)) <$> call who (Widget.widgetPostH testPid Nothing Nothing Nothing def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "Visualization", Widget.pngUrl = Just "https://forged.example/png"})
+    chart guest `shouldReturn` (Just "Visualization", False)
+    chart tr `shouldReturn` (Just "Visualization", True)
+
   -- demoGuest_monitorRedefiners_needARealMember: #1231 moved monitor creation to members, but the handlers
   -- that clone, redefine, retitle or reactivate a query monitor still took the guest's demo edit role.
   it "demoGuest_monitorRedefiners_needARealMember" \tr -> do
