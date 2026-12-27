@@ -80,6 +80,17 @@ spec = around withTestResources $ describe "Issues" do
     (i2, d2) <- driftIssue
     (hasField "password" d2.newFields, hasField "username" d2.modifiedFields, hasField "password" d2.modifiedFields, i2.id == i0.id, i2.critical, i2.severity) `shouldBe` (True, True, False, True, False, Issues.Warning)
     current <- detail tr i2.id
+    -- issueFields_repeatedAdditions_frozeThePage: another server records a known field as added again, with 60 new ones.
+    dbExec
+      tr
+      [sql| UPDATE apis.anomalies SET field_evidence = field_evidence || (
+              SELECT jsonb_agg(jsonb_set(jsonb_set(field_evidence->0, '{path}', to_jsonb(path)), '{before}', 'null'))
+              FROM unnest(ARRAY[field_evidence->0->>'path'] || ARRAY(SELECT 'extra_' || n FROM generate_series(1, 60) n)) path)
+            WHERE project_id=? AND target_hash IN ? AND cardinality(modified_fields)>0 AND jsonb_array_length(field_evidence)>0 |]
+      (testPid, PGS.In $ V.toList d2.anomalyHashes)
+    repeated <- renderT <$> detail tr i2.id
+    let fieldRows = T.count "<th scope=\"row\"" . renderT
+    (T.count "<th scope=\"row\"" repeated - fieldRows current, T.isInfixOf "more fields" repeated, T.isInfixOf "more fields" (renderT current)) `shouldBe` (60, True, False)
     -- Legacy rows captured no field evidence; NULL evidence (checked last) must not hide the issue either.
     dbExec tr [sql| UPDATE apis.anomalies SET field_evidence='[]', created_at=CASE WHEN cardinality(modified_fields)=0 THEN '2026-01-01'::timestamptz ELSE '2026-01-02'::timestamptz END WHERE project_id=? AND target_hash IN ? |] (testPid, PGS.In $ V.toList d2.anomalyHashes)
     legacy <- detail tr i2.id
