@@ -1365,7 +1365,7 @@ tracePage pid traceItem rawSpanRecords moreUrl = do
           -- global service map, scoped to this trace's spans (no extra query — the spans
           -- are already on the page).
           div_ [role_ "tabpanel", class_ "a-tab-content pt-2 hidden group-has-[#tab-map:checked]/tt:block", id_ "service_map"] do
-            serviceMapPanel_ pid ("trace-service-map-" <> traceItem.traceId) traceGraph serviceColors Nothing
+            serviceMapPanel_ pid ("trace-service-map-" <> traceItem.traceId) traceGraph serviceColors def Nothing
     -- Open state is this checkbox: rows check it before loading a span, close unchecks it.
     uiToggle_ [class_ "hidden peer/trace", id_ "trace-details-open"]
     div_ [class_ "hidden @min-[64rem]/trace:peer-checked/trace:block", id_ "trace-details-resizer-wrapper"]

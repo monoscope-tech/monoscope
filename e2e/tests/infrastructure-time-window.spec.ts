@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { test, expect } from "@playwright/test";
 import { DEMO_PROJECT, mirrorToTf, sql } from "./helpers";
 
@@ -230,3 +231,35 @@ for (const [route, container, filters] of views) {
     } finally { release(); }
   });
 }
+
+test("the service map redraws for a new time range, keeping the typed filter and the range on its Env links", async ({ page, baseURL }) => {
+  test.skip(!process.env.E2E_BASE_URL, "Requires a disposable fixture database");
+  const uid = randomUUID(), sid = randomUUID(), pid = randomUUID();
+  const edge = (age: string, target: string) => `('${pid}', now() - interval '${age}', 'prod', '', 'entry', '${target}', 'service', 10, 0, 10000000, '{"80":10}')`;
+  sql(`INSERT INTO users.users (id, email) VALUES ('${uid}', '${uid}@example.com');
+       INSERT INTO users.persistent_sessions (id, user_id) VALUES ('${sid}', '${uid}');
+       INSERT INTO projects.projects (id, title) VALUES ('${pid}', 'Service map range');
+       INSERT INTO projects.project_members (project_id, user_id, permission) VALUES ('${pid}', '${uid}', 'admin');
+       INSERT INTO apis.service_dependency_edges_env
+         (project_id, bucket, env, source_key, source_kind, target_key, target_kind, req_count, error_count, sum_duration_ns, lat_hist)
+       VALUES ${edge("5 minutes", "checkout-now")}, ${edge("5 hours", "checkout-earlier")};`);
+  try {
+    await page.context().addCookies([{ name: "monoscope_session", value: sid, url: baseURL! }]);
+    await page.goto(`/p/${pid}/service_map?since=1H`);
+    const node = (name: string) => page.locator(`[data-map-nodes] [data-key="${name}"]`);
+    await expect(node("checkout-now")).toBeVisible();
+    await expect(node("checkout-earlier")).toHaveCount(0);
+    await page.getByRole("searchbox", { name: "Filter services" }).fill("earlier");
+    await expect(node("checkout-now")).toHaveCSS("opacity", "0.25");
+    await page.locator('[popovertarget="n-timepicker-popover"]').click();
+    await page.locator('#n-timepicker-popover button[data-value="24H"]').click();
+    await expect(node("checkout-earlier")).toBeVisible();
+    await expect(page.locator("#service-map-counts")).toHaveText("3 services · 2 dependencies");
+    await expect(page.getByRole("searchbox", { name: "Filter services" })).toHaveValue("earlier");
+    await expect(node("checkout-now")).toHaveCSS("opacity", "0.25");
+    await expect(node("checkout-earlier")).toHaveCSS("opacity", "1");
+    await expect(page.getByRole("link", { name: "prod", exact: true })).toHaveAttribute("href", /since=24H/);
+  } finally {
+    sql(`DELETE FROM apis.service_dependency_edges_env WHERE project_id = '${pid}'; DELETE FROM projects.projects WHERE id = '${pid}'; DELETE FROM users.users WHERE id = '${uid}';`);
+  }
+});

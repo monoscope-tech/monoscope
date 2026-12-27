@@ -417,7 +417,8 @@ export async function serviceMapChart(
   let isolated: Set<string> | null = null;
   let scope: string | null = null;
   let hovered: string | null = null;
-  let query = '';
+  // Text typed before a new time range redrew the map still applies.
+  let query = document.querySelector<HTMLInputElement>('[data-map-filter]')?.value ?? '';
   let cards = new Map<string, HTMLElement>();
   let paths = new Map<string, SVGPathElement>();
   let reach: Reach = { up: new Map(), down: new Map() };

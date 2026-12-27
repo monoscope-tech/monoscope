@@ -18,6 +18,7 @@ import Models.Ids qualified as Projects
 import Models.Telemetry.ServiceGraph (MapStats (..), NodeKind (..), ServiceEdge (..), ServiceGraph (..), ServiceNode (..), drawnEdges, drawnNodes)
 import Pages.Components (EmptyStateCfg (..), EmptyStateSize (..), disclosure_, emptyState_)
 import Pkg.Components.Table qualified as Table
+import Pkg.Components.TimePicker (TimePicker (..))
 import Relude
 import Utils (countNoun, faSprite_, fmtInt, getDurationNSMS, prettyPrintCount, scriptJson, showFFloat')
 import Web.Links (CookieProtectedRoutes (..), TelemetryRoutes' (..), urls)
@@ -26,8 +27,8 @@ import Web.Links (CookieProtectedRoutes (..), TelemetryRoutes' (..), urls)
 -- | Render the map shell for @graph@ into a container with id @elId@. The graph travels
 -- as an embedded @application/json@ payload rather than an HTMX swap: HTMX swaps HTML,
 -- and a canvas renderer needs a model, not markup.
-serviceMapPanel_ :: Projects.ProjectId -> Text -> ServiceGraph -> HM.HashMap Text Text -> Maybe Text -> Html ()
-serviceMapPanel_ pid elId graph colors selectedEnv = serviceMapPanelWith_ (GlobalPanel selectedEnv) pid elId graph colors
+serviceMapPanel_ :: Projects.ProjectId -> Text -> ServiceGraph -> HM.HashMap Text Text -> TimePicker -> Maybe Text -> Html ()
+serviceMapPanel_ pid elId graph colors picker selectedEnv = serviceMapPanelWith_ (GlobalPanel picker selectedEnv) pid elId graph colors
 
 
 -- | An endpoint has no downstream edges for two very different reasons: it genuinely does
@@ -37,7 +38,7 @@ endpointDependencyMapPanel_ :: Projects.ProjectId -> Text -> ServiceGraph -> HM.
 endpointDependencyMapPanel_ = serviceMapPanelWith_ EndpointPanel
 
 
-data ServiceMapPanel = GlobalPanel (Maybe Text) | EndpointPanel
+data ServiceMapPanel = GlobalPanel TimePicker (Maybe Text) | EndpointPanel
 
 
 serviceMapPanelWith_ :: ServiceMapPanel -> Projects.ProjectId -> Text -> ServiceGraph -> HM.HashMap Text Text -> Html ()
@@ -58,7 +59,9 @@ serviceMapPanelWith_ panel pid elId graph colors = div_ [class_ "w-full flex fle
                 <> show (V.length (drawnNodes graph))
                 <> " busiest dependencies. Quieter ones are folded away — search to find a specific one."
           serviceMapLegend_
-          envFacet_ (case panel of GlobalPanel selectedEnv -> selectedEnv; EndpointPanel -> Nothing)
+          case panel of
+            GlobalPanel picker selectedEnv -> envFacet_ picker selectedEnv
+            EndpointPanel -> envFacet_ def Nothing
           scopeChip_
           -- A React-Flow-shaped canvas, without React: a clipping viewport, one pane that the
           -- renderer translates and scales, an SVG layer for the edges, and the nodes as real
@@ -110,8 +113,8 @@ serviceMapPanelWith_ panel pid elId graph colors = div_ [class_ "w-full flex fle
     -- environment is a rollup dimension rather than something the payload can be filtered down
     -- to: picking one is a new query, so it is a link and it survives a reload and a share.
     -- Hidden entirely when nothing in range reports an environment.
-    envFacet_ :: Maybe Text -> Html ()
-    envFacet_ selected =
+    envFacet_ :: TimePicker -> Maybe Text -> Html ()
+    envFacet_ picker selected =
       unless (V.null graph.environments) $ div_ [class_ "flex flex-wrap items-center gap-1.5 px-1 text-xs"] do
         span_ [class_ "text-textWeak font-medium mr-0.5"] "Env"
         forM_ (Nothing : (Just <$> V.toList graph.environments)) \opt ->
@@ -119,7 +122,7 @@ serviceMapPanelWith_ panel pid elId graph colors = div_ [class_ "w-full flex fle
             [ class_
                 $ "rounded-md border px-2 py-0.5 "
                 <> bool "border-strokeWeak text-textWeak hover:bg-fillWeak" "border-strokeBrand-strong bg-fillBrand-weak text-textStrong font-medium" (opt == selected)
-            , href_ $ (urls.traces pid).serviceMapGetH Nothing Nothing Nothing opt Nothing
+            , href_ $ (urls.traces pid).serviceMapGetH picker.from picker.to picker.since opt Nothing
             ]
             $ toHtml
             $ fromMaybe "All" opt
