@@ -5101,7 +5101,7 @@ enqueueScrapes authCtx leased = do
 -- of the queue, behind the other projects waiting for a worker.
 scrapePrometheusProject :: Config.AuthContext -> Int64 -> Projects.ProjectId -> [PromCfg.PrometheusScrapeConfigId] -> ATBackgroundCtx ()
 scrapePrometheusProject authCtx budget pid cids = do
-  rest <- concat <$> fairRun budget (const ()) (\batch -> elapsedNs $ forConcurrently_ batch $ tryStep "prometheus-scrape" . scrapePrometheusTarget) (chunksOf 10 cids)
+  rest <- concat <$> fairRun budget (const ()) (\batch -> elapsedNs $ void $ forConcurrentlyWithCtx batch $ tryStep "prometheus-scrape" . scrapePrometheusTarget) (chunksOf 5 cids)
   unless (null rest) do
     Log.logAttention "Project's scrapes ran out of time; the rest are queued again" (pid.toText, length rest)
     enqueueScrapes authCtx [(pid, rest)]

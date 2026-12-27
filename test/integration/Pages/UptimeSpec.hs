@@ -146,7 +146,7 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     (,) <$> probed <*> queued `shouldReturn` (25, [])
     dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_status = NULL WHERE project_id = ?|] (Only pid)
     runTestBg frozenTime tr $ Jobs.scrapePrometheusProject tr.trATCtx 0 pid ids
-    (,) <$> probed <*> queued `shouldReturn` (10, [Only 15])
+    (,) <$> probed <*> queued `shouldReturn` (5, [Only 20])
     -- scrapeBatch_leftLockedByAStoppedWorker_holdsNobody: a batch in hand keeps its project's checks unclaimed.
     dbExec tr [sql|UPDATE background_jobs SET status = 'locked', locked_by = 'stopped', locked_at = now() WHERE payload->>'tag' = 'PrometheusScrapeProject'|] ()
     dbExec tr [sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = NULL WHERE project_id = ?|] (Only pid)
