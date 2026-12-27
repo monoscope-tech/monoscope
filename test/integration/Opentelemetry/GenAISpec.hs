@@ -396,6 +396,18 @@ spec = around withTestResources do
       runTestBg (addUTCTime 7200 now) tr $ BackgroundJobs.runHourlyJob (addUTCTime 7200 now) 0
       dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? |] (Only pid.toText) `shouldReturn` (1 :: Int)
 
+    -- trySignal_skipsWhatHasNoText: past3's ten newest runs recorded no messages, so a trial of ten judged two (2026-12-27).
+    it "tries a draft eval on conversations with captured text before newer ones without" \tr -> do
+      pid <- createTestProject tr "LLM trials"
+      apiKey <- createTestAPIKey tr pid "trials"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let chat i messages = ingestSpanLinked tr apiKey ("a" <> show @Text (i :: Int)) ("b" <> show i) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-" <> show i)] <> messages) (addUTCTime (-1000 - fromIntegral i) now)
+      forM_ [10 .. 20] (`chat` [])
+      chat 21 [("gen_ai.input.messages", said "user" "Refund order 12"), ("gen_ai.output.messages", said "assistant" "Done")]
+      trial <- runTestBg now tr $ deciding (pure . answeringAll 0.95) $ LLM.trySignal pid $ LLM.SignalForm Decisions.KindJudge "Request resolved" "The assistant did what the user asked."
+      fmap (map (\(c, answer) -> (c.key, show @Text $ fst <$> answer)) . take 1) trial.tried `shouldBe` Right [("conv-21", show @Text @(Either Text Evals.Verdict) $ Right Evals.Passed)]
+
     it "pages through conversations, and searches every page" \tr -> do
       pid <- createTestProject tr "LLM pages"
       apiKey <- createTestAPIKey tr pid "pages"
@@ -509,8 +521,10 @@ spec = around withTestResources do
       ingestSpanLinked tr apiKey "e0" "c0" Nothing "evaluate" [("gen_ai.operation.name", "experiment")] (addUTCTime (-5 * 3600) now)
       forM_ ([("e2", "asked-by-run", -58), ("e0", "asked-by-older-run", -56), ("t9", "asked-by-user", -57)] :: [(Text, Text, NominalDiffTime)]) \(trId, conv, at) ->
         ingestSpanLinked tr apiKey trId ("m" <> trId) (guard (trId == "e2") $> "c21") "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] (addUTCTime at now)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
-      map (.key) (toList asked.rows) `shouldBe` ["asked-by-user"]
+      -- A day's runs are read at once; a longer window's are looked up by hour first.
+      forM_ ([(from, to, Nothing), (Nothing, Nothing, Just "24H"), (Nothing, Nothing, Just "7D")] :: [(Maybe Text, Maybe Text, Maybe Text)]) \(start, end, since) -> do
+        LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing start end since (Just "1") Nothing
+        map (.key) (toList asked.rows) `shouldBe` ["asked-by-user"]
       renderT <$> call tr (LLM.conversationGetH pid "asked-by-run" from to Nothing) >>= (`shouldSatisfy` not . T.isInfixOf "No spans for this conversation")
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       [(e.name, e.dataset, e.cases, e.passRate, e.crashed) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67, 1), ("run e3", Just "other", Just 1, Just 1, 0), ("run e1", Just "refunds", Just 3, Just 0.5, 0)]

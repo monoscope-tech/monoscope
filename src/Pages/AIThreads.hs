@@ -37,7 +37,7 @@ import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..
 import Pages.Issues qualified as IssuePage
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
-import Pkg.Components.Table (Config (..), EmptyStateAction (..), Features (..), Table (..), ZeroState (ZeroState), col, withAttrs)
+import Pkg.Components.Table (Config (..), EmptyStateAction (..), Features (..), SearchMode (..), Table (..), ZeroState (ZeroState), col, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), encodeEnumSC)
 import Relude hiding (ask)
@@ -255,7 +255,7 @@ threadsGetH pid = do
                 , col "" (\c -> a_ [href_ $ threadUrl pid c.conversationId, Aria.label_ $ "Open " <> c.title, class_ "btn btn-sm btn-ghost btn-square active:scale-[0.96] transition-transform"] $ faSprite_ "arrow-right" "regular" "h-3.5 w-3.5 rtl:-scale-x-100") & withAttrs [class_ "w-16 text-end", Aria.label_ "Actions"]
                 ]
             , rows = fromList items
-            , features = def{zeroState = Just $ ZeroState "comment" "No conversations yet" "Start a chat to investigate your project’s telemetry." ESNone}
+            , features = def{zeroState = Just $ ZeroState "comment" "No conversations yet" "Start a chat to investigate your project’s telemetry." ESNone, search = Just ClientSide, searchPlaceholder = Just "Search conversations"}
             }
 
 

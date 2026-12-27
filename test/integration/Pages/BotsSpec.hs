@@ -1695,6 +1695,20 @@ spec = around withTestResources do
       pngUrl def{Widget.wType = Widget.WTTimeseries, Widget.title = Just "Test Chart", Widget.query = Just "service == \"api\""} >>= (`shouldSatisfy` maybe False (\url -> all (`T.isInfixOf` url) ["widgetZ=", "&sig="]))
       pngUrl def{Widget.wType = Widget.WTTable, Widget.title = Just incompressible, Widget.query = Just incompressible} `shouldReturn` Nothing
 
+    -- sidebar_listsRecentChats: every page carried every chat ever started, 3.1 MB of a 3.5 MB page in a project with 660.
+    it "the sidebar lists the recent chats and the open one, and the Conversations page all of them" \tr -> do
+      let chats = [1 .. 40] :: [Int]
+          nth n = conversation $ 7000 + fromIntegral (n :: Int)
+          linked html = [n | n <- chats, ("aria-label=\"Sidebar chat " <> show n <> "\"") `T.isInfixOf` html]
+      for_ chats \n -> runTestBg (addUTCTime (fromIntegral n) frozenTime) tr do
+        startConversation (nth n) Issues.CTWeb
+        Issues.renameConversation testPid (nth n) $ "Sidebar chat " <> show n
+      open' <- forM ([40, 1] :: [Int]) \n -> linked . renderT <$> call tr (AIThreads.threadGetH testPid (nth n) Nothing Nothing)
+      open' `shouldBe` [[11 .. 40], 1 : [11 .. 40]]
+      listed <- renderT <$> call tr (AIThreads.threadsGetH testPid)
+      listed `shouldContainAll` (["Search conversations", "All conversations"] <> ["Open Sidebar chat " <> show n <> "\"" | n <- chats])
+      runTestBg frozenTime tr $ for_ chats $ Issues.deleteConversation testPid . nth
+
     it "conversation views retain their navigation and document fragments" \tr -> do
       let convId = conversation 1
           issueId = UUIDId (UUID.fromWords 0 0 1 2) :: Issues.IssueId

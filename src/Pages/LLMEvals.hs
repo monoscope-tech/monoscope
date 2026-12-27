@@ -475,16 +475,21 @@ selectExperiments pid from to which =
 -- Few projects run any, and finding that out raw is a scan of cold storage (58s for 30 days), so
 -- TimeFusion's @gen_ai_1m@ tier names the hours that hold one, and only those are read raw. Whole hours
 -- and literal bounds keep the first query on the tier, so both are built as text from a UUID and numbers.
+-- A day's window holds little cold storage: asked for its traces at once, it takes a third of the two queries' time.
 experimentTraces :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (Set Text)
 experimentTraces pid from to = Hasql.withHasqlTimefusion do
-  hours <- Hasql.interp $ rawSql $ "SELECT time_bucket('1 hour', timestamp) AS h " <> experiments (hour from - 86400) (hour to + 3600) <> " GROUP BY h"
-  if null hours
+  ranges <-
+    if last' - first' <= 49 * 3600
+      then pure [(first', last')]
+      else spans . map hour <$> Hasql.interp (rawSql $ "SELECT time_bucket('1 hour', timestamp) AS h " <> experiments first' last' <> " GROUP BY h")
+  if null ranges
     then pure mempty
-    else fromList <$> Hasql.interp (rawSql $ T.intercalate " UNION " ["SELECT context___trace_id " <> experiments start (end + 3600) <> " AND context___trace_id <> ''" | (start, end) <- spans $ map hour hours])
+    else fromList <$> Hasql.interp (rawSql $ T.intercalate " UNION " ["SELECT DISTINCT context___trace_id " <> experiments start end <> " AND context___trace_id <> ''" | (start, end) <- ranges])
   where
+    (first', last') = (hour from - 86400, hour to + 3600)
     hour t = 3600 * floor (utcTimeToPOSIXSeconds t / 3600) :: Int64
     -- A range per day, so there are few to plan and no day without an experiment is read.
-    spans hs = M.elems $ M.fromListWith (\(a, b) (c, d) -> (min a c, max b d)) [(h `div` 86400, (h, h)) | h <- hs]
+    spans hs = M.elems $ M.fromListWith (\(a, b) (c, d) -> (min a c, max b d)) [(h `div` 86400, (h, h + 3600)) | h <- hs]
     experiments start end = "FROM otel_logs_and_spans WHERE project_id = '" <> pid.toText <> "' AND timestamp >= to_timestamp_micros(" <> show (start * 1000000) <> ") AND timestamp < to_timestamp_micros(" <> show (end * 1000000) <> ") AND attributes___gen_ai___operation___name = 'experiment'"
 
 

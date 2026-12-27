@@ -1039,8 +1039,8 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
           span_ [class_ "pointer-events-none absolute inset-y-0 start-2 flex items-center text-textWeak"] $ faSprite_ "sidebar-search" "regular" "h-3 w-3"
           input_
             [ type_ "search"
-            , Aria.label_ "Filter conversations"
-            , placeholder_ "Filter conversations…"
+            , Aria.label_ "Filter recent conversations"
+            , placeholder_ "Filter recent…"
             , class_ "h-7 w-full rounded-md border border-strokeWeak bg-bgBase ps-7 pe-2 text-xs placeholder:text-textWeak focus:border-strokeFocus focus:outline-none"
             , Components.filterInputAttr_ "#ai-conversation-nav .ai-thread-item"
             ]
@@ -1156,7 +1156,9 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
       sectionLink (urls.aiThreadsGet project.id) "Conversations" (length chats)
       unless (null chats) do
         let ageInDays c = diffDays (utctDay bcfg.shellNow) (utctDay c.updatedAt)
-            (today, beforeToday) = partition ((<= 0) . ageInDays) chats
+            -- On every page, a menu each: hundreds of chats made pages 3 MB heavier. The open one stays, however old.
+            (recent, earlier) = splitAt 30 chats
+            (today, beforeToday) = partition ((<= 0) . ageInDays) $ recent <> filter ((== bcfg.activeConversationId) . Just . (.conversationId)) earlier
             (thisWeek, older) = partition ((<= 7) . ageInDays) beforeToday
             renderTimeGroup label threads = unless (null threads) do
               timeGroupLabel label
@@ -1164,6 +1166,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
         renderTimeGroup "Today" today
         renderTimeGroup "This week" thisWeek
         renderTimeGroup "Older" older
+        unless (null earlier) $ a_ [href_ $ urls.aiThreadsGet project.id, class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block rounded-md px-2 py-1.5 text-xs text-textBrand hover:bg-fillWeak focus-visible:outline-2 focus-visible:outline-offset-1"] "All conversations"
 
   div_ [class_ "relative z-[1] py-2.5 px-2 group-has-[#sidenav-toggle:checked]/pg:px-3 border-t border-strokeWeak flex flex-col gap-1"] do
     let currUser = sess.persistentSession.user.getUser
