@@ -1981,10 +1981,13 @@ data PersistentSession = PersistentSession
 
 
 -- | A fresh, empty session for the user: a login, an approved CLI device, or an MCP client's grant.
-newSession :: (DB es, UUIDEff :> es) => UserId -> Eff es PersistentSessionId
-newSession uid = do
+-- @credential@ is the basic-auth credential it is minted under ('Web.Auth.basicCredential'), if any.
+newSession :: (DB es, UUIDEff :> es) => Maybe ByteString -> UserId -> Eff es PersistentSessionId
+newSession credential uid = do
   sid <- PersistentSessionId <$> genUUID
-  sid <$ insertSession sid uid (SessionData Map.empty)
+  insertSession sid uid (SessionData Map.empty)
+  whenJust credential \digest -> EHasql.interpExecute_ [HI.sql| UPDATE users.persistent_sessions SET basic_credential = #{digest} WHERE id = #{sid} |]
+  pure sid
 
 
 insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es ()

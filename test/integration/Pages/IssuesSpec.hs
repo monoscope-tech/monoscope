@@ -252,6 +252,10 @@ spec = around withTestResources $ describe "Issues" do
       other -> expectationFailure $ show other
     log' c Issues.IEAutoResolved
     updates `shouldReturn` []
+    -- A demo visitor's triage stays in the demo.
+    guest <- dbOne tr [sql| SELECT id FROM users.users WHERE email = ? |] (Only Projects.demoGuestEmail)
+    runQueryEffect tr $ Issues.logIssueActivity testPid a Issues.IEResolved (Just guest) Nothing
+    concatMap snd <$> updates `shouldReturn` []
 
     -- A project can have its tickets close with their issue. Off by default, as the changes above show; the
     -- state moves before the comment, and a ticket someone cancelled is left alone.

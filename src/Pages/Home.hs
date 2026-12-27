@@ -99,7 +99,11 @@ instance ToHtml HomeData where
 homeGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders HomeGet)
 homeGetH pid = do
   (sess, project, bw) <- mkPageCtx pid
-  when (Projects.isOnboarding project.paymentPlan) $ throwError err302{errHeaders = [("Location", encodeUtf8 $ urls.projects.onboading pid Nothing)]}
+  -- Only an admin can settle the plan that ends onboarding, so once setup is done nobody else is sent back to it.
+  when (Projects.isOnboarding project.paymentPlan) do
+    admin <- any (>= ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
+    when (admin || show Projects.Alerts `notElem` project.onboardingStepsCompleted)
+      $ throwError err302{errHeaders = [("Location", encodeUtf8 $ urls.projects.onboading pid Nothing)]}
   now <- Time.currentTime
   let dayAgo = addUTCTime (-86400) now
       inbox = Issues.inboxFilters{Issues.hideLowSeverity = True}

@@ -16,10 +16,10 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Ki qualified
-import Lucid qualified
 import Log qualified as LogBase
 import Log.Backend.LogList qualified as LogList
 import Log.Data (LogMessage (..))
+import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -40,8 +40,8 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as ProjectsP
 import Pages.Settings qualified as Settings
 import Pkg.AdConversions qualified as AdConversions
-import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.Decisions qualified as Decisions
+import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.TestUtils
 import Servant.API (Header, Headers, ResponseHeader (..), getHeaders, getResponse, lookupResponseHeader)
 import Servant.Server (ServerError (..))
@@ -57,6 +57,7 @@ import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
 import Web.I18n qualified as I18n
+import Web.OAuth qualified as OAuth
 
 
 spec :: Spec
@@ -483,6 +484,7 @@ spec = around withTestResources do
         user = (getResponse tr.trSessAndHeader).user
         sessions = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions WHERE user_id = ? |] (Only user.id)
         idp _ _ = pure $ Just $ AE.encode $ AE.object ["access_token" AE..= ("t" :: Text), "email" AE..= user.email, "email_verified" AE..= True]
+    other <- createTestProject tr "Behind basic auth"
     before <- sessions
     callback <- Servant.runHandler $ effToServantHandlerTest tr.trTestClock tr.trUUIDRef (basicCtx "p1") tr.trLogger tr.trTracerProvider $ withHTTPResponses idp $ Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing
     errHTTPCode <$> leftToMaybe callback `shouldBe` Just 401
@@ -494,6 +496,24 @@ spec = around withTestResources do
     traverse (fmap (leftToMaybe . first errHTTPCode) . basic "p2") [[cookie old], [cookie old, creds "p1"], [cookie Auth.demoGuestSessionId.getPersistentSessionId], [cookie member]]
       `shouldReturn` replicate 4 (Just 401)
     isRight <$> basic "p2" [cookie old, creds "p2"] `shouldReturn` True
+    -- basicAuth_passwordRotated_bearerStillWorks: the API and MCP doors resolve a session token without the wall,
+    -- so a CLI login or an MCP grant minted under the old password outlived it.
+    Right current <- basic "p2" [cookie old, creds "p2"]
+    let sidOf = (.sessionId.getPersistentSessionId) . getResponse
+        api ctx sid = Servant.runHandler (unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger ctx) (WT.setPath Wai.defaultRequest{Wai.requestHeaders = [(hAuthorization, "Bearer " <> UUID.toASCIIBytes sid), ("X-Project-Id", encodeUtf8 other.toText)]} "/api/v1/monitors")) <&> bimap errHTTPCode (.projectId)
+        refresh ctx = Servant.runHandler (effToServantHandlerTest tr.trTestClock tr.trUUIDRef ctx tr.trLogger tr.trTracerProvider $ OAuth.tokenH $ fromRightShow $ urlDecodeAsForm $ encodeUtf8 $ "grant_type=refresh_token&refresh_token=" <> refreshToken <> "&client_id=" <> UUID.toText client) <&> bimap errHTTPCode (const ())
+        (client, refreshToken) = (UUID.fromWords 1 2 3 4, "msr_" <> T.replicate 64 "a")
+    dbExec tr [sql| INSERT INTO projects.project_members (project_id, user_id, permission) SELECT ?, user_id, 'admin' FROM users.persistent_sessions WHERE id = ? |] (other, old)
+    dbExec tr [sql| INSERT INTO users.oauth_clients (client_id, client_name, redirect_uris) VALUES (?, 'c', '{}') |] (Only client)
+    dbExec tr [sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, redirect_uri, code_challenge, code_expires_at, refresh_hash) VALUES (gen_random_uuid(), ?, ?, ?, '', '', now(), sha256(?::bytea)) |] (client, old, other, refreshToken)
+    api (basicCtx "p1") old `shouldReturn` Right other
+    sidOf current `shouldNotBe` old
+    api (basicCtx "p2") old `shouldReturn` Left 401
+    api (basicCtx "p2") (sidOf current) `shouldReturn` Right other
+    refresh (basicCtx "p2") `shouldReturn` Left 400
+    refresh (basicCtx "p1") `shouldReturn` Right ()
+    -- Without basic auth there is no such credential to match.
+    api tr.trATCtx old `shouldReturn` Right other
 
   -- legacyCtr_keyIdYieldsToken: a legacy token is one deployment-wide keystream XOR its key's id, and ids
   -- are in URLs and markup, so one legacy token plus any listed id forged that key's bearer.

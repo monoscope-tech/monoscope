@@ -25,7 +25,7 @@ module Web.OAuth (
 ) where
 
 import Control.Exception.Safe qualified as Safe
-import Control.Lens ((.~), (?~), (^.))
+import Control.Lens ((?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Base64.Types qualified as B64T
 import Data.ByteString qualified as BS
@@ -47,7 +47,9 @@ import Effectful.Exception (throwIO, try)
 import Effectful.Reader.Static (asks)
 import Effectful.Time (currentTime)
 import Hasql.Interpolate qualified as HI
+import Log qualified
 import Lucid
+import Models.Apis.PrometheusScrapeConfigs qualified as PromCfg
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
 import Models.Projects.Projects qualified as Projects
@@ -60,11 +62,11 @@ import OpenTelemetry.Attributes qualified as OA
 import Pkg.Metrics qualified as Metrics
 import Relude hiding (asks)
 import Servant (Header, Headers, NoContent (..), addHeader)
-import Servant.Server (ServerError (..), err302, err400, err401, err422)
+import Servant.Server (ServerError (..), err400, err401, err422)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
-import Utils (faSprite_, safeScrapeUrl)
-import Web.Auth (isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, stripBearer, tokenDigest)
+import Utils (faSprite_, hmacSha256Hex, safeScrapeUrl)
+import Web.Auth (basicCredential, isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, standaloneSession, stripBearer, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
@@ -174,17 +176,19 @@ registerH reg = do
 
 
 -- | https anywhere, plain http only to loopback (RFC 8252), or a desktop app's own scheme
--- (@cursor://…@); never a scheme a browser would run, and never a fragment.
+-- (@cursor://…@); never a scheme a browser would run, and never a fragment. Schemes are case-insensitive (RFC 3986 §3.1).
 --
 -- >>> map validRedirect ["https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1:33418/callback", "http://localhost/cb", "cursor://anysphere.cursor-mcp/oauth/callback"]
 -- [True,True,True,True]
 -- >>> map validRedirect ["http://evil.test/cb", "javascript:alert(1)", "data:text/html,x", "https://x.test/cb#f", "https:///nohost", "not a uri"]
 -- [False,False,False,False,False,False]
+-- >>> map validRedirect ["HTTPS://claude.ai/cb", "HTTP://127.0.0.1/cb", "HTTP://evil.test/cb", "JavaScript:alert(1)", "HTTPS:///nohost"]
+-- [True,True,False,False,False]
 validRedirect :: Text -> Bool
 validRedirect u = T.length u <= 2000 && maybe False ok (parseURI $ toString u)
   where
     ok uri =
-      null uri.uriFragment && case uri.uriScheme of
+      null uri.uriFragment && case T.toLower (toText uri.uriScheme) of
         "https:" -> not (all (null . (.uriRegName)) uri.uriAuthority)
         "http:" -> any (loopback . (.uriRegName)) uri.uriAuthority
         scheme -> scheme `notElem` ["javascript:", "data:", "file:", "vbscript:", "blob:", "about:", "ftp:", "ws:", "wss:"]
@@ -234,9 +238,9 @@ snakeForm = defaultFormOptions{Form.fieldLabelModifier = AE.camelTo2 '_'}
 data Authorization = Authorization {clientId :: UUID.UUID, clientName :: Text, redirectUri :: Text, state :: Maybe Text, challenge :: Text}
 
 
--- | Why an authorization stops. Until the redirect matches the client's registration the member
--- sees a page, since redirecting there would be an open redirect; after, the client hears why.
-data AuthorizeRefusal = Unredirectable PageRefusal | BackToClient Text
+-- | Why an authorization stops. Until the redirect matches the client's registration there is nowhere
+-- to send the member; after, the client may hear why at 'backUrl', once the member chooses to go there.
+data AuthorizeRefusal = Unredirectable PageRefusal | BackToClient {reason :: OAuthError, destination :: Text, backUrl :: Text}
 
 
 data PageRefusal = UnknownClient | RedirectMismatch
@@ -251,12 +255,26 @@ validate req = runExceptT do
     (Nothing, [only]) -> Just only
     (Just r, registered) | any (`redirectMatches` r) registered -> Just r
     _ -> Nothing
-  let back = BackToClient . redirectTo cfg redirectUri req.state . errorParams
+  -- Clients registered before a rule changed are held to it here.
+  unless (validRedirect redirectUri) $ hoistEither $ Left $ Unredirectable RedirectMismatch
+  let back reason = BackToClient{reason, destination = destinationOf redirectUri, backUrl = redirectTo cfg redirectUri req.state (errorParams reason)}
       check ok e = unless ok $ hoistEither $ Left $ back e
   check (req.responseType == Just "code") UnsupportedResponseType
   check (all (isAppUrl mcpPath cfg.hostUrl) req.resource) InvalidTarget
   challenge <- hoistEither $ maybeToRight (back PkceRequired) $ mfilter (const $ req.codeChallengeMethod == Just "S256") req.codeChallenge
   pure Authorization{clientId = cid, state = req.state, ..}
+
+
+-- | Where a redirect leads, as the member reads it: the scheme tells a website from an app that claimed a scheme.
+--
+-- >>> map destinationOf ["https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1:33418/callback", "HTTPS://user@evil.test:8443/claude.ai", "cursor://anysphere.cursor-mcp/oauth/callback", "app:/callback"]
+-- ["https://claude.ai","http://127.0.0.1:33418, an app on this device","https://evil.test:8443","cursor://anysphere.cursor-mcp, an app on this device","app:, an app on this device"]
+destinationOf :: Text -> Text
+destinationOf u = maybe u named $ parseURI $ toString u
+  where
+    named uri =
+      let scheme = T.toLower $ toText uri.uriScheme
+       in scheme <> foldMap (\a -> "//" <> toText (a.uriRegName <> a.uriPort)) uri.uriAuthority <> bool ", an app on this device" "" (scheme == "https:")
 
 
 -- | The client's redirect with response parameters; @iss@ always (RFC 9207), as the metadata promises.
@@ -267,8 +285,9 @@ redirectTo cfg uri st params = uri <> bool "?" "&" ("?" `T.isInfixOf` uri) <> de
 -- | What the consent page shows: the request to allow, or why there is none. @relay@ is a refused
 -- self-hosted attempt: the instance URL as entered (never the key) and why.
 data Consent
-  = Ask {request :: AuthorizeRequest, clientName :: Text, redirectHost :: Text, email :: Text, projects :: [Projects.Project], relay :: Maybe (Text, RelayRefusal)}
+  = Ask {request :: AuthorizeRequest, clientName :: Text, destination :: Text, email :: Text, projects :: [Projects.Project], relay :: Maybe (Text, RelayRefusal)}
   | Unanswerable PageRefusal
+  | Malformed {reason :: OAuthError, destination :: Text, backUrl :: Text}
   | SignInFirst
 
 
@@ -277,6 +296,10 @@ instance ToHtml Consent where
   toHtml consent = plainPage_ "Connect an MCP client" case consent of
     Unanswerable UnknownClient -> refusal "This MCP client is not registered with Monoscope. Remove the connector, add it again and retry."
     Unanswerable RedirectMismatch -> refusal "The redirect address does not match the client's registration."
+    Malformed{..} -> do
+      let (_, _, description) = oauthError reason
+      refusal $ "This MCP client sent a request Monoscope cannot accept. " <> description <> "."
+      a_ [href_ backUrl, class_ "link mt-4 inline-block text-sm"] $ "Return to " <> toHtml destination
     SignInFirst -> refusal "Sign in to Monoscope to connect an MCP client."
     Ask{..} -> do
       heading $ "Connect " <> clientName <> " to Monoscope"
@@ -302,7 +325,7 @@ instance ToHtml Consent where
               whenJust relay \(_, why) -> p_ [class_ "text-sm text-textError", role_ "alert"] $ toHtml $ relayMessage why
         div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
           faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
-          span_ $ "You will be sent back to " <> toHtml redirectHost <> ". Allow only if you started this connection."
+          span_ $ "You will be sent back to " <> toHtml destination <> ". Allow only if you started this connection."
         div_ [class_ "mt-6 grid grid-cols-2 gap-3"] do
           button_ [type_ "submit", name_ "decision", value_ "deny", class_ "btn btn-ghost ring-1 ring-strokeWeak"] "Deny"
           button_ [type_ "submit", name_ "decision", value_ "allow", class_ "btn btn-primary"] "Allow"
@@ -313,22 +336,21 @@ instance ToHtml Consent where
       refusal message = heading "Connect to Monoscope" >> p_ [class_ "mt-2 text-sm text-textError"] (toHtml message)
 
 
--- | The consent page. Framing is refused, so another site cannot overlay the Allow button.
+-- | The consent page. Framing is refused, so another site cannot overlay the Allow button. Anyone may
+-- register a client, so opening this URL never redirects: only a member's own click leaves for the client.
 authorizeH :: AuthorizeRequest -> ATAuthCtx (Headers '[Header "Content-Security-Policy" Text, Header "X-Frame-Options" Text] Consent)
 authorizeH req = do
   sess <- Projects.getSession
-  consent <-
+  addHeader "frame-ancestors 'none'" . addHeader "DENY" <$> do
     validate req <&> \case
-      Left (Unredirectable refusal) -> Right $ Unanswerable refusal
-      Left (BackToClient url) -> Left url
-      Right a
-        | Projects.isDemoGuest sess.user -> Right SignInFirst
-        | otherwise -> Right $ consentFor sess req a Nothing
-  either (\url -> throwError err302{errHeaders = [("Location", encodeUtf8 url)]}) (pure . addHeader "frame-ancestors 'none'" . addHeader "DENY") consent
+      Left (Unredirectable refusal) -> Unanswerable refusal
+      _ | Projects.isDemoGuest sess.user -> SignInFirst
+      Left BackToClient{..} -> Malformed{..}
+      Right a -> consentFor sess req a Nothing
 
 
 consentFor :: Projects.Session -> AuthorizeRequest -> Authorization -> Maybe (Text, RelayRefusal) -> Consent
-consentFor sess req a relay = Ask{request = req, clientName = a.clientName, redirectHost = maybe a.redirectUri (toText . (.uriRegName)) (parseURI (toString a.redirectUri) >>= (.uriAuthority)), email = CI.original sess.user.email, projects = V.toList sess.persistentSession.projects.getProjects, relay}
+consentFor sess req a relay = Ask{request = req, clientName = a.clientName, destination = destinationOf a.redirectUri, email = CI.original sess.user.email, projects = V.toList sess.persistentSession.projects.getProjects, relay}
 
 
 -- | What a grant answers for: one of the member's projects, or a self-hosted origin and its sealed key.
@@ -343,7 +365,7 @@ authorizePostH form = do
   sess <- Projects.getSession
   cfg <- asks @AuthContext (.config)
   validate req >>= \case
-    Left (BackToClient url) -> pure $ addHeader url NoContent
+    Left refusal@BackToClient{} -> pure $ addHeader refusal.backUrl NoContent
     Left (Unredirectable _) -> throwError err400
     Right a -> do
       let back = pure . flip addHeader NoContent . redirectTo cfg a.redirectUri a.state
@@ -358,7 +380,7 @@ authorizePostH form = do
         let (projectId, relayUrl, relayKey) = case t of
               CloudProject pid -> (Just pid, Nothing, Nothing)
               Relay origin key -> (Nothing, Just origin, Just key)
-        sessId <- Projects.newSession sess.user.id
+        sessId <- Projects.newSession (basicCredential cfg) sess.user.id
         code <- newToken "msc_"
         grantId <- genUUID
         EHasql.interpExecute_
@@ -412,7 +434,8 @@ connectRelay rawUrl rawKey = runExceptT do
   let key = T.strip rawKey
   when (T.null key) $ hoistEither $ Left KeyRefused
   ctx <- lift $ asks @AuthContext id
-  let opts = Wreq.defaults & Wreq.manager .~ Right ctx.tenantManager & Wreq.header "Authorization" .~ ["Bearer " <> encodeUtf8 key] & Wreq.checkResponse ?~ (\_ _ -> pass)
+  -- Only the status matters: 'probeManager' stops reading the body at 1 MiB.
+  let opts = PromCfg.prometheusScrapeOpts ctx.probeManager (Just $ "Bearer " <> key) & Wreq.checkResponse ?~ (\_ _ -> pass)
   answer <- lift $ try @HC.HttpException $ W.getWith opts $ toString $ origin <> "/api/v1/me"
   hoistEither case (^. Wreq.responseStatus . Wreq.statusCode) <$> answer of
     Right 200 -> Right ()
@@ -447,8 +470,32 @@ data TokenResponse = TokenResponse {accessToken :: Text, tokenType :: Text, expi
   deriving (AE.ToJSON) via DAE.Snake TokenResponse
 
 
+-- | The access and refresh tokens that replace @spent@: derived from it and the grant's stored salt, so for a
+-- minute a client that lost the answer can be given the same pair, which neither the database nor the spent
+-- token yields alone. A grant's refresh tokens share their first half, the family.
+successors :: Text -> Text -> (Text, Text)
+successors spent salt = (oauthTokenPrefix <> derive "access", refreshPrefix <> fromMaybe (T.take 32 fresh) (refreshFamily spent) <> T.drop 32 fresh)
+  where
+    fresh = derive "refresh"
+    derive kind = hmacSha256Hex spent $ encodeUtf8 $ kind <> salt
+
+
+refreshPrefix :: Text
+refreshPrefix = "msr_"
+
+
+-- | What every refresh token of one grant starts with, so one that was already spent is recognized however old.
+--
+-- >>> let r1 = snd (successors "msc_code" "1"); r2 = snd (successors r1 "2")
+-- >>> (r1 /= r2, isJust (refreshFamily r1), refreshFamily r1 == refreshFamily r2, map refreshFamily ["msc_code", "msr_short"])
+-- (True,True,True,[Nothing,Nothing])
+refreshFamily :: Text -> Maybe Text
+refreshFamily = fmap (T.take 32) . mfilter ((== 64) . T.length) . T.stripPrefix refreshPrefix
+
+
 -- | Code exchange (PKCE-checked, single use) and refresh, both rotating every secret in one
--- UPDATE. A refresh outlives neither its session's idle limit nor a revocation.
+-- UPDATE. A refresh outlives neither its session's idle limit nor a revocation. Within a minute the last
+-- spent refresh token yields its successors again; any other spent one is in two hands, so its grant ends (OAuth 2.1 §4.3.1).
 tokenH :: TokenRequest -> ATBaseCtx (Headers '[Header "Cache-Control" Text] TokenResponse)
 tokenH req = do
   cfg <- asks @AuthContext (.config)
@@ -456,25 +503,42 @@ tokenH req = do
   cid <- maybe (throwError $ refuse InvalidClient) pure (UUID.fromText =<< req.clientId)
   let required k = maybe (throwError $ refuse $ Missing k) pure
   -- Both grants rotate every secret in one UPDATE; only which row they may rotate differs.
-  redeemable <- case req.grantType of
+  (spent, redeemable) <- case req.grantType of
     "authorization_code" -> do
       code <- required "code" req.code
       verifier <- required "code_verifier" req.codeVerifier
       redirectUri <- required "redirect_uri" req.redirectUri
-      pure [HI.sql| code_hash = #{tokenDigest code} AND code_expires_at > now() AND redirect_uri = #{redirectUri} AND code_challenge = #{pkceChallenge verifier} |]
+      pure (code, [HI.sql| code_hash = #{tokenDigest code} AND code_expires_at > now() AND redirect_uri = #{redirectUri} AND code_challenge = #{pkceChallenge verifier} |])
     "refresh_token" -> do
       old <- required "refresh_token" req.refreshToken
-      pure [HI.sql| refresh_hash = #{tokenDigest old} AND session_id IN (SELECT id FROM users.persistent_sessions WHERE updated_at > now() - make_interval(days => #{Projects.sessionMaxAgeDays}::int)) |]
+      pure
+        ( old
+        , [HI.sql| refresh_hash = #{tokenDigest old} AND session_id IN (SELECT id FROM users.persistent_sessions WHERE updated_at > now() - make_interval(days => #{Projects.sessionMaxAgeDays}::int)
+                               AND (#{basicCredential cfg}::bytea IS NULL OR basic_credential = #{basicCredential cfg})) |]
+        )
     _ -> throwError $ refuse UnsupportedGrantType
-  access <- newToken oauthTokenPrefix
-  refresh <- newToken "msr_"
+  salt <- newToken ""
+  let (access, refresh) = successors spent salt
+      family = tokenDigest <$> refreshFamily spent
+      answer (accessToken, refreshToken) expiresIn = pure $ addHeader "no-store" TokenResponse{tokenType = "Bearer", scope = mcpScope, ..}
   -- A relay grant has no project.
   rotated <-
     EHasql.interpOne @(Maybe Projects.ProjectId)
-      [HI.sql| UPDATE users.oauth_grants SET code_hash = NULL, access_hash = #{tokenDigest access}, access_expires_at = now() + make_interval(secs => #{accessTtlSeconds}::int), refresh_hash = #{tokenDigest refresh}
+      [HI.sql| UPDATE users.oauth_grants SET code_hash = NULL, access_hash = #{tokenDigest access}, access_expires_at = now() + make_interval(secs => #{accessTtlSeconds}::int), refresh_hash = #{tokenDigest refresh},
+                 refresh_family = #{tokenDigest <$> refreshFamily refresh}, spent_refresh_hash = #{tokenDigest spent <$ family}, rotation_salt = #{salt}, rotated_at = now()
                WHERE client_id = #{cid} AND ^{redeemable} RETURNING project_id |]
-  maybe (throwError $ refuse InvalidGrant) (traverse_ (`Activation.recordActivationMilestone` Activation.McpConnected)) rotated
-  pure $ addHeader "no-store" TokenResponse{accessToken = access, tokenType = "Bearer", expiresIn = accessTtlSeconds, refreshToken = refresh, scope = mcpScope}
+  case rotated of
+    Just projectM -> traverse_ (`Activation.recordActivationMilestone` Activation.McpConnected) projectM >> answer (access, refresh) accessTtlSeconds
+    Nothing ->
+      EHasql.interpOne
+        [HI.sql| SELECT rotation_salt, extract(epoch FROM access_expires_at - now())::bigint FROM users.oauth_grants
+                                WHERE client_id = #{cid} AND #{family}::bytea IS NOT NULL AND spent_refresh_hash = #{tokenDigest spent} AND rotated_at > now() - interval '1 minute' |]
+        >>= \case
+          Just (lastSalt, expiresIn) -> answer (successors spent lastSalt) expiresIn
+          Nothing -> do
+            ended <- EHasql.interpExecute [HI.sql| DELETE FROM users.persistent_sessions WHERE id IN (SELECT session_id FROM users.oauth_grants WHERE client_id = #{cid} AND refresh_family = #{family} AND refresh_hash <> #{tokenDigest spent}) |]
+            when (ended > 0) $ Log.logInfo "MCP OAuth grant ended: a spent refresh token was used again" ("client_id" :: Text, cid)
+            throwError $ refuse InvalidGrant
 
 
 accessTtlSeconds :: Int
@@ -526,8 +590,9 @@ refuse e = let (base, _, _) = oauthError e in base{errBody = AE.encode (Map.from
 -- | An MCP call bearing a relay grant's token goes to that grant's instance, at its MCP endpoint only,
 -- with the instance's key in place of the token; anything else passes through. 'tenantManager' dials
 -- only a public address it vetted on that very connect (no DNS rebinding), follows no redirect and
--- gives up after 30s. Bodies are never logged. An instance refusing its key ends the grant, so the
--- client authorizes again rather than refreshing into the same refusal.
+-- gives up after 30s. Bodies are never logged, and the answer keeps this server's private cache policy.
+-- An instance refusing its key ends the grant, so the client authorizes again rather than refreshing
+-- into the same refusal.
 mcpRelay :: AuthContext -> Wai.Middleware
 mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe (app req respond) forward
   where
@@ -537,7 +602,7 @@ mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe
     -- The grant's session must still resolve (idle limit, active member), as for a cloud grant.
     grantOf t = db $ runMaybeT do
       (sessId, origin, sealed) <- MaybeT $ EHasql.interpOne @(UUID.UUID, Text, Text) [HI.sql| SELECT session_id, relay_url, relay_key FROM users.oauth_grants WHERE access_hash = #{tokenDigest t} AND access_expires_at > now() AND relay_url IS NOT NULL |]
-      _ <- MaybeT $ Projects.getPersistentSession $ Projects.PersistentSessionId sessId
+      _ <- MaybeT $ standaloneSession ctx.config $ Projects.PersistentSessionId sessId
       -- Unsealable only after the encryption secret changed: counted, then the client is challenged.
       key <- MaybeT $ either (const $ Nothing <$ outcome "unsealable") (pure . Just) $ decryptSecret (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) sealed
       pure (sessId, origin, key)
@@ -559,7 +624,7 @@ mcpRelay ctx app req respond = maybe (pure Nothing) grantOf relayToken >>= maybe
               respond $ Wai.responseLBS status401 [mcpChallenge ctx.config.hostUrl req] ""
           | otherwise -> do
               outcome "relayed"
-              respond $ Wai.responseStream (HC.responseStatus res) (filter ((`elem` ["Content-Type", "Mcp-Session-Id", "Cache-Control"]) . fst) (HC.responseHeaders res)) \write flush ->
+              respond $ Wai.responseStream (HC.responseStatus res) (filter ((`elem` ["Content-Type", "Mcp-Session-Id"]) . fst) (HC.responseHeaders res)) \write flush ->
                 -- A body past 16 MiB ends there.
                 let pump left = HC.brRead (HC.responseBody res) >>= \c -> unless (BS.null c || left <= 0) (write (byteString $ BS.take left c) >> flush >> pump (left - BS.length c))
                  in pump (16_777_216 :: Int)

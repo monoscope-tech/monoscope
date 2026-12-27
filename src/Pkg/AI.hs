@@ -1915,7 +1915,7 @@ executeToolAt cursor config tc = do
         authorizeOperation config authority policy >>= \case
           Left denial -> pure $ Investigations.RecordedResult $ noRaw $ toolDenialMessage denial
           Right snapshot -> recorded snapshot $ case tool.dispatch of
-            ProjectOperation backend -> EffectfulOperation $ runProjectTool backend funcName args
+            ProjectOperation backend -> EffectfulOperation $ runProjectTool authority.permission backend funcName args
             LocalOperation operation -> executeLocal operation args
             SlackEvidenceOperation operation -> EffectfulOperation $ runSlackEvidence config tool operation args
   void $ requireConfigAccess config
@@ -2100,8 +2100,12 @@ executeToolAt cursor config tc = do
     slackThread denied f = case config.access of
       SlackInvestigationAccess run -> f run
       (MemberAccess{}; ServiceAccess; SlackAccess{}; SlackCommandAccess{}) -> pure denied
-    runProjectTool backend name args = do
-      let principal = maybe ApiKeyPrincipal MemberPrincipal $ accessMember config.access
+    runProjectTool role backend name args = do
+      -- What it reads becomes the conversation's evidence, so it reads no more than the conversation is restricted to.
+      audience <- case (evidenceAudience config.access role, config.conversationId) of
+        (allowed, Just conversation) | allowed > ProjectMembers.PView -> min allowed <$> Investigations.conversationEvidencePermission config.projectId conversation
+        _ -> pure ProjectMembers.PView
+      let principal = AgentPrincipal (accessMember config.access) audience
       value <- invoke backend principal config.projectId name args
       let content = value ^.. key "content" . values . key "text" . _String
           formatted = if null content then encodeText $ fromMaybe value (value ^? key "structuredContent") else T.intercalate "\n" content

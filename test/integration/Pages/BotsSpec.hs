@@ -2170,7 +2170,7 @@ spec = around withTestResources do
         [search, denied, project] -> (elem "get_ingestion_key" $ json search ^.. _Just . key "tools" . values . key "name" . _String, denied, T.isInfixOf testPid.toText project) `shouldBe` (False, "Unknown tool: get_api_key", True)
         _ -> expectationFailure "Expected catalog, denied administrative read and project read"
       -- A nested translation keeps the caller's model interpreter.
-      (translationRequests, translated) <- runTestBgRecordingHTTP frozenTime tr $ agent (\_ _ -> pure $ said "{\"query\":\"severity.severity_text == \\\"error\\\"\",\"explanation\":\"test translation\"}") $ AI.invoke Routes.mcpProjectTools (MemberPrincipal $ uid tr) testPid "search_events_nl" $ one ("input", AE.String "errors")
+      (translationRequests, translated) <- runTestBgRecordingHTTP frozenTime tr $ agent (\_ _ -> pure $ said "{\"query\":\"severity.severity_text == \\\"error\\\"\",\"explanation\":\"test translation\"}") $ AI.invoke Routes.mcpProjectTools (AgentPrincipal (Just $ uid tr) PM.PAdmin) testPid "search_events_nl" $ one ("input", AE.String "errors")
       (translationRequests, translated ^? key "structuredContent" . key "query" . _String) `shouldBe` ([], Just "severity.severity_text == \"error\"")
       -- Service access never reads administrator resources; a member needs a durable run to.
       ran <- newIORef False
@@ -3947,12 +3947,20 @@ spec = around withTestResources do
       runQueryEffect tr $ Investigations.retainEvidencePermission testPid [conv] PM.PAdmin
       let csv = call tr (Settings.auditLogCsvGetH testPid (Just Projects.ASAgent) Nothing)
           api principal = map (\(e :: Projects.ActivityEntry) -> (e.targetTitle, e.targetId)) <$> toBaseServantResponse tr (case Routes.apiV1Server principal of ApiH.ApiV1Routes{ApiH.auditEventsList = audit} -> audit (Just Projects.ASAgent) Nothing Nothing Nothing)
+      let -- What the model reads: an agent has no more of the trail than the member who asked.
+          readBy access config = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (tooled config){AI.access = access} $ toolCall "list_audit_events" [("source", "agent")])
+          asked access = readBy access $ AI.defaultAgenticConfig testPid
+          hidden = (`shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText])
       csv >>= (`shouldContainAll` ["secret-title", conv.toText])
+      -- An admin's agent reads it only where the conversation is already as restricted.
+      readBy (member tr) (AI.defaultAgenticConfig testPid){AI.conversationId = Just conv} >>= (`shouldContainAll` ["secret-title", conv.toText])
+      for_ [member tr, AI.ServiceAccess] $ asked >=> hidden
       dbExec tr [sql|UPDATE users.users SET is_sudo = FALSE WHERE id = ?|] (Only $ uid tr)
       setRole tr testPid PM.PView
       viewerCsv <- csv
       length (lines viewerCsv) `shouldBe` 3
       viewerCsv `shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText]
+      asked (member tr) >>= \t -> hidden t >> (t `shouldSatisfy` T.isInfixOf "agent")
       for_ @[] [Viewer testPid, APIKey testPid ScopeRead] \principal -> api principal `shouldReturn` replicate 2 (Nothing, Nothing)
 
     it "disclosure: an admin read restricts its conversation; role changes during inference neither publish nor poison; native inputs inherit their installation's scope" \tr -> do

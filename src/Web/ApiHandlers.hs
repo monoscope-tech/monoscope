@@ -510,7 +510,9 @@ apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
     , incidentGet = apiIncidentGet pid
     , reviewRequest = apiReviewRequest askReview pid
     , auditEventsList = \source actorM before limit -> do
-        let role = case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
+        let role = case actor of
+              AgentPrincipal _ audience -> audience
+              ApiKeyPrincipal -> case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
         visible <- Investigations.visibleConversationIds pid role $ maybe Investigations.ProjectViewer Investigations.MemberViewer (principalUser actor)
         Projects.projectActivity pid visible source actorM before (maybe 100 (max 1 . min 500) limit)
     , -- Teams + Members
@@ -536,14 +538,14 @@ apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
 -- | The audit log's actor for an @/api/v1@ or MCP write. A session bearer reaches here as
 -- 'ApiKeyPrincipal' with only its role, so it is named by that role.
 apiAuditActor :: ApiActor -> ApiPrincipal -> Projects.AuditActor
-apiAuditActor actor principal = case actor of
-  MemberPrincipal uid -> Projects.ByUser uid
-  ApiKeyPrincipal -> Projects.ByApi case principal of
-    APIKey _ scope -> "API key (" <> display scope <> ")"
-    Authenticated _ -> "API session (admin)"
-    Editor _ -> "API session (editor)"
-    Viewer _ -> "API session (viewer)"
-    DemoReader _ -> "Demo visitor"
+apiAuditActor actor principal = maybe (Projects.ByApi viaApi) Projects.ByUser $ principalUser actor
+  where
+    viaApi = case principal of
+      APIKey _ scope -> "API key (" <> display scope <> ")"
+      Authenticated _ -> "API session (admin)"
+      Editor _ -> "API session (editor)"
+      Viewer _ -> "API session (viewer)"
+      DemoReader _ -> "Demo visitor"
 
 
 -- | Return the value or refuse with a 404 for @r@.

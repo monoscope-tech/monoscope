@@ -26,6 +26,7 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.GitSync qualified as GitSync
+import Models.Projects.Projects (demoGuestEmail)
 import Network.Wreq (checkResponse)
 import Pkg.DeriveUtils (DB, UUIDId (..))
 import Pkg.Git qualified as Git
@@ -296,7 +297,8 @@ instance AE.FromJSON LinearState where
 
 
 -- | Post a logged status change on the issue's ticket, unless a later one has replaced it. A failure
--- is thrown so the job retries; the comment goes last, so a retry cannot repeat it.
+-- is thrown so the job retries; the comment goes last, so a retry cannot repeat it. The demo guest may
+-- triage the demo's issues, but not write to its tracker.
 updateTicket :: (IOE :> es, Ticketing es) => Int64 -> Eff es ()
 updateTicket activity = do
   changeM <-
@@ -306,7 +308,7 @@ updateTicket activity = do
                JOIN apis.issues i ON i.id = a.issue_id
                JOIN apis.issue_tickets t ON t.issue_id = a.issue_id AND t.url IS NOT NULL
                LEFT JOIN users.users u ON u.id = a.created_by
-               WHERE a.id = #{activity} AND NOT EXISTS (
+               WHERE a.id = #{activity} AND u.email IS DISTINCT FROM #{demoGuestEmail} AND NOT EXISTS (
                  SELECT 1 FROM apis.issue_activity_log later
                  WHERE later.issue_id = a.issue_id AND later.id > a.id AND later.event = ANY(#{V.fromList statusEvents})) |]
   for_ changeM \(pid, event, actor, openedIn, externalId, url) -> for_ (statusLine actor event) \line -> do

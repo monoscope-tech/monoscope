@@ -521,7 +521,7 @@ pagerdutyConnectH pid form = act do
 
 pagerdutyDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
 pagerdutyDisconnectH pid = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   ProjectMembers.removePagerdutyServicesFromEveryoneTeam pid
   logIntegrationAudit pid Projects.AEIntegrationDisconnected "pagerduty"
   done =<< integrationsSaved pid PagerdutyDisconnected
@@ -538,7 +538,7 @@ trackerConnectH pid connect = act do
 
 trackerDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
 trackerDisconnectH pid = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   Tickets.getTracker pid >>= traverse_ \tracker -> do
     Tickets.disconnectTracker pid
     logIntegrationAudit pid Projects.AEIntegrationDisconnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
@@ -547,7 +547,7 @@ trackerDisconnectH pid = do
 
 trackerSettingsH :: Projects.ProjectId -> Tickets.TrackerSettings -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
 trackerSettingsH pid settings = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   Tickets.saveTrackerSettings pid settings
   done =<< integrationsSaved pid TrackerSettingsSaved
 
@@ -1495,6 +1495,9 @@ projectOnboardingH = do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
   sess <- Projects.getSession
+  -- The shared demo guest owns nothing: its projects never resolve, so each visit would add another.
+  -- @/to_login@ drops the guest cookie first.
+  when (Projects.isDemoGuest sess.user) $ throwError err302{errHeaders = [("Location", "/to_login?redirect_to=/p/new")]}
   projects <- Projects.selectProjectsForUser sess.persistentSession.userId
   let bwconf = (def :: BWConfig){sessM = Just sess, currProject = Nothing, pageTitle = "New Project", config = appCtx.config}
   pid <- case find (\pr -> Projects.isOnboarding pr.paymentPlan) projects of
