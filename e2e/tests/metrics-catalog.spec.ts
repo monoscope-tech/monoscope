@@ -46,10 +46,11 @@ test.describe('metrics catalog', () => {
     await expect(page.locator('.metric_filterble')).toHaveCount(24);
     expect(await page.locator('.metric_filterble').evaluateAll(cards => cards.every(c => c.id.includes('uxcatalogruntime')))).toBe(true);
     await expect(page.getByText('All matching metrics loaded.')).toBeVisible();
+    // History restoration can go back to the server; under load that outlived the default 5s, both ways.
     await page.goBack();
-    await expect(page.locator('#search-input')).toHaveValue('uxcatalog');
+    await expect(page).toHaveURL(/q=uxcatalog(&|$)/);
+    await expect(page.locator('#search-input')).toHaveValue('uxcatalog', { timeout: 15_000 });
     await page.goForward();
-    // History restoration can go back to the server; under load that outlived the default 5s.
     await expect(page).toHaveURL(/q=uxcatalogruntime/);
     await expect(page.locator('#search-input')).toHaveValue('uxcatalogruntime', { timeout: 15_000 });
     await page.getByRole('tab', { name: 'Table', exact: true }).click();

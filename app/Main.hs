@@ -4,10 +4,12 @@ import Data.Effectful.CodeReview.Types (ReviewMode (..))
 import Data.Effectful.ReviewEvaluation qualified as Evaluation
 import Relude
 import Start (startApp)
+import System.Logging (useUtf8)
 
 
 main :: IO ()
-main =
+main = do
+  useUtf8
   getArgs >>= \case
     [] -> startApp
     ["evaluate-impact", input, output] -> Evaluation.mainEvaluation (BoundedPatch :| [CheckoutHarness]) input output

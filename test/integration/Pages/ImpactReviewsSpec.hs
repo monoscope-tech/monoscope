@@ -5682,6 +5682,10 @@ spec = around withTestResources $ describe "Production impact reviews" do
                           length <$> runQueryEffect tr (Memory.pageHistory reviewPid page) `shouldReturn` 0
                           Just execution <- runQueryEffect tr $ Issues.getEventRun reviewPid $ Issues.PullRequestReview request.runId
                           length <$> runQueryEffect tr (Investigations.listOperations @AI.OperationPolicy reviewPid execution.id) `shouldReturn` 0
+                    -- reviewWikiReadMissing_isGuidance: reading a page that does not exist was a tool error, so
+                    -- pi-otel logged it as a failed tool at ERROR (2026-12-26). It is an answer, not a failure.
+                    unlift (knowledge $ Agent.ProjectMemory $ Memory.Read page)
+                      `shouldReturn` Right (AE.object ["notFound" AE..= ("No wiki page has this ID; list or search pages to find one" :: Text)])
                     saved <- write
                     saved `shouldSatisfy` isRight
                     write `shouldReturn` saved
@@ -7620,7 +7624,7 @@ spec = around withTestResources $ describe "Production impact reviews" do
           listed <- send Memory.List
           listed `shouldSatisfy` isRight
           send (Memory.Write edit) `shouldReturn` created
-          isLeft <$> send (Memory.Read $ uid 997) `shouldReturn` True
+          send (Memory.Read $ uid 997) `shouldReturn` Right (AE.object ["notFound" AE..= ("No wiki page has this ID; list or search pages to find one" :: Text)])
         cancelledId = uid 33
         fakeAgent :: Text -> ATBackgroundCtx a -> ATBackgroundCtx a
         fakeAgent mode =

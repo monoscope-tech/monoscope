@@ -12,8 +12,12 @@ import OpenTelemetry.Trace.Id qualified as TraceId
 import Pages.Bots.Whatsapp (whatsappIncomingPostH)
 import Pkg.TestUtils
 import Servant.Server qualified as ServantS
-import System.Logging qualified as Logging
 import System.Config (AuthContext (config), EnvConfig (..))
+import System.IO.Error (userError)
+import System.Logging qualified as Logging
+import UnliftIO.Concurrent (forkIO)
+import UnliftIO.Exception (throwIO)
+import UnliftIO.Timeout (timeout)
 import Web.FormUrlEncoded (Form (..))
 
 
@@ -38,6 +42,16 @@ spec = describe "System.Logging" do
       <$> readIORef seen
       `shouldReturn` [(Just "v", Nothing), (Just "v", Just expected)]
 
+  -- uncaughtException_reachesTheLogger: a dead thread's exception went to stderr, outside structured logs; in
+  -- the container's ASCII locale an em dash in it threw "hPutChar: invalid argument" instead (2026-12-27).
+  it "logs an uncaught thread exception through the logger" do
+    seen <- newEmptyMVar
+    logger <- mkLogger "capture" (void . tryPutMVar seen)
+    Logging.logUncaught logger do
+      void $ forkIO $ throwIO $ userError "scrape failed — target unreachable"
+      (fmap (\m -> (m.lmLevel, m.lmMessage, m.lmData)) <$> timeout 10_000_000 (readMVar seen))
+        `shouldReturn` Just (LogAttention, "Uncaught exception on a thread", AE.object ["error" AE..= ("user error (scrape failed — target unreachable)" :: Text)])
+
   it "keeps a non-object payload under data, and a warning in the warn domain" do
     seen <- newIORef []
     logger <- Logging.tolerantLogger <$> mkLogger "capture" (\m -> modifyIORef' seen (m :))
@@ -47,7 +61,6 @@ spec = describe "System.Logging" do
       . reverse
       <$> readIORef seen
       `shouldReturn` [([], AE.object ["data" AE..= ("a" :: Text, 1 :: Int)]), (["warn"], AE.object ["data" AE..= ([] :: [Int])])]
-
 
   it "WhatsApp invalid signatures are warnings, not error issues" do
     withTestResources \tr -> do

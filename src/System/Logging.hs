@@ -2,6 +2,8 @@
 -- message tagged with the calling thread's trace and span (see 'makeLogger').
 module System.Logging (
   makeLogger,
+  logUncaught,
+  useUtf8,
   runLog,
   Log,
   Log.logInfo,
@@ -38,7 +40,10 @@ import Effectful.Log (Log)
 import Effectful.Log qualified as Log
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
+import GHC.Conc (getUncaughtExceptionHandler, setUncaughtExceptionHandler)
+import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding, utf8)
 import Log (LogLevel (..), Logger, showLogMessage)
+import Log qualified as LogBase
 import Log.Internal.Logger (Logger (..), withLogger)
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Context.ThreadLocal qualified as Context
@@ -46,6 +51,7 @@ import OpenTelemetry.Trace.Core qualified as Trace
 import OpenTelemetry.Trace.Id qualified as TraceId
 import Relude hiding (span, traceId)
 import System.Envy (ReadShowVar (..), Var)
+import System.IO (hSetEncoding)
 
 
 data LoggingDestination
@@ -78,10 +84,27 @@ makeLogger dest action = withRunInIO \unlift -> do
     StdOut -> bulk "stdout-bulk" (putTextLn . showLogMessage Nothing)
     Json -> bulk "stdout-bulk-json" (putLBSLn . jsonLine)
     JSONFile -> putBSLn ("Redirecting logs to " <> encodeUtf8 file) >> Log.mkLogger "file-json" (BSL.appendFile file . (<> "\n") . jsonLine)
-  withLogger (tolerantLogger logger) (unlift . action)
+  withLogger (tolerantLogger logger) \l -> logUncaught l (unlift $ action l)
   where
     file = "logs/monoscope.json"
     bulk name write = Log.mkBulkLogger name (\msgs -> traverse_ write msgs >> hFlush stdout) pass
+
+
+-- | UTF-8 for every text encoding and for stdout/stderr. The image sets no locale, so text written to
+-- them was ASCII-encoded and an em dash threw "hPutChar: invalid argument" (2026-12-27).
+useUtf8 :: IO ()
+useUtf8 = traverse_ ($ utf8) [setLocaleEncoding, setFileSystemEncoding, setForeignEncoding] >> traverse_ (`hSetEncoding` utf8) [stdout, stderr]
+
+
+-- | Report exceptions that kill a thread through @logger@ instead of GHC's default stderr print. If
+-- logging itself throws, GHC would hand that exception back to this handler, so it falls back to the
+-- previous handler instead.
+logUncaught :: Logger -> IO a -> IO a
+logUncaught logger act = do
+  previous <- getUncaughtExceptionHandler
+  let report e = LogBase.runLogT "uncaught" logger LogAttention $ LogBase.logAttention "Uncaught exception on a thread" (AE.object ["error" AE..= displayException e])
+  setUncaughtExceptionHandler \e -> report e `Safe.catchAny` const (previous e)
+  act `Safe.finally` setUncaughtExceptionHandler previous
 
 
 -- | One JSON object per line. A message logged by 'logWarn' carries the @warn@ domain, which is
