@@ -1,6 +1,6 @@
 module MonitoringSpec (spec) where
 
-import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
+import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, fairRun, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
 import BackgroundJobs qualified as Jobs
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception (ErrorCall (..), bracket_)
@@ -478,6 +478,13 @@ spec = describe "Monitoring" do
       runTestBgNoReset tr (Monitors.getEvaluations (UUIDId $ UUID.fromWords 0 0 0 999) readings from to) `shouldReturn` []
       runTestBgNoReset tr $ Monitors.pruneEvaluations t0
       runTestBgNoReset tr (Monitors.getEvaluations testPid readings from to) `shouldReturn` [(t0, 18)]
+
+    it "scheduler robustness: a slow project's monitors wait on each other, not on the rest" \_ -> do
+      let run budget = runState (fairRun budget fst (\(p, n) -> modify (<> [n]) $> bool 10 100 (p == 'a')) [('a', 1), ('a', 2), ('a', 3), ('b', 4), ('b', 5)]) ([] :: [Int])
+      run 1000 `shouldBe` ([], [1, 4, 5, 2, 3])
+      -- Out of time, each project has still had a turn and the rest are handed back.
+      run 120 `shouldBe` ([('a', 2), ('a', 3)], [1, 4, 5])
+      run 0 `shouldBe` ([('b', 5), ('a', 2), ('a', 3)], [1, 4])
 
     it "scheduler robustness: intervals respected, broken and never-evaluated monitors neither loop nor blind the rest, missing telemetry invents nothing, metrics evaluate" \tr -> do
       let skip = Monitors.QueryMonitorId [uuid|44444444-4444-4444-4444-444444444444|]

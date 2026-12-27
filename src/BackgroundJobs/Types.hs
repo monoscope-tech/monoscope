@@ -109,10 +109,13 @@ data BgJobs
   | EndpointTemplateDiscovery UTCTime Projects.ProjectId
   | EndpointMergeCleanup UTCTime Projects.ProjectId
   | -- | Per-minute dispatcher: atomically lease due Prometheus targets (SKIP LOCKED,
-    -- multi-node safe) and fan out one PrometheusScrapeOne per target.
+    -- multi-node safe) and fan out one PrometheusScrapeProject per project.
     PrometheusScrapeTick UTCTime
-  | -- | Scrape a single Prometheus target; drained by workers across all pods.
+  | -- | Scrape a single Prometheus target.
     PrometheusScrapeOne PromCfg.PrometheusScrapeConfigId
+  | -- | Scrape a project's due targets; drained by workers across all pods. 'PromCfg.claimDueConfigs'
+    -- reads the project from this payload.
+    PrometheusScrapeProject Projects.ProjectId [PromCfg.PrometheusScrapeConfigId]
   | -- | Five-minute dispatcher: fan out one 'ServiceMapRollup' per active project for the
     -- last closed bucket, so the expensive span self-join runs once per project per slice
     -- instead of once per service-map page view.

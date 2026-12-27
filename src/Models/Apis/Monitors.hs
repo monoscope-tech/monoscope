@@ -79,8 +79,8 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), PlanLimits (..), logAuditAs, maxMonitorWindowMins, planLimits)
-import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
+import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), logAuditAs, maxMonitorWindowMins, planLimits, PlanLimits (..))
+import Pkg.DeriveUtils (fairClaimSql, liveProjectSql, selectFrom, SnakeSchema (..), UUIDId (..), WrappedEnumSC (..))
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
 import System.Types (DB)
@@ -535,10 +535,12 @@ claimDueCronMonitors :: DB es => Int -> Eff es [CronMonitor]
 claimDueCronMonitors limit =
   Hasql.interp
     ( [HI.sql| UPDATE apis.cron_monitors SET next_eval_at = now() + interval '1 minute'
-               WHERE id IN (SELECT id FROM apis.cron_monitors cm WHERE next_eval_at <= now() AND ^{liveProjectSql "cm.project_id"} ORDER BY next_eval_at FOR UPDATE SKIP LOCKED LIMIT #{limit})
+               WHERE id IN (^{fairClaimSql "apis.cron_monitors" "next_eval_at" due limit})
                RETURNING |]
         <> cronCols
     )
+  where
+    due = [HI.sql|t.next_eval_at <= now() AND ^{liveProjectSql "t.project_id"}|]
 
 
 recordCronCheckin :: DB es => UUID.UUID -> UTCTime -> CheckinStatus -> Eff es Int64

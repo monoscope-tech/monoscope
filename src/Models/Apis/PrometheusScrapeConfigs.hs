@@ -6,6 +6,7 @@ module Models.Apis.PrometheusScrapeConfigs (
   UptimeSpec (..),
   insertUptime,
   ensureUptime,
+  overdueConfigs,
   updateUptime,
   HttpMethod (..),
   methodName,
@@ -59,7 +60,7 @@ import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.HTTP.Client (Manager)
 import Network.Wreq (defaults, header)
 import Network.Wreq qualified as Wreq
-import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), liveProjectSql, unUUIDId)
+import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), fairClaimSql, liveProjectSql, unUUIDId)
 import Pkg.Prometheus qualified as Prom
 import ProcessMessage (fetchIngestCaches, sampleMetrics)
 import Relude
@@ -305,31 +306,33 @@ toggleEnabled pid kind cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_
 -- nodes/pods concurrently: each due row is handed to exactly one caller, and the lease
 -- (the @last_scraped_at@ bump) keeps the next dispatcher tick from re-picking it before
 -- its interval elapses — so a crashed worker just retries on the next interval rather than
--- being hammered. Round-robin across projects, each project's oldest-scraped first, so one project's
--- backlog can't take the batch from everyone else's. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
+-- being hammered. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
 -- a check naming regions only where one of them runs. The lease is still one per target.
 claimDueConfigs :: DB es => Text -> Int -> Eff es [PrometheusScrapeConfig]
 claimDueConfigs region limit =
   Hasql.interp
     ( [HI.sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = now()
-              WHERE id IN (
-                SELECT id FROM apis.prometheus_scrape_configs psc
-                WHERE ^{due} AND id IN (
-                  SELECT id FROM (
-                    SELECT id, last_scraped_at, row_number() OVER (PARTITION BY project_id ORDER BY last_scraped_at NULLS FIRST) AS turn
-                    FROM apis.prometheus_scrape_configs psc WHERE ^{due}) ranked
-                  ORDER BY turn, last_scraped_at NULLS FIRST
-                  LIMIT #{limit})
-                -- Rechecked under the lock: a concurrent claim may have just leased the row.
-                FOR UPDATE SKIP LOCKED)
+              WHERE id IN (^{fairClaimSql "apis.prometheus_scrape_configs" "last_scraped_at" (dueSql region <> notInHand) limit})
               RETURNING |]
         <> selectCols
     )
   where
-    -- A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
-    due =
-      [HI.sql|psc.enabled AND ^{liveProjectSql "psc.project_id"} AND (psc.regions = '{}' OR #{region} = ANY(psc.regions))
-              AND (psc.last_scraped_at IS NULL OR psc.last_scraped_at < now() - make_interval(secs => psc.scrape_interval_seconds))|]
+    -- A lease lasts one interval, so a batch still in hand past it would be leased and queued again.
+    notInHand =
+      [HI.sql| AND t.project_id::text <> ALL (ARRAY(
+                 SELECT payload->'contents'->>0 FROM background_jobs WHERE status IN ('queued', 'retry', 'locked') AND payload->>'tag' = 'PrometheusScrapeProject'))|]
+
+
+-- | How many targets of each project a claim left behind, still due.
+overdueConfigs :: DB es => Text -> Eff es [(Projects.ProjectId, Int64)]
+overdueConfigs region = Hasql.interp [HI.sql|SELECT project_id, count(*) FROM apis.prometheus_scrape_configs t WHERE ^{dueSql region} GROUP BY project_id|]
+
+
+-- | A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
+dueSql :: Text -> HI.Sql
+dueSql region =
+  [HI.sql|t.enabled AND ^{liveProjectSql "t.project_id"} AND (t.regions = '{}' OR #{region} = ANY(t.regions))
+          AND (t.last_scraped_at IS NULL OR t.last_scraped_at < now() - make_interval(secs => t.scrape_interval_seconds))|]
 
 
 -- | Record a scrape outcome. Uses the DB clock for @last_scraped_at@ (not a host

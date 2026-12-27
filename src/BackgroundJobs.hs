@@ -1,6 +1,6 @@
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (fairRun, scrapePrometheusProject, notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
@@ -388,6 +388,7 @@ processBackgroundJobWithTools projectTools authCtx bgJob =
     QueryMonitorsCheck -> checkTriggeredQueryMonitors
     PrometheusScrapeTick _ -> dispatchPrometheusScrapes authCtx >> evaluateCronMonitors
     PrometheusScrapeOne cid -> scrapePrometheusTarget cid
+    PrometheusScrapeProject pid cids -> scrapePrometheusProject authCtx scrapeBudgetNs pid cids
     ServiceMapRollupTick t -> dispatchServiceMapRollups authCtx t
     ServiceMapRollup pid bucket -> rollUpServiceMap authCtx pid bucket
     CompressReplaySessions -> Replay.compressAndMergeReplaySessions
@@ -5075,22 +5076,62 @@ serviceMapEdgeLimit = 20000
 
 -- | Dispatcher (PrometheusScrapeTick). Atomically leases the due targets — 'claimDueConfigs'
 -- uses @FOR UPDATE SKIP LOCKED@, so running this on every node never double-scrapes — then
--- fans out one 'PrometheusScrapeOne' job per target. The actual scraping is done by workers
+-- fans out one 'PrometheusScrapeProject' job per project. The actual scraping is done by workers
 -- draining those jobs across all pods, so this tick stays cheap (one claim + N enqueues) and
 -- the work scales horizontally with the worker fleet rather than a single sequential loop.
+-- A project has one batch in hand at a time, so its slow targets hold one worker, not the queue.
 dispatchPrometheusScrapes :: Config.AuthContext -> ATBackgroundCtx ()
 dispatchPrometheusScrapes authCtx = do
-  -- A lease lasts one interval, so jobs still queued past it would be leased and queued again.
-  backlog <- Hasql.interpScalar [HI.sql|SELECT count(*)::int8 FROM (SELECT 1 FROM background_jobs WHERE status IN ('queued', 'retry') AND payload->>'tag' = 'PrometheusScrapeOne' LIMIT #{prometheusScrapeBatchLimit}) q|]
-  when (backlog >= fromIntegral prometheusScrapeBatchLimit) $ Log.logAttention "Prometheus scrape backlog at the batch limit; claiming nothing this tick" backlog
-  due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion (max 0 $ prometheusScrapeBatchLimit - fromIntegral @Int64 backlog)
-  unless (null due) do
-    Log.logInfo "Dispatching Prometheus scrapes" (length due)
-    -- Each enqueue is guarded: the targets were already leased (last_scraped_at bumped) by the
-    -- claim, so if one createJob throws (pool exhaustion, transient DB error) we must not let it
-    -- abort the loop and silently strand the remaining targets for a full interval — log and continue.
-    failures <- enqueueEach authCtx [(cfg.id.toText, PrometheusScrapeOne cfg.id) | cfg <- due]
-    forM_ failures \(cid, err) -> Log.logAttention "Prometheus scrape enqueue failed — target stranded until next tick" (cid, displayException err)
+  due <- PromCfg.claimDueConfigs authCtx.config.uptimeProbeRegion prometheusScrapeBatchLimit
+  unless (null due) $ Log.logInfo "Dispatching Prometheus scrapes" (length due)
+  enqueueScrapes authCtx [(cfg.projectId, [cfg.id]) | cfg <- due]
+  overdue <- PromCfg.overdueConfigs authCtx.config.uptimeProbeRegion
+  unless (null overdue) $ Log.logAttention "Due scrapes left for a later tick: their project's last batch is still running, or this tick's is full" $ Map.fromList $ map (first (.toText)) overdue
+
+
+-- | Each enqueue is guarded: the targets are already leased (last_scraped_at bumped), so a
+-- failure must not abort the rest and silently strand them for a full interval.
+enqueueScrapes :: Config.AuthContext -> [(Projects.ProjectId, [PromCfg.PrometheusScrapeConfigId])] -> ATBackgroundCtx ()
+enqueueScrapes authCtx leased = do
+  failures <- enqueueEach authCtx [((pid.toText, length cids), PrometheusScrapeProject pid cids) | (pid, cids) <- Map.toList $ Map.fromListWith (flip (<>)) leased]
+  forM_ failures \(batch, err) -> Log.logAttention "Prometheus scrape enqueue failed — targets stranded until next tick" (batch, displayException err)
+
+
+-- | Worker (PrometheusScrapeProject). A few targets at a time for @budget@; the rest go to the back
+-- of the queue, behind the other projects waiting for a worker.
+scrapePrometheusProject :: Config.AuthContext -> Int64 -> Projects.ProjectId -> [PromCfg.PrometheusScrapeConfigId] -> ATBackgroundCtx ()
+scrapePrometheusProject authCtx budget pid cids = do
+  rest <- concat <$> fairRun budget (const ()) (\batch -> elapsedNs $ forConcurrently_ batch $ tryStep "prometheus-scrape" . scrapePrometheusTarget) (chunksOf 10 cids)
+  unless (null rest) do
+    Log.logAttention "Project's scrapes ran out of time; the rest are queued again" (pid.toText, length rest)
+    enqueueScrapes authCtx [(pid, rest)]
+
+
+scrapeBudgetNs, monitorBudgetNs :: Int64
+scrapeBudgetNs = 30 * 1_000_000_000
+monitorBudgetNs = 55 * 1_000_000_000 -- the next run starts a minute after this one
+
+
+elapsedNs :: IOE :> es => Eff es () -> Eff es Int64
+elapsedNs act = do
+  start <- liftIO $ getTime Monotonic
+  act
+  end <- liftIO $ getTime Monotonic
+  pure $ fromIntegral $ toNanoSecs $ diffTimeSpec start end
+
+
+-- | Run each item, which answers what it cost. Next is always the first of the group that has cost least so
+-- far, so a slow group waits on its own items and not the others. Past @budget@ a group's first item
+-- still runs; the items left over are returned.
+fairRun :: (Monad m, Ord k) => Int64 -> (a -> k) -> (a -> m Int64) -> [a] -> m [a]
+fairRun budget groupOf run items = go 0 $ Map.fromList $ zipWith (\i g -> ((0, i), g)) [0 :: Int ..] $ groupsInOrder items
+  where
+    groupsInOrder = map (fmap snd) . sortOn (fst . head) . NE.groupAllWith (groupOf . snd) . zip [0 :: Int ..]
+    go total queue = case Map.minViewWithKey queue of
+      Just (((spent, i), x :| xs), others) | spent == 0 || total < budget -> do
+        cost <- max 1 <$> run x
+        go (total + cost) $ maybe id (Map.insert (spent + cost, i)) (nonEmpty xs) others
+      _ -> pure $ concatMap toList queue
 
 
 -- | Worker (PrometheusScrapeOne). Scrapes one target with a hard HTTP timeout, parses the
@@ -5159,7 +5200,11 @@ emitProbeSpan cfg region (trId, spanId) t0 t1 status failure = do
 evaluateCronMonitors :: ATBackgroundCtx ()
 evaluateCronMonitors = do
   now <- Time.currentTime
-  Monitors.claimDueCronMonitors 200 >>= traverse_ (evaluateCronMonitor now)
+  due <- Monitors.claimDueCronMonitors cronClaimLimit
+  when (length due >= cronClaimLimit) $ Log.logAttention "Cron monitor claim is full; the rest stay due for a later tick" cronClaimLimit
+  traverse_ (evaluateCronMonitor now) due
+  where
+    cronClaimLimit = 200
 
 
 -- | Act on the check-ins newer than the last one recorded: a newer @ok@ records it and
@@ -5294,7 +5339,7 @@ checkTriggeredQueryMonitors :: ATBackgroundCtx ()
 checkTriggeredQueryMonitors = do
   Log.logTrace "Checking query monitors" ()
   monitors <- Monitors.getActiveQueryMonitors =<< Time.currentTime
-  forM_ monitors \monitor -> do
+  leftover <- flip (fairRun monitorBudgetNs (.projectId)) monitors \monitor -> elapsedNs do
     startWall <- Time.currentTime
     Log.logInfo "Evaluating query monitor" (monitor.id, monitor.alertConfig.title)
     -- Record failed attempts with their incident update so retry cadence does
@@ -5309,6 +5354,7 @@ checkTriggeredQueryMonitors = do
         | otherwise -> do
             Log.logAttention "Query monitor evaluation failed" (monitor.id, monitor.alertConfig.title, show err)
             tryStep "monitor-data-unavailable" $ recordMonitorDataGap monitor startWall Monitors.EvaluationFailed
+  unless (null leftover) $ Log.logAttention "Query monitor run out of time; the rest stay due for the next run" $ Map.fromListWith (+) [(m.projectId.toText, 1 :: Int) | m <- leftover]
   tryStep "slack-incident-delivery" runSlackIncidentDeliveries
 
 
