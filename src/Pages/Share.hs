@@ -17,7 +17,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
-import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), emptyState_, fieldLabel_, nativeDialogWith_, sectionLabel_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), brandLogo_, emptyState_, fieldLabel_, nativeDialogWith_, sectionLabel_, tonePill_)
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Replay qualified as Replay
 import Pages.Telemetry qualified as PTelemetry
@@ -186,9 +186,7 @@ instance ToHtml ShareView where
         nav_ [class_ "sticky top-0 z-20 h-12 w-full border-b border-strokeWeak bg-bgBase/90 backdrop-blur-sm"] do
           div_ [class_ "max-w-6xl mx-auto h-full px-4 flex items-center justify-between gap-4 flex-nowrap"] do
             div_ [class_ "flex items-center gap-3 min-w-0 flex-nowrap"] do
-              a_ [href_ "https://monoscopehq.com", target_ "_blank", class_ "flex items-center shrink-0"] do
-                img_ [class_ "h-5 w-auto dark:hidden", src_ "/public/assets/svgs/logo_black.svg"]
-                img_ [class_ "h-5 w-auto hidden dark:block", src_ "/public/assets/svgs/logo_white.svg"]
+              a_ [href_ "https://monoscopehq.com", target_ "_blank", class_ "flex items-center shrink-0"] $ brandLogo_ "h-5"
               span_ [class_ "hidden sm:inline-block h-4 w-px bg-strokeWeak shrink-0"] ""
               fieldLabel_ "whitespace-nowrap shrink-0" "Shared event"
               whenJust hoursLeftM \h -> tonePill_ (bool NeutralBadge ErrorBadge (h <= 6)) ("Expires in " <> show h <> "h")

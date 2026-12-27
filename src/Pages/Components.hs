@@ -496,11 +496,14 @@ navBar =
     $ brandLogo_ "h-12"
 
 
--- | Theme-aware wordmark; @h@ is the height utility, e.g. @"h-6"@.
+-- | Theme-aware wordmark; @h@ is the height utility, e.g. @"h-6"@. The file's own size holds its
+-- width while it loads: without one the text beside it jumped to the next line on phones.
 brandLogo_ :: Text -> Html ()
 brandLogo_ h = do
-  img_ [class_ $ h <> " dark:hidden", src_ "/public/assets/svgs/logo_black.svg", alt_ "Monoscope"]
-  img_ [class_ $ h <> " hidden dark:block", src_ "/public/assets/svgs/logo_white.svg", alt_ "Monoscope"]
+  img_ $ [class_ $ h <> " w-auto dark:hidden", src_ "/public/assets/svgs/logo_black.svg"] <> attrs
+  img_ $ [class_ $ h <> " w-auto hidden dark:block", src_ "/public/assets/svgs/logo_white.svg"] <> attrs
+  where
+    attrs = [alt_ "Monoscope", width_ "3257", height_ "656"]
 
 
 -- | Signing out is a same-origin POST ('Web.Auth.logoutH'): a GET link let any site sign a visitor

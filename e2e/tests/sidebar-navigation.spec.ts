@@ -397,3 +397,16 @@ test("opening a page from the command palette swaps it in and remembers it", asy
   await expect(page.locator("#cmd-palette-backdrop")).toBeHidden();
   expect(await page.evaluate(() => (window as any).sameDocument)).toBe(true);
 });
+
+test("the login page keeps its place while the logo loads", async ({ browser }) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, storageState: { cookies: [], origins: [] } });
+  const logo = Promise.withResolvers<void>();
+  await page.route("**/logo_black.svg*", async route => { await logo.promise; await route.continue(); });
+  await page.goto("/login", { waitUntil: "domcontentloaded" });
+  const heading = page.getByRole("heading").first();
+  const before = await heading.boundingBox();
+  logo.resolve();
+  await page.waitForLoadState("load");
+  expect((await heading.boundingBox())?.y).toBe(before?.y);
+  await page.close();
+});
