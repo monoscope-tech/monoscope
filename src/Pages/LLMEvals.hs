@@ -31,6 +31,7 @@ module Pages.LLMEvals (
   originUrl,
   withTotals,
   runCap,
+  experimentTraces,
   experimentColumns,
   changeOf,
   experimentGetH,
@@ -461,6 +462,17 @@ selectExperiments pid from to which =
       EveryRun -> (mempty, mempty, mempty, runCap)
       RunsOf d -> ([HI.sql| AND attributes ->> 'dataset_name' = #{d} |], mempty, mempty, runCap)
       LastTwo -> ([HI.sql| AND attributes ->> 'dataset_name' <> '' |], [HI.sql| , row_number() OVER (PARTITION BY attributes ->> 'dataset_name' ORDER BY timestamp DESC) nth |], [HI.sql| WHERE nth <= 2 |], 10 * runCap)
+
+
+-- | The traces of the window's experiments, and of those a day before it that may still be running in it.
+experimentTraces :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es (Set Text)
+experimentTraces pid from to =
+  Hasql.withHasqlTimefusion
+    $ fromList
+    <$> Hasql.interp
+      [HI.sql| SELECT DISTINCT context___trace_id FROM otel_logs_and_spans
+        WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (negate nominalDay) from} AND timestamp <= #{to}
+          AND attributes___gen_ai___operation___name = 'experiment' AND context___trace_id <> '' |]
 
 
 -- | How often each dataset ran in the window.
