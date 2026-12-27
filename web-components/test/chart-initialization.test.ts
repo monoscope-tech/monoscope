@@ -111,6 +111,24 @@ test('drawSized_buildsTheTooltipOnHoverAndKeepsItAcrossRedraws', () => {
   chart.dispose();
 });
 
+// 80 series drew a 1,950px tooltip with its first rows above the screen and no way to scroll to them.
+test('drawSized_scrollsATallTooltipAndLeavesShortOnesClickThrough', () => {
+  const el = document.createElement('div');
+  Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 200 } });
+  const chart = echarts.init(el);
+  const draw = (count: number) => drawSized(chart, el, { tooltip: { trigger: 'axis' }, xAxis: { type: 'time' }, yAxis: { type: 'value' },
+    dataset: { source: [['t', 'v'], [0, 1]] }, series: Array.from({ length: count }, () => ({ type: 'line', encode: { x: 0, y: 1 } })) }, '', true);
+  const tooltip = () => { const { enterable, confine, extraCssText } = (chart.getOption() as any).tooltip[0]; return [enterable, confine, /overflow-y: auto/.test(extraCssText)]; };
+  draw(80);
+  el.dispatchEvent(new Event('pointerenter'));
+  expect(tooltip()).toEqual([true, true, true]);
+  draw(3); // the same chart, redrawn with fewer series
+  expect(tooltip()).toEqual([false, false, false]);
+  draw(80);
+  expect(tooltip()).toEqual([true, true, true]);
+  chart.dispose();
+});
+
 // Painting inside setOption makes the browser lay out the page mid-task (the canvas reads its font),
 // once per chart; three charts refreshing together held one frame for 120ms.
 test('drawSized_leavesPaintingToTheNextFrame', () => {
