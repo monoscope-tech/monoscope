@@ -281,6 +281,21 @@ spec = around withTestResources do
     (.anomaliesEmitted) <$> observeFlush testPid [users [("id", AE.Number 42)]] `shouldReturn` 1
     anomalyCounts tr testPid `shouldReturn` (1, 3, 3, 3)
 
+    -- schemaFlush_everyServerAnnouncedTheSameField: each learns alone, so a field one server had announced was
+    -- recorded as added again by the next. One issue collected 1,728 additions of 292 fields.
+    let peer = UUIDId (UUID.fromWords 4 4 4 4)
+        seen names = observation peer "GET" "/users" 200 [("request.body.user." <> name, AE.String "x", Nothing, SchemaLearning.FCRequestBody) | name <- names]
+    resetSchemaLearning tr [peer]
+    [serverA, serverB] <- replicateM 2 $ newIORef SchemaLearning.emptySchemaShardState
+    let learn server names = SchemaLearning.observeSpans server SchemaLearning.defaultPolicy peer (V.singleton $ seen names) >> flush server
+    forM_ [serverA, serverB] (`learn` ["id"])
+    forM_ @[] [(serverA, "one" :: Text), (serverB, "two")] \(server, own) -> learn server ["id", "shared", own]
+    map fromOnly
+      <$> dbQuery @_ @(Only Text) tr [sql| SELECT f FROM apis.anomalies, unnest(new_fields) f WHERE project_id = ? ORDER BY f |] (Only peer)
+      `shouldReturn` map ("request.body.user." <>) ["one", "shared", "two"]
+    -- Knowing every added field already, the first server has nothing left to announce.
+    (.anomaliesEmitted) <$> learn serverA ["id", "two"] `shouldReturn` 0
+
     -- A 404 keeps its catalog row but announces no endpoint; a later matched response does,
     -- once. 201 observations pass the full-learning threshold so field sampling can't decide it.
     let matched = observation other "GET" "/users" 200 [("response.body.message", AE.String "missing", Nothing, SchemaLearning.FCResponseBody)]
