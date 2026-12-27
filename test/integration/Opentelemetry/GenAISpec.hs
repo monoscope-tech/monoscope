@@ -552,6 +552,13 @@ spec = around withTestResources do
       -- deleteCase_keepsOtherNames: runs are compared by case name, so a twin must not inherit the deleted one's.
       map (.name) . take 1 . (.cases) <$> toBaseServantResponse tr (Api.apiDatasetGet pid "refunds") >>= (`shouldBe` ["Where is order 12? (0fe372)"])
       call tr (LLMLibrary.datasetDeleteH pid "refunds") >>= (`shouldSatisfy` isRight)
+      -- datasetText_isBounded: an export reads every case at once, and only their number was limited.
+      save "large" "Where is order 12?" "It ships Monday." >>= (`shouldSatisfy` isRight)
+      dbExec tr [sql| INSERT INTO apis.llm_dataset_cases (dataset_id, input) SELECT id, n || repeat('x', 99000) FROM apis.llm_datasets, generate_series(1, 400) n WHERE project_id = ? AND name = 'large' |] (Only pid)
+      save "large" "One too many" "" >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
+      save "large" "Where is order 12?" (T.replicate 50_000 "x") >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe
+      save "large" "Where is order 12?" "It ships Friday." >>= (`shouldSatisfy` isRight)
+      call tr (LLMLibrary.datasetDeleteH pid "large") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
 
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
