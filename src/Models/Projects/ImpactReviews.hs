@@ -18,6 +18,7 @@ module Models.Projects.ImpactReviews (
   CommentRequest (..),
   receiveEvent,
   reviewingProject,
+  pendingReviews,
   receiveWithComment,
   parsePullRequest,
   decodeEvent,
@@ -126,6 +127,7 @@ module Models.Projects.ImpactReviews (
 
 import BackgroundJobs.Types qualified as Jobs
 import Data.Aeson qualified as AE
+import Data.Aeson.KeyMap qualified as KM
 import Data.Char (isAlphaNum, isAsciiUpper, isDigit)
 import Data.Effectful.AgentArtifacts qualified as Artifacts
 import Data.Effectful.AgentWorkspace qualified as Workspace (Medians, Slots (..), VmShape (..))
@@ -260,6 +262,8 @@ data PullRequestEvent = PullRequestEvent
   , state :: PullRequestState
   , merge :: Maybe Merge
   -- ^ Set when the pull request closed by merging: the commit the next pull requests branch from.
+  , retargeted :: Bool
+  -- ^ Its base branch changed under the same head, so a verdict on that head no longer holds.
   }
   deriving stock (Generic, Show)
 
@@ -288,7 +292,7 @@ newtype Repository = Repository {fullName :: Text}
   deriving (AE.FromJSON) via DAE.Snake Repository
 
 
-data GitHubEvent = GitHubEvent {action :: Text, repository :: Repository, installation :: Git.GitHubObjectId, number :: Int, pullRequest :: Git.PullRequest}
+data GitHubEvent = GitHubEvent {action :: Text, repository :: Repository, installation :: Git.GitHubObjectId, number :: Int, pullRequest :: Git.PullRequest, changes :: Maybe AE.Object}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake GitHubEvent
 
@@ -316,21 +320,24 @@ data EventDecodeError = UnsupportedAction | InvalidPayload | NotAnAsk | Untruste
 -- ["InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload","InvalidPayload"]
 -- >>> reject "opened" "edited"
 -- "UnsupportedAction"
+-- >>> fmap (.retargeted) $ decodeEvent $ encodeUtf8 $ T.replace "\"action\":\"opened\"" "\"action\":\"edited\",\"changes\":{\"base\":{}}" body
+-- Right True
 decodeEvent :: ByteString -> Either EventDecodeError PullRequestEvent
 decodeEvent body = do
   event <- first (const InvalidPayload) $ AE.eitherDecodeStrict @GitHubEvent body
-  unless (event.action `elem` ["opened", "synchronize", "reopened", "ready_for_review", "closed", "converted_to_draft"]) $ Left UnsupportedAction
+  let retargeted = event.action == "edited" && any (KM.member "base") event.changes
+  unless (retargeted || event.action `elem` ["opened", "synchronize", "reopened", "ready_for_review", "closed", "converted_to_draft"]) $ Left UnsupportedAction
   (owner, repo) <- repositoryName event.repository
   unless (event.number > 0) $ Left InvalidPayload
   let pr = event.pullRequest
   unless (T.length pr.head.revision == T.length pr.base.revision && all (isRight . Agent.mkRevision) [pr.head.revision, pr.base.revision]) $ Left InvalidPayload
-  pure $ pullRequestEvent owner repo event.installation.id event.number event.pullRequest
+  pure (pullRequestEvent owner repo event.installation.id event.number event.pullRequest){retargeted}
 
 
 -- | The event a fetched pull request implies, as if GitHub had just delivered it. A pull request Monoscope
 -- opened for a verified fix, from a branch of the same repository, is ready for review as a draft.
 pullRequestEvent :: Text -> Text -> Int64 -> Int -> Git.PullRequest -> PullRequestEvent
-pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, merge}
+pullRequestEvent owner repo installationId number pr = PullRequestEvent{owner, repo, installationId, number, revision = T.toLower pr.head.revision, base = T.toLower pr.base.revision, updatedAt = pr.updatedAt, state = if pr.state /= "open" then Closed else if pr.draft && not fixBranch then Draft else Open, merge, retargeted = False}
   where
     merge = do
       guard $ pr.merged == Just True
@@ -499,6 +506,16 @@ reviewingProject :: DB es => PullRequestEvent -> Eff es (Maybe ProjectId)
 reviewingProject event = fmap (\(HI.OneColumn pid) -> pid) <$> Hasql.interpOne [HI.sql| SELECT project_id FROM projects.pr_review_threads WHERE owner = #{event.owner} AND repo = #{event.repo} AND number = #{event.number} ORDER BY event_at DESC LIMIT 1 |]
 
 
+-- | The reviews a pull request's current head waits for.
+pendingReviews :: DB es => PullRequestEvent -> Eff es [ReviewRun]
+pendingReviews event =
+  Hasql.interp @[HI.OneColumn ReviewId]
+    [HI.sql| SELECT r.id FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id
+      WHERE t.owner = #{event.owner} AND t.repo = #{event.repo} AND t.number = #{event.number} AND r.revision = #{event.revision} AND r.state IN (#{Queued}, #{Reviewing}) |]
+    >>= fmap catMaybes
+    . traverse (getRun . HI.getOneColumn)
+
+
 -- | 'receiveEvent' with the comment that will show the result. @only@ keeps the event to one of the projects that map the repository.
 receiveWithComment :: DB es => Maybe ProjectId -> Maybe Ask -> PullRequestEvent -> Eff es (Reception, Maybe Int64)
 receiveWithComment only request event =
@@ -523,18 +540,21 @@ receiveWithComment only request event =
   ), decided AS (
     SELECT t.id,
       #{event.state} = #{Closed} OR (#{event.state} = #{Draft} AND e.trigger = #{ReadyPullRequests} AND #{request}::jsonb IS NULL) AS stop,
-      #{event.state} <> #{Closed} AND (#{request}::jsonb IS NOT NULL OR (#{event.state} = #{Open} AND e.trigger <> #{WhenAsked}) OR e.trigger = #{AllPullRequests}) AS queue
+      #{event.state} <> #{Closed} AND (#{request}::jsonb IS NOT NULL OR (#{event.state} = #{Open} AND e.trigger <> #{WhenAsked}) OR e.trigger = #{AllPullRequests} OR (#{event.retargeted} AND EXISTS (
+        SELECT 1 FROM projects.pr_review_runs r WHERE r.thread_id = t.id AND r.revision = #{event.revision} AND r.state <> #{Superseded}))) AS queue
     FROM threads t JOIN eligible e ON e.project_id = t.project_id
   ), runs AS (
     INSERT INTO projects.pr_review_runs (thread_id, revision, state, request, base)
     SELECT id, #{event.revision}, CASE WHEN queue THEN #{Queued} ELSE #{Superseded} END, #{request}, #{event.base} FROM decided WHERE stop OR queue
-    ON CONFLICT (thread_id, revision) DO UPDATE SET request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = EXCLUDED.base,
+    ON CONFLICT (thread_id, revision) DO UPDATE SET request = coalesce(EXCLUDED.request, CASE WHEN projects.pr_review_runs.request->>'command' <> 'setup' THEN projects.pr_review_runs.request END), base = CASE WHEN EXCLUDED.state = #{Superseded} THEN projects.pr_review_runs.base ELSE EXCLUDED.base END,
       -- An ask on a running review only waits in its request: releaseRun reruns the review for it once it finishes.
       state = CASE WHEN projects.pr_review_runs.state = #{Reviewing} AND EXCLUDED.state = #{Queued} THEN #{Reviewing} ELSE EXCLUDED.state END,
-      -- A setup-only run leaves the pull request's review and its comment as they were.
-      result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request IS NULL OR EXCLUDED.request->>'command' = 'setup' THEN projects.pr_review_runs.result END, error = NULL
+      -- A setup-only run leaves the pull request's review and its comment as they were. A review of another base is not reused.
+      result = CASE WHEN projects.pr_review_runs.state = #{Reviewing} OR EXCLUDED.request->>'command' = 'setup'
+        OR (EXCLUDED.request IS NULL AND (EXCLUDED.state = #{Superseded} OR projects.pr_review_runs.base IS NOT DISTINCT FROM EXCLUDED.base)) THEN projects.pr_review_runs.result END, error = NULL
     WHERE (EXCLUDED.state = #{Superseded} AND (projects.pr_review_runs.request IS NULL OR (#{event.state} = #{Closed} AND #{commit}::text IS NULL))) OR projects.pr_review_runs.state = #{Superseded}
       OR (EXCLUDED.request IS NOT NULL AND projects.pr_review_runs.state IN (#{Queued}, #{Reviewing}, #{Completed}, #{Incomplete}))
+      OR (#{event.retargeted} AND EXCLUDED.state = #{Queued} AND projects.pr_review_runs.base IS DISTINCT FROM EXCLUDED.base)
     RETURNING id, state, thread_id, base, progress_comment_id
   ), prior AS (
     SELECT r.id FROM projects.pr_review_runs r JOIN decided d ON d.id = r.thread_id
@@ -858,12 +878,13 @@ releaseRun lease@(Lease run _) = void $ withLease lease do
       WHEN state = #{Reviewing} THEN #{Incomplete} ELSE state END,
       error = coalesce(error, CASE WHEN state = #{Reviewing} THEN 'Review interrupted before publication; rerun when ready' ELSE NULL END)
     WHERE id = #{run.id}|]
-  -- A new request may have joined an attempt that failed. Only the worker releasing this lease can queue it.
+  -- A new request or base may have joined an attempt that failed. Only the worker releasing this lease can queue it.
   Hasql.executeTx
     $ [HI.sql|WITH resumed AS (
       UPDATE projects.pr_review_runs SET state = #{Queued}, error = NULL,
         result = CASE WHEN request->>'command' = 'setup' THEN result END
-      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete}) AND request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb) RETURNING id, thread_id, base
+      WHERE id = #{run.id} AND state IN (#{Completed}, #{Incomplete})
+        AND ((request IS NOT NULL AND jsonb_strip_nulls(request) IS DISTINCT FROM jsonb_strip_nulls(#{run.request}::jsonb)) OR base IS DISTINCT FROM #{run.base}) RETURNING id, thread_id, base
     )|]
     <> requeueJobs
   -- A joined ask is queued above and takes precedence over the retained request.

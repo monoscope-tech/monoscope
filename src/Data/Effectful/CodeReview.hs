@@ -851,7 +851,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                       let exported = guarded (not . T.null) $ T.concat ["export " <> key <> "=" <> shellQuote value <> "\n" | (key, value) <- hooks.environment]
                           -- Setup logs reach the agent and later reviews' prompts; the values they were given must not. Values
                           -- short enough to be flags or ports are no secret, and replacing them would garble the log.
-                          redact text = foldl' (\logged (_, value) -> T.replace value "[redacted]" logged) text (filter ((>= 8) . T.length . snd) hooks.environment)
+                          secrets = sortOn (Down . T.length) $ filter ((>= 8) . T.length) $ map snd hooks.environment
+                          redact = Media.redactSecrets secrets
                        in active \session -> runExceptT do
                             -- With credentials exported, the agent gets only the redacted summary: a raw log can carry a
                             -- value inside the base64 recording, where no literal redaction reaches.
@@ -875,7 +876,8 @@ runCodeReviewWith artifactStore hostConfig executable = interpret \env -> \case
                                 logFile <- maybe (throwE "The proof log was not retained") pure $ listToMaybe [path | (logged, path, _) <- logs, logged == side]
                                 logBytes <- readFileBS logFile
                                 let reach = guard (isJust proof.setup && receipt.status `elem` [Passed, Failed]) *> Media.setupReach (redact $ decodeUtf8 logBytes)
-                                (cast, output) <- except $ bimap redact (fmap redact) $ Media.proofCast logBytes
+                                (raw, output) <- except $ bimap redact (fmap redact) $ Media.proofCast logBytes
+                                cast <- except $ Media.redactCast secrets raw
                                 let browser = Media.browserMedia logBytes
                                     -- Logged in as every role and a browser passed on the head (a smoke run or a browser proof): browser ready.
                                     browserPassed = "proof-browser-smoke: ok" `T.isInfixOf` output || (receipt.side == Head && receipt.exitCode == Just 0 && isJust browser.video)

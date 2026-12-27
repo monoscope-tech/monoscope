@@ -1,10 +1,12 @@
-module Data.Effectful.CodeReview.Explanation (renderExplanation, readExplanationMedia, proofScript, proofCast, proofFailure, Window (..), clipCast, proofAdvice, setupReach, contrastSides, contrastPair, renderProof, BrowserMedia (..), browserMedia, renderVideo) where
+module Data.Effectful.CodeReview.Explanation (renderExplanation, readExplanationMedia, proofScript, proofCast, redactSecrets, redactCast, proofFailure, Window (..), clipCast, proofAdvice, setupReach, contrastSides, contrastPair, renderProof, BrowserMedia (..), browserMedia, renderVideo) where
 
 import Codec.Compression.Zlib.Internal qualified as Zlib
 import Codec.Picture (Image (..), PixelRGBA8 (..), convertRGBA8, decodePng, encodePng, generateImage, pixelAt)
 import Conduit (runConduit, (.|))
+import Control.Lens (transform, (%~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson.Lens (_String)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -210,14 +212,36 @@ proofCast logBytes = do
   when (BS.length encoded > castLimit * 4 `div` 3 + 4) $ Left "The proof recording exceeds its size limit"
   cast <- first ("The proof recording is not valid base64: " <>) $ Base64.decodeBase64Untyped encoded
   case BS8.lines cast of
-    header : events
+    header : _
       | Just (meta :: AE.Object) <- AE.decodeStrict header -> do
           let within bound key = case KM.lookup key meta of
                 Just (AE.Number n) -> n > 0 && n <= bound
                 _ -> False
           unless (within 110 "width" && within 32 "height") $ Left "The proof recording's terminal exceeds 110x32"
-          Right (cast, T.concat [output | Just (AE.Array (toList -> [_, AE.String "o", AE.String output])) <- map AE.decodeStrict events])
+          Right (cast, castOutput cast)
     _ -> Left "The proof recording is not an asciinema cast"
+
+
+castOutput :: ByteString -> Text
+castOutput cast = T.concat [output | Just (AE.Array (toList -> [_, AE.String "o", AE.String output])) <- map AE.decodeStrict $ BS8.lines cast]
+
+
+redactSecrets :: [Text] -> Text -> Text
+redactSecrets secrets text = foldl' (\shown secret -> T.replace secret "[redacted]" shown) text secrets
+
+
+-- | A recording without @secrets@. One printed across several writes still shows on screen, so its recording is refused.
+redactCast :: [Text] -> ByteString -> Either Text ByteString
+redactCast [] cast = Right cast
+redactCast secrets cast
+  | any (`T.isInfixOf` castOutput redacted) secrets = Left "The recording shows a repository test credential, so it was not kept. Prove the behaviour without printing the credential."
+  | otherwise = Right redacted
+  where
+    redact = redactSecrets secrets
+    redacted = BS8.unlines $ map row $ BS8.lines cast
+    row line = case AE.decodeStrict @AE.Value line of
+      Nothing -> encodeUtf8 $ redact $ decodeUtf8 line
+      Just event -> let shown = transform (_String %~ redact) event in if shown == event then line else toStrict $ AE.encode shown
 
 
 -- | Where a proof's clip sits in the whole recording, in seconds.

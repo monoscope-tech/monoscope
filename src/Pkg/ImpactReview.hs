@@ -1,4 +1,4 @@
-module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, clearReviewLabels, outdateReviewLabels, reviewLabels, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
+module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, clearReviewLabels, outdateReviewLabels, reopenChecks, reviewLabels, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
 import Control.Lens ((%~), (<>~))
@@ -337,9 +337,9 @@ setupProgress saved =
 -- | Changed locations, including deletions on the base revision. Context lines
 -- cannot be cited as if they were changes.
 --
--- >>> changedLines (Git.PullRequestFile "a.hs" "modified" (Just "@@ -3,2 +3,2 @@\n-old\n+new\n context"))
+-- >>> changedLines (Git.PullRequestFile "a.hs" "modified" (Just "@@ -3,2 +3,2 @@\n-old\n+new\n context") Nothing)
 -- [ChangedLine {path = "a.hs", line = 3, side = Base},ChangedLine {path = "a.hs", line = 3, side = Head}]
--- >>> changedLines (Git.PullRequestFile "image.png" "modified" Nothing)
+-- >>> changedLines (Git.PullRequestFile "image.png" "modified" Nothing Nothing)
 -- []
 changedLines :: Git.PullRequestFile -> [ChangedLine]
 changedLines file = foldMap (patchLines file.filename) file.patch
@@ -368,7 +368,7 @@ patchLines path = go Nothing . lines
 -- changed location and measured service evidence. Verdicts are derived here.
 --
 -- >>> let now = UTCTime (fromGregorian 2025 1 1) 0
--- >>> let file = Git.PullRequestFile "a.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new")
+-- >>> let file = Git.PullRequestFile "a.hs" "modified" (Just "@@ -1 +1 @@\n-old\n+new") Nothing
 -- >>> let measured = Evidence "t1" Telemetry Nothing Nothing "/evidence" Nothing (Just (Observation 10 1)) Nothing Nothing
 -- >>> let finding = Finding (ChangedLine "a.hs" 1 Head) "Risk" "Check" ["t1"]
 -- >>> let result = emptyResult NoFinding [finding] now now
@@ -378,7 +378,7 @@ patchLines path = go Nothing . lines
 -- "Finding cites unavailable evidence: invented"
 -- >>> validateResult [file] [measured] [] (emptyResult NoFinding [finding{location = ChangedLine "a.hs" 2 Head}] now now) & either id (const "accepted")
 -- "Finding does not reference a changed line: a.hs:2 (head) is unchanged; changed head lines there: 1"
--- >>> let malformed = Git.PullRequestFile "a.hs" "modified" (Just "@@ -0 +0 @@\n-old\n+new")
+-- >>> let malformed = Git.PullRequestFile "a.hs" "modified" (Just "@@ -0 +0 @@\n-old\n+new") Nothing
 -- >>> validateResult [malformed] [measured] [] (emptyResult NoFinding [finding{location = ChangedLine "a.hs" 0 Head}] now now) & either id (const "accepted")
 -- "Finding does not reference a changed line: a.hs:0 (head) is unchanged; that file has no changes on that side"
 validateResult :: [Git.PullRequestFile] -> [Evidence] -> [Text] -> ReviewResult -> Either Text ReviewResult
@@ -1140,6 +1140,31 @@ outdateReviewLabels event carried =
     $ whenJustM (Reviews.reviewingProject event) \pid -> void $ Jobs.insertJob $ Jobs.ClearReviewLabels pid event.owner event.repo event.number
 
 
+-- | A retargeted pull request's concluded checks run again, so their verdict on the old base cannot merge it.
+reopenChecks :: (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.PullRequestEvent -> Eff es ()
+reopenChecks event =
+  Reviews.pendingReviews event >>= traverse_ \run -> unless (Reviews.setupOnly run) do
+    policy <- proofPolicy <$> Reviews.runSettings run
+    when (policy /= Reviews.CheckOff)
+      $ reviewConnection (runRepository run)
+      >>= either (Log.logAttention "Proof check not reopened" . (run.id,)) \(_, _, _, conn) -> sendCheck run conn Git.Reopen "Verifying against the new base branch"
+
+
+sendCheck :: (HTTP.HTTP :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.ReviewRun -> Git.GitConn -> Git.CheckStatus -> Text -> Eff es ()
+sendCheck run conn status title = do
+  cfg <- (.config) <$> ask @AuthContext
+  let failure = Log.logAttention "Proof check run failed" . (run.id,)
+      ref = Git.RepoRef run.owner run.repo run.revision
+      check = Git.CheckRun{name = "Monoscope Proof", externalId = run.id.toText, detailsUrl = run.reviewUrl, status, title, summary = title <> " on commit " <> run.revision <> "."}
+  case readMaybe @Int64 $ toString cfg.githubAppId of
+    Nothing -> failure ("GITHUB_APP_ID must be numeric" :: Text)
+    Just app -> whenLeftM_ (Git.publishCheckRun conn ref app check) failure
+
+
+proofPolicy :: Maybe Reviews.ReviewSettings -> Reviews.ProofCheck
+proofPolicy = fromMaybe Reviews.CheckOff . (>>= (.proofCheck))
+
+
 reviewPullRequest :: Reviews.ReviewId -> ATBackgroundCtx ()
 reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
   case run.state of
@@ -1265,16 +1290,6 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
     checkAllowed :: (DB es, HTTP.HTTP :> es, IOE :> es) => Issues.RunContext -> Eff es Bool
     checkAllowed context = either (const False) (\policy -> isNothing $ Issues.reviewApprover policy.execution policy.capability) <$> AI.authorizeRunOperation context Catalog.ExternalPublication
 
-    sendCheck :: (HTTP.HTTP :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.ReviewRun -> Git.GitConn -> Git.CheckStatus -> Text -> Eff es ()
-    sendCheck run conn status title = do
-      cfg <- (.config) <$> ask @AuthContext
-      let failure = Log.logAttention "Proof check run failed" . (run.id,)
-          ref = Git.RepoRef run.owner run.repo run.revision
-          check = Git.CheckRun{name = "Monoscope Proof", externalId = run.id.toText, detailsUrl = run.reviewUrl, status, title, summary = title <> " on commit " <> run.revision <> "."}
-      case readMaybe @Int64 $ toString cfg.githubAppId of
-        Nothing -> failure ("GITHUB_APP_ID must be numeric" :: Text)
-        Just app -> whenLeftM_ (Git.publishCheckRun conn ref app check) failure
-
     conclude run actor verdict = unless (Reviews.setupOnly run) do
       policy <- proofPolicy <$> Reviews.runSettings run
       when (policy /= Reviews.CheckOff) do
@@ -1283,9 +1298,6 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
         case actor of
           Just context -> whenM (checkAllowed context) $ publishStatus $ Git.CheckDone conclusion
           Nothing -> publishStatus $ Git.StopPending conclusion
-
-    proofPolicy :: Maybe Reviews.ReviewSettings -> Reviews.ProofCheck
-    proofPolicy = fromMaybe Reviews.CheckOff . (>>= (.proofCheck))
 
     completeReview :: Reviews.ReviewRun -> UUIDId "ai_routine_run" -> UTCTime -> ATBackgroundCtx ()
     completeReview completed runId startedAt = do
@@ -1348,7 +1360,7 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           unless (sameRevision pr pinned) $ throwError $ ReviewFailure "PR changed while reading its diff"
           -- Automatic runs skip docs- and tests-only changes; CI and config can change production, and an ask always reviews.
           let inert name = any (`T.isSuffixOf` name) [".md", ".rst", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js", "spec.hs", "_test.py"] || any (`T.isPrefixOf` name) ["docs/", "test/", "tests/", "spec/"] || any (`T.isInfixOf` name) ["/test/", "/tests/", "/__tests__/", "/test_"]
-              documentationOnly = isNothing run.request && pr.changedFiles == length files && not (null files) && all (inert . T.toLower . (.filename)) files
+              documentationOnly = isNothing run.request && pr.changedFiles == length files && not (null files) && all (\f -> all (inert . T.toLower) $ f.filename : toList f.previousFilename) files
           when (gate /= Reviews.CheckOff && not documentationOnly && context.id == context.rootId) $ whenM (checkAllowed context) do
             requireActive lease execution
             sendCheck run conn Git.CheckRunning "Verifying pull request claims"
