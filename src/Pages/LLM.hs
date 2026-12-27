@@ -60,6 +60,7 @@ import Effectful.Log qualified as Log
 import Effectful.Reader.Static (Reader, ask)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
+import Hasql.Transaction.Sessions qualified as TxS
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxInclude_, hxIndicator_, hxPost_, hxSwap_, hxTarget_, hxVals_)
@@ -1340,15 +1341,19 @@ llmSignalPostH :: Projects.ProjectId -> SignalForm -> ATAuthCtx (ActionResult Si
 llmSignalPostH pid form = act do
   -- ...AtLeastMember: every eval spends the operator's LLM key, which the demo guest never gets.
   _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
-  existing <- map (.name) <$> selectSignals pid
   let (name, description) = (T.strip form.name, T.strip form.description)
-  if
-    | T.null name || T.length name > 80 || not (validDescription description) -> pure $ Left SignalIncomplete
-    | any ((== T.toLower name) . T.toLower) (map ruleLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
-    | length existing >= maxSignals -> pure $ Left SignalLimitReached
-    | otherwise -> do
-        Hasql.interpExecute_ [HI.sql| INSERT INTO apis.llm_signals (project_id, kind, name, description) VALUES (#{pid}, #{form.kind}, #{name}, #{description}) |]
-        Right (SignalCreated pid) <$ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid)
+  if T.null name || T.length name > 80 || not (validDescription description)
+    then pure $ Left SignalIncomplete
+    else do
+      saved <- Hasql.transaction TxS.ReadCommitted TxS.Write do
+        -- Locks the project so evals made at once take turns; the next statement then sees those already saved.
+        void $ Hasql.queryTx @[HI.OneColumn Projects.ProjectId] [HI.sql| SELECT id FROM projects.projects WHERE id = #{pid} FOR NO KEY UPDATE |]
+        existing <- map HI.getOneColumn <$> Hasql.queryTx [HI.sql| SELECT name FROM apis.llm_signals WHERE project_id = #{pid} |]
+        if
+          | any ((== T.toLower name) . T.toLower) (map ruleLabel universe <> existing) -> pure $ Left $ SignalNameTaken name
+          | length existing >= maxSignals -> pure $ Left SignalLimitReached
+          | otherwise -> Right (SignalCreated pid) <$ Hasql.executeTx [HI.sql| INSERT INTO apis.llm_signals (project_id, kind, name, description) VALUES (#{pid}, #{form.kind}, #{name}, #{description}) |]
+      saved <$ when (isRight saved) (void $ Jobs.scheduleJob Jobs.WakeNow (Jobs.EvaluateLLMSignals pid))
 
 
 -- | How many conversations a draft eval is tried on.

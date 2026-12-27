@@ -100,6 +100,11 @@ spec = around withTestResources do
       -- signalJudge_spendIsBounded: re-runs coalesce into the one queued judge job, and a project's signals are capped.
       replicateM_ 2 $ call tr $ LLM.llmSignalRunPostH pid
       dbOne tr [sql| SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'EvaluateLLMSignals' AND payload->>'contents' = ? AND status = 'queued' |] (Only pid.toText) `shouldReturn` (1 :: Int)
+      -- createEval_atOnceMakesOne: each saw the name free before any had saved it, so one name got several evals.
+      created <- mapConcurrently (const $ call tr $ LLM.llmSignalPostH pid $ LLM.SignalForm Decisions.KindSignal "Same moment" "x") [1 .. 8 :: Int]
+      created `shouldMatchList` (Right (LLM.SignalCreated pid) : replicate 7 (Left $ LLM.SignalNameTaken "Same moment"))
+      dbOne tr [sql| SELECT count(*)::int FROM apis.llm_signals WHERE project_id = ? AND name = 'Same moment' |] (Only pid) `shouldReturn` (1 :: Int)
+      dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name = 'Same moment' |] (Only pid)
       dbExec tr [sql| INSERT INTO apis.llm_signals (project_id, name, description) SELECT ?, 'Filler ' || n, 'x' FROM generate_series(1, 19) n |] (Only pid)
       call tr (LLM.llmSignalPostH pid (LLM.SignalForm Decisions.KindSignal "One too many" "x")) `shouldReturn` Left LLM.SignalLimitReached
       dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? AND name LIKE 'Filler %' |] (Only pid)
