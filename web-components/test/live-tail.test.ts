@@ -552,14 +552,23 @@ describe('Live Tail fields and details', () => {
     const dialog = el.querySelector('dialog') as HTMLDialogElement;
     expect(dialog.textContent).toContain('Complete stored JSON');
     const link = dialog.querySelector<HTMLAnchorElement>('a[href*="/log_explorer"]')!;
-    expect(decodeURIComponent(new URL(link.href).searchParams.get('target_event') ?? '')).toBe(
-      '00000000-0000-4000-8000-000000000001/2024-01-01T00:00:00.000Z/detailed'
+    // Explorer requests /log_explorer/<target_event>; LogSpec follows this same value through its router.
+    expect(new URL(link.href).searchParams.get('target_event')).toBe(
+      '00000000-0000-4000-8000-000000000001/2024-01-01T00%3A00%3A00.000Z/detailed'
     );
     expect(dialog.textContent).toContain('complete record');
     expect(dialog.textContent).toContain('attributes.order.id');
     expect(dialog.textContent).toContain('ord-full');
     expect(dialog.querySelector('input[aria-label*="service in each row"]')).toBeNull();
     expect(dialog.textContent).toContain('Pinned');
+
+    // A row still loading must not link to the record opened before it.
+    (globalThis as any).fetch = () => new Promise(() => {});
+    el.appendRows([{ ...logRow(2), id: '00000000-0000-4000-8000-000000000002' }]);
+    el.openDetails(el.rows.find((row: any) => row.id.endsWith('2')));
+    await el.updateComplete;
+    const loading = el.querySelector('dialog a[href*="/log_explorer"]') as HTMLAnchorElement;
+    expect(new URL(loading.href).searchParams.has('target_event')).toBe(false);
   });
 
   test('opens an accessible details drawer with raw JSON, field switches and zebra rows', async () => {
