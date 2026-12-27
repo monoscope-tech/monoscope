@@ -797,13 +797,13 @@ spec = around withTestResources do
         checkout subId trialEnd = snd <$> stripeWebhook tr (subscription subId trialEnd) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= subId, "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text)])
     checkout "sub_trial" (Just (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int)) `shouldReturn` 200
     dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 20000000, 0, 0, ?)|] (pid, now)
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
     checkout "sub_billed" Nothing `shouldReturn` 200
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` True
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
     -- A trial granted later, from Stripe's dashboard or portal, caps it again.
     let extended = AE.object ["id" AE..= ("sub_billed" :: Text), "status" AE..= ("trialing" :: Text), "trial_end" AE..= (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
     snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" extended `shouldReturn` 200
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
 
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0

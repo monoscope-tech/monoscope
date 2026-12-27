@@ -19,6 +19,7 @@ module Models.Projects.ImpactReviews (
   receiveEvent,
   reviewingProject,
   pendingReviews,
+  installationLinked,
   receiveWithComment,
   parsePullRequest,
   decodeEvent,
@@ -504,6 +505,12 @@ receiveEvent request event = fst <$> receiveWithComment Nothing request event
 -- | A project that has reviewed the event's pull request.
 reviewingProject :: DB es => PullRequestEvent -> Eff es (Maybe ProjectId)
 reviewingProject event = fmap (\(HI.OneColumn pid) -> pid) <$> Hasql.interpOne [HI.sql| SELECT project_id FROM projects.pr_review_threads WHERE owner = #{event.owner} AND repo = #{event.repo} AND number = #{event.number} ORDER BY event_at DESC LIMIT 1 |]
+
+
+-- | Whether any project connected the installation. GitHub signs deliveries for every one, connected or not.
+installationLinked :: DB es => Int64 -> Eff es Bool
+installationLinked installationId =
+  fromMaybe False <$> Hasql.interpScalar [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.git_credentials WHERE host = 'github' AND api_base IS NULL AND installation_id = #{installationId}) |]
 
 
 -- | The reviews a pull request's current head waits for.

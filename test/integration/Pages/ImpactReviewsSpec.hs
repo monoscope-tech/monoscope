@@ -174,7 +174,7 @@ setupMerge tr run = do
 mergeEvent :: Int -> Text -> Maybe Text -> NominalDiffTime -> Reviews.PullRequestEvent
 mergeEvent n branch sha offset =
   Reviews.pullRequestEvent "impact-org" "checkout" 987654 n
-    $ Git.PullRequest (Git.CommitRef revision Nothing Nothing) (Git.CommitRef revision (Just branch) Nothing) "closed" False 1 frozenTime Nothing Nothing (Just $ isJust sha) sha (addUTCTime offset frozenTime <$ sha)
+    $ Git.PullRequest (Git.CommitRef revision Nothing Nothing) (Git.CommitRef revision (Just branch) Nothing) "closed" False 1 frozenTime Nothing Nothing (Just $ isJust sha) sha (addUTCTime offset frozenTime <$ sha) Nothing
 
 
 squashComparison :: Text -> Text -> Text -> AE.Value
@@ -3833,6 +3833,32 @@ spec = around withTestResources $ describe "Production impact reviews" do
     recipes `shouldReturn` (1 :: Int)
     length <$> runQueryEffect tr (Reviews.repositoryProofs other.projectId other.owner other.repo (Just other.threadId) ["checkout.hs"]) `shouldReturn` 1
 
+  it "forkPullRequestReview_staysWithinTheProjectsDailyAIAllowanceUnlessAsked" \tr -> do
+    (run, review, prompts) <- promptedReview tr []
+    let fork = pullRequestFrom "outsider/checkout" (T.replicate 40 "d") revision 1
+        spend = dbExec tr "INSERT INTO projects.pr_review_usage (id, run_id, project_id, billing_provider, receipt, created_at) VALUES (gen_random_uuid(), ?, ?, 'fixture', ?, ?)" (run.id, run.projectId, Aeson $ AE.object ["inputTokens" AE..= (9_999_999 :: Int), "outputTokens" AE..= (1 :: Int)], frozenTime)
+    void $ review fork
+    length <$> readIORef prompts `shouldReturn` 1
+    spend
+    void $ review fork
+    length <$> readIORef prompts `shouldReturn` 1
+    runQueryEffect tr (Reviews.getRun run.id) >>= (`shouldSatisfy` any (\r -> r.state == Reviews.Incomplete && any (T.isInfixOf "AI allowance") r.error))
+    -- The repository's own branches and a member's ask are not strangers' work.
+    void $ review $ pullRequestFrom "impact-org/checkout" (T.replicate 40 "d") revision 1
+    length <$> readIORef prompts `shouldReturn` 2
+    dbExec tr "UPDATE projects.pr_review_runs SET request = ? WHERE id = ?" (Aeson $ Reviews.Ask "ada" Reviews.Review Nothing Nothing Nothing, run.id)
+    void $ review fork
+    length <$> readIORef prompts `shouldReturn` 3
+
+  it "botPullRequest_isReviewedFromItsDiffUnlessItsAppIsTrusted" \tr -> do
+    (_, review, prompts) <- promptedReview tr []
+    let from (login :: Text) = withKey "user" (AE.object ["login" AE..= login]) $ withKey "title" "Bump checkout-sdk" $ withKey "body" "Relayed release notes" $ pullRequestFrom "impact-org/checkout" (T.replicate 40 "d") revision 1
+        described = map (T.isInfixOf "Relayed release notes") <$> readIORef prompts
+    for_ ["ada", "relay[bot]"] $ void . review . from
+    runQueryEffect tr $ Reviews.updateSettings testPid $ Reviews.ReviewSettings "impact-org" "checkout" Reviews.AllPullRequests False (V.singleton "relay[bot]") Nothing Nothing Nothing
+    void $ review $ from "relay[bot]"
+    described `shouldReturn` [True, False, True]
+
   it "renamedProductionFile_isReviewedWhateverItsNewNameSays" \tr -> do
     let renamed (before :: Text) = [AE.object ["filename" AE..= ("docs/checkout.md" :: Text), "previous_filename" AE..= before, "status" AE..= ("renamed" :: Text)]]
     for_ ([("docs/old.md", 0), ("src/checkout.hs", 1)] :: [(Text, Int)]) \(before, reviewed) -> do
@@ -4228,6 +4254,8 @@ spec = around withTestResources $ describe "Production impact reviews" do
     -- Ordinary comments queue nothing and call no GitHub API.
     for_ @[] [("CONTRIBUTOR", "> @Monoscope update this\nI disagree."), ("MEMBER", "```bash\n@monoscope prove it\n```"), ("MEMBER", "looks good to me" :: Text)] \(association :: Text, body) ->
       deliverEvent tr "issue_comment" (api "write") (commentPayload association body) `shouldReturn` ([], AE.object ["status" AE..= ("ignored" :: Text)])
+    -- An installation no project connected gets no GitHub call on Monoscope's behalf.
+    deliverEvent tr "issue_comment" (api "write") (withKey "installation" (AE.object ["id" AE..= (5 :: Int)]) $ commentPayload "MEMBER" "@monoscope prove it") >>= (`shouldBe` []) . fst
     -- A failed GitHub lookup used to leave the author waiting for a job that never queued.
     for_ @[] ["/collaborators/ada/permission", "/pulls/7"] \endpoint -> do
       let broken url = if endpoint `T.isSuffixOf` url then pure (Just AE.Null) else api "write" url

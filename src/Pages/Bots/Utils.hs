@@ -238,7 +238,8 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
       config =
         defaults
           { AI.facetContext = facetSummaryM
-          , AI.systemPromptOverride = issuePrompt
+          , AI.systemPromptOverride = fst <$> issuePrompt
+          , AI.projectData = snd <$> issuePrompt
           , AI.conversationType = (.conversationType) <$> conversation
           , AI.conversationId = conversationId
           , AI.access = access
@@ -253,8 +254,9 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
   result <$ whenLeft_ result \err -> Log.logAttention "processAIQuery failed" $ AE.object ["error" AE..= err, "userQuery" AE..= userQuery, "projectId" AE..= pid.toText]
 
 
--- | Issue context shared by HTTP previews and durable agent execution.
-buildIssuePrompt :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Issues.Issue -> UTCTime -> Eff es Text
+-- | An issue's instructions and its context, shared by HTTP previews and durable agent execution. Senders wrote
+-- the context, so it is data to the agent.
+buildIssuePrompt :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Issues.Issue -> UTCTime -> Eff es (Text, Text)
 buildIssuePrompt pid issue now = do
   errorM <- bool (pure Nothing) (ErrorPatterns.getErrorPatternByHash pid issue.endpointHash) (issue.issueType == Issues.RuntimeException)
   (traceDataM, spans) <- maybe (pure (Nothing, V.empty)) fetchTrace errorM
@@ -274,15 +276,15 @@ buildIssuePrompt pid issue now = do
     (Nothing; Just Issues.ApiChangeP{}; Just Issues.RuntimeExceptionP{}; Just Issues.LogPatternP{}; Just Issues.LogPatternRateChangeP{}; Just Issues.PerformanceP{}; Just Issues.FrontendP{}; Just Issues.FeedbackP{}; Just Issues.UptimeP{}; Just Issues.CronP{}) -> pure Nothing
   facetSummaryM <- SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now
   pure
-    $ unlines
-      [ guide
-      , ""
-      , "--- FACET SUMMARY ---"
-      , maybe "" formatFacetSummaryForAI facetSummaryM
-      , ""
-      , "--- ISSUE CONTEXT ---"
-      , buildAIContext issue errorM traceDataM spans alertContextM
-      ]
+    ( guide
+    , unlines
+        [ "--- FACET SUMMARY ---"
+        , maybe "" formatFacetSummaryForAI facetSummaryM
+        , ""
+        , "--- ISSUE CONTEXT ---"
+        , buildAIContext issue errorM traceDataM spans alertContextM
+        ]
+    )
   where
     fetchTrace err =
       fromMaybe (Nothing, V.empty) <$> runMaybeT do

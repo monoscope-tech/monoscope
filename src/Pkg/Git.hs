@@ -697,6 +697,7 @@ data PullRequest = PullRequest
   , merged :: Maybe Bool
   , mergeCommitSha :: Maybe Text
   , mergedAt :: Maybe UTCTime
+  , user :: Maybe CommentAuthor
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequest

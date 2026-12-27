@@ -1,7 +1,7 @@
 module Pkg.ImpactReview (reviewPullRequest, approveSetup, prepareReviewWorkspace, prepareBaseWorkspace, revalidateProofSetups, recheckDeployment, prepareFixWorkspace, requestReview, requestProjectReview, fixIssue, autofixIssues, publishIssueFix, refreshFixPullRequest, clearReviewLabels, outdateReviewLabels, reopenChecks, reviewLabels, PublishSkip (..), ReviewResult (..), ReviewDraft, Audience (..), Finding (..), Dimension (..), Grade (..), Assessment (..), Risk (..), mergeRisk, Claim (..), ClaimStatus (..), proofRepair, Substitution (..), SubstitutionKind (..), Issue (..), ProofLink (..), Shot (..), proofLink, Evidence (..), Observation (..), EvidenceKind (..), QueryObservation (..), QueryKind (..), Verdict (..), ChangedLine (..), DiffSide (..), changedLines, patchLines, validateDraft, validateResult, renderReview, renderProgress, ReviewQuery, mkReviewQuery, needsConsolidation, proofMemoryPrompt) where
 
 import BackgroundJobs.Types qualified as Jobs
-import Control.Lens ((%~), (<>~))
+import Control.Lens ((%~), (.~), (<>~))
 import Control.Monad.Extra (findM)
 import Control.Monad.Trans.Except (mapExceptT, throwE)
 import Data.Aeson qualified as AE
@@ -67,7 +67,7 @@ import Models.Projects.ImpactReviews qualified as Reviews
 import Models.Projects.IssueFixes qualified as Fixes
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
-import Models.Projects.Projects qualified as Projects (AIUsageSource (..), User (..), usersByProjectId)
+import Models.Projects.Projects qualified as Projects (AIUsageSource (..), User (..), usersByProjectId, withinAIBudget)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import OpenAI.V1.Chat.Completions qualified as OpenAI
 import OpenTelemetry.Attributes qualified as OA
@@ -547,7 +547,7 @@ evidenceWindow begin end = And (Cmp GTEq timestamp (TimestampLit $ toText $ iso8
 -- | A comment delivery carries no PR head, so read it with the installation token
 -- before recording the ask.
 requestReview :: forall es. (DB es, HTTP.HTTP :> es, IOE :> es, Log.Log :> es, Reader AuthContext :> es) => Reviews.CommentRequest -> Eff es (Either Text ())
-requestReview request = runErrorNoCallStack @Text do
+requestReview request = ifM (not <$> Reviews.installationLinked request.installationId) (Right () <$ Log.logInfo "Ignored an ask from an installation no project connected" (request.owner, request.repo, request.number)) $ runErrorNoCallStack @Text do
   ctx <- ask @AuthContext
   let cfg = ctx.config
   token <- orThrow =<< GitSync.githubToken cfg.githubAppId cfg.githubAppPrivateKey (GitSync.AppInstallation request.installationId)
@@ -1404,6 +1404,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
       when (canReview && context.id /= context.rootId)
         $ unlessM (canResume run.projectId (Usage.Review run.id) (Just context.rootId) saved)
         $ throwError NativeSessionLost
+      -- Anyone can open a pull request from a fork, so a review of one that no member asked for spends only what the
+      -- project's daily allowance has left, counting what reviews and fixes already spent.
+      when (canReview && forked && isNothing run.request && isNothing saved) do
+        spent <- Usage.tokensSince run.projectId . addUTCTime (-nominalDay) =<< Time.currentTime
+        unlessM (Projects.withinAIBudget spent run.projectId) $ throwError $ ReviewStopped "This project's daily AI allowance is used up, so pull requests from forks wait for a member to ask."
       credentials <-
         if sourceOnly
           then pure []
@@ -1714,7 +1719,11 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
           -- Only members and the Apps the repository's settings trust may steer a run that can write the project wiki:
           -- other Apps relay text from anyone.
           trusted <- foldMap (.trustedBots) <$> Reviews.runSettings run
-          let skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || any ((`elem` trusted) . T.toLower . (.login)) c.user)
+          let trustedApp author = T.toLower author.login `elem` trusted
+              -- An App's description can relay anyone's text too; the diff is still reviewed.
+              relayed = not sourceOnly && any (\author -> "[bot]" `T.isSuffixOf` author.login && not (trustedApp author || byMonoscope cfg author)) pr.user
+              described = if relayed then pr & (field @"title" .~ Nothing) & (field @"body" .~ Nothing) else pr
+              skipped c = isJust (Reviews.parseAsk c.body) || maybe False ((== readMaybe @Int64 (toString cfg.githubAppId)) . Just . (.id)) c.performedViaGithubApp || maybe False (("blacksmith" `T.isInfixOf`) . T.toLower . (.login)) c.user || not (any (`elem` Reviews.trustedAssociations) c.authorAssociation || any trustedApp c.user)
               -- Asks arrive late, so the newest of each thread are kept.
               discussion = take 20 [AE.object ["author" AE..= fmap (.login) c.user, "path" AE..= c.path, "comment" AE..= T.take 800 c.body] | c <- concatMap (reverse . filter (not . skipped)) (rights threads)]
           (guide, scripts, candidates) <-
@@ -1737,14 +1746,14 @@ reviewPullRequest rid = whenJustM (Reviews.getRun rid) \run ->
               | otherwise -> pure (Right ([], ["No service mapping: repository access alone cannot link changed code to production."], []))
           whenLeft_ collected $ \err -> Log.logAttention "Production impact evidence query failed" (run.id, show @Text err)
           let (collectedEvidence, gaps, truncated) = fromRight ([], ["Production evidence could not be queried; review coverage is unknown."], []) collected
-              diffGaps = ["Some changed lines cannot be verified against the GitHub diff." | isNothing target, pr.changedFiles /= length files || any (isNothing . (.patch)) files]
-              pullRequest = if isJust target then Nothing else Just $ AE.object ["title" AE..= fmap (T.take 300) pr.title, "description" AE..= fmap (T.take 4000) pr.body, "discussion" AE..= discussion]
+              diffGaps = ["Some changed lines cannot be verified against the GitHub diff." | isNothing target, pr.changedFiles /= length files || any (isNothing . (.patch)) files] <> ["The title and description were left out: this repository's settings do not trust the App that wrote them." | relayed]
+              pullRequest = if isJust target then Nothing else Just $ AE.object ["title" AE..= fmap (T.take 300) described.title, "description" AE..= fmap (T.take 4000) described.body, "discussion" AE..= discussion]
               scriptPairs = Decisions.indexed "script_" candidates
               evidencePairs = Decisions.indexed "evidence_" collectedEvidence
               describe script = case AE.fromJSON @Agent.ProofScript script of
                 AE.Success x -> T.take 160 x.claim
                 AE.Error _ -> ""
-              subject = AE.object ["title" AE..= fmap (T.take 240) pr.title, "paths" AE..= take 24 (map (T.take 120 . (.filename)) files)]
+              subject = AE.object ["title" AE..= fmap (T.take 240) described.title, "paths" AE..= take 24 (map (T.take 120 . (.filename)) files)]
           scores <-
             judge cfg "retrieval" subject
               $ [(key, "Would this prior check exercise the same behavior, role, action and output format? Reject a shared keyword alone. Prior claim: " <> describe script) | length candidates > 2, (key, script) <- scriptPairs]
