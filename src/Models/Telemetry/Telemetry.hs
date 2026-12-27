@@ -2245,10 +2245,9 @@ roundUTCToMicros (UTCTime day dt) = UTCTime day (picosecondsToDiffTime us)
 
 -- | Timestamp column: microsecond-quantized then bound as ISO-8601 text (see
 -- 'UnnestElem' / 'roundUTCToMicros') and cast back to timestamptz in the SELECT
--- on both engines. Clamped to the nanosecond range TimeFusion stores, which one
--- row past it fails the whole batch's insert for every tenant in it.
+-- on both engines.
 tsColumn :: Text -> (r -> Maybe UTCTime) -> BulkCol r
-tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros . clamp (UTCTime (fromGregorian 1677 9 22) 0, UTCTime (fromGregorian 2262 4 11) 0)) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
+tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros . storableTime) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
 
 
 -- | Text column that PostgreSQL must cast to a native type with no text→T
@@ -2266,10 +2265,16 @@ splitColumn nm proj = (column nm (Just . joinUnit . proj)){selectExpr = \_ a -> 
     joinUnit = T.intercalate "\x1f" . fmap (T.filter (/= '\x1f')) . V.toList
 
 
+-- | Clamped to the nanosecond range TimeFusion stores, which one row past it fails the whole batch's insert
+-- for every tenant in it.
+storableTime :: UTCTime -> UTCTime
+storableTime = clamp (UTCTime (fromGregorian 1677 9 22) 0, UTCTime (fromGregorian 2262 4 11) 0)
+
+
 -- | Date column: sent as ISO-8601 text and cast back on both engines (TF's
 -- pgwire cannot decode a @_date@ bind param — see 'UnnestElem').
-dateColumn :: Text -> (r -> Maybe Text) -> BulkCol r
-dateColumn nm proj = (column nm proj){selectExpr = \_ a -> a <> "::date"}
+dateColumn :: Text -> (r -> UTCTime) -> BulkCol r
+dateColumn nm proj = (column nm (Just . toText . iso8601Show . utctDay . storableTime . proj)){selectExpr = \_ a -> a <> "::date"}
 
 
 -- | Typed numeric array column (@bigint[]@ / @double precision[]@) rebuilt from
@@ -2462,7 +2467,7 @@ otelColumns =
         -- `date` is a Date32 Hive key (its pgwire can't decode _date/_timestamptz bind
         -- params, hence text — see 'UnnestElem'); PG's `date` is TIMESTAMPTZ and
         -- coerces the date to midnight, but that value is never read (see otelSpanColsSql).
-        dateColumn "date" (\r -> Just (toText (iso8601Show (utctDay r.row.date))))
+        dateColumn "date" (\r -> r.row.date)
       , column "message_size_bytes" (\r -> Just r.row.message_size_bytes)
       , jsonField "errors" (unAesonTextMaybe . (.errors))
       ]
@@ -3238,7 +3243,7 @@ metricColumns =
       nums nm ty g = numArrayColumn nm ty (\r -> g r.native)
    in [ fld "project_id" (Just . UUID.toText . (.projectId))
       , tsColumn "timestamp" (Just . (.metricTime) . (.rec))
-      , dateColumn "date" (Just . toText . iso8601Show . utctDay . (.metricTime) . (.rec))
+      , dateColumn "date" (\r -> r.rec.metricTime)
       , tsColumn "start_timestamp" ((.startTimestamp) . (.rec))
       , tsColumn "ingested_at" (Just . (.timestamp) . (.rec))
       , fld "series_id" (Just . metricSeriesId)

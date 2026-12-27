@@ -6,6 +6,8 @@
 module Opentelemetry.OtlpServer (
   processList,
   runServer,
+  otlpServerParams,
+  services,
   httpTracesExport,
   httpLogsExport,
   -- Exported for testing
@@ -71,6 +73,7 @@ import Effectful.Log (Log)
 import Effectful.Reader.Static (ask)
 import Effectful.Reader.Static qualified as Eff
 import Effectful.Time qualified as Time
+import GHC.Clock (getMonotonicTime)
 import Log (LogLevel (..), Logger, runLogT)
 import Log qualified as LogBase
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
@@ -80,7 +83,7 @@ import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.GRPC.Common
 import Network.GRPC.Common.Compression qualified as Compr
 import Network.GRPC.Common.Protobuf
-import Network.GRPC.Server (ClientDisconnected (..), RequestHandler, RpcHandler, ServerParams (..), SomeRpcHandler, getRequestMetadata, mkRpcHandler, recvFinalInput, sendFinalOutput)
+import Network.GRPC.Server (ClientDisconnected (..), RequestHandler, RpcHandler, ServerParams (..), SomeRpcHandler, getRequestMetadata, mkRpcHandler, recvEndOfInput, recvInputWithMeta, sendFinalOutput)
 import Network.GRPC.Server.Run hiding (runServer)
 import Network.GRPC.Server.StreamType (Methods (..), fromMethods)
 import Network.HTTP.Semantics (InpObj (..))
@@ -98,13 +101,14 @@ import Pkg.Metrics qualified as Metrics
 import Pkg.Parser qualified as Parser
 import Pkg.QueryCache qualified as QueryCache
 import Pkg.UsageTelemetry qualified as UsageTelemetry
-import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl)
+import ProcessMessage (ensureUrlParams, fetchIngestCaches, overFreeTierQuota, sampleMetrics, sampleSpans, stampHashesAtIngest, urlPathFromRawUrl, writeIsolating)
 import Relude hiding (ask)
 import Relude.Extra.Enum (safeToEnum)
 import Servant (NoContent (..), ServerError (..), err400, err401, err404, err503)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.IO.Unsafe (unsafePerformIO)
 import System.Logging qualified as Log
+import System.Timeout (timeout)
 import System.Tracing (SpanKind (Server), Tracing, batchSpanAttrs, withSpanKind, withSpan_)
 import System.Types (ATBackgroundCtx, ATBaseCtx, DB, runBackground)
 import UnliftIO.Async (forConcurrently_, race_)
@@ -255,7 +259,7 @@ ingestOtelRecords appCtx caches records = do
   -- so retry IDs stay independent of the current endpoint-template cache.
   -- Sample before hashing: hashes for rows sampling drops are wasted work.
   -- Placed after minting: a refreshed GeoIP database must not change a replayed record's id.
-  minted <- placeRecords appCtx.geoDb . stampHashesAtIngest caches <$> sampleSpans caches (Telemetry.mintOtelLogIds stamped)
+  minted <- placeRecords appCtx.geoDb . stampHashesAtIngest caches <$> sampleSpans appCtx.ingestBudget caches (Telemetry.mintOtelLogIds stamped)
   -- Live Tail, before the durable write: the whole point is that a browser sees the log
   -- sooner than a query could return it. Runs after minting so the streamed row carries the
   -- same id the stored row will, and so "open the full record" resolves once the write lands.
@@ -273,7 +277,7 @@ insertMetrics
   -> HM.HashMap Projects.ProjectId Projects.ProjectCache
   -> V.Vector Telemetry.MetricRecord
   -> Eff es (Either Telemetry.WriteFailure ())
-insertMetrics appCtx caches = Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes <=< sampleMetrics caches
+insertMetrics appCtx caches = Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes <=< sampleMetrics appCtx.ingestBudget caches
 
 
 -- | Hand each project's records to its active Live Tail subscriptions.
@@ -493,19 +497,12 @@ processBatchPipeline !label msgs appCtx fallbackTime invalidReason convert dbIns
       if allEmpty
         then pure (Right (writeAckIds, poison))
         else do
-          -- dbInsert duration is emitted as a separate trace line so dashboards
-          -- alerting on per-batch DB latency keep their metric.
-          (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap writeReady)
-          Log.logTrace "processBatchPipeline: dbInsert complete"
-            $ AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)]
-          case result of
-            -- The chunk shares one insert across tenants: a row the store refuses would send every
-            -- co-tenant's message to the DLQ with it, so each message is written alone instead.
-            Left wf | length writeReady > 1 && Hasql.isStatementRefusal wf -> do
-              Log.logAttention "processList: store refused the batch; writing its messages one at a time" (AE.object ["label" AE..= label, "messages" AE..= length writeReady, "error" AE..= show @Text wf])
-              alone <- forM writeReady \msg@(ackId, raw, _) -> (ackId,raw,) <$> dbInsert projectCachesMap [msg]
-              pure $ Right (unwrittenAcks <> [a | (a, _, Right ()) <- alone], poison <> [(a, raw, Telemetry.writeFailureSummary e) | (a, raw, Left e) <- alone])
-            _ -> pure $ result $> (writeAckIds, poison)
+          let write batch = do
+                -- dbInsert duration is emitted as a separate trace line so dashboards
+                -- alerting on per-batch DB latency keep their metric.
+                (result, dbDur) <- Log.timeAction (dbInsert projectCachesMap batch)
+                result <$ Log.logTrace "processBatchPipeline: dbInsert complete" (AE.object ["label" AE..= label, "db_insert_ms" AE..= (round (dbDur * 1000) :: Int)])
+          writeIsolating label (writeAckIds, poison) (write writeReady) [(ackId, raw, write [msg]) | msg@(ackId, raw, _) <- writeReady]
     -- Only what was acked: a dead-lettered message is counted by the replay that lands it.
     for_ outcome \(acked, _) -> do
       Metrics.count Metrics.deadIdentityDropped deadCount [("otlp.signal", OA.toAttribute label)]
@@ -1579,7 +1576,7 @@ convertMetricToMetricRecords fallbackTime pid resourceM resourceSchemaUrl droppe
 
 runServer :: Logger -> AuthContext -> TracerProvider -> IO ()
 runServer appLogger appCtx tp =
-  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers (otlpServerParams appCtx.ingestBudget) ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
+  race_ reportErrors $ forConcurrently_ appCtx.config.grpcHosts \host -> runServerWithHandlers (otlpServerParams otlpReceiveSeconds appCtx.ingestBudget) ServerConfig{serverInsecure = Just (InsecureConfig (Just $ toString host) (fromIntegral appCtx.config.grpcPort)), serverSecure = Nothing} (services appLogger appCtx tp)
   where
     reportErrors = forever do
       threadDelay (60 * 1000000) -- 60 seconds
@@ -1691,16 +1688,21 @@ httpTracesExport = httpExport "traces" "ExportTraceServiceRequest" rejectTraces 
 httpLogsExport = httpExport "logs" "ExportLogsServiceRequest" rejectLogs processLogsRequest (LSF.resourceLogs . traverse . PLF.resource . PRF.attributes)
 
 
+-- | Run @act@ holding @n@ more bytes of the decode budget, or @busy@ when they don't fit.
+withDecodeBudget :: AuthContext -> Text -> Int -> IO a -> IO a -> IO a
+withDecodeBudget appCtx transport n busy act =
+  bracket (IngestBudget.reserveDecode appCtx.ingestBudget n) (`when` IngestBudget.releaseDecode appCtx.ingestBudget n)
+    $ bool (Metrics.bump Metrics.otlpDecodeBusyRejected [("transport", OA.toAttribute transport)] >> busy) act
+
+
 -- | The sender is recorded on every resource as the collector records it ('placeRecords').
 httpExport :: (Message req, Message res) => Text -> Text -> (req -> res) -> (Maybe Text -> req -> ATBackgroundCtx ()) -> ASetter' req [PC.KeyValue] -> Logger -> AuthContext -> TracerProvider -> Maybe Text -> Maybe Text -> BS.ByteString -> IO (Either ServerError BS.ByteString)
 httpExport label reqName reject process resourceAttrs appLogger appCtx tp keyM sender body =
-  bracket (IngestBudget.reserveDecode appCtx.ingestBudget (BS.length body)) (`when` IngestBudget.releaseDecode appCtx.ingestBudget (BS.length body)) \case
-    False -> Left err503{errBody = decodeBusy} <$ Metrics.bump Metrics.otlpDecodeBusyRejected [("transport", OA.toAttribute ("http" :: Text))]
-    True -> case decodeMessage body of
-      Left err -> pure $ Left err400{errBody = encodeUtf8 ("invalid " <> reqName <> " protobuf: " <> toText err)}
-      Right req' ->
-        let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
-         in first refusal <$> try (encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runExport appLogger appCtx tp "http" label (process keyM req)))
+  withDecodeBudget appCtx "http" (BS.length body) (pure $ Left err503{errBody = decodeBusy}) case decodeMessage body of
+    Left err -> pure $ Left err400{errBody = encodeUtf8 ("invalid " <> reqName <> " protobuf: " <> toText err)}
+    Right req' ->
+      let req = req' & resourceAttrs %~ (<> [defMessage & PCF.key .~ "monoscope.sender_ip" & PCF.value . PCF.stringValue .~ ip | Just ip <- [sender]])
+       in first refusal <$> try (encodeMessage <$> withFreeTierGate appCtx keyM reject req (defMessage <$ runExport appLogger appCtx tp "http" label (process keyM req)))
   where
     -- Exporters resend a 503, but not a 500 or a 4xx.
     refusal :: GrpcException -> ServerError
@@ -1796,11 +1798,36 @@ rejectMetrics :: MS.ExportMetricsServiceRequest -> MS.ExportMetricsServiceRespon
 rejectMetrics = rejectAll MSF.rejectedDataPoints . items
 
 
+-- | An RPC whose request reaches its handler still encoded, for the handler to charge what it inflated to
+-- before decoding it. The wire format is @rpc@'s own.
+data Undecoded (rpc :: Type)
+
+
+type instance Input (Undecoded _rpc) = LBS.ByteString
+type instance Output (Undecoded rpc) = Output rpc
+type instance RequestMetadata (Undecoded rpc) = RequestMetadata rpc
+type instance ResponseInitialMetadata (Undecoded rpc) = ResponseInitialMetadata rpc
+type instance ResponseTrailingMetadata (Undecoded rpc) = ResponseTrailingMetadata rpc
+
+
+instance IsRPC rpc => IsRPC (Undecoded rpc) where
+  rpcContentType _ = rpcContentType (Proxy @rpc)
+  rpcServiceName _ = rpcServiceName (Proxy @rpc)
+  rpcMethodName _ = rpcMethodName (Proxy @rpc)
+  rpcMessageType _ = rpcMessageType (Proxy @rpc)
+
+
+instance SupportsServerRpc rpc => SupportsServerRpc (Undecoded rpc) where
+  -- Forced here, where 'otlpServerParams' answers for a message past its cap.
+  rpcDeserializeInput _ body = LBS.length body `seq` Right body
+  rpcSerializeOutput _ = rpcSerializeOutput (Proxy @rpc)
+
+
 -- | Shared skeleton for the three OTLP export RpcHandlers: read metadata/api-key,
 -- recv the request, and either reject (free-tier exceeded) with a per-signal
 -- partialSuccess response or dispatch the per-signal processing in the background.
 mkOtlpRpcHandler
-  :: ( Input (Protobuf service meth) ~ Proto req
+  :: ( Message req
      , Message res
      , Output (Protobuf service meth) ~ Proto res
      , RequestMetadata (Protobuf service meth) ~ OtlpRequestMetadata
@@ -1813,11 +1840,19 @@ mkOtlpRpcHandler
   -> Text
   -> (req -> res)
   -> (Maybe Text -> req -> ATBackgroundCtx ())
-  -> RpcHandler IO (Protobuf service meth)
+  -> RpcHandler IO (Undecoded (Protobuf service meth))
 mkOtlpRpcHandler appLogger appCtx tp label reject process = mkRpcHandler $ \call -> do
   metadata <- getRequestMetadata call
-  Proto req <- recvFinalInput call
-  res <- withFreeTierGate appCtx metadata.apiKey reject req $ defMessage <$ runExport appLogger appCtx tp "grpc" label (process metadata.apiKey req)
+  (size, body) <-
+    recvInputWithMeta call >>= \case
+      NoMoreElems NoMetadata -> throwGrpc GrpcInvalidArgument "OTLP export carries no message"
+      FinalElem input NoMetadata -> pure input
+      StreamElem input -> input <$ recvEndOfInput call
+  -- 'otlpServerParams' holds what was sent; only a compressed message decodes more than that.
+  let inflatedBy = maybe 0 (\sent -> max 0 $ fromIntegral size.inboundUncompressedSize - fromIntegral sent) size.inboundCompressedSize
+  res <- withDecodeBudget appCtx "grpc" inflatedBy (throwGrpc GrpcUnavailable decodeBusy) do
+    req <- either (throwGrpc GrpcInvalidArgument . ("invalid OTLP protobuf: " <>) . toText) pure $ decodeMessage $ toStrict body
+    withFreeTierGate appCtx metadata.apiKey reject req $ defMessage <$ runExport appLogger appCtx tp "grpc" label (process metadata.apiKey req)
   sendFinalOutput call (Proto res, NoMetadata)
 
 
@@ -1827,16 +1862,23 @@ maxOtlpBytes :: Int64
 maxOtlpBytes = 16 * 1024 * 1024
 
 
+-- | How long a call may take to send its whole export. Exporters give up after 5-10 seconds by default; 16 MiB
+-- in this time is 140 KB/s.
+otlpReceiveSeconds :: Double
+otlpReceiveSeconds = 120
+
+
 -- | 'def' with every call capped at 'maxOtlpBytes': the bytes read off the stream, and what a
 -- compressed message inflates to (lazily, so a decompression bomb stops at the cap). The bytes
--- read are also reserved from the decode budget ('IngestBudget.reserveDecode') until the call ends.
--- Either cap, or a full budget, fails grapesy's inbound side, which can then no longer answer, so
+-- read are also reserved from the decode budget ('IngestBudget.reserveDecode') until the call ends, so
+-- a call has @receiveSeconds@ to send them all.
+-- Either cap, a full budget or a late call fails grapesy's inbound side, which can then no longer answer, so
 -- the refusal is sent here as Trailers-Only: RESOURCE_EXHAUSTED for a cap, UNAVAILABLE for the
--- budget, the status OTLP exporters retry without a RetryInfo.
+-- others, the status OTLP exporters retry without a RetryInfo.
 
 {- HLINT ignore otlpServerParams "Avoid lambda" -}
-otlpServerParams :: IngestBudget.IngestBudget -> ServerParams
-otlpServerParams budget =
+otlpServerParams :: Double -> IngestBudget.IngestBudget -> ServerParams
+otlpServerParams receiveSeconds budget =
   defaults
     { serverCompression = Compr.chooseFirst (capInflate <$> Compr.allSupportedCompression)
     , -- A selector applied in a lambda: neither record dot nor (.) can carry the field's rank-2 type.
@@ -1847,18 +1889,21 @@ otlpServerParams budget =
     refusing code msg = GrpcException{grpcError = code, grpcErrorMessage = Just msg, grpcErrorMetadata = [], grpcErrorDetails = Nothing}
     oversize = refusing GrpcResourceExhausted "OTLP export exceeds the 16 MiB limit"
     capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
-    -- A handler's own UNAVAILABLE is already answered; only the budget's is ours to send.
-    refusal e overBudget = find ((`elem` (GrpcResourceExhausted : [GrpcUnavailable | overBudget])) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    -- A handler's own UNAVAILABLE is already answered; only the body's is ours to send.
+    refusal e unavailable = find ((`elem` (GrpcResourceExhausted : [GrpcUnavailable | unavailable])) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0
-      overBudget <- newIORef False
-      let body = do
-            chunk@(bytes, _) <- inpObjBody o
-            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) (writeIORef overBudget True >> throwIO (refusing GrpcUnavailable decodeBusy))
+      unavailable <- newIORef False
+      deadline <- (+ receiveSeconds) <$> getMonotonicTime
+      let retryLater msg = writeIORef unavailable True >> throwIO (refusing GrpcUnavailable msg)
+          body = do
+            left <- (deadline -) <$> getMonotonicTime
+            chunk@(bytes, _) <- timeout (max 0 $ ceiling $ left * 1_000_000) (inpObjBody o) >>= maybe (retryLater "OTLP export was not received in time; retry") pure
+            unlessM (IngestBudget.reserveDecode budget (BS.length bytes)) $ void $ retryLater decodeBusy
             n <- atomicModifyIORef' seen (\s -> (s + BS.length bytes, s + BS.length bytes))
             chunk <$ when (fromIntegral n > maxOtlpBytes) (throwIO oversize)
-      handle (\e -> readIORef overBudget >>= maybe (throwIO e) refuse . refusal e) (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
+      handle (\e -> readIORef unavailable >>= maybe (throwIO e) refuse . refusal e) (h unmask (Request o{inpObjBody = body}) respond) `finally` (IngestBudget.releaseDecode budget =<< readIORef seen)
       where
         refuse e = do
           let busy = e.grpcError == GrpcUnavailable
@@ -1889,15 +1934,15 @@ services appLogger appCtx tp =
   fromMethods
     $ RawMethod
       ( mkOtlpRpcHandler appLogger appCtx tp "traces" rejectTraces processTraceRequest
-          :: RpcHandler IO (Protobuf TS.TraceService "export")
+          :: RpcHandler IO (Undecoded (Protobuf TS.TraceService "export"))
       )
     $ RawMethod
       ( mkOtlpRpcHandler appLogger appCtx tp "logs" rejectLogs processLogsRequest
-          :: RpcHandler IO (Protobuf LS.LogsService "export")
+          :: RpcHandler IO (Undecoded (Protobuf LS.LogsService "export"))
       )
     $ RawMethod
       ( mkOtlpRpcHandler appLogger appCtx tp "metrics" rejectMetrics processMetricsRequest
-          :: RpcHandler IO (Protobuf MS.MetricsService "export")
+          :: RpcHandler IO (Undecoded (Protobuf MS.MetricsService "export"))
       )
       NoMoreMethods
 

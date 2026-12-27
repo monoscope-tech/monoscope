@@ -48,11 +48,12 @@ import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry hiding (BulkCol (..))
-import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, withConnection, withRPC)
+import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, sendNextInput, withConnection, withRPC)
 import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata)
 import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
 import Network.GRPC.Common.Protobuf (Proto (..))
+import Network.GRPC.Server.Run (InsecureConfig (..), ServerConfig (..), runServerWithHandlers)
 import Network.HTTP.Types (status200, statusCode)
 import Network.Socket qualified as NS
 import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
@@ -291,6 +292,11 @@ spec = do
           `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
         http tr.trATCtx key >>= (`shouldSatisfy` isRight)
+        -- otlpDecode_inflatedBytes_areReserved: a compressed export reserved only what it sent, not what is decoded.
+        let allBut64KiB = IngestBudget.ingestByteLimit - 64 * 1024
+        bracket (IngestBudget.reserveDecode budget allBut64KiB) (`when` IngestBudget.releaseDecode budget allBut64KiB) \_ ->
+          traverse @[] status [(Compr.insist Compr.gzip, logOf mib), (Compr.insist Compr.gzip, logOf 1024)] `shouldReturn` [Left GrpcUnavailable, Left GrpcUnauthenticated]
+        eventually (holdingAll pure) id `shouldReturn` True
         -- grpcFailure_answeredAsSuccess: a failed export was logged, then answered OK, so the client dropped it.
         status (Compr.none, logOf 1) `shouldReturn` Left GrpcUnauthenticated
         -- otlpHttp_invalidKey_is401: a missing or malformed key answered 500, as if the server had failed.
@@ -305,6 +311,22 @@ spec = do
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
+
+    -- otlpReceive_unfinishedExport_isEnded: a call that never finished sending kept its share of the decode budget.
+    it "an OTLP call that never finishes sending its export is ended, and gives back what it reserved" \tr -> do
+      key <- createTestAPIKey tr testPid "otlp-unfinished"
+      let keyed = BL.fromStrict $ encodeMessage $ createOtelLogAtTime key ["grpc"] frozenTime
+          budget = tr.trATCtx.ingestBudget
+          budgetFree = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit) pure
+          export send = try @_ @SomeException $ withConnection def (ServerInsecure $ Address "127.0.0.1" 14319 Nothing) \conn -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> send rpc keyed >> void (recvFinalOutput rpc)
+          listener = ServerConfig{serverInsecure = Just (InsecureConfig (Just "127.0.0.1") 14319), serverSecure = Nothing}
+      withAsync (runServerWithHandlers (OtlpServer.otlpServerParams 2 budget) listener (OtlpServer.services tr.trLogger tr.trATCtx tr.trTracerProvider)) \_ -> do
+        eventually (export sendFinalInput) isRight >>= (`shouldSatisfy` isRight)
+        eventually budgetFree id `shouldReturn` True
+        withAsync (export sendNextInput) \unfinished -> do
+          eventually budgetFree not `shouldReturn` False
+          fmap (first $ fmap (.grpcError) . fromException @GrpcException) <$> timeout 20_000_000 (wait unfinished) `shouldReturn` Just (Left (Just GrpcUnavailable))
+          eventually budgetFree id `shouldReturn` True
 
     it "storedAttributes_neverKeepIngestCredentials: metric points and nested grpc.metadata / http.headers maps" \tr -> do
       pid <- createTestProject tr "otlp-credential-strip"
@@ -1124,10 +1146,13 @@ spec = do
             , "CREATE TRIGGER test_tf_refuse_row BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_refuse_row()"
             ]
       withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
-      split <-
-        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs)
+      -- pubsubInsert_oneRefusedRow_failsCoTenants: a pull is one insert too, and had no such split.
+      pulled <- sequence [("pull-kept",,Just goodKey) <$> request innocent id, ("pull-refused",,Just badKey) <$> request attacker (AEL.key "request_body" .~ AE.toJSON @Text "InRmLXJlZnVzZWQtcm93Ig=="), ("pull-far-future",,Just badKey) <$> request attacker (AEL.key "timestamp" .~ AE.toJSON @Text "12000-01-01T00:00:00Z")]
+      (pulledSplit, split) <-
+        withPgBackedTf tr "" (\pg -> (,) <$> runTestBg frozenTime pg (processMessages pulled HM.empty) <*> runTestBg frozenTime pg (OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs))
           `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
       either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-dead", "ack-split-kept"], ["tf-refused-row"])
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) pulledSplit `shouldReturn` (["pull-kept", "pull-far-future"], ["pull-refused"])
 
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.

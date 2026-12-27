@@ -1,11 +1,13 @@
-module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, reserveDecode, releaseDecode, Tally (..), hardCap, room, rates, pace, keeps) where
+module Pkg.IngestBudget (IngestBudget, newIngestBudget, ingestByteLimit, withIngestBytes, reserveDecode, releaseDecode, samplingAlone, Tally (..), hardCap, room, rates, pace, keeps) where
 
 import Control.Concurrent.QSemN qualified as Q
-import Control.Concurrent.STM (stateTVar)
+import Control.Concurrent.STM (check, stateTVar)
 import Data.Default (Default)
 import Data.Digest.XXHash (xxHash)
 import Data.Fixed (mod')
+import Data.HashSet qualified as HS
 import Data.Time (UTCTime (..))
+import Data.UUID (UUID)
 import Relude
 import UnliftIO (MonadUnliftIO)
 import UnliftIO.Exception (bracket_)
@@ -15,8 +17,8 @@ import UnliftIO.Exception (bracket_)
 -- into decoded telemetry at the same time. Kafka consumers wait for their share ('withIngestBytes');
 -- direct OTLP exports, decoded before their key is checked, are refused past a second, separate
 -- 'ingestByteLimit' ('reserveDecode') for the exporter to retry, since protobuf inflates a run of
--- empty repeated messages ~100x.
-data IngestBudget = IngestBudget Q.QSemN (TVar Int)
+-- empty repeated messages ~100x. The set names the projects being sampled ('samplingAlone').
+data IngestBudget = IngestBudget Q.QSemN (TVar Int) (TVar (HS.HashSet UUID))
 
 
 ingestByteLimit :: Int
@@ -24,25 +26,34 @@ ingestByteLimit = 64 * 1024 * 1024
 
 
 newIngestBudget :: IO IngestBudget
-newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit <*> newTVarIO ingestByteLimit
+newIngestBudget = IngestBudget <$> Q.newQSemN ingestByteLimit <*> newTVarIO ingestByteLimit <*> newTVarIO mempty
 
 
 -- | QSemN serves waiters in FIFO order. A record larger than the budget reserves
 -- the whole budget and runs alone: rejecting or waiting for impossible capacity
 -- would strand a valid Kafka record. Cancellation releases acquired capacity.
 withIngestBytes :: MonadUnliftIO m => IngestBudget -> Natural -> m a -> m a
-withIngestBytes (IngestBudget sem _) bytes =
+withIngestBytes (IngestBudget sem _ _) bytes =
   let reservation = fromIntegral $ min (fromIntegral ingestByteLimit) (max 1 bytes)
    in bracket_ (liftIO $ Q.waitQSemN sem reservation) (liftIO $ Q.signalQSemN sem reservation)
 
 
 -- | Reserve @n@ more bytes of the direct exports' decode budget, or nothing when they don't fit.
 reserveDecode :: IngestBudget -> Int -> IO Bool
-reserveDecode (IngestBudget _ free) n = atomically $ stateTVar free \f -> if n <= f then (True, f - n) else (False, f)
+reserveDecode (IngestBudget _ free _) n = atomically $ stateTVar free \f -> if n <= f then (True, f - n) else (False, f)
 
 
 releaseDecode :: IngestBudget -> Int -> IO ()
-releaseDecode (IngestBudget _ free) n = atomically $ modifyTVar' free (+ n)
+releaseDecode (IngestBudget _ free _) n = atomically $ modifyTVar' free (+ n)
+
+
+-- | Run @act@ while no other batch in this process samples any of @projects@. They take turns in the database
+-- anyway, but a batch waiting there holds a pooled connection, and one busy project's could hold them all.
+samplingAlone :: MonadUnliftIO m => IngestBudget -> HS.HashSet UUID -> m a -> m a
+samplingAlone (IngestBudget _ _ sampling) projects =
+  bracket_
+    (atomically $ readTVar sampling >>= \busy -> check (HS.null $ HS.intersection busy projects) >> writeTVar sampling (busy <> projects))
+    (atomically $ modifyTVar' sampling (`HS.difference` projects))
 
 
 -- Free-tier sampling: spread a capped project's daily event budget across the UTC day

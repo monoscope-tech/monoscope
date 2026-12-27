@@ -58,6 +58,7 @@ module Pkg.Metrics (
   mcpOAuthGrants,
   mcpRelayCalls,
   drainFlushesCompleted,
+  drainFlushesDropped,
   drainSpansFlushed,
   drainPatternsPersisted,
 
@@ -403,7 +404,8 @@ otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothi
 {-# NOINLINE otlpOversizeRejected #-}
 
 
--- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit'.
+-- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit', or
+-- (gRPC) because the export was not fully received in time.
 otlpDecodeBusyRejected :: Counter Int64
 otlpDecodeBusyRejected = mkCounter "monoscope.ingest.otlp.decode_busy_rejected" Nothing
 {-# NOINLINE otlpDecodeBusyRejected #-}
@@ -493,6 +495,12 @@ apiKeyInvalidationListenerFailed = mkCounter "monoscope.api_key.invalidation_lis
 drainFlushesCompleted :: Counter Int64
 drainFlushesCompleted = mkCounter "monoscope.drain.flushes.completed" Nothing
 {-# NOINLINE drainFlushesCompleted #-}
+
+
+-- | Buffers refused by a full drain queue; their spans stay stored without a pattern.
+drainFlushesDropped :: Counter Int64
+drainFlushesDropped = mkCounter "monoscope.drain.flushes.dropped" Nothing
+{-# NOINLINE drainFlushesDropped #-}
 
 
 drainSpansFlushed :: Counter Int64
