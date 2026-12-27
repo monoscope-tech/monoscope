@@ -1229,7 +1229,8 @@ conversationHistory calls = map (messageLine $ max 200 $ min 6000 $ 20000 `div` 
 
 -- | Each call with the input messages it adds and its reply. A call's input may repeat all, some or none of the
 -- history: only what is not there yet is added, counting repeats, so a request the user makes twice is there twice.
--- Messages are compared as read, since a resent reply loses the finish_reason it came with.
+-- Messages are compared as read, since a resent reply loses the finish_reason it came with, but with their results
+-- whole: two price lists may open alike.
 freshMessages :: [Call] -> [(Call, [AE.Value], [AE.Value])]
 freshMessages calls = snd $ mapAccumL told M.empty source
   where
@@ -1242,7 +1243,7 @@ freshMessages calls = snd $ mapAccumL told M.empty source
       _ -> (left, Just m)
     source = if null inference then filter ((`elem` GenAI.agentRunOps) . (.operation)) calls else inference
     inference = [c | c <- calls, GenAI.isInferenceOp c.operation, not $ null (msgs c "input") && null (msgs c "output")]
-    msgs c = fmapToFst (messageLine 200) . genAIMessages (unAesonTextMaybe c.attributes)
+    msgs c = fmapToFst (messageLine maxBound) . genAIMessages (unAesonTextMaybe c.attributes)
 
 
 -- | A message as a model reads it: (role, text), with this much of each tool result.
