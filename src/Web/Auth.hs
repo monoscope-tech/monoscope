@@ -648,7 +648,7 @@ instance ToHtml AuthPage where
         provider conn cls icon label = a_ [href_ $ "/login/start?" <> decodeUtf8 (renderSimpleQuery False (("redirect_to", encodeUtf8 p.redirectTo) : ("connection", conn) : [("screen_hint", "signup") | signup])), term "hx-preload" "false", class_ $ "btn h-11 w-full gap-2.5 text-sm font-medium " <> cls] $ icon >> label
     main_ [class_ "flex min-w-0 flex-1 flex-col px-4 py-6 sm:px-8"] do
       header_ [class_ "flex flex-wrap items-center justify-between gap-4 text-sm text-textWeak"] do
-        a_ [href_ "https://monoscopehq.com", Aria.label_ "Monoscope home"] $ brandLogo_ "h-7 w-auto"
+        a_ [href_ "https://monoscopehq.com", Aria.label_ "Monoscope home"] $ brandLogo_ "h-7"
         p_ $ bool ("New to Monoscope? " >> a_ [href_ switchUrl, class_ "font-medium text-textBrand hover:underline"] "Start for free") ("Already have an account? " >> a_ [href_ switchUrl, class_ "font-medium text-textBrand hover:underline"] "Log in") signup
       div_ [class_ "flex flex-1 items-center justify-center py-10"] $ div_ [class_ "flex w-full max-w-sm flex-col gap-6"] do
         div_ [class_ "flex flex-col gap-2"] do
