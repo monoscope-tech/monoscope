@@ -119,6 +119,7 @@ module Models.Projects.Projects (
   AIUsageSource (..),
   recordAIUsage,
   hourlyCallCap,
+  AIRefusal (..),
   meteredAI,
   pricedTokens,
   estimatedTokens,
@@ -1328,12 +1329,18 @@ recordAIUsage pid model source usage = do
     |]
 
 
--- | An operator-key LLM call for @pid@, or Nothing when 'withinAIBudget' refuses it. The @estimate@d
+-- | Why an operator-key LLM call was not made: the day's tokens are spent, or the source's 'hourlyCallCap' is.
+data AIRefusal = DailyAllowanceSpent | HourlyCallsSpent
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | An operator-key LLM call for @pid@, unless its allowance refuses it. The @estimate@d
 -- input tokens are recorded, unpriced, before the call, so a call cancelled or failed once sent still
 -- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
-meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
+meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Either AIRefusal (Either e a))
 meteredAI pid model source estimate usage call =
-  withinAIBudget 0 pid >>= bool (pure Nothing) (maybe (Just <$> record) recordWithin $ hourlyCallCap source) >>= traverse \reserved -> do
+  withinAIBudget 0 pid >>= bool (pure $ Left DailyAllowanceSpent) (maybe (Right <$> record) (fmap (maybeToRight HourlyCallsSpent) . recordWithin) $ hourlyCallCap source) >>= traverse \reserved -> do
     result <- call
     for_ (usage <$> result) \u ->
       EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
