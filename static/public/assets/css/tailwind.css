@@ -1259,12 +1259,11 @@ body, :host {
   }
   /* Top-layer entry needs the discrete properties to be transitionable, or the card snaps in. */
   @supports (transition-behavior: allow-discrete) {
-    .latency-card, .info-card {
-      opacity: 0;
-      transition: opacity 0.12s ease-out, overlay 0.12s allow-discrete, display 0.12s allow-discrete;
-    }
+    /* Only an open card transitions: a page swap can turn a visible block into a closed card,
+       which then faded out in front of the reader though nobody had opened it. */
     .latency-card:popover-open, .info-card:popover-open {
       opacity: 1;
+      transition: opacity 0.12s ease-out, overlay 0.12s allow-discrete, display 0.12s allow-discrete;
     }
     @starting-style {
       .latency-card:popover-open, .info-card:popover-open {

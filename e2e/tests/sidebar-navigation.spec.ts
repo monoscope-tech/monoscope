@@ -368,3 +368,19 @@ test("a dashboard picker without options fetches them when reached for, then ope
   await page.locator(".tagify__dropdown").getByText("/cart", { exact: true }).click();
   await expect(page).toHaveURL(/var-step1=%2Fcart/);
 });
+
+test("switching LLM views does not flash a help card nobody opened", async ({ page }) => {
+  await page.goto(`${project}/llm?view=conversations`);
+  await expect(page.locator("#llmForm_page")).toBeVisible();
+  await page.evaluate(() => {
+    const seen: string[] = ((window as any).ghosts = []);
+    document.addEventListener("transitionrun", e => {
+      const card = e.target as HTMLElement;
+      if (card.matches("[popover]:not(:popover-open)") && card.offsetHeight > 0) seen.push(card.id);
+    }, true);
+  });
+  await page.locator('#main-sidenav a[href*="view=evals"], #side-nav-menu a[href*="view=evals"]').first().evaluate((a: HTMLElement) => a.click());
+  await expect(page.getByText("New eval").first()).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => (window as any).ghosts)).toEqual([]);
+});
