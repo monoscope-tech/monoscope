@@ -1455,11 +1455,13 @@ spec = do
           -- maskedUptimeHeaders_repositoryRetarget_areDropped: a pushed URL kept the stored headers, which the
           -- next probe sent to the new host.
           when (kind == RepositorySync.Uptime) do
-            dbExec tr "UPDATE apis.prometheus_scrape_configs SET request_headers = '[[\"Authorization\",\"Bearer s3cret\"]]' WHERE id = ?" (Only localId)
-            retarget <- resource localId
-            seen <- snapshot retarget
-            importDef retarget seen (Just $ RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition "Site" "https://collector.example.org" 60 200 True) `shouldReturn` Right ()
-            dbOne @_ @Text tr "SELECT request_headers::text FROM apis.prometheus_scrape_configs WHERE id = ?" (Only localId) `shouldReturn` "[]"
+            -- uptimeBody_repositoryRetarget_isDropped: so did the stored request body.
+            dbExec tr "UPDATE apis.prometheus_scrape_configs SET url = 'https://site.example.com', http_method = 'post', request_body = '{\"ping\":true}', request_headers = '[[\"Authorization\",\"Bearer s3cret\"]]' WHERE id = ?" (Only localId)
+            for_ ([("https://site.example.com", ("[[\"Authorization\", \"Bearer s3cret\"]]", Just "{\"ping\":true}")), ("https://collector.example.org", ("[]", Nothing))] :: [(Text, (Text, Maybe Text))]) \(url, kept) -> do
+              retarget <- resource localId
+              seen <- snapshot retarget
+              importDef retarget seen (Just $ RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition "Site" url 60 200 True) `shouldReturn` Right ()
+              dbQuery tr "SELECT request_headers::text, request_body FROM apis.prometheus_scrape_configs WHERE id = ?" (Only localId) `shouldReturn` [kept]
           when (kind == RepositorySync.Query) do
             beforeDelete <- resource localId
             importDef beforeDelete runtimeAfter Nothing `shouldReturn` Right ()

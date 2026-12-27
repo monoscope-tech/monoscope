@@ -724,7 +724,7 @@ prometheusPostH pid form = promSave pid form "Added" \t -> Right <$> PromCfg.ins
 
 prometheusUpdateH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusUpdateH pid cid form = promSave pid form "Updated" \t -> do
-  stored <- PromCfg.getConfigByProject pid cid
+  stored <- PromCfg.getConfigByProject pid PromCfg.CKPrometheus cid
   if any (\s -> PromCfg.movesMaskedSecret s t.url (toList t.authHeader)) stored
     then pure $ Left ScrapeSecretMoved
     else Right <$> PromCfg.updateConfig pid cid t.name t.url t.interval (PromCfg.unmask (stored >>= (.authHeader)) =<< t.authHeader) t.labels
@@ -808,7 +808,7 @@ instance Outcome ScrapeProbe where outcomeBody = prometheusTestResult . Just
 prometheusDeleteH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusDeleteH pid cid = do
   void $ requireSettingsWrite pid
-  void $ PromCfg.deleteConfig pid cid
+  void $ PromCfg.deleteConfig pid PromCfg.CKPrometheus cid
   addSuccessToast "Removed Prometheus target" Nothing
   prometheusMut pid
 
@@ -816,7 +816,7 @@ prometheusDeleteH pid cid = do
 prometheusToggleH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusToggleH pid cid = do
   void $ requireSettingsWrite pid
-  void $ PromCfg.toggleEnabled pid cid
+  void $ PromCfg.toggleEnabled pid PromCfg.CKPrometheus cid
   prometheusMut pid
 
 

@@ -17,6 +17,7 @@ import Network.HTTP.Types (status200, status302, statusCode)
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Pages.Charts.Charts qualified as Charts
+import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
 import Pkg.Components.Widget qualified as Widget
 import Pkg.TestUtils
@@ -62,7 +63,7 @@ spec = around withTestResources $ describe "Uptime and status pages" do
       (pid, cron.id, frozenTime, frozenTime, frozenTime, frozenTime)
     -- A probe from this node's region records its result and the check reports up.
     runTestBg frozenTime tr $ Jobs.applyUptimeResult shop "eu-west" ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7") (addUTCTime (-0.18) frozenTime) frozenTime (Right (200, ""))
-    Just probed <- runQueryEffect tr $ PromCfg.getConfigByProject pid shop.id
+    Just probed <- runQueryEffect tr $ PromCfg.getConfigByProject pid PromCfg.CKUptime shop.id
 
     overview <- renderT <$> call tr (Uptime.uptimeChecksGetH pid)
     overview `shouldContainAll` ["All systems operational", "Checkout API", "Uptime, 30 days", "99.86%", "99.86% uptime over 90 days; failures on Dec 29 (12 failed)"]
@@ -96,7 +97,7 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     -- Edits keep the history; unknown regions are dropped, and a node only probes a check that runs from its region.
     (void <$> call tr (Uptime.uptimeCheckEditH pid shop.id (Uptime.UptimeForm "Checkout" "https://shop.example.com/health" (Just 300) (Just 204) ["us-east"] Nothing Nothing Nothing Nothing []))) `shouldReturn` Left (Uptime.UnservedRegion "us-east")
     Right _ <- call tr $ Uptime.uptimeCheckEditH pid shop.id (Uptime.UptimeForm "Checkout" "https://shop.example.com/health" (Just 300) (Just 204) ["eu-west", "nowhere"] Nothing Nothing Nothing Nothing [])
-    Just edited <- runQueryEffect tr $ PromCfg.getConfigByProject pid shop.id
+    Just edited <- runQueryEffect tr $ PromCfg.getConfigByProject pid PromCfg.CKUptime shop.id
     (edited.name, edited.scrapeIntervalSeconds, edited.expectedStatus, edited.regions) `shouldBe` ("Checkout", 300, Just 204, ["eu-west"])
     -- A node leases only checks its region serves; one left with only another region's worker is not its to probe.
     dbExec tr [sql| UPDATE apis.prometheus_scrape_configs SET regions = '{us-east}', last_scraped_at = NULL WHERE id = ? |] (Only shop.id)
@@ -162,6 +163,29 @@ spec = around withTestResources $ describe "Uptime and status pages" do
     Right _ <- call tr $ Uptime.uptimeCheckEditH pid check.id (form (Just PromCfg.MGet) (Just "X-Probe: ••••••\nAccept: */*") (Just "{}") Nothing [])
     Just edited <- runQueryEffect tr $ PromCfg.getConfig check.id
     (edited.httpMethod, edited.requestHeaders, edited.requestBody, edited.teams) `shouldBe` (PromCfg.MGet, PromCfg.RequestHeaders [("X-Probe", "yes"), ("Accept", "*/*")], Nothing, [])
+
+  -- Uptime checks and Prometheus targets share a table and an id type, and each route took the other's rows.
+  it "scrapeConfigRoutes_onlyActOnTheirOwnKind" \tr -> do
+    pid <- createTestProject tr "Kinds"
+    let target = Settings.PrometheusForm{name = "target", url = "https://metrics.example.com/m", scrapeInterval = Nothing, authHeader = Just "Bearer kept", extraLabels = Nothing}
+        checkForm = Uptime.UptimeForm "Health" "https://shop.example.com/health" (Just 60) (Just 200) [] Nothing (Just "X-Probe: yes") Nothing Nothing []
+        saved kind = map (\c -> (c.name, c.url, c.enabled, c.authHeader, c.requestHeaders)) . V.toList <$> runQueryEffect tr (PromCfg.configsByProjectId pid kind)
+        idOf kind = runQueryEffect tr (PromCfg.configsByProjectId pid kind) >>= maybe (fail "missing") (pure . (.id)) . (V.!? 0)
+        both = (,) <$> saved PromCfg.CKUptime <*> saved PromCfg.CKPrometheus
+    Right _ <- call tr $ Uptime.uptimeCheckPostH pid checkForm
+    void $ testServant tr $ Settings.prometheusPostH pid target
+    check <- idOf PromCfg.CKUptime
+    scrape <- idOf PromCfg.CKPrometheus
+    before <- both
+    edited <- renderT <$> call tr (Settings.prometheusUpdateH pid check target{Settings.name = "moved", Settings.url = "https://collector.example.org/m", Settings.authHeader = Nothing})
+    edited `shouldContainAll` ["no longer exists"]
+    void $ call tr $ Settings.prometheusToggleH pid check
+    void $ call tr $ Settings.prometheusDeleteH pid check
+    void $ call tr $ Uptime.uptimeCheckToggleH pid scrape
+    void $ call tr $ Uptime.uptimeCheckDeleteH pid scrape
+    void $ call tr $ Uptime.uptimeCheckEditH pid scrape checkForm
+    httpStatus tr (Uptime.uptimeCheckGetH pid scrape Nothing) `shouldReturn` 404
+    both `shouldReturn` before
 
   it "a probe reads at most 1 MB of an answer, however large" \_ -> do
     (_, _, probe) <- Config.newProbeManagers Config.resolveHost (const False)
