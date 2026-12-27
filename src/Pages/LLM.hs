@@ -1184,9 +1184,10 @@ verdictOf kind = \case
   Decisions.Unsettled -> Evals.unsure
 
 
--- | Which of these conversations have ended, as far as anyone can tell.
+-- | Which of these conversations have ended, as far as anyone can tell. Those with a captured prompt come first:
+-- a model checks only so many at a time, and without text there is nothing to check.
 quietBy :: UTCTime -> [Conversation] -> [Conversation]
-quietBy now = filter ((< addUTCTime (fromIntegral $ -(60 * quietMinutes)) now) . (.lastSeen))
+quietBy now = sortOn (isNothing . (.title)) . filter ((< addUTCTime (fromIntegral $ -(60 * quietMinutes)) now) . (.lastSeen))
 
 
 -- | How to read each of these conversations' spans: one fetch for all of them, and one more for each that a full
@@ -1379,7 +1380,7 @@ instance ToHtml SignalTrial where
         Left _ -> 3
 
 
--- | Asks a draft eval about the newest finished conversations. Nothing is kept: no verdict, no event.
+-- | Asks a draft eval about the newest finished conversations, those with captured text first. Nothing is kept: no verdict, no event.
 trySignal :: (Concurrent :> es, DB es, ELLM.LLM :> es, Labeled "timefusion" Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es) => Projects.ProjectId -> SignalForm -> Eff es SignalTrial
 trySignal pid form = do
   ctx <- ask @AuthContext
