@@ -32,10 +32,10 @@ module Pages.GitSync (
 ) where
 
 import BackgroundJobs qualified
-import Control.Lens ((^?))
+import Control.Lens ((^..), (^?))
 import Control.Monad.Trans.Except (withExceptT)
 import Data.Aeson qualified as AE
-import Data.Aeson.Lens (key, _Integer, _String)
+import Data.Aeson.Lens (key, values, _Integer, _String)
 import Data.Cache qualified as Cache
 import Data.Default (def)
 import Data.Effectful.UUID qualified as UUID
@@ -54,7 +54,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import OpenTelemetry.Attributes qualified as Otel
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), callout_, colorChip_, connectionBadge_, copyButton_, copyField_, disclosure_, formField_, formSelectField_, headerRow_, morphPostAttrs_, sectionLabel_, submitBtn_)
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
@@ -96,7 +96,7 @@ data GitSyncForm = GitSyncForm
 -- Each GitHub delivery is one @github.webhook@ span naming what arrived and what became of it, so
 -- "did GitHub reach us for this PR" is a query over our own telemetry.
 gitWebhookPostH :: Git.GitHost -> Maybe Text -> Git.WebhookReq -> ATBaseCtx AE.Value
-gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_request", "issue_comment" :: Text] = Tracing.withSpan "github.webhook" deliveryAttrs \sp -> do
+gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just GitSync.reviewEvents = Tracing.withSpan "github.webhook" deliveryAttrs \sp -> do
   ctx <- ask @Config.AuthContext
   let secret = ctx.config.githubAppWebhookSecret
       outcome o = Tracing.addAttribute sp "monoscope.webhook.outcome" (Otel.toAttribute (o :: Text))
@@ -106,15 +106,25 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just ["pull_reque
     else case Git.verifyWebhook Git.GitHub (Just secret) req of
       Left _ -> outcome "signature_invalid" >> throwError err401{errBody = "Invalid GitHub signature"}
       Right ()
-        | req.event == Just "issue_comment" -> case ImpactReviews.decodeComment req.body of
-            Left err -> status "ignored" <$ (outcome "ignored" >> Log.logTrace "Ignoring GitHub comment" err)
+        | req.event /= Just "pull_request" -> case ImpactReviews.decodeComment req.body of
+            Left err -> do
+              outcome $ "ignored:" <> show err
+              -- A dropped mention looks to its author like Monoscope ignored them.
+              unless (all (null . ImpactReviews.mentions) $ req.body ^? (key "comment" <> key "review") . key "body" . _String)
+                $ Log.logInfo "GitHub comment mentioning Monoscope was not an ask" (AE.object ["outcome" AE..= err])
+              pure $ status "ignored"
             Right request ->
               ImpactReview.requestReview request >>= \case
                 Left err -> status "error" <$ (outcome "request_failed" >> Log.logAttention "PR review request was not queued" (request.owner, request.repo, request.number, err))
                 Right () -> status "ok" <$ outcome "review_requested"
         | otherwise -> case ImpactReviews.decodeEvent req.body of
             Left err -> status "ignored" <$ (outcome "ignored" >> Log.logInfo "Ignoring GitHub PR event" err)
-            Right event -> ImpactReviews.receiveEvent Nothing event >>= \reception -> status "ok" <$ outcome (show reception)
+            Right event ->
+              ImpactReviews.receiveEvent Nothing event >>= \reception -> do
+                when (reception == ImpactReviews.Unmapped) $ Log.logAttention "Pull request not reviewed: its connected repository has no code mapping" (event.owner, event.repo, event.number)
+                when (req.body ^? key "action" . _String == Just "synchronize") $ ImpactReview.outdateReviewLabels event $ req.body ^.. key "pull_request" . key "labels" . values . key "name" . _String
+                when event.retargeted $ ImpactReview.reopenChecks event
+                status "ok" <$ outcome (show reception)
   where
     attr :: Otel.ToAttribute a => Text -> Maybe a -> Maybe (Text, Otel.Attribute)
     attr k = fmap ((k,) . Otel.toAttribute)
@@ -134,16 +144,19 @@ gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
     | otherwise -> errResp "missing repository" <$ Log.logAttention "Git webhook without a repository name" (Git.hostSlug host)
   Just fullName -> do
     let (ownerName, repoName) = Git.splitFullName fullName
+    ctx <- ask @Config.AuthContext
     syncs <- GitSync.getGitSyncsByRepo host ownerName repoName
-    outcomes <- forM syncs \sync -> case Git.verifyWebhook host sync.webhookSecret req of
+    -- The App signs with the configured secret; reading it here lets a rotation reach every installation.
+    let appSecret = maybeToRight Git.SecretNotConfigured $ guarded (not . T.null) ctx.config.githubAppWebhookSecret
+        secretFor sync = if isJust sync.installationId then Just <$> appSecret else Right sync.webhookSecret
+    outcomes <- forM syncs \sync -> case secretFor sync >>= \secret -> Git.verifyWebhook host secret req of
       Left err -> do
         Metrics.bump Metrics.gitWebhookRejections [("host", Otel.toAttribute $ Git.hostSlug host), ("reason", Otel.toAttribute $ rejectionReason err)]
         Log.logAttention "Git webhook signature validation failed" (Git.hostSlug host, fullName, Git.webhookRejectionMessage err)
         pure $ Left err
       Right () -> do
-        when (isNothing sync.webhookSecret) $ Log.logWarn "Git webhook accepted without a secret to verify against" (Git.hostSlug host, fullName)
+        when (isNothing sync.installationId && isNothing sync.webhookSecret) $ Log.logWarn "Git webhook accepted without a secret to verify against" (Git.hostSlug host, fullName)
         when (Git.isPushEvent host req.event && Git.webhookTargetsBranch host sync.branch req.body) do
-          ctx <- ask @Config.AuthContext
           whenJust (Git.parseWebhookRevision host req.body) $ void . GitSync.setAnnouncedRevision sync.id
           BackgroundJobs.enqueueJobs ctx [BackgroundJobs.GitSyncRepository sync.projectId sync.id]
           Log.logTrace "Triggered git sync from webhook" (sync.projectId, Git.hostSlug host, fullName)
@@ -160,10 +173,9 @@ gitWebhookPostH host _ req = case Git.parseWebhookRepo host req.body of
     -- A metric dimension, so a handful of labels rather than one per rejection.
     rejectionReason :: Git.WebhookRejection -> Text
     rejectionReason = \case
-      Git.SignatureMissing -> "missing"
-      Git.WebhookIdMissing -> "missing"
-      Git.TimestampMissing -> "missing"
+      Git.SignatureMissing; Git.WebhookIdMissing; Git.TimestampMissing -> "missing"
       Git.MalformedSecret -> "malformed_secret"
+      Git.SecretNotConfigured -> "secret_not_configured"
       Git.SignatureMismatch -> "invalid"
 
 
@@ -244,8 +256,7 @@ instance Outcome GitSyncRemoval where
   outcomeBody = toHtml
   outcomeRedirect = \case
     ChooseRepository pid -> Just $ urls.repositoriesGet pid Nothing Nothing
-    Disconnected _ -> Nothing
-    Kept _ -> Nothing
+    Disconnected _; Kept _ -> Nothing
 
 
 gitSyncSettingsDeleteH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done GitSyncRemoval))
@@ -337,7 +348,7 @@ gitSyncSettingsView GitSyncSettings{hostUrl, projectId = pid, sync = syncM, fail
     notConnectedView = do
       div_ [class_ "space-y-3"] do
         p_ [class_ "text-sm text-textWeak"] "Install the GitHub App to sync dashboards with your repository. Webhooks are configured automatically."
-        a_ [href_ (urls.githubAppInstall pid Nothing), class_ "btn btn-sm btn-primary gap-2"] do
+        a_ [href_ (urls.githubAppInstall pid Nothing Nothing), class_ "btn btn-sm btn-primary gap-2"] do
           faSprite_ "github" "regular" "w-3.5 h-3.5"
           "Install GitHub App"
 
@@ -575,11 +586,7 @@ repositoryDashboardPostH pid rid form = do
               conn <- hoistEither $ first Git.gitConnErrorMessage $ GitSync.credentialConn ctx.tenantManager account token
               ExceptT $ first (const "Could not detect the default branch. Enter a branch or check this account’s repository access.") <$> Git.fetchDefaultBranch conn (Git.RepoRef page.content.repository.owner page.content.repository.repo "HEAD")
             else pure $ T.strip form.branch
-        secret <-
-          if isJust account.installationId
-            then pure $ guarded (not . T.null) ctx.config.githubAppWebhookSecret
-            else Just . show <$> lift UUID.genUUID
-        lift $ GitSync.enableRepositoryDashboardSync pid rid cid branch (T.dropAround (== '/') $ T.strip $ fromMaybe "" form.pathPrefix) secret
+        lift $ GitSync.enableRepositoryDashboardSync pid rid cid branch (T.dropAround (== '/') $ T.strip $ fromMaybe "" form.pathPrefix)
       case result of
         Left err -> addRespHeaders page{content = page.content{setupError = Just err, form}}
         Right sync -> do
@@ -738,7 +745,8 @@ data RepoSelectForm = RepoSelectForm
 
 -- | Where connecting a GitHub account goes next: on to GitHub or back into the project, or a
 -- failure with a way back to the project (or to the project list when the attempt names none).
-data GitHubConnect = Continue Text Text | ConnectFailed (Maybe Projects.ProjectId) ConnectFailure
+-- A choice offers accounts that have the App already (name, link), then the link that installs it elsewhere.
+data GitHubConnect = Continue Text Text | ChooseInstallation (NonEmpty (Text, Text)) Text | ConnectFailed (Maybe (Projects.ProjectId, GitSync.InstallDest)) ConnectFailure
 
 
 data ConnectFailure = AppNotConfigured | AttemptMissing | AuthorizationFailed GitSync.InstallationError | ConnectionIncomplete
@@ -752,35 +760,70 @@ instance ToHtml GitHubConnect where
       meta_ [httpEquiv_ "refresh", content_ ("0;url=" <> url)]
       p_ [class_ "text-textWeak mb-4"] $ toHtml msg
       a_ [href_ url, class_ "text-textBrand underline"] "Continue"
-    ConnectFailed pidM failure -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
+    ChooseInstallation accounts installUrl -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
+      h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
+      p_ [class_ "text-sm text-textWeak"] "Your other projects already use these GitHub accounts. Choose one, or install the app on another account."
+      div_ [class_ "flex flex-wrap items-center gap-3"] do
+        forM_ accounts \(account, url) -> a_ [href_ url, class_ "btn btn-sm btn-primary gap-2"] do
+          faSprite_ "github" "regular" "h-4 w-4"
+          toHtml account
+        a_ [href_ installUrl, class_ "btn btn-sm btn-outline"] "Another GitHub account"
+    ConnectFailed origin failure -> div_ [class_ "mx-auto max-w-xl space-y-4 p-6"] do
       h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect GitHub"
       p_ [role_ "alert", class_ "text-sm text-textError"] $ toHtml @Text case failure of
         AppNotConfigured -> "GitHub user authorization is not configured. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET from the GitHub App's settings page (Client secrets → Generate a new client secret), add <HOST_URL>/github/callback as the App's callback URL, then restart Monoscope."
         AttemptMissing -> "This connection request is missing, expired, or already used. Return to Repositories and connect the account again."
         AuthorizationFailed err -> GitSync.installationErrorMessage err
-        ConnectionIncomplete -> "GitHub did not complete the connection. Return to Repositories and try again."
-      a_ [href_ (maybe urls.projects.listGet (\pid -> urls.repositoryConnectGet pid Nothing) pidM), class_ "btn btn-sm btn-ghost"] $ if isJust pidM then "Back to repository connections" else "Back to projects"
+        ConnectionIncomplete -> "GitHub did not complete the connection. Go back and try again."
+      let (url, label) = case origin of
+            Just (pid, GitSync.InstallOnboarding) -> (stepUrl pid Projects.AutoInstrument, "Back to project setup")
+            Just (pid, _) -> (urls.repositoryConnectGet pid Nothing, "Back to repository connections")
+            Nothing -> (urls.projects.listGet, "Back to projects")
+      a_ [href_ url, class_ "btn btn-sm btn-ghost"] $ toHtml @Text label
   toHtmlRaw = toHtml
 
 
 -- | Begin installation with an opaque state bound to the signed-in browser session.
-githubAppInstallH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx GitHubConnect))
-githubAppInstallH pid toM = do
+githubAppInstallH :: Projects.ProjectId -> Maybe Text -> Maybe Int64 -> ATAuthCtx (RespHeaders (PageCtx GitHubConnect))
+githubAppInstallH pid toM installationM = do
   requireGitWrite pid
   ctx <- ask @Config.AuthContext
   session <- Projects.getSession
   (_, _, bw) <- mkPageCtx pid
+  let dest = case toM of
+        Just "code" -> GitSync.InstallCode
+        Just "onboarding" -> GitSync.InstallOnboarding
+        _ -> GitSync.InstallSync
+      shell = if dest == GitSync.InstallOnboarding then bw{currProject = Nothing, hideNavbar = True} else bw
   addRespHeaders
-    . PageCtx bw{pageTitle = "Connect GitHub"}
+    . PageCtx shell{pageTitle = "Connect GitHub"}
     =<< if any T.null [ctx.config.githubClientId, ctx.config.githubClientSecret]
-      then pure $ ConnectFailed (Just pid) AppNotConfigured
-      else do
-        let dest = case toM of
-              Just "code" -> GitSync.InstallCode
-              Just "onboarding" -> GitSync.InstallOnboarding
-              _ -> GitSync.InstallSync
-        nonce <- GitSync.createInstallationAttempt session.persistentSession.id (GitSync.InstallationAttempt pid dest GitSync.InstallApp)
-        pure $ Continue "Continue to GitHub to choose the account and repositories." $ "https://github.com/apps/" <> ctx.config.githubAppName <> "/installations/new?state=" <> UUID.toText nonce
+      then pure $ ConnectFailed (Just (pid, dest)) AppNotConfigured
+      else case installationM of
+        -- Untrusted, like GitHub's own setup ID: the callback binds it only for the account's owner.
+        Just iid -> authorizeInstallation session.persistentSession.id pid dest iid
+        Nothing -> do
+          reusable <- GitSync.reusableInstallations session.user.id pid
+          nonce <- GitSync.createInstallationAttempt session.persistentSession.id (GitSync.InstallationAttempt pid dest GitSync.InstallApp)
+          let installUrl = "https://github.com/apps/" <> ctx.config.githubAppName <> "/installations/new?state=" <> UUID.toText nonce
+          pure
+            $ maybe
+              (Continue "Continue to GitHub to choose the account and repositories." installUrl)
+              (\accounts -> ChooseInstallation (second (urls.githubAppInstall pid toM . Just) <$> accounts) installUrl)
+            $ nonEmpty reusable
+
+
+githubCallbackUrl :: Config.EnvConfig -> Text
+githubCallbackUrl cfg = hostPath cfg.hostUrl $ urls.githubAppCallback Nothing Nothing Nothing Nothing
+
+
+-- | Send the user to GitHub to prove they own the installation before the project may use it.
+authorizeInstallation :: Projects.PersistentSessionId -> Projects.ProjectId -> GitSync.InstallDest -> Int64 -> ATAuthCtx GitHubConnect
+authorizeInstallation session pid dest iid = do
+  ctx <- ask @Config.AuthContext
+  nonce <- GitSync.createInstallationAttempt session $ GitSync.InstallationAttempt pid dest $ GitSync.AuthorizeApp iid
+  let escaped = decodeUtf8 . urlEncode True . encodeUtf8
+  pure $ Continue "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped (githubCallbackUrl ctx.config) <> "&state=" <> UUID.toText nonce
 
 
 githubAppCallbackH :: Maybe Int64 -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx GitHubConnect))
@@ -788,8 +831,6 @@ githubAppCallbackH instIdM _setupAction stateM codeM = do
   ctx <- ask @Config.AuthContext
   session <- Projects.getSession
   attemptM <- maybe (pure Nothing) (GitSync.consumeInstallationAttempt session.persistentSession.id) (stateM >>= rightToMaybe . parseUrlPiece)
-  let callback = hostPath ctx.config.hostUrl $ urls.githubAppCallback Nothing Nothing Nothing Nothing
-      escaped = decodeUtf8 . urlEncode True . encodeUtf8
   content <- case attemptM of
     Nothing -> pure $ ConnectFailed Nothing AttemptMissing
     Just attempt -> do
@@ -797,17 +838,18 @@ githubAppCallbackH instIdM _setupAction stateM codeM = do
       let installation = case attempt.step of GitSync.InstallApp -> instIdM; GitSync.AuthorizeApp iid -> Just iid
       case (installation, codeM) of
         (Just iid, Just code) ->
-          GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code callback iid <&> \case
-            Left err -> ConnectFailed (Just attempt.projectId) (AuthorizationFailed err)
-            Right () ->
-              let nextUrl = case attempt.destination of
-                    GitSync.InstallOnboarding -> urls.projects.onboading attempt.projectId (Just Projects.AutoInstrument)
-                    _ -> urls.repositoryConnectGet attempt.projectId Nothing
-               in Continue "GitHub account verified. Continuing setup." nextUrl
-        (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> do
-          nonce <- GitSync.createInstallationAttempt session.persistentSession.id attempt{GitSync.step = GitSync.AuthorizeApp iid}
-          pure $ Continue "Authorize your GitHub account to verify this installation." $ "https://github.com/login/oauth/authorize?client_id=" <> escaped ctx.config.githubClientId <> "&redirect_uri=" <> escaped callback <> "&state=" <> UUID.toText nonce
-        _ -> pure $ ConnectFailed (Just attempt.projectId) ConnectionIncomplete
+          GitSync.authorizeGitHubInstallation (encodeUtf8 ctx.config.apiKeyEncryptionSecretKey) attempt.projectId ctx.config.githubAppId ctx.config.githubClientId ctx.config.githubClientSecret code (githubCallbackUrl ctx.config) iid >>= \case
+            Left err -> pure $ ConnectFailed (Just (attempt.projectId, attempt.destination)) (AuthorizationFailed err)
+            Right () -> do
+              destination <-
+                if attempt.destination == GitSync.InstallOnboarding
+                  then do
+                    account <- find ((== Just iid) . (.installationId)) <$> GitSync.getGitHubCredentials attempt.projectId
+                    pure $ urls.projects.onboardingRepositories attempt.projectId ((.id) <$> account)
+                  else pure $ urls.repositoryConnectGet attempt.projectId Nothing
+              pure $ Continue "GitHub account verified. Continuing setup." destination
+        (Just iid, Nothing) | GitSync.InstallApp <- attempt.step -> authorizeInstallation session.persistentSession.id attempt.projectId attempt.destination iid
+        _ -> pure $ ConnectFailed (Just (attempt.projectId, attempt.destination)) ConnectionIncomplete
   addRespHeaders $ PageCtx (def :: BWConfig){sessM = Just session, pageTitle = "Connect GitHub", config = ctx.config} content
 
 
@@ -829,8 +871,7 @@ data SelectRejection = NoRepositorySelected | RepositoryListFailed Text | Reposi
 instance Refusal SelectRejection where
   refusalMessage = \case
     NoRepositorySelected -> "Select at least one repository"
-    RepositoryListFailed _ -> "Could not connect repositories"
-    RepositoryUnavailable _ -> "Could not connect repositories"
+    RepositoryListFailed _; RepositoryUnavailable _ -> "Could not connect repositories"
   refusalDetail = \case
     NoRepositorySelected -> Nothing
     RepositoryListFailed err -> Just err
@@ -876,7 +917,7 @@ githubAppSelectRepoH pid form = act do
       catMaybes <$> forM (toList selected) \(name, branch) -> do
         let (ownerVal, repoVal) = Git.splitFullName name
         case find (\s -> s.host == Git.GitHub && isNothing s.apiBase && s.owner == ownerVal && s.repo == repoVal) syncs of
-          Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds (guarded (not . T.null) ctx.config.githubAppWebhookSecret) (fromMaybe "" form.pathPrefix)
+          Nothing -> GitSync.insertGitHubSync encKey pid Git.GitHub Nothing ownerVal repoVal branch creds Nothing (fromMaybe "" form.pathPrefix)
           Just existing -> pure $ Just existing
     BackgroundJobs.enqueueJobs ctx $ map (BackgroundJobs.GitSyncRepository pid . (.id)) results
     pure $ SyncPanels [GitSyncSettings ctx.config.hostUrl pid (Just sync) Nothing | sync <- results]

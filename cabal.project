@@ -2,7 +2,7 @@ packages: .
           shared/
           cli/
           proto/
-with-compiler: ghc-9.12.2
+with-compiler: ghc-9.14.2
 multi-repl: True
 write-ghc-environment-files: always
 jobs: $ncpus
@@ -25,7 +25,7 @@ source-repository-package
 source-repository-package
   type: git
   location: https://github.com/tonyalaribe/odd-jobs.git
-  tag: abbe2b866c107c847733fd21edce7426f226cc2c
+  tag: ba88f995483a1103b5cbe7e77a2f1bc354438e52
   subdir: .
 
 source-repository-package
@@ -69,20 +69,6 @@ source-repository-package
   type: git
   location: https://github.com/google/ghc-source-gen.git
   tag: 79ecc01213131da03a7198fc377606ce72ac037a
-  subdir: .
-
--- kafka-effectful 0.3.0.0 (Eff KafkaConsumer/KafkaProducer effects for
--- hw-kafka-client). Pulled from git, not Hackage, because 0.3.0.0 — the only
--- release that supports hs-opentelemetry-api 1.0 — was published after our
--- pinned index-state (0.2.0.0 still wants otel-api 0.3.x).
--- Bumping this tag no longer needs a manual audit: runSharedKafkaProducer in
--- src/Pkg/Queue.hs now spells out every KafkaProducer constructor instead of
--- using a wildcard, so a newly-added op is a compile error there (and in the
--- Kafka mock in Opentelemetry.IngestionSpec) rather than a runtime panic in production.
-source-repository-package
-  type: git
-  location: https://github.com/shinzui/kafka-effectful.git
-  tag: f9e1eb14e6e769754130aabc6027ebc3e32e380b
   subdir: .
 
 -- Fork of iand675's 484370c plus one commit: http-client records a low-cardinality error.type
@@ -162,6 +148,12 @@ source-repository-package
   type: git
   location: https://github.com/awkward-squad/hasql-interpolate
   tag: 8a13a8b06babc569ffd216fd9561aae58818b66f
+
+-- hasql-interpolate's parser; no release builds with GHC 9.14 (0.1.5.0 needs three GHC API updates).
+source-repository-package
+  type: git
+  location: https://github.com/tonyalaribe/ghc-hs-meta
+  tag: a8d2deb8ffbcdbf6fac66b2c86adfc4019a60681
 
 constraints:
   streamly ^>=0.10.0,

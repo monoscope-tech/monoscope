@@ -5,23 +5,19 @@
 module BackgroundJobsSpec (spec) where
 
 import BackgroundJobs qualified
-import Codec.Compression.GZip qualified as GZip
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar (isEmptyMVar)
 import Control.Concurrent.STM (check)
 import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, getMaskingState, throwIO, uninterruptibleMask_)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.QQ (aesonQQ)
-import Data.Aeson.Types qualified as AET
-import Data.ByteString qualified as BS
-import Data.ByteString.Base64.URL qualified as B64URL
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
+import Data.Effectful.Wreq (runHTTPRecord)
 import Data.HashMap.Strict qualified as HM
-import Data.List (lookup)
 import Data.Pool (withResource)
 import Data.Text qualified as T
-import Data.Time (UTCTime (..), addUTCTime, fromGregorian)
+import Data.Time (UTCTime (..), addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
@@ -31,31 +27,27 @@ import Effectful (runEff)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Ki qualified
+import Log (LogLevel (..))
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.Issues qualified as Issues
-import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.Containers qualified as Containers
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Network.HTTP.Types.URI (parseQueryText, urlDecode)
 import OddJobs.Job qualified as OddJobs
 import OddJobs.Types (pgEventName)
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pages.BodyWrapper (PageCtx (..))
-import Pages.LogExplorer.Log qualified as Log
 import Pages.Projects qualified as ProjectPages
-import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.EmailTemplates qualified as Email
 import Pkg.ExtractionWorker qualified as ExtractionWorker
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), defSqlQueryCfg, parseQueryToAST, parseQueryToComponents)
 import Pkg.TestUtils
 import Servant qualified
 import System.Config qualified as Config
-import System.Posix.Signals (Handler (Ignore), installHandler, sigINT, sigTERM)
+import System.Environment (setEnv, unsetEnv)
+import System.Posix.Signals (Handler (Ignore), installHandler, raiseSignal, sigINT, sigTERM)
 import System.Server qualified as Server
 import System.Timeout qualified as Timeout
-import UnliftIO.Async (cancel, concurrently, wait, withAsync)
+import UnliftIO.Async (cancel, wait, withAsync)
 import UnliftIO.Exception (bracket, finally, tryAny)
 
 
@@ -78,6 +70,15 @@ spec = around withTestResources do
         when (deadline /= 0) $ outcome `shouldSatisfy` isRight
         attempts `shouldReturn` before + 1
 
+  it "longQueue_doesNotReclaimAnActiveFixAfterOneHour" \tr -> do
+    dbExec tr "DELETE FROM background_jobs_long" ()
+    dbExec tr "INSERT INTO background_jobs_long (run_at, status, payload, locked_at, locked_by) VALUES (now() - interval '75 minutes', 'locked', '{}', now() - interval '75 minutes', 'busy')" ()
+    threads <- newIORef mempty
+    let config = BackgroundJobs.longJobsConfig $ BackgroundJobs.jobsWorkerConfig tr.trLogger tr.trATCtx tr.trTracerProvider Nothing
+        worker = config{OddJobs.cfgJobRunner = const pass}
+    started <- runReaderT (OddJobs.pollRunJob "other" Nothing) $ OddJobs.RunnerEnv worker threads
+    traverse wait started `shouldReturn` Nothing
+
   it "extractionDrain_finishesBeforeTheServerCancelsWorkers" \_ -> do
     events <- newIORef ([] :: [Text])
     entered <- newEmptyMVar
@@ -88,7 +89,7 @@ spec = around withTestResources do
       (traverse_ \(signal, previous) -> void $ installHandler signal previous Nothing)
       \_ ->
         Server.awaitShutdown
-          (const pass)
+          (\_ _ -> pass)
           False
           Server.ShutdownPlan
             { services = [takeMVar entered]
@@ -97,13 +98,21 @@ spec = around withTestResources do
             }
     readIORef events `shouldReturn` ["drain finished", "worker stopped"]
 
+  it "serverShutdown_sigtermIsRoutineNotAttention" \_ -> do
+    logged <- newIORef ([] :: [(LogLevel, Text)])
+    Server.awaitShutdown
+      (\level msg -> modifyIORef' logged (<> [(level, msg)]))
+      False
+      Server.ShutdownPlan{services = [raiseSignal sigTERM >> forever (threadDelay maxBound)], workers = [], drainWorkers = pass}
+    readIORef logged `shouldReturn` [(LogInfo, "SIGINT/SIGTERM received; shutting down")]
+
   it "serverStartup_failureRetiresAlreadyStartedWorkers" \_ -> do
     release <- newEmptyMVar
     escaped <- newEmptyMVar
     outcome <-
       tryAny
         $ Server.awaitShutdown
-          (const pass)
+          (\_ _ -> pass)
           False
           Server.ShutdownPlan
             { workers = [takeMVar release >> putMVar escaped ()]
@@ -126,7 +135,7 @@ spec = around withTestResources do
             }
     Timeout.timeout
       5_000_000
-      ( withAsync (Server.awaitShutdown (const pass) False plan) \server -> do
+      ( withAsync (Server.awaitShutdown (\_ _ -> pass) False plan) \server -> do
           takeMVar entered `shouldReturn` Unmasked
           cancel server
           takeMVar stopped
@@ -187,8 +196,7 @@ spec = around withTestResources do
     shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
     let span' = ExtractionWorker.BufferedSpan{eventId = testPid.toText, spanCtxId = "0000000000000001", traceId = "00000000000000000000000000000001", timestamp = frozenTime, summary = "queued span", isError = False}
         task pid = ExtractionWorker.DrainFlushTask{projectId = pid, serviceName = "queued", spans = [span'], flushedAt = frozenTime}
-    -- One project may hold only half the queue, so two fill it.
-    for_ [testPid, UUIDId (UUID.fromWords 1 2 3 4)] \pid -> replicateM_ 16 $ atomically (ExtractionWorker.enqueueWork shard.drainFlushQ (task pid)) `shouldReturn` True
+    for_ [1 .. 32] \n -> atomically (ExtractionWorker.enqueueWork shard.drainFlushQ (task $ UUIDId $ UUID.fromWords 1 2 3 n)) `shouldReturn` True
     let refill = ExtractionWorker.appendBufferedSpans shard testPid 100 frozenTime worker.droppedFlushTasks [("service-" <> show n, span') | n <- [1 :: Int .. 40]]
     refill
     atomically $ writeTVar worker.lifecycle ExtractionWorker.Draining
@@ -208,8 +216,34 @@ spec = around withTestResources do
     readIORef worker.droppedFlushTasks `shouldReturn` 40
     HM.null <$> readIORef shard.drainBuffers `shouldReturn` True
 
+  -- extractionQueue_twoBusyProjects_refuseAThird: each could hold half the queue, so two filled it.
+  it "extraction queues keep room for a project holding nothing, and one project may hold half" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let pid = UUIDId . UUID.fromWords 1 2 3
+        offer p = atomically $ ExtractionWorker.enqueueWork shard.drainFlushQ ExtractionWorker.DrainFlushTask{projectId = p, serviceName = "s", spans = [], flushedAt = frozenTime}
+    replicateM 17 (offer $ pid 1) `shouldReturn` (replicate 16 True <> [False])
+    replicateM_ 16 $ offer $ pid 2
+    offer (pid 3) `shouldReturn` True
+
+  -- drainBuffers_futureTimestamps_escapeTheBound: a buffer aged from its spans' own times, and the bound gave up at
+  -- the first refused flush, so spans dated ahead stayed in memory.
+  it "drain buffers age from arrival, and the span bound holds while the flush queue is full" \_ -> do
+    worker <- ExtractionWorker.initWorkerState @() 1 8
+    shard <- maybe (fail "missing extraction shard") pure (worker.shards V.!? 0)
+    let ahead = ExtractionWorker.BufferedSpan{eventId = "e", spanCtxId = "s", traceId = "t", timestamp = addUTCTime 3600 frozenTime, summary = "ahead", isError = False}
+        buffer pid n = ExtractionWorker.appendBufferedSpans shard pid 1000 frozenTime worker.droppedFlushTasks [("service-" <> show i, ahead) | i <- [1 .. n :: Int]]
+        held = sum . map (.spanCount) . HM.elems <$> readIORef shard.drainBuffers
+    buffer testPid 1
+    ExtractionWorker.collectAgedFlushes worker 60 (addUTCTime 120 frozenTime)
+    held `shouldReturn` 0
+    buffer testPid 40
+    ExtractionWorker.enforceBufferBound worker 10 frozenTime
+    held `shouldReturn` 10
+    readIORef worker.droppedFlushTasks >>= (`shouldSatisfy` (> 0))
+
   -- restartedWorker_releasesItsOwnLocks (2026-11-27): a restarted worker keeps its odd-jobs name, and its jobs
-  -- from before the restart stayed locked for the hour-long job timeout, stalling every review waiting on them.
+  -- from before the restart stayed locked for the job timeout, stalling every review waiting on them.
   -- restartedWorker_releasesItsReviewLeases (2026-11-28): the reviews it was running kept their thread leases for
   -- 50 minutes, and the project's two-review cap held every other review of the project queued behind them.
   it "a restarted worker requeues the long jobs and review leases it held, and leaves other workers' alone" \tr -> do
@@ -233,7 +267,8 @@ spec = around withTestResources do
         sweep = clearNotified >> fst <$> captureNotifs tr (BackgroundJobs.sweepErrorSubscriptions testPid)
         delivered = sort . map (\case EmailNotification e -> e.receiver; SlackNotification{} -> "slack"; n -> show n) <$> sweep
         -- The incident is already open, so Slack gets a thread reply and its root edit, in one run.
-        alerted = delivered `shouldReturn` ["hello@monoscope.tech", "slack", "slack", "test@monoscope.tech"]
+        -- droppedRecipient_stillGotErrorEmails: test@monoscope.tech is a member off the recipient list, and was mailed anyway.
+        alerted = delivered `shouldReturn` ["hello@monoscope.tech", "slack", "slack"]
     -- The orphan state seen in prod (last_notified_at NULL) is swept, and stamped so the next tick doesn't double-fire.
     alerted
     dbOne @_ @Int tr [sql|SELECT COUNT(*)::INT FROM apis.error_patterns WHERE project_id = ? AND last_notified_at IS NOT NULL|] (Only testPid) `shouldReturn` 1
@@ -251,26 +286,34 @@ spec = around withTestResources do
     sweep `shouldReturn` []
     advanceMinutes tr 61
     alerted
-    runTestBgNoReset tr BackgroundJobs.expireLapsedAcks
+    runTestBgNoReset tr $ BackgroundJobs.expireLapsedAcks >> BackgroundJobs.runSlackIncidentDeliveries
     dbQuery tr [sql|SELECT i.acknowledged_at IS NULL, EXISTS (SELECT 1 FROM apis.issue_activity_log a WHERE a.issue_id = i.id AND a.event = 'ack_expired') FROM apis.issues i WHERE i.id = ?|] (Only issueId)
       `shouldReturn` [(True, True)]
 
     -- "Notify every N" died once its pattern was a day old: project selection bounded every row by created_at.
     -- created_at is compared against SQL now(), the cadence against the app clock.
-    let later = addUTCTime 3660 frozenTime
+    -- A minute past the alert above: the same instant would be the same incident event.
+    let later = addUTCTime 3720 frozenTime
     dbExec tr [sql|UPDATE apis.error_patterns SET created_at = now() - interval '3 days', subscribed = TRUE, notify_every_minutes = 30, last_notified_at = ? WHERE project_id = ?|] (addUTCTime (-3600) later, testPid)
     (subscribed, _) <- runTestBackgroundWithNotifications later tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationSweep later
     -- The reminder's thread reply and its root edit.
     [sd.threadTs | SlackNotification sd <- subscribed] `shouldSatisfy` \ts -> length ts == 2 && length (filter isJust ts) == 1
+    let mailed ns = [e.receiver | EmailNotification e <- ns]
+    mailed subscribed `shouldBe` ["hello@monoscope.tech"]
 
     -- Unsubscribed reminders for a recurring error decay: daily in its first week, weekly after, never past 30 days.
+    -- errorReminders_mailedEachTime: they outnumbered new-error alerts, 250 to 228 in two weeks (2026-12-26). Slack
+    -- hears of each; email lists the error once in the daily digest.
     hash <- dbOne @_ @Text tr [sql|SELECT target_hash FROM apis.issues WHERE id = ?|] (Only issueId)
     let remindAt t (ageDays, sinceHours) = do
           dbExec tr [sql|UPDATE apis.error_patterns SET subscribed = FALSE, state = 'ongoing', created_at = ?, last_notified_at = ? WHERE project_id = ? AND hash = ?|] (addUTCTime (-(ageDays * 86400)) t, addUTCTime (-(sinceHours * 3600)) t, testPid, hash)
           dbExec tr [sql|INSERT INTO apis.error_hourly_stats (project_id, error_id, hour_bucket, event_count, user_count) SELECT project_id, id, date_trunc('hour', ?::timestamptz), 1, 1 FROM apis.error_patterns WHERE project_id = ? AND hash = ? ON CONFLICT DO NOTHING|] (t, testPid, hash)
-          void $ runTestBackgroundWithNotifications t tr.trLogger tr.trATCtx (BackgroundJobs.notifyErrorSubscriptions testPid (V.singleton hash))
-          (== Just t) <$> dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.error_patterns WHERE project_id = ? AND hash = ?|] (testPid, hash)
-    zipWithM remindAt [addUTCTime (fromIntegral h * 3600) later | h <- [2 :: Int ..]] [(3, 25), (10, 25), (10, 169), (31, 169)] `shouldReturn` [True, False, True, False]
+          (sent, ()) <- runTestBackgroundWithNotifications t tr.trLogger tr.trATCtx (BackgroundJobs.notifyErrorSubscriptions testPid (V.singleton hash))
+          (,mailed sent,not $ null [() | SlackNotification _ <- sent]) . (== Just t) <$> dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.error_patterns WHERE project_id = ? AND hash = ?|] (testPid, hash)
+    zipWithM remindAt [addUTCTime (fromIntegral h * 3600) later | h <- [2 :: Int ..]] [(3, 25), (10, 25), (10, 169), (31, 169)] `shouldReturn` [(True, [], True), (False, [], False), (True, [], True), (False, [], False)]
+    title <- dbOne @_ @Text tr [sql|SELECT title FROM apis.issues WHERE id = ?|] (Only issueId)
+    (digest, ()) <- runTestBackgroundWithNotifications later tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationDigest later
+    [(e.receiver, T.count ("Still firing: " <> title) e.htmlBody) | EmailNotification e <- digest] `shouldBe` [("hello@monoscope.tech", 1)]
 
     -- One Warp transport error from different stacks groups to one pattern.
     let warp = "Warp: Client closed connection prematurely"
@@ -291,8 +334,32 @@ spec = around withTestResources do
     send `shouldReturn` []
     notified `shouldReturn` Nothing
     endpointAlerts True
-    length <$> send `shouldReturn` 3
+    map (\case SlackNotification{} -> "slack"; n -> show n) <$> send `shouldReturn` ["slack" :: Text]
     isJust <$> notified `shouldReturn` True
+
+  -- newEndpoints_mailedEveryMemberPerBatch: each discovery batch mailed every member, up to ten mails an hour.
+  it "new endpoints reach email as one digest a day, sent only to the project's alert recipients" \tr -> do
+    runTestBg frozenTime tr pass
+    dbExec tr [sql|UPDATE projects.projects SET endpoint_alerts = TRUE, error_alerts = FALSE WHERE id = ?|] (Only testPid)
+    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+    let mails ns = [(e.receiver, e.htmlBody) | EmailNotification e <- ns]
+        discover path = do
+          iid <- dbOne @_ @Issues.IssueId tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, endpoint_hash) VALUES (?, 'api_change', ?, ?, ?) RETURNING id|] (testPid, path, path, path)
+          mails . fst <$> captureNotifs tr (BackgroundJobs.sendNewEndpointAlerts testPid path [(iid, Email.EndpointAlertRow{label = path, host = Just "api.example.com", service = Nothing, environment = Nothing})])
+        digest = mails . fst <$> captureNotifs tr (Time.currentTime >>= BackgroundJobs.runNotificationDigest)
+        listing sent = [(to, [path | path <- ["GET /one", "GET /two", "GET /three"], path `T.isInfixOf` body]) | (to, body) <- sent]
+    traverse discover ["GET /one", "GET /two"] `shouldReturn` [[], []]
+    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /one", "GET /two"])]
+    advanceMinutes tr 61
+    discover "GET /three" `shouldReturn` []
+    digest `shouldReturn` []
+    advanceMinutes tr (24 * 60)
+    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /three"])]
+    digest `shouldReturn` []
+    -- With email switched off nothing is queued to arrive later.
+    dbExec tr [sql|UPDATE projects.teams SET disabled_channels = '{email}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+    void $ discover "GET /four"
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.notification_digest_queue WHERE project_id = ? AND sent_at IS NULL|] (Only testPid) `shouldReturn` 0
 
   it "notification budget: 20 per hour, held for the hour, reset by the next, overflow digested on the test clock" \tr -> do
     let consume = runTestBgNoReset tr $ Time.currentTime >>= BackgroundJobs.consumeNotificationToken testPid
@@ -317,9 +384,12 @@ spec = around withTestResources do
   it "admin daily summary posts its New Issues and Active Users sections" \tr -> do
     dbExec tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, created_at) VALUES (?, 'runtime_exception', 'summary probe', 'summary-probe', ?)|] (testPid, frozenTime)
     dbExec tr [sql|UPDATE users.persistent_sessions SET updated_at = ?|] (Only frozenTime)
-    (posts, ()) <- runTestBgRecordingHTTP frozenTime tr $ BackgroundJobs.processBackgroundJob tr.trATCtx BackgroundJobs.MonoscopeAdminDaily
-    let body = T.concat [decodeUtf8 b | (_, b) <- posts]
+    body <- T.concat <$> opsMessages tr BackgroundJobs.MonoscopeAdminDaily
     map (`T.isInfixOf` body) ["**New Issues**", "**Active Users**"] `shouldBe` [True, True]
+
+  it "announces a new project to the ops Slack channel" \tr -> do
+    msgs <- opsMessages tr $ BackgroundJobs.AnnounceNewProject (UUIDId UUID.nil) testPid "Ada Lovelace" ["Go"] "search"
+    msgs `shouldSatisfy` any (\m -> all (`T.isInfixOf` m) ["Ada Lovelace", "**Stack**: Go", "/p/" <> testPid.toText])
 
   -- Telemetry went TF-only, leaving Postgres's copies empty: the audit counted ingested rows there
   -- and flagged every paid project as 100% drift, every day.
@@ -333,12 +403,11 @@ spec = around withTestResources do
         [sql|CREATE SCHEMA audit_tf; CREATE TABLE audit_tf.otel_logs_and_spans (project_id text, timestamp timestamptz, message_size_bytes bigint); CREATE TABLE audit_tf.otel_metrics (LIKE audit_tf.otel_logs_and_spans);
                                  INSERT INTO audit_tf.otel_logs_and_spans SELECT ?, ? FROM generate_series(1, 1000); SELECT current_database()|]
         (pid.toText, addUTCTime (-3600) frozenTime)
-    host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
-    bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
+    connInfo <- testConnInfo
+    bracket (mkHasqlPool 1 $ PGS.postgreSQLConnectionString (connInfo $ toString db) <> " options='-c search_path=audit_tf'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
           tfOnly = tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}}
-      (posts, ()) <- runTestBgRecordingHTTP frozenTime tfOnly $ BackgroundJobs.processBackgroundJob tfOnly.trATCtx BackgroundJobs.UsageAuditReport
-      T.concat [decodeUtf8 b | (_, b) <- posts] `shouldNotSatisfy` T.isInfixOf "audit-tf-only"
+      opsMessages tfOnly BackgroundJobs.UsageAuditReport >>= (`shouldNotSatisfy` any (T.isInfixOf "audit-tf-only"))
 
   -- Share links keep 30d + 48h grace; replay data (no BYO bucket) keeps 30d. Both cut on the test clock.
   it "retention expires share events after 32 days and replay data after 30" \tr -> do
@@ -355,6 +424,16 @@ spec = around withTestResources do
     expireAfter 29 `shouldReturn` (1, 1)
     expireAfter 2 `shouldReturn` (1, 0)
     expireAfter 2 `shouldReturn` (0, 0)
+
+  it "telemetry expires only for the demo and plans that advertise 30 days, never for a project on its own bucket" \tr -> do
+    pids <- forM @[] [("free", False), ("GraduatedPricing", False), ("Bring nothing", False), ("Free", True), ("SystemsPricing", False), ("Open Source", False), ("Some future plan", False)] \(plan, ownBucket) -> do
+      pid <- createTestProject tr $ "retention-" <> plan <> show ownBucket
+      dbExec tr [sql|UPDATE projects.projects SET payment_plan = ?, s3_bucket = CASE WHEN ? THEN '{}'::jsonb END WHERE id = ?|] (plan :: Text, ownBucket, pid)
+      dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 1, ?)|] (pid, frozenTime)
+      pure pid
+    dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 1, ?)|] (Projects.demoProjectId, frozenTime)
+    expiring <- runTestBg frozenTime tr Projects.thirtyDayRetentionProjects
+    filter (`elem` expiring) (Projects.demoProjectId : pids) `shouldBe` Projects.demoProjectId : take 3 pids
 
   it "auto-provision creates a dashboard per detected namespace once, adopts a manual one, and respects deletion" \tr -> do
     let seedMetric name = dbExec tr [sql|INSERT INTO otel_metrics_meta (project_id, metric_name, metric_type, first_seen_at, last_seen_at, first_timestamp, last_timestamp) VALUES (?, ?, 'SUM', now(), now(), now(), now()) ON CONFLICT DO NOTHING|] (testPid, name :: Text)
@@ -395,6 +474,18 @@ spec = around withTestResources do
     let disabled = tr.trATCtx{Config.config = tr.trATCtx.config{Config.enableBackgroundJobs = False, Config.enableDailyJobScheduling = False}}
     Timeout.timeout 1_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger disabled tr.trTracerProvider) `shouldReturn` Just ()
     dailyJobs `shouldReturn` 2
+
+  -- jobQueues_long_leavesTheGeneralQueueToTheApp (2026-12-12): the review worker also ran general jobs,
+  -- sometimes on a lagging image, and their cron check-ins vanished whenever its telemetry did.
+  it "jobQueues_long_leavesTheGeneralQueueToTheApp" \tr -> do
+    dbExec tr [sql|INSERT INTO background_jobs (run_at, status, payload) VALUES (now() - interval '1 minute', 'queued', '{"tag": "ExpireShareEvents"}')|] ()
+    -- With no VM slots (a web replica) and the general runner skipped, init has nothing to run and
+    -- returns; JQAll would block in the general runner and claim the job.
+    let longOnly = tr.trATCtx{Config.config = tr.trATCtx.config{Config.jobQueues = Config.JQLong}}
+    bracket_ (setEnv "IMPACT_REVIEW_VM_SLOTS" "0,0,0") (unsetEnv "IMPACT_REVIEW_VM_SLOTS")
+      $ Timeout.timeout 5_000_000 (BackgroundJobs.jobsWorkerInit tr.trLogger longOnly tr.trTracerProvider)
+      `shouldReturn` Just ()
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'ExpireShareEvents' AND status = 'queued'|] () `shouldReturn` 1
 
   -- A session lock taken and released by separate pool checkouts only worked while both landed on
   -- one server session; a lost unlock would skip every later day, usage metering included.
@@ -501,6 +592,15 @@ spec = around withTestResources do
     readIORef attempts `shouldReturn` 1
     attemptAt 480
     readIORef attempts `shouldReturn` 2
+
+
+-- | Markdown a background job posted to the ops Slack webhook.
+opsMessages :: TestResources -> BackgroundJobs.BgJobs -> IO [Text]
+opsMessages tr job = do
+  runTestBg frozenTime tr pass
+  ref <- newIORef []
+  (ns, ()) <- runTestBackgroundWithHTTP (runHTTPRecord ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ BackgroundJobs.processBackgroundJob tr.trATCtx job
+  pure [m | SlackNotification SlackData{webhookUrl = Just "https://hooks.slack.test/ops", payload = AE.Object o} <- ns, Just (AE.String m) <- [KM.lookup "text" o]]
 
 
 -- Round-trips the real settings form so the toggle is written the way the UI writes it.

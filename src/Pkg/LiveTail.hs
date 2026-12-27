@@ -492,8 +492,7 @@ matchesFor subs rec = partitionEithers (mapMaybe decide subs)
     -- Matched exhaustively rather than by guard + `otherwise`, so a further Scope or
     -- SignalKind inherits no answer silently — it fails to compile until decided.
     decide cs = bool Nothing (verdict cs) case cs.sub.scope of
-      AllSignals _ -> True
-      LogTail _ SKAny -> True
+      AllSignals _; LogTail _ SKAny -> True
       LogTail _ SKLogs -> isLog
       LogTail _ SKSpans -> isSpan
 

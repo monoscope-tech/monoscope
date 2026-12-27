@@ -64,6 +64,7 @@ module Pkg.Parser.Stats (
   QueryError (..),
   queryErrorText,
   definedNames,
+  maxKqlLength,
   seriesLeaves,
   seriesSourceSQL,
   seriesBinsSQL,
@@ -79,6 +80,7 @@ import Data.Aeson qualified as AE
 import Data.Char (isAlphaNum, isDigit, isSpace)
 import Data.Generics.Product (typed)
 import Data.List (lookup, partition)
+import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Builder.Linear (fromText, runBuilder)
@@ -1516,14 +1518,15 @@ transformAST = reorderSections . combineWheres . markPostSummarizeFilters . fold
     -- repeated name projects one column twice, which DataFusion refuses to plan.
     -- Names the user chose are reserved first and never change; only defaults take a suffix.
     uniqueAggNames = \case
-      SummarizeCommand aggs by -> SummarizeCommand (snd $ mapAccumL rename (S.fromList $ mapMaybe (view (typed @(Maybe Text))) aggs) aggs) by
+      SummarizeCommand aggs by -> SummarizeCommand (snd $ mapAccumL rename (S.fromList $ mapMaybe (view (typed @(Maybe Text))) aggs, mempty) aggs) by
       s -> s
-    rename taken a = case view (typed @(Maybe Text)) a of
-      Just _ -> (taken, a)
+    -- Taken names stay taken, so each default name resumes at the suffix after its last one.
+    rename (taken, next) a = case view (typed @(Maybe Text)) a of
+      Just _ -> ((taken, next), a)
       Nothing ->
         let n = defaultAlias a
-            fresh = fromMaybe n $ find (`S.notMember` taken) (n : [n <> show i | i <- [1 :: Int ..]])
-         in (S.insert fresh taken, if fresh == n then a else set (typed @(Maybe Text)) (Just fresh) a)
+            (i, fresh) = fromMaybe (0, n) $ find ((`S.notMember` taken) . snd) [(k, if k == 0 then n else n <> show k) | k <- [M.findWithDefault (0 :: Int) n next ..]]
+         in ((S.insert fresh taken, M.insert n (i + 1) next), if i == 0 then a else set (typed @(Maybe Text)) (Just fresh) a)
     -- An extend after a summarize computes from its aggregates, so it becomes part
     -- of that summarize with the names it reads inlined — first, because a
     -- time-series chart draws the first aggregation. Left as an extend,
@@ -1645,6 +1648,11 @@ data QueryError = QueryError {message :: Text, column :: Int, width :: Int, hint
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
+-- | The most KQL one query may hold, in characters.
+maxKqlLength :: Int
+maxKqlLength = 65536
+
+
 -- | 'parseQueryToAST' with the failure position kept.
 --
 -- The first argument is the source the /caller/ has already decided on — the
@@ -1695,14 +1703,23 @@ data QueryError = QueryError {message :: Text, column :: Int, width :: Int, hint
 --
 -- >>> parseQueryDiagnosed Nothing "summarize max(duration) by bin(timestamp, 1m) | summarize min(max_duration)"
 -- Left (QueryError {message = "A query can have only one summarize", column = 49, width = 9, hint = Just "Put every aggregation in one summarize, e.g. summarize max(duration), min(duration) by bin_auto(timestamp)"})
+-- >>> isLeft (parseQueryDiagnosed Nothing "| summarize O'Neil=count() by bin_auto(timestamp)")
+-- True
 --
 -- >>> parseQueryDiagnosed Nothing "attribute contains \"x\""
 -- Left (QueryError {message = "Unknown field \"attribute\"", column = 1, width = 9, hint = Just "Did you mean \"attributes\"?"})
 -- >>> (.column) <$> either Just (const Nothing) (parseQueryDiagnosed Nothing "kind == \"a\" and attribut contains \"x\"")
 -- Just 17
 parseQueryDiagnosed :: Maybe Sources -> Text -> Either QueryError [Section]
-parseQueryDiagnosed srcM (T.strip -> q) = do
+parseQueryDiagnosed srcM raw@(T.strip -> q) = do
+  let tooLarge what = Left QueryError{message = what <> " is too large; the limit is " <> show maxKqlLength <> " characters", column = 1, width = 1, hint = Nothing}
+  when (T.compareLength raw maxKqlLength > EQ) $ tooLarge "The query"
   ast <- first (renderParseError q) (parse parseQuery "" q)
+  -- An extend that reads another inlines it, so a short chain can stand for a tree no later pass
+  -- could finish walking. Written out in full, a query has fewer fields and values than characters.
+  let spend = get >>= \left -> guard (left > 0) *> put (left - 1)
+      value = \case Field{} -> pass; _ -> spend
+  when (isNothing $ execStateT (traverseAst (<$ spend) value id [s | s@SummarizeCommand{} <- ast]) maxKqlLength) $ tooLarge "The query, with its extends expanded,"
   -- Point at the offending token; T.breakOn finds its first occurrence, which
   -- is where a reader looks even if the name repeats later.
   let at (tok, msg, hint) = let before = fst (T.breakOn tok q) in QueryError{message = msg, column = T.length before + 1, width = T.length tok, hint}
@@ -1793,10 +1810,18 @@ renderParseError q bundle =
 -- >>> isRight (parseQueryToAST "summarize countif(coalesce(attributes.http.response.status_code, 0) >= 500)")
 -- True
 --
+-- @*@ names every field only inside @count(*)@; in a filter it reached TimeFusion as a column, @*::text ~* …@,
+-- which it cannot parse (an agent's MCP search, 2026-12-22):
+-- >>> first (.message) $ parseQueryDiagnosed Nothing "* has \"Brand context is too large\""
+-- Left "\"*\" is not a field"
+-- >>> isRight (parseQueryDiagnosed Nothing "\"Brand context is too large\" | summarize count(*)")
+-- True
+--
 -- Returns the identifier (so callers can locate it in the query), the message and a hint.
 unknownField :: [Section] -> Maybe (Text, Text, Maybe Text)
-unknownField sections = listToMaybe (mapMaybe check (collectSubjects sections))
+unknownField sections = listToMaybe (starFilter <> mapMaybe check (collectSubjects sections))
   where
+    starFilter = [("*", "\"*\" is not a field", Just "To search all text, write the value alone, e.g. \"timeout\"") | any (\(Subject _ root _) -> root == "*") (collectSubjects (filter (isJust . sectionExpr) sections))]
     -- Metrics read a different table, so they are checked against a different
     -- column set — not skipped. Skipping is what shipped `level == …` to
     -- TimeFusion as an unplannable `No field named level` (2026-08-30).

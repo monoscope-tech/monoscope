@@ -427,3 +427,65 @@ test("a dashboard reached by boosted nav from Home hydrates its grid", async ({ 
   expect(await page.locator(ROOT_ITEMS).first().evaluate((el: any) => Boolean(el.gridstackNode))).toBe(true);
   expect(errors).toEqual([]);
 });
+
+// Regression: RUM and Product Analytics both have a "sessions" tile. The morph carried RUM's over and
+// its old grid then wrote its old position back, so the group wrapped and pushed the page down.
+// Regression: both pickers were required though the queries read an empty one as "all", and a refresh
+// onto the same grid lost the classes and sizes GridStack had set, so every widget shrank to a sliver.
+test("optional variables can stay empty, and widgets keep their size when a variable or the environment changes", async ({ page }) => {
+  await page.goto(`/p/${DEMO_PROJECT}/llm/dashboard`);
+  const sizes = () => page.$$eval(ROOT_ITEMS, els => els.map(e => { const r = e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+  await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
+  await expect.soft(page.locator(ROOT_GRID).getByText("Choose")).toHaveCount(0);
+  const before = await sizes();
+  expect(before[0][0]).toBeGreaterThan(600);
+  await page.evaluate(() => { const url = new URL(location.href); url.searchParams.set("var-service", "checkout"); history.pushState({}, "", url); window.dispatchEvent(new Event("update-query")); });
+  await page.waitForTimeout(1500);
+  expect.soft(await sizes()).toEqual(before);
+  await page.evaluate(() => { document.addEventListener("htmx:after:swap", () => { (window as any).__swapped = true; }); (window as any).setQueryParamAndReload("env", "staging"); });
+  await page.waitForFunction(() => (window as any).__swapped);
+  await page.waitForTimeout(1000);
+  expect(await sizes()).toEqual(before);
+});
+
+test("a dashboard entered from another one lays out as it does on a full load", async ({ page }) => {
+  const layout = () => page.locator(`${ROOT_GRID}.grid-stack-initialized .grid-stack-item`).evaluateAll((els: any[]) =>
+    els.map((el) => [el.id, ...["x", "y", "w", "h"].map((k) => el.gridstackNode?.[k])].join()).sort());
+  await page.goto(`/p/${DEMO_PROJECT}/rum`);
+  await page.waitForSelector(`${ROOT_GRID}.grid-stack-initialized`);
+  // Only RUM has a variable picker, taller than its tabs: it must not set where the page starts.
+  const pageTop = () => page.locator("#dashboardPage").evaluate((el) => el.getBoundingClientRect().top);
+  const top = await pageTop();
+  await page.locator('#main-sidenav a.main-nav-link[aria-label="Product Analytics"]').click();
+  await expect(page.locator("#users_widgetEl")).toBeVisible();
+  expect(await pageTop()).toBe(top);
+  await page.waitForTimeout(500); // groups fit themselves to their tiles a frame after the swap
+  const swapped = await layout();
+  await page.reload();
+  await expect.poll(layout).toEqual(swapped);
+});
+
+// Regression: until its script ran, the grid gave phones and tablets their desktop layout, so everything
+// below the first row moved by up to 800px once it did.
+for (const width of [390, 430, 820, 1440]) test(`widgets first appear where the grid puts them at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 844 });
+  await page.addInitScript(() => {
+    const seen: Record<string, string[]> = ((window as any).__places = {});
+    const look = () => {
+      document.querySelectorAll('.grid-stack-item:not([data-mobile-autofit])').forEach((el) => {
+        if (!el.checkVisibility({ visibilityProperty: true })) return;
+        const { top, height } = el.getBoundingClientRect(), place = `${Math.round(top)}+${Math.round(height)}`;
+        const places = (seen[el.id] ??= []);
+        if (height && !places.includes(place)) places.push(place);
+      });
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/rum`);
+  await expect(page.locator('.grid-stack:not(.grid-stack-initialized)')).toHaveCount(0);
+  await page.waitForTimeout(300);
+  const places: Record<string, string[]> = await page.evaluate(() => (window as any).__places);
+  expect(Object.keys(places).length).toBeGreaterThan(3);
+  expect(Object.entries(places).filter(([, seen]) => seen.length > 1)).toEqual([]);
+});

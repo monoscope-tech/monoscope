@@ -1,4 +1,5 @@
 'use strict';
+import { visit } from './page-navigation';
 import { chartDisposers, chartDataPrefetch, type ChartPrefetch, type ChartDataResponse, type ChartRow, type ChartCell } from './chart-lifecycle';
 export { registerChartDisposer } from './chart-lifecycle';
 import { asShown, logFailure, ShownFailure } from './fetch-failures';
@@ -162,7 +163,9 @@ const processInitQueue = () => {
   if (initQueue.length > 0) {
     const item = initQueue.shift()!;
     if (item.el) visibilityObserver.unobserve(item.el);
-    item.fn(); // 1 chart per frame
+    // 1 chart per frame. One that throws must not stop the queue: it outlives boosted navigation, so
+    // every chart on every later page stayed blank until a reload.
+    try { item.fn(); } catch (e) { logFailure('chart failed to start:', e); }
   }
   if (initQueue.length > 0) {
     requestAnimationFrame(processInitQueue);
@@ -325,7 +328,7 @@ const readChartStyles = () => {
     successColor: get('--color-fillSuccess-strong'),
     strokeStrong: get('--color-strokeStrong'),
     brandColor: get('--color-fillBrand-strong'),
-    // Shading for a subject's own interval on a wider chart (applyHighlightBand).
+    // Shading for a subject's own interval on a wider chart (highlightBand).
     // The weak brand fill is already the token for "this region, not a value",
     // and carries its own alpha in both themes.
     highlightBandColor: get('--color-fillBrand-weak'),
@@ -386,6 +389,10 @@ const applyChartTheme = (opt: Record<string, any>) => {
   if (styles.textColor) {
     opt.legend = opt.legend || {};
     opt.legend.textStyle = { ...opt.legend.textStyle, color: styles.textColor };
+    // Set outright: the theme echarts was created with supplies these otherwise, and keeps them after
+    // a theme switch. Legend names are rich text, which takes only the global colour.
+    opt.textStyle = { ...opt.textStyle, color: styles.textColor };
+    for (const axis of [opt.xAxis, opt.yAxis].flat()) if (axis) axis.axisLabel = { ...axis.axisLabel, color: styles.textColor };
   }
   opt.tooltip = {
     ...opt.tooltip,
@@ -665,9 +672,9 @@ export const updateChartConfiguration = (widgetData: WidGetData, opt: any, data:
     }
   }
 
-  // Release markers ride in the option itself: a data response replaces the whole option (notMerge).
+  // The highlight band and release markers ride in the option itself: a data response replaces the whole option (notMerge).
   const marks = (widgetData.markers ?? []).map(m => ({ xAxis: new Date(m.at).getTime(), name: m.label })).filter(d => Number.isFinite(d.xAxis));
-  opt.series = (opt.series ?? []).filter((s: any) => s.id !== '__markers');
+  opt.series = [...(opt.series ?? []).filter((s: any) => s.id !== '__markers' && s.id !== '__highlight'), ...highlightBand(widgetData)];
   if (marks.length) {
     const markLine = { silent: true, symbol: 'none', lineStyle: { color: getChartStyles().strokeStrong, type: 'dotted', width: 1 }, label: { formatter: '{b}', position: 'insideEndTop', fontSize: 10 }, data: marks };
     opt.series.push({ id: '__markers', type: 'line', data: [], silent: true, animation: false, markLine });
@@ -698,11 +705,11 @@ const setStatValue = (widgetData: WidGetData, stats: ChartDataResponse['stats'],
   // textContent (not innerHTML): values are plain text, and the max/min prefix is a literal "<"/">".
   if ((stats.count ?? 0) > 0) {
     // A heatmap's unit labels its buckets; its cells, and so its headline, are counts.
-    const formatted = widgetData.chartType === 'heatmap' ? formatNumber(Number(stats.sum)) : formatStatValue(statScalar(stats, widgetData.summarizeBy, from, to), widgetData.unit || '', widgetData.decimals);
+    const formatted = widgetData.chartType === 'heatmap' ? formatNumber(Number(stats.sum)) : formatStatValue(statScalar(stats, widgetData.summarizeBy, from, to), widgetData.headlineUnit ?? widgetData.unit ?? '', widgetData.decimals);
     value.textContent = widgetData.summarizeByPrefix ? `${widgetData.summarizeByPrefix} ${formatted}` : formatted;
   } else {
     // No error rows is zero errors, not missing data.
-    value.textContent = widgetData.seriesIntent === 'error' ? formatStatValue(0, widgetData.unit || '', widgetData.decimals) : NO_DATA_VALUE;
+    value.textContent = widgetData.seriesIntent === 'error' ? formatStatValue(0, widgetData.headlineUnit ?? widgetData.unit ?? '', widgetData.decimals) : NO_DATA_VALUE;
   }
   value.classList.remove('hidden');
 };
@@ -719,13 +726,14 @@ export const chartDataUrl = ({
   sqlSig,
   pid,
   chartType,
+  binDensity,
   dbSource,
   timeFrom,
   timeTo,
   dashboardId,
   widgetType,
   scope,
-}: Pick<WidGetData, 'chartId' | 'query' | 'querySQL' | 'rollupSQL' | 'rollupFrom' | 'sqlSig' | 'pid' | 'chartType' | 'dbSource' | 'timeFrom' | 'timeTo' | 'dashboardId' | 'widgetType' | 'scope'>): string => {
+}: Pick<WidGetData, 'chartId' | 'query' | 'querySQL' | 'rollupSQL' | 'rollupFrom' | 'sqlSig' | 'pid' | 'chartType' | 'binDensity' | 'dbSource' | 'timeFrom' | 'timeTo' | 'dashboardId' | 'widgetType' | 'scope'>): string => {
   const params = new URLSearchParams(window.location.search);
   params.set('pid', pid);
   if (dashboardId) params.set('dashboard_id', dashboardId);
@@ -744,9 +752,8 @@ export const chartDataUrl = ({
     const defaultWindow = document.querySelector<HTMLElement>('[data-default-window]')?.dataset.defaultWindow;
     if (defaultWindow) params.set('since', defaultWindow);
   }
-  // Lets the server size bin_auto buckets for how this widget renders: a line
-  // chart carries twice the points a bar chart can show legibly.
-  if (chartType) params.set('chart_type', chartType);
+  // Lets the server size bin_auto buckets for how this widget renders (Widget.widgetBinDensity).
+  if (binDensity ?? chartType) params.set('chart_type', binDensity ?? chartType);
   // SQL widgets can explicitly target Postgres. Leaving this out makes the
   // server select TimeFusion by default, where application rollup tables do
   // not exist.
@@ -847,6 +854,7 @@ const BACKGROUND_FAILURE_THRESHOLD = 3;
 const BACKOFF_BASE_MS = 15_000;
 const BACKOFF_MAX_MS = 600_000;
 const chartRequests = new WeakMap<object, AbortController>();
+const BUSY_DELAY_MS = 250;
 const PARTIAL_DRAW_DELAY_MS = 300;
 
 // Every response snapshot uses the same scale, dimensions and series mapping.
@@ -867,7 +875,7 @@ export const drawSized = (chart: any, el: HTMLElement | null, options: any, unit
   if (onlyIfChanged && drawnLayouts.get(chart) === key) return;
   drawnLayouts.set(chart, key);
   const selected = legendSelections.get(chart);
-  chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), notMerge ? { replaceMerge: REPLACED_ON_REDRAW } : false);
+  chart.setOption(withTooltipOnHover(chart, el, selected && layout.legend ? { ...layout, legend: { ...layout.legend, selected } } : layout), { lazyUpdate: true, ...(notMerge && { replaceMerge: REPLACED_ON_REDRAW }) });
 };
 // A chart builds its tooltip on first hover. Built up front, each chart scrolled past measured the
 // page once for it (1.8s over eight screens of metrics), and most are never hovered.
@@ -908,6 +916,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   const { chartId } = widgetData;
   const url = chartDataUrl(widgetData);
   let state = chartRefreshState.get(chart);
+  const drawn = !!state;
   if (!state || state.url !== url) {
     state = { url, hasData: false, failures: 0, retryAt: 0 };
     chartRefreshState.set(chart, state);
@@ -943,14 +952,26 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     showChartError(chartId, message, action);
     if (!state.hasData) setStatValue(widgetData, null);
   };
+  let busy = false;
+  let busyTimer: ReturnType<typeof setTimeout> | undefined;
+  const labelBusy = () => {
+    if (busy && subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
+  };
+  const showBusy = () => {
+    if (isStale()) return;
+    busy = true;
+    labelBusy();
+    setChartLoading(chartId, true, isStale);
+  };
   // Batch DOM updates before fetch. The stat value rendered by the server (or the previous
   // fetch) stays up until the response replaces it; blanking it read as the tile breaking.
   if (showLoader) {
     hideChartError(chartId);
-    if (subtitle) subtitle.textContent = 'Loading…';
     $(chartId)?.removeAttribute('data-chart-partial');
     $(chartId)?.setAttribute('aria-busy', 'true');
-    setChartLoading(chartId, true, isStale);
+    // A quick answer replaces a drawn chart directly: a spinner and label for a few frames read as a flicker.
+    if (drawn) busyTimer = setTimeout(showBusy, BUSY_DELAY_MS);
+    else showBusy();
   }
 
   // The first partial draws at once; later ones only when the final answer is slow. Each is
@@ -959,9 +980,11 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
   try {
     const drawPartial = (data: ChartDataResponse) => {
       if (isStale()) return;
-      if (subtitle) subtitle.textContent = receivedPartial ? 'Loading partial results…' : 'Loading…';
-      if (chartRows(data).length) chart.hideLoading();
-      hideNoDataOverlay(chartId);
+      labelBusy();
+      if (chartRows(data).length) {
+        chart.hideLoading();
+        hideNoDataOverlay(chartId);
+      }
       applyChartResponse(chart, opt, widgetData, data);
       // Keep incomplete totals out of stat tiles. The loading state distinguishes
       // a partial chart from an empty or complete result.
@@ -991,7 +1014,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
       return;
     }
     // A rate of a summed latency or percentage ("88.3M/min" over p99s) means nothing: only counts get one.
-    if (subtitle) subtitle.textContent = rows_per_min == null || widgetData.summarizeBy !== 'sum' ? '' : `${window.formatNumber(rows_per_min)}/min`;
+    if (subtitle) subtitle.textContent = rows_per_min == null || widgetData.summarizeBy !== 'sum' ? '' : `${formatStatValue(rows_per_min, '')}/min`;
 
     // Representative scalar for the unit (rate/mean/…), not a blind sum of
     // per-bin values — see statScalar. from/to are ms, needed for rate. count<1
@@ -1026,6 +1049,7 @@ const updateChartData = async (chart: any, opt: any, shouldFetch: boolean, widge
     if (e instanceof ChartSessionError) reportFailure(e.message, async () => window.location.reload());
     else reportFailure(e instanceof ChartQueryError ? e.message : "Couldn't load this chart. Retry to fetch it again.");
   } finally {
+    clearTimeout(busyTimer);
     lifetimeSignal.removeEventListener('abort', abort);
     if (chartRequests.get(chart) === request) chartRequests.delete(chart);
     if (!isStale()) {
@@ -1061,6 +1085,7 @@ declare global {
 
 type WidGetData = {
   chartType: string;
+  binDensity?: string;
   decimals?: number | null;
   opt: Record<string, any>;
   chartId: string;
@@ -1080,6 +1105,7 @@ type WidGetData = {
   queryAST: string;
   legendPosition?: string;
   unit?: string;
+  headlineUnit?: string;
   alertThreshold?: number | null;
   seriesIntent?: string | null;
   warningThreshold?: number | null;
@@ -1105,11 +1131,11 @@ type WidGetData = {
  * than on series[0] so it survives a data refresh replacing the real series, and it
  * is non-interactive so it never steals a tooltip from the data.
  */
-const applyHighlightBand = (chart: any, { highlightFrom, highlightTo, timeFrom, timeTo }: WidGetData) => {
-  if (!highlightFrom || !highlightTo) return;
+const highlightBand = ({ highlightFrom, highlightTo, timeFrom, timeTo }: WidGetData): object[] => {
+  if (!highlightFrom || !highlightTo) return [];
   const from = new Date(highlightFrom).getTime();
   const to = new Date(highlightTo).getTime();
-  if (!Number.isFinite(from) || !Number.isFinite(to)) return;
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
 
   // Most spans are milliseconds inside a window of minutes, where a band drawn to
   // scale is narrower than a pixel — an overlay nobody can see is the same as no
@@ -1138,10 +1164,7 @@ const applyHighlightBand = (chart: any, { highlightFrom, highlightTo, timeFrom, 
           data: [[{ xAxis: from }, { xAxis: to }]],
         },
       };
-  chart.setOption(
-    { series: [{ id: '__highlight', type: 'line', data: [], silent: true, animation: false, ...mark }] },
-    { replaceMerge: [] },
-  );
+  return [{ id: '__highlight', type: 'line', data: [], silent: true, animation: false, ...mark }];
 };
 
 type Exemplar = { trace_id: string; timestamp: string; value: number; metric_name: string; url: string };
@@ -1180,7 +1203,7 @@ export const attachExemplars = async (chart: any, url: string, signal: AbortSign
   });
   chart.setOption({ series }, false);
   chart.on('click', (p: { seriesName?: string; data?: [number, number, Exemplar] }) =>
-    p.seriesName === 'Exemplars' && p.data?.[2]?.url ? (window.location.href = p.data[2].url) : undefined
+    p.seriesName === 'Exemplars' && p.data?.[2]?.url ? visit(p.data[2].url) : undefined
   );
 };
 
@@ -1291,7 +1314,7 @@ export const chartWidget = (raw: WidGetData) => {
           // A dashboard query still carries its variables; the page URL holds their values.
           const vars = new URLSearchParams(window.location.search);
           const events = (widgetData.query ?? '').split('|')[0].trim().replace(/\{\{var-([\w-]+)\}\}/g, (_, k) => vars.get(`var-${k}`) ?? '');
-          window.location.href = `/p/${widgetData.pid}/log_explorer?${new URLSearchParams({ query: [events, filter].filter(Boolean).join(' and '), from, to })}`;
+          visit(`/p/${widgetData.pid}/log_explorer?${new URLSearchParams({ query: [events, filter].filter(Boolean).join(' and '), from, to })}`);
           return;
       }
       const url = new URL(window.location.href);
@@ -1322,7 +1345,7 @@ export const chartWidget = (raw: WidGetData) => {
         copyParams(vars, params);
         params.set('query', q);
         if (viz) params.set('viz_type', viz);
-        window.location.href = `/p/${widgetData.pid}/log_explorer?${params}`;
+        visit(`/p/${widgetData.pid}/log_explorer?${params}`);
       };
       // The server renders the menu only where there is a second action (a sankey needs a funnel tab).
       const menu = document.getElementById(`${widgetData.chartId}_path_menu`);
@@ -1338,7 +1361,7 @@ export const chartWidget = (raw: WidGetData) => {
               const path = flowPathFrom(opt.dataset.source, Number(name.split('|')[0]), value);
               // A path shorter than the funnel leaves the rest unset, to be picked, not a stale step.
               [1, 2, 3].forEach((i) => (path[i - 1] ? url.searchParams.set(`var-step${i}`, path[i - 1]) : url.searchParams.delete(`var-step${i}`)));
-              window.location.href = url.href;
+              visit(url.href);
             },
       };
       const click = p.event?.event as MouseEvent | undefined;
@@ -1378,7 +1401,6 @@ export const chartWidget = (raw: WidGetData) => {
     drawSized(chart, chartEl, updateChartConfiguration(widgetData, opt, opt.dataset.source), widgetData.unit, notMerge || builtFromData);
     drawnResponse.delete(chart);
     chartRefreshState.set(chart, { url: chartDataUrl(widgetData), hasData: (opt.dataset.source?.length ?? 0) > 1, failures: 0, retryAt: 0 });
-    applyHighlightBand(chart, widgetData);
   };
   render();
   (chartEl as any).applyThresholds = (thresholds: Record<string, number>) => applyThresholds(chart, thresholds, widgetData.unit ?? '');

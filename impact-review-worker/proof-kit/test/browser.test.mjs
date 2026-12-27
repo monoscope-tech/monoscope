@@ -12,7 +12,11 @@ const page = `<title>Board</title><main><div id="card" style="width:400px;height
 const app = createServer((req, res) => {
   const signedIn = /sid=good/.test(req.headers.cookie ?? '') || req.headers.authorization === 'Bearer good';
   if (req.url === '/login') return res.end('<title>Login</title><form>Sign in</form>');
+  if (req.url === '/noisy') return res.setHeader('content-type', 'text/html').end(`<title>Noisy</title><script>console.error("'#cycleDropdown' is null")</script>
+    <main><div id="lazy" class="htmx-request" style="width:400px">Loading</div></main>
+    <script>setTimeout(() => { lazy.classList.remove('htmx-request'); lazy.innerHTML = '<p id="late">Learning analytics</p>'; }, 400)</script>`);
   if (!signedIn && req.url === '/') return res.writeHead(302, { location: '/login' }).end();
+  if (!signedIn && req.url === '/gated') return res.writeHead(404, { 'content-type': 'text/html' }).end('<title>Not found</title><p>Looks like this page took a wrong turn.</p>');
   res.setHeader('content-type', 'text/html').end(page);
 });
 let url;
@@ -84,6 +88,64 @@ test('a missing or rejected session exits 12', async () => {
   }
 });
 
+// Talstack, 2026-12-08: a setup that signed in through the app saved Playwright's storageState, which was
+// sent as one garbage cookie, so every page rendered signed out and the proof blamed the pull request.
+test('a storageState session signs in, and an unreadable one exits 12', async () => {
+  const state = JSON.stringify({ cookies: [{ name: 'sid', value: 'good', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Lax' }], origins: [] }, null, 2);
+  const ok = await proof(['run', 'SCRIPT', '--as', 'admin'], { sessions: { admin: state }, script: `export default async ({ page, check }) => { check('signed in', await page.title() === 'Board'); };` });
+  assert.equal(ok.code, 0, ok.stdout);
+  ok.cleanup();
+  for (const admin of [state.replace('127.0.0.1', 'other.invalid'), '{"origins":[]}', '{"origins":[{"origin":"https://other.invalid","localStorage":[{"name":"id","value":"private"}]}]}']) {
+    const bad = await proof(['run', 'SCRIPT', '--as', 'admin'], { appUrl: `${url}account`, sessions: { admin }, script: 'export default async () => {};' });
+    assert.equal(bad.code, 12, bad.stdout);
+    assert.match(bad.stdout, /^monoscope-environment-failed: 12 .*admin/m);
+    assert.doesNotMatch(bad.stdout, /private/);
+    bad.cleanup();
+  }
+});
+
+test('a localStorage login survives a fresh page and cannot carry over to another role', async () => {
+  const local = JSON.stringify({ cookies: [{ name: 'id', value: 'private', domain: 'other.invalid', path: '/' }], origins: [
+    { origin: new URL(url).origin, localStorage: [{ name: 'member', value: 'Ada' }] },
+    { origin: 'https://other.invalid', localStorage: [{ name: 'member', value: 'Eve' }] },
+  ] });
+  const result = await proof(['run', 'SCRIPT', '--as', 'member'], {
+    appUrl: `${url}account`, sessions: { member: local, admin: 'sid=good' },
+    script: `export default async ({ page, as, check }) => {
+      await page.reload();
+      const state = await page.context().storageState();
+      check('app only', state.origins.length === 1 && state.cookies.length === 0);
+      check('member', await page.evaluate(() => localStorage.member === 'Ada'));
+      await page.evaluate(() => {
+        sessionStorage.name = 'old';
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open('member');
+          req.onsuccess = () => { req.result.close(); resolve(); };
+          req.onerror = () => reject(req.error);
+        });
+      });
+      await page.goto('about:blank');
+      await as('admin');
+      check('admin only', await page.evaluate(async () =>
+        !localStorage.member && !sessionStorage.name && !(await indexedDB.databases()).length && document.cookie === 'sid=good'));
+      await page.evaluate(() => { sessionStorage.name = 'new'; });
+      await page.reload();
+      check('keeps new session', await page.evaluate(() => sessionStorage.name === 'new'));
+    };`
+  });
+  assert.equal(result.code, 0, result.stdout);
+  result.cleanup();
+});
+
+// Talstack's app answers a signed-out visitor with a 404 page, not a redirect: a session it does not accept
+// must still read as a rejected login, never as the app rendering a page.
+test('a session that lands on an error page exits 12', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin'], { appUrl: `${url}gated`, sessions: { admin: 'Cookie: sid=expired' }, script: 'export default async () => {};' });
+  assert.equal(r.code, 12, r.stdout);
+  assert.match(r.stdout, /^monoscope-environment-failed: 12 .*\(404\)/m);
+  r.cleanup();
+});
+
 test('smoke saves a still per role and reports the first rejected login', async () => {
   const ok = await proof(['smoke'], { sessions: { admin: 'Cookie: sid=good', member: 'Authorization: Bearer good' } });
   assert.equal(ok.code, 0, ok.stdout);
@@ -94,4 +156,58 @@ test('smoke saves a still per role and reports the first rejected login', async 
   assert.equal(bad.code, 12, bad.stdout);
   assert.match(bad.stdout, /^proof-browser-smoke: failed 12 member's session was rejected/m);
   bad.cleanup();
+});
+
+test('a warming app gets another probe before recording', async t => {
+  let probes = 0;
+  const warming = createServer((req, res) => {
+    if (++probes === 1) return req.socket.destroy();
+    res.setHeader('content-type', 'text/html').end(page);
+  });
+  await new Promise(done => warming.listen(0, '127.0.0.1', done));
+  t.after(() => warming.close());
+  const r = await proof(['run', 'SCRIPT'], {
+    appUrl: `http://127.0.0.1:${warming.address().port}/`,
+    script: "export default async ({ page, check }) => { await page.goto('/'); check('loaded', await page.title() === 'Board'); };",
+  });
+  t.after(r.cleanup);
+  assert.equal(r.code, 0, r.stdout);
+});
+
+// Talstack #808: the app answered 500 on both revisions and the recording blamed the pull request.
+test('an app answering 500 is retried, and one that stays broken exits 11', async t => {
+  let probes = 0;
+  const broken = createServer((req, res) => (++probes < 3 || req.url === '/down' ? res.writeHead(500).end('boom') : res.setHeader('content-type', 'text/html').end(page)));
+  await new Promise(done => broken.listen(0, '127.0.0.1', done));
+  t.after(() => broken.close());
+  const base = `http://127.0.0.1:${broken.address().port}`;
+  const recovered = await proof(['run', 'SCRIPT'], { appUrl: `${base}/`, script: 'export default async () => {};' });
+  t.after(recovered.cleanup);
+  assert.equal(recovered.code, 0, recovered.stdout);
+  const down = await proof(['run', 'SCRIPT'], { appUrl: `${base}/down`, script: 'export default async () => {};' });
+  t.after(down.cleanup);
+  assert.equal(down.code, 11, down.stdout);
+  assert.match(down.stdout, /^monoscope-environment-failed: 11 .*returned HTTP 500/m);
+});
+
+// Talstack #810 bundled four claims in one recording and one failing chart check sank the rest; #836 fixed a console error.
+test('claims run independently, wait for htmx to settle and see console errors', async () => {
+  const r = await proof(['run', 'SCRIPT', '--as', 'admin', '--console-panel'], { sessions: { admin: 'Cookie: sid=good' }, script: `export default async ({ page, claim, check, waitIdle, expectNoConsoleErrors }) => {
+    await page.goto('/noisy');
+    await claim('Console stays clean', async () => expectNoConsoleErrors('no console errors'));
+    await claim('Analytics card loads', async () => {
+      check('settled', await waitIdle({ timeout: 2000 }));
+      check('card shown', await page.locator('#late').isVisible());
+      check('panel shows the error', await page.getByText("'#cycleDropdown' is null").count() === 1);
+    });
+    await claim('Export button exists', async () => { throw new Error('no Export button'); });
+  };` });
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stdout, /^FAIL no console errors: '#cycleDropdown' is null$/m);
+  assert.match(r.stdout, /^CLAIM_FAIL Console stays clean$/m);
+  assert.match(r.stdout, /^CLAIM_PASS Analytics card loads$/m);
+  assert.match(r.stdout, /^CLAIM_FAIL Export button exists$/m);
+  assert.match(r.stdout, /^console errors \(1\):/m);
+  assert.match(r.read('chapters.tsv'), /Console stays clean\n.*Analytics card loads\n.*Export button exists\n$/);
+  r.cleanup();
 });

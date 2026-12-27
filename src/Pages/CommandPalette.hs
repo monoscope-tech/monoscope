@@ -5,18 +5,20 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.List (lookup)
 import Data.Text qualified as T
 import Data.UUID (UUID)
+import Effectful.Error.Static (throwError)
 import Hasql.Interpolate qualified as HI
 import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Pages.Components (PickerCfg (..), PickerItem (..), PickerList (..), dialogBackdrop_, logExplorerUrl, pickerBadge_, pickerCard_, pickerEmpty_, pickerIcon_, pickerItem_, pickerOption_)
 import Pkg.DeriveUtils (UUIDId (..))
 import Relude
-import Servant (NoContent (..))
+import Servant (NoContent (..), err400)
 import System.Types (ATAuthCtx, RespHeaders, addRespHeaders)
-import Utils (faSprite_, fmtInt)
+import Utils (faSprite_, fmtInt, safeRedirect)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links
 
@@ -65,7 +67,9 @@ commandPaletteItemsH pid = do
 
 commandPaletteRecentPostH :: Projects.ProjectId -> RecentForm -> ATAuthCtx (RespHeaders NoContent)
 commandPaletteRecentPostH pid form = do
-  (sess, _) <- Projects.sessionAndProject pid
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  -- Rendered as an href for this user later, so only a same-site path is stored.
+  when (safeRedirect (Just form.url) /= form.url) $ throwError err400
   void
     $ Hasql.interpExecute
       [HI.sql|
@@ -203,9 +207,11 @@ renderDynamicItems pid recents issues monitors dashboards =
     , [__|init send input to #cmd-palette-input|]
     ]
     do
-      unless (null recents)
+      -- Rows stored before the write check could hold a javascript: or off-site URL.
+      let sameSite = filter (\r -> safeRedirect (Just r.url) == r.url) recents
+      unless (null sameSite)
         $ div_ [class_ "cmd-palette-recents"]
-        $ forM_ recents recentItem
+        $ forM_ sameSite recentItem
       section
         "dashboards"
         "dashboard"
@@ -213,7 +219,7 @@ renderDynamicItems pid recents issues monitors dashboards =
         "Dashboard"
         [cmdItem pid CKChild (urls.dashboardsGetList pid Nothing Nothing Nothing Nothing Nothing Nothing def) [data_ "cmd-category" "dashboards", hidden_ ""] "dashboard" "All Dashboards" "Page"]
         [(urls.dashboardsGet pid (UUIDId d.id) Nothing Nothing Nothing Nothing [], if T.null d.title then "Untitled Dashboard" else d.title) | d <- dashboards]
-      section "issues" "bug" "Issues" "Issue" [] [((urls.issues pid).detailGet (UUIDId i.id) Nothing Nothing Nothing Nothing Nothing, i.title) | i <- issues]
+      section "issues" "bug" "Issues" "Issue" [] [((urls.issues pid).detailGet (UUIDId i.id) Nothing Nothing Nothing Nothing Nothing Nothing, i.title) | i <- issues]
       section "monitors" "list-check" "Monitors" "Monitor" [] [((urls.monitors pid).listGet Nothing Nothing <> "?highlight=" <> show m.id, m.title) | m <- monitors]
   where
     section category icon label badge extras items = do
@@ -246,15 +252,16 @@ renderDynamicItems pid recents issues monitors dashboards =
 
 -- Item helpers
 
--- | Records the click as a recent entry (fetch, not hx-post: htmx would cancel the anchor navigation)
+-- | Records the click as a recent entry (a beacon, not hx-post: htmx would cancel the
+-- anchor navigation. It is refused for a demo visitor, which a fetch reports as a script error.)
 recentAttrs :: Projects.ProjectId -> Text -> Text -> [Attribute]
 recentAttrs pid label itemType =
   [ data_ "recent-url" $ urls.commandPaletteRecentPost pid
   , data_ "recent-label" label
   , data_ "recent-type" itemType
-  , [__|on click
-          fetch `${my.dataset.recentUrl}` {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: `label=${encodeURIComponent(my.dataset.recentLabel)}&url=${encodeURIComponent(my.getAttribute('href'))}&itemType=${encodeURIComponent(my.dataset.recentType)}`}
-       |]
+  , [__|on click js(me)
+          navigator.sendBeacon(me.dataset.recentUrl, new URLSearchParams({label: me.dataset.recentLabel, url: me.getAttribute('href'), itemType: me.dataset.recentType}))
+        end|]
   ]
 
 
@@ -274,8 +281,7 @@ cmdAttrs search kind =
       CKCategory -> (fuzzyMiss, True)
       CKChild -> ("(c ? d.cmdCategory != c : !s) || !t.includes(s)", False)
       CKRecent -> ("!!(c || s)", False)
-      CKLogShortcut -> ("!!c", False)
-      CKAiAction -> ("!!c", False)
+      CKLogShortcut; CKAiAction -> ("!!c", False)
 
 
 -- | Every palette row; its visibility is derived from the current category (@c@) and query (@s@),

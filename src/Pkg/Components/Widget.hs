@@ -1,4 +1,4 @@
-module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, decodeWidgetZ, widgetFetchUrl) where
+module Pkg.Components.Widget (Widget (..), Awaiting (..), pinWidget, ChartScope (..), VizType (..), vizWidget, widgetWith_, vizIsChart, vizDraws, vizFor, ModelWidget, modelWidget, ThresholdLines (..), LegendSize (..), ColumnType (..), ProgressScale (..), WidgetCta (..), WidgetMarker (..), SqlOrder, mkSqlOrder, PngProfile (..), pngExportSize, WidgetDataset (..), chartQuery, tableQuery, toWidgetDataset, foldSeries, widget_, embeddedWidgets_, widgetValueSlot_, widgetValueSlotAs_, infraTimeseries, gridStackAttrs, normalizeWidgetLayouts, assignWidgetIds, Layout (..), WidgetType (..), TableColumn (..), RowClickAction (..), monitorChartType, vizChart, mapWidgetTypeToChartType, widgetBinDensity, widgetToECharts, WidgetAxis (..), SummarizeBy (..), statScalar, formatStatValue, widgetPostH, renderTableWithDataAndParams, tableError_, signWidgetUrl, sqlSignature, verifySqlSignature, signWidgetSql, widgetPngUrl, stampPngUrl, safeHref, decodeWidgetZ, widgetFetchUrl) where
 
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception.Safe qualified as Safe
@@ -6,6 +6,7 @@ import Control.Lens
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as K
 import Data.Aeson.KeyMap qualified as AE.KeyMap
+import Data.Aeson.TH qualified as AETH
 import Data.Base64.Types qualified as B64
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isAlpha, isDigit, isHexDigit)
@@ -42,12 +43,13 @@ import Models.Apis.LogQueries qualified as LogQueries (ExplorerUrl (..), LogEndp
 import Models.Apis.Monitors qualified as Monitors
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
+import Models.Projects.Projects qualified as ProjectRows
 import NeatInterpolation
 import Pages.Charts.Charts qualified as Charts
-import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), copyButton_, emDash_, emptyState_, localTimeFmt_, searchInput_, toneCls, toneDot_)
 import Pkg.Components.TimePicker qualified as TimePicker
-import Pkg.DeriveUtils (JsonValueSchema (..), UUIDId (..), WrappedEnumSC (..))
-import Pkg.Parser (ResultShape (..), ToQueryText (..), analysisShapes, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
+import Pkg.DeriveUtils (JsonValueSchema (..), SnakeSchema (..), UUIDId (..), WrappedEnumSC (..))
+import Pkg.Parser (BinDensity (..), ResultShape (..), ToQueryText (..), analysisShapes, binDensityFor, parseQueryToAST, replacePlaceholders, resultShape, templateBindings)
 import Pkg.Parser.Expr (Subject (..))
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), SummarizeByClause (..))
 import Relude
@@ -58,7 +60,7 @@ import Text.Printf (printf)
 import Text.Slugify (slugify)
 import Utils
 import Web.FormUrlEncoded (FromForm)
-import Web.HttpApiData (FromHttpApiData (..))
+import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import Web.Links
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 
@@ -74,7 +76,6 @@ data Query = Query
   }
   deriving stock (Generic, Show, THS.Lift)
   deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Query
 
 
 data Layout = Layout
@@ -88,6 +89,7 @@ data Layout = Layout
   deriving anyclass (Default, FromForm, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Layout
   deriving (FromHttpApiData) via JSONHttpApiData Layout
+  deriving (ToSchema) via SnakeSchema Layout
 
 
 -- | The kind of visualisation a widget renders.
@@ -137,7 +139,7 @@ data WidgetType
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.ConstructorTagModifier '[DAE.StripPrefix "WT", DAE.CamelToSnake]] WidgetType
-  deriving (Display, FromHttpApiData) via WrappedEnumSC 'Nothing "WT" WidgetType
+  deriving (Display, FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "WT" WidgetType
 
 
 -- | A view the explorer's query box switches between. Its wire spelling (URL @viz_type@, the
@@ -165,8 +167,7 @@ vizWidget = \case
   VizFunnel -> Just WTFunnel
   VizRetention -> Just WTRetention
   VizSankey -> Just WTSankey
-  VizPatterns -> Nothing
-  VizSessions -> Nothing
+  VizPatterns; VizSessions -> Nothing
 
 
 -- | Drawn by the widget container rather than the explorer's own log list or regions.
@@ -180,16 +181,13 @@ vizIsChart = maybe False (/= WTLogs) . vizWidget
 -- is not refused; this only decides which view a query opens on.
 vizDraws :: VizType -> ResultShape -> Bool
 vizDraws = \case
-  VizTimeseries -> (`elem` timeShapes)
-  VizTimeseriesLine -> (`elem` timeShapes)
+  VizTimeseries; VizTimeseriesLine -> (`elem` timeShapes)
   VizTopList -> (== Categories)
   VizHeatmap -> (`elem` timeShapes)
   VizFunnel -> (== FunnelSteps)
   VizRetention -> (== RetentionGrid)
   VizSankey -> (== PathEdges)
-  VizLogs -> (== Events)
-  VizPatterns -> (== Events)
-  VizSessions -> (== Events)
+  VizLogs; VizPatterns; VizSessions -> (== Events)
   where
     timeShapes = [Events, Scalar, Row, TimeSeries] :: [ResultShape]
 
@@ -210,9 +208,7 @@ vizFor shape = fromMaybe byShape . mfilter (`vizDraws` shape)
   where
     byShape = case shape of
       Events -> VizLogs
-      Scalar -> VizTimeseries
-      Row -> VizTimeseries
-      TimeSeries -> VizTimeseries
+      Scalar; Row; TimeSeries -> VizTimeseries
       Categories -> VizTopList
       FunnelSteps -> VizFunnel
       RetentionGrid -> VizRetention
@@ -230,7 +226,7 @@ data SummarizeBy
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show, THS.Lift)
   deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.ConstructorTagModifier '[DAE.StripPrefix "SB", DAE.CamelToSnake]] SummarizeBy
-  deriving (FromHttpApiData) via WrappedEnumSC 'Nothing "SB" SummarizeBy
+  deriving (FromHttpApiData, ToSchema) via WrappedEnumSC 'Nothing "SB" SummarizeBy
 
 
 -- | Prefix shown before a stat's big number. The value itself is computed and
@@ -433,13 +429,87 @@ data Widget = Widget
   , sqlSig :: Maybe Text -- runtime: 'sqlSignature' of sql/rollupSql, so a viewer's request may run them
   , pngProfile :: Maybe PngProfile
   , dbSource :: Maybe Hasql.SqlSource -- Nothing = default routing
+  , pickers :: Maybe Awaiting -- runtime: every dashboard picker its query uses, so a refetch can tell which are empty
   , awaitingInput :: Maybe Awaiting -- runtime: the empty pickers its query needs; it asks for them and runs nothing
   }
   deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.RejectUnknownFields, DAE.FieldLabelModifier '[DAE.StripPrefix "w", DAE.CamelToSnake, DAE.Rename "arning_threshold" "warning_threshold"]] Widget
+  deriving anyclass (Default, NFData)
   -- Widget's nested types have no ToSchema; document it as an open JSON value.
   deriving (ToSchema) via JsonValueSchema Widget
+
+
+data WidgetDataset = WidgetDataset
+  { source :: AE.Value
+  , rowsPerMin :: Maybe Double
+  , value :: Maybe Double
+  , from :: Maybe Int
+  , to :: Maybe Int
+  , stats :: Maybe Charts.MetricsStats
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetDataset
+  deriving (FromHttpApiData) via JSONHttpApiData WidgetDataset
+
+
+data WidgetAxis = WidgetAxis
+  { label :: Maybe Text
+  , showAxisLabel :: Maybe Bool
+  , series :: Maybe [WidgetAxis]
+  , showOnlyMaxLabel :: Maybe Bool
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetAxis
+  deriving (FromHttpApiData) via JSONHttpApiData WidgetAxis
+
+
+data TableColumn = TableColumn
+  { field :: Text
+  , title :: Text
+  , unit :: Maybe Text
+  , sortable :: Maybe Bool
+  , copyable :: Maybe Bool
+  , link :: Maybe Text
+  , width :: Maybe Text
+  , align :: Maybe Text
+  , progress :: Maybe ProgressScale
+  , progressVariant :: Maybe Text -- "default", "info", "error", etc.
+  , columnType :: Maybe ColumnType -- default CTText
+  , decimals :: Maybe Int -- Fixed decimals for a number column, so one column reads at one precision (Apdex 1.00 / 0.99)
+  , hidden :: Maybe Bool -- Carried for links (@{{row.<field>}}@) but not rendered
+  , description :: Maybe Text -- Header tooltip, e.g. what an abbreviation stands for
+  , tooltip :: Maybe Text -- Cell tooltip; a template over @{{row.<field>}}@
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+
+
+data RowClickAction = RowClickAction
+  { setVariable :: Maybe Text
+  , value :: Maybe Text
+  , navigateToTab :: Maybe Text
+  }
+  deriving stock (Generic, Show, THS.Lift)
+  deriving anyclass (Default, FromForm, NFData)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake RowClickAction
+  deriving (FromHttpApiData) via JSONHttpApiData RowClickAction
+
+
+-- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
+newtype Awaiting = Awaiting (NonEmpty (Text, Text))
+  deriving stock (Generic, Show, THS.Lift)
+  deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
+  deriving (FromHttpApiData) via JSONHttpApiData Awaiting
+
+
+-- Generic decoding rebuilds every field name from its String for each object it reads, which took most of the
+-- time to load a dashboard; the splice names the fields at compile time. It sees only the types above it.
+$(foldMap (AETH.deriveJSON (DAE.aesonOptions @'[DAE.FieldLabelModifier '[DAE.CamelToSnake]])) [''Query, ''TableColumn])
+$(AETH.deriveJSON (DAE.aesonOptions @'[DAE.OmitNothingFields, DAE.RejectUnknownFields, DAE.FieldLabelModifier '[DAE.StripPrefix "w", DAE.CamelToSnake, DAE.Rename "arning_threshold" "warning_threshold"]]) ''Widget)
+
+
+deriving anyclass instance FromForm Widget
 
 
 instance ToHtml Widget where
@@ -477,7 +547,7 @@ instance AE.FromJSON ModelWidget where
     pure $ ModelWidget $ transformOf (#children . _Just . traverse) (#dataset .~ Nothing) widget
     where
       safe widget =
-        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl, isJust widget.awaitingInput])
+        not (or [isJust widget.sql, isJust widget.rollupSql, isJust widget.sqlSig, isJust widget.html, isJust widget.expandBtnFn, isJust widget.expandPushUrl, isJust widget.groupByUrl, isJust widget.groupByTarget, isJust widget.onRowClick, isJust widget.cta, isJust widget._projectId, isJust widget._dashboardId, isJust widget._tabSlug, isJust widget.dbSource, isJust widget.pngUrl, isJust widget.pickers, isJust widget.awaitingInput])
           && all (isNothing . (.sql)) (fold widget.queries)
           && all (isNothing . (.link)) (fold widget.columns)
           && all safe (fold widget.children)
@@ -485,20 +555,6 @@ instance AE.FromJSON ModelWidget where
 
 modelWidget :: ModelWidget -> Widget
 modelWidget (ModelWidget widget) = widget
-
-
-data WidgetDataset = WidgetDataset
-  { source :: AE.Value
-  , rowsPerMin :: Maybe Double
-  , value :: Maybe Double
-  , from :: Maybe Int
-  , to :: Maybe Int
-  , stats :: Maybe Charts.MetricsStats
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetDataset
-  deriving (FromHttpApiData) via JSONHttpApiData WidgetDataset
 
 
 -- | The query to run for a widget, paired with the row shape it decodes into.
@@ -609,51 +665,6 @@ foldSeries n md = case V.toList md.headers of
   _ -> md
 
 
-data WidgetAxis = WidgetAxis
-  { label :: Maybe Text
-  , showAxisLabel :: Maybe Bool
-  , series :: Maybe [WidgetAxis]
-  , showOnlyMaxLabel :: Maybe Bool
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields, DAE.FieldLabelModifier '[DAE.CamelToSnake]] WidgetAxis
-  deriving (FromHttpApiData) via JSONHttpApiData WidgetAxis
-
-
-data TableColumn = TableColumn
-  { field :: Text
-  , title :: Text
-  , unit :: Maybe Text
-  , sortable :: Maybe Bool
-  , copyable :: Maybe Bool
-  , link :: Maybe Text
-  , width :: Maybe Text
-  , align :: Maybe Text
-  , progress :: Maybe ProgressScale
-  , progressVariant :: Maybe Text -- "default", "info", "error", etc.
-  , columnType :: Maybe ColumnType -- default CTText
-  , decimals :: Maybe Int -- Fixed decimals for a number column, so one column reads at one precision (Apdex 1.00 / 0.99)
-  , hidden :: Maybe Bool -- Carried for links (@{{row.<field>}}@) but not rendered
-  , description :: Maybe Text -- Header tooltip, e.g. what an abbreviation stands for
-  , tooltip :: Maybe Text -- Cell tooltip; a template over @{{row.<field>}}@
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake TableColumn
-
-
-data RowClickAction = RowClickAction
-  { setVariable :: Maybe Text
-  , value :: Maybe Text
-  , navigateToTab :: Maybe Text
-  }
-  deriving stock (Generic, Show, THS.Lift)
-  deriving anyclass (Default, FromForm, NFData)
-  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake RowClickAction
-  deriving (FromHttpApiData) via JSONHttpApiData RowClickAction
-
-
 -- | Widget's project id as Text, or empty when absent.
 projectIdText :: Widget -> Text
 projectIdText w = foldMap (.toText) w._projectId
@@ -705,12 +716,15 @@ maxWidgetJsonBytes = 1024 * 1024
 -- | Sign a widget for @pid@ so it renders through the public @widget.png@ route.
 --
 -- That HMAC is the only authorization the route applies and it runs the widget's query against
--- @pid@, so minting one for a project the caller cannot see would be a cross-tenant read.
+-- @pid@, so minting one for a project the caller cannot see would be a cross-tenant read. Anyone
+-- may view the public demo without being a member: they get the chart, with no signed link.
 widgetPostH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Widget -> ATAuthCtx (RespHeaders Widget)
 widgetPostH pid sinceM fromM toM widget = do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PView pid
+  (sess, _) <- ProjectRows.sessionAndProject pid
+  member <- any (>= ProjectMembers.PView) <$> ProjectMembers.getSessionPermission pid sess.user.id
   authCtx <- Effectful.Reader.Static.ask @AuthContext
-  addRespHeaders =<< stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM (widget & #_projectId ?~ pid)
+  let own = widget & #_projectId ?~ pid & #pngUrl .~ Nothing
+  addRespHeaders =<< if member then stampPngUrl authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid sinceM fromM toM own else pure own
 
 
 -- | Nothing when the URL would exceed 8000 chars (logged), since chat/email clients reject it.
@@ -812,6 +826,10 @@ pinWidget range@(start, end) w = w{timeFrom = Just $ formatUTCMicros start, time
 
 -- | A dashboard tab's widgets inside another page: a 12-column grid from each widget's own width,
 -- groups flattened, every widget standalone, so a page can show a view of a dashboard without gridstack.
+-- Nothing prefills them here, so one marked eager loads itself instead of reading as no data:
+--
+-- >>> "intersect once" `T.isInfixOf` toStrict (renderText $ embeddedWidgets_ (UUIDId UUID.nil) [(def :: Widget){wType = WTStat, eager = Just True}])
+-- True
 embeddedWidgets_ :: Projects.ProjectId -> [Widget] -> Html ()
 embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (concatMap flat ws) \w ->
   div_
@@ -829,11 +847,10 @@ embeddedWidgets_ pid ws = div_ [class_ "grid grid-cols-12 gap-3"] $ forM_ (conca
           then "h-28"
           else case w.wType of
             WTDayBars -> "h-32"
-            WTLogs -> "h-96"
-            WTTable -> "h-96"
+            WTLogs; WTTable -> "h-96"
             _ -> "h-72"
     ]
-    $ widget_ w{_projectId = Just pid, standalone = Just True}
+    $ widget_ w{_projectId = Just pid, standalone = Just True, eager = w.eager <* w.dataset}
   where
     flat w = maybe [w] (concatMap flat) w.children
 
@@ -864,8 +881,7 @@ widgetWith_ actions w'
             Utils.faSprite_ "chevron-up" "regular" "w-5 h-5 transition-transform peer-checked:rotate-180"
         -- Nested grid: flex-1 fills remaining space
         div_ (class_ "grid-stack grid-stack-preloaded nested-grid flex-1 group-has-[.wgt-collapse:checked]/wgt:hidden" : [data_ "stat-grid" (bool "" "plain" (all ((== WTStat) . (.wType)) normalizedChildren)) | not (null normalizedChildren) && all isStatWidget normalizedChildren] <> gridStackAttrs normalizedChildren) $ forM_ normalizedChildren (\wChild -> widget_ (wChild{_isNested = Just True}))
-      WTTable -> wgtCard_ $ renderTable w
-      WTTopList -> wgtCard_ $ renderTable w
+      WTTable; WTTopList -> wgtCard_ $ renderTable w
       WTLogs -> wgtCard_ $ renderLogsWidget w
       WTServiceMap -> wgtCard_ $ withCardFrame True w (ctaAction w) $ div_ [class_ "h-full overflow-auto p-3"] $ whenJust w.html toHtmlRaw
       WTFlamegraph -> gridItem_ $ div_ [class_ "h-full "] $ div_ [class_ "p-3"] "Flamegraph widget coming soon"
@@ -1234,8 +1250,7 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
       $ let (iconColor, iconType, tooltip, visibilityClass) = case widget.alertStatus of
               Just Monitors.MSAlerting -> ("text-fillError-strong", "bell-exclamation", "Monitor triggered", "")
               Just Monitors.MSWarning -> ("text-fillWarning-strong", "bell", "Warning threshold exceeded", "")
-              Just Monitors.MSNormal -> configured
-              Nothing -> configured
+              Just Monitors.MSNormal; Nothing -> configured
          in span_
               [ class_ $ "p-1 transition-opacity " <> visibilityClass
               , data_ "tippy-content" tooltip
@@ -1244,7 +1259,8 @@ renderWidgetHeader actions widget valueM subValueM expandBtnFn ctaM = div_ [clas
               $ Utils.faSprite_ iconType "regular" ("w-3.5 h-3.5 " <> iconColor)
 
     -- Brand colour says it's a link; the underline waits for hover so it doesn't outweigh the title.
-    whenJust ctaM \(ctaTitle, uri) -> a_ [class_ "tap-target px-1 text-xs font-medium text-textBrand underline-offset-2 hover:underline", href_ uri] $ toHtml ctaTitle
+    -- A link without a query of its own takes the page's, so it opens in the same time range.
+    whenJust ctaM \(ctaTitle, uri) -> a_ [class_ "tap-target px-1 text-xs font-medium text-textBrand underline-offset-2 hover:underline", href_ uri, term "_" "on click if my.search is empty set my.search to location.search end"] $ toHtml ctaTitle
     whenJust ((,) "SQL" <$> Utils.nonEmptyT widget.sql <|> (,) "KQL" <$> Utils.nonEmptyT widget.query) \(label, query) -> do
       let popId = wId <> "-query-preview"
       div_
@@ -1433,37 +1449,41 @@ withCardFrame flexCol widget extraAction body = do
         body
 
 
--- | What a widget shows while a picker its query needs is empty: which ones, and a way to them.
--- Pickers change the URL and fire @update-query@ without re-rendering the page, so the panel asks
--- the widget endpoint again then and swaps in what it returns: the chart once all are set.
+-- | What a widget shows while a picker its query needs is empty: a dashed slot with a faint outline
+-- of the widget's shape, and a chip per missing picker that focuses it. Its canvas re-renders once
+-- a picker changes (@widgetCanvas_@).
 --
 -- >>> let says w t = T.isInfixOf t . toStrict . renderText . awaitingInput_ (def :: Widget){wType = w} . fromList
--- >>> says WTFunnel "Choose Step 1, Step 2 and Step 3 to draw this funnel" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
+-- >>> says WTFunnel "aria-label=\"Choose Step 3\"" [("step1", "Step 1"), ("step2", "Step 2"), ("step3", "Step 3")]
 -- True
--- >>> says WTLogs "Choose Person to list these events" [("person", "Person")]
+-- >>> says WTLogs "to list these events" [("person", "Person")]
 -- True
 awaitingInput_ :: Widget -> NonEmpty (Text, Text) -> Html ()
-awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
+awaitingInput_ widget missing =
   div_
-    [ class_ "h-full flex items-center justify-center p-3"
-    , data_ "widget-state" "awaiting-input"
-    , hxGet_ $ widgetFetchUrl widget
-    , hxTrigger_ "update-query from:window"
-    , hxTarget_ $ idSelector bordered
-    , hxSelect_ $ idSelector bordered
-    , hxSwap_ "outerHTML"
-    , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
-    ]
-    $ emptyState_
-      def{icon = Just "sliders", size = ESCompact, action = ESCustom pickFirst}
-      ("Choose " <> joinAnd (toList $ snd <$> missing) <> " to " <> outcome)
-      "It runs once they're set, from the pickers above."
+    [class_ "h-full p-2", data_ "widget-state" "awaiting-input"]
+    $ div_ [class_ "relative h-full flex items-center-safe justify-center-safe overflow-hidden rounded-xl border border-dashed border-strokeWeak [container-type:size]"] do
+      ghost
+      p_ [class_ "relative flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 px-3 py-1 text-sm text-textWeak"] do
+        faSprite_ "sliders" "regular" "h-3.5 w-3.5 text-iconNeutral"
+        "Choose"
+        forM_ missing \(key, title) ->
+          button_
+            [ type_ "button"
+            , class_ "px-2 py-0.5 rounded-md border border-strokeBrand-weak bg-fillBrand-weak text-textBrand font-medium cursor-pointer hover:border-strokeBrand-strong"
+            , data_ "key" key
+            , Aria.label_ $ "Choose " <> title
+            , onclick_ "document.querySelector('.dash-variable:has([name=' + CSS.escape(this.dataset.key) + ']) .tagify__input')?.focus()"
+            ]
+            $ toHtml title
+        toHtml $ "to " <> outcome
   where
-    bordered = maybeToMonoid widget.id <> "_bordered"
-    joinAnd = \case
-      [] -> ""
-      [x] -> x
-      xs -> T.intercalate ", " (fromMaybe [] $ viaNonEmpty init xs) <> " and " <> fromMaybe "" (viaNonEmpty last xs)
+    -- Static, not 'chartSkeleton_': nothing is loading yet.
+    outline layout mark prop = div_ [class_ $ "absolute inset-x-4 bottom-3 top-1/4 hidden [@container(min-height:9rem)]:flex gap-1.5 pointer-events-none [mask-image:linear-gradient(to_top,black_30%,transparent)] " <> layout, Aria.hidden_ "true"] . mapM_ @[] @_ @Int \n -> div_ [class_ $ mark <> " bg-fillWeak", style_ $ prop <> ":" <> show n <> "%"] ""
+    ghost = case widget.wType of
+      (WTTable; WTTopList; WTLogs; WTList) -> outline "flex-col justify-end" "h-2 rounded-full" "width" [70, 45, 85, 60, 35]
+      (WTTimeseries; WTTimeseriesLine; WTTimeseriesStat; WTDistribution; WTDayBars) -> outline "items-end" "flex-1 rounded-t-sm" "height" [40, 65, 30, 80, 55, 70, 45, 90, 60, 35, 75, 50]
+      (WTGroup; WTStat; WTGeomap; WTFunnel; WTTreeMap; WTPieChart; WTAnomalies; WTFlamegraph; WTServiceMap; WTHeatmap; WTRetention; WTSankey) -> pass
     outcome = case widget.wType of
       WTFunnel -> "draw this funnel"
       WTRetention -> "draw this retention grid"
@@ -1473,17 +1493,6 @@ awaitingInput_ widget missing@((firstKey, firstTitle) :| _) =
       WTTopList -> "fill this list"
       WTLogs -> "list these events"
       _ -> "draw this chart"
-    pickFirst =
-      button_
-        [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", data_ "key" firstKey, onclick_ "document.querySelector('.dash-variable:has([name=' + CSS.escape(this.dataset.key) + ']) .tagify__input')?.focus()"]
-        $ toHtml ("Choose " <> firstTitle)
-
-
--- | (key, title) of each empty dashboard picker a widget's query uses, in the dashboard's order.
-newtype Awaiting = Awaiting (NonEmpty (Text, Text))
-  deriving stock (Generic, Show, THS.Lift)
-  deriving newtype (AE.FromJSON, AE.ToJSON, NFData)
-  deriving (FromHttpApiData) via JSONHttpApiData Awaiting
 
 
 -- | A template's card link, with its project and dashboard placeholders resolved. Widget JSON
@@ -1651,41 +1660,69 @@ renderTable widget = do
       fromMaybe (maybe (div_ [class_ "flex h-full min-h-32 items-center justify-center", id_ tableId] $ loadingIndicator_ LdSM LdSpinner) toHtmlRaw widget.html) inline
 
 
--- | Render stat widget content with HTMX lazy loading support
--- Always includes HTMX attributes so widget can refresh on update-query events. An eager stat with no
+-- | A stat's headline. A plain stat fetches itself with HTMX; a sparkline stat's number comes with its
+-- chart's data (@setStatValue@ in widgets.ts), so a second fetch would only race it. An eager stat with no
 -- value reads as the client's no-data dash (@NO_DATA_VALUE@ in widgets.ts), never an empty headline:
 --
 -- >>> "Value\">—</strong>" `T.isInfixOf` toStrict (renderText $ renderStatContent (def :: Widget){eager = Just True} Nothing)
 -- True
+-- >>> [T.isInfixOf "hx-get" . toStrict . renderText $ renderStatContent (def :: Widget){wType = t} Nothing | t <- [WTStat, WTTimeseriesStat]]
+-- [True,False]
 renderStatContent :: Widget -> Maybe Text -> Html ()
 renderStatContent widget valueM = do
   let chartId = maybeToMonoid widget.id
       statContentId = chartId <> "_stat"
       hasData = or widget.eager || isJust (widget.dataset >>= (.value))
+      grade = statGrade widget
   div_
-    [ id_ statContentId
-    , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
-      class_ $ "stat-widget px-3 flex flex-col [[data-stat-grid=plain]_&]:my-auto " <> bool "py-3 " "py-2 " (or widget._isNested)
-    , hxGet_ $ widgetFetchUrl (widget & #eager ?~ True)
-    , hxTrigger_ $ bool "intersect once, update-query from:window" "update-query from:window" hasData
-    , hxTarget_ $ idSelector statContentId
-    , hxSelect_ $ idSelector statContentId
-    , hxSwap_ "outerHTML"
-    , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
-    ]
+    ( [ id_ statContentId
+      , -- A row of plain stats has no sparkline baseline to share, so the value centres in its card.
+        class_ $ "stat-widget px-3 flex flex-col [[data-stat-grid=plain]_&]:my-auto " <> bool "py-3 " "py-2 " (or widget._isNested)
+      ]
+        <> memptyIfFalse
+          (widget.wType == WTStat)
+          [ hxGet_ $ widgetFetchUrl (widget & #eager ?~ True)
+          , hxTrigger_ $ bool "intersect once, update-query from:window" "update-query from:window" hasData
+          , hxTarget_ $ idSelector statContentId
+          , hxSelect_ $ idSelector statContentId
+          , hxSwap_ "outerHTML"
+          , term "hx-vals" "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...JSON.parse(this.closest('[data-constants]')?.dataset.constants || '{}')}"
+          ]
+    )
     $ div_ [class_ "flex flex-col gap-1"] do
-      strong_ [class_ "text-textStrong text-lg font-semibold tabular-nums", id_ $ chartId <> "Value"]
-        $ if hasData then toHtml (fromMaybe "—" valueM) else span_ [class_ "skeleton-shimmer inline-block h-[0.9em] w-[4em] rounded-md align-middle", role_ "status", Aria.label_ "Loading"] ""
+      div_ [class_ "flex flex-wrap items-baseline gap-x-2"] do
+        strong_ [class_ $ "text-lg font-semibold tabular-nums " <> maybe "text-textStrong" ((\(_, _, txt, _) -> txt) . toneCls . fst) grade, id_ $ chartId <> "Value"]
+          $ if hasData then toHtml (fromMaybe "—" valueM) else span_ [class_ "skeleton-shimmer inline-block h-[0.9em] w-[4em] rounded-md align-middle", role_ "status", Aria.label_ "Loading"] ""
+        whenJust grade $ span_ [class_ "text-xs text-textWeak"] . uncurry toneDot_
       div_ [class_ "stat-label inline-flex gap-1 items-center text-xs"] do
         whenJust widget.icon \icon -> Utils.faSprite_ icon "regular" "stat-icon w-4 h-4 text-iconBrand"
         toHtml $ maybeToMonoid widget.title
         descIcon_ widget.description " text-iconNeutral"
 
 
+-- | A plain stat's value graded, in words as well as colour. A linked monitor's own verdict wins (it
+-- knows its direction); thresholds declared on the widget read higher-is-worse, as 'Monitors.monitorStatus'
+-- does. A sparkline stat's headline is filled client-side, so only a 'WTStat' is graded.
+--
+-- >>> let grade st v = snd <$> statGrade (def :: Widget){wType = WTStat, warningThreshold = Just 2500, alertThreshold = Just 4000, alertStatus = st, dataset = Just (def :: WidgetDataset){value = Just v}}
+-- >>> (map (grade Nothing) [800, 3000, 4000], grade (Just Monitors.MSAlerting) 800)
+-- ([Just "Good",Just "Needs improvement",Just "Poor"],Just "Poor")
+statGrade :: Widget -> Maybe (BadgeColor, Text)
+statGrade w = do
+  guard $ w.wType == WTStat
+  status <- w.alertStatus <|> ((\alert -> Monitors.monitorStatus False w.warningThreshold alert Nothing Nothing Monitors.MSNormal) <$> w.alertThreshold <*> (w.dataset >>= (.value)))
+  pure case status of
+    Monitors.MSNormal -> (SuccessBadge, "Good")
+    Monitors.MSWarning -> (WarningBadge, "Needs improvement")
+    Monitors.MSAlerting -> (ErrorBadge, "Poor")
+
+
 renderChart :: Html () -> Widget -> Html ()
 renderChart actions widget = do
   -- A heatmap's unit labels its buckets; its cells, and so its headline, are counts.
   let unit = bool (fromMaybe "" widget.unit) "" (widget.wType == WTHeatmap)
+      -- The headline drops a unit its title already names: "146" over "Sessions", not "146 sessions".
+      headUnit = bool unit "" ((viaNonEmpty last . words . T.toLower =<< widget.title) == Just (T.toLower unit))
       -- Summing latencies or percentages ("5.3s" of p99s) means nothing; unless asked, those headline their peak.
       summarize = fromMaybe (bool SBSum SBMax (isJust (unitNanos unit) || unit == "%")) widget.summarizeBy
       summed = summarize == SBSum
@@ -1693,7 +1730,8 @@ renderChart actions widget = do
       chartId = maybeToMonoid widget.id
       isTimeseriesStat = widget.wType == WTTimeseriesStat
       -- A plain stat's value is its query's one result, not a sum over bins: always shown.
-      fallback = guard (widget.wType == WTStat || summed) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value unit
+      -- An empty sparkline stat reads as no data, as it does once the browser refreshes it.
+      fallback = guard (widget.wType == WTStat || summed && maybe True ((> 0) . (.count)) (widget.dataset >>= (.stats))) *> widget.dataset >>= (.value) <&> \value -> formatStatValue widget.decimals value headUnit
       valueM =
         ( do
             guard isTimeseriesStat
@@ -1701,7 +1739,7 @@ renderChart actions widget = do
             stats <- dataset.stats
             value <- statScalar summarize dataset.from dataset.to stats
             let prefix = summarizeByPrefix summarize
-            pure $ prefix <> memptyIfFalse (not $ T.null prefix) " " <> formatStatValue widget.decimals value unit
+            pure $ prefix <> memptyIfFalse (not $ T.null prefix) " " <> formatStatValue widget.decimals value headUnit
         )
           <|> fallback
       chartConfig =
@@ -1709,6 +1747,7 @@ renderChart actions widget = do
           [ "chartId" AE..= chartId
           , "echartOpt" AE..= encodeText (widgetToECharts widget)
           , "chartType" AE..= mapWidgetTypeToChartType widget.wType
+          , "binDensity" AE..= toQueryParam (widgetBinDensity widget.wType)
           , "widgetType" AE..= widget.wType
           , "query" AE..= fst (chartQuery widget)
           , "querySQL" AE..= maybeToMonoid widget.sql
@@ -1723,6 +1762,7 @@ renderChart actions widget = do
           , "summarizeByPrefix" AE..= summarizeByPrefix summarize
           , "legendPosition" AE..= fromMaybe "bottom" widget.legendPosition
           , "unit" AE..= unit
+          , "headlineUnit" AE..= headUnit
           , "decimals" AE..= widget.decimals
           , "alertThreshold" AE..= widget.alertThreshold
           , "seriesIntent" AE..= widget.seriesIntent
@@ -1747,8 +1787,7 @@ renderChart actions widget = do
             $ "h-full w-full flex flex-col "
             <> case widget.wType of
               -- Top-aligned like the sparkline stats, so a row of mixed stat tiles shares a baseline.
-              WTStat -> "justify-start "
-              WTTimeseriesStat -> "justify-start "
+              WTStat; WTTimeseriesStat -> "justify-start "
               _ -> "justify-end "
             <> bool "min-h-0 " "" isStat
             <> if or widget.naked then "" else "surface-raised rounded-2xl relative"
@@ -2133,6 +2172,16 @@ mapWidgetTypeToChartType WTSankey = "sankey"
 mapWidgetTypeToChartType _ = "bar"
 
 
+-- | How finely a widget's @bin_auto@ buckets its range: a stat's sparkline wants a trend, every
+-- other chart the density of how it draws.
+--
+-- >>> map widgetBinDensity [WTTimeseriesStat, WTTimeseriesLine, WTTimeseries]
+-- [SparkDensity,LineDensity,BarDensity]
+widgetBinDensity :: WidgetType -> BinDensity
+widgetBinDensity WTTimeseriesStat = SparkDensity
+widgetBinDensity t = binDensityFor $ Just $ mapWidgetTypeToChartType t
+
+
 -- | The chart for a monitor's query in its saved view, chosen as the explorer chooses ('vizFor').
 --
 -- >>> map (uncurry monitorChartType) [("summarize count() by name", "timeseries"), ("kind == \"server\"", "timeseries_line"), ("kind == \"server\"", "logs")]
@@ -2144,6 +2193,15 @@ monitorChartType query viz = vizChart $ vizFor (either (const Events) resultShap
 -- | A view's chart; a view the explorer draws as rows is counted over time instead.
 vizChart :: VizType -> WidgetType
 vizChart = fromMaybe WTTimeseries . mfilter (/= WTLogs) . vizWidget
+
+
+-- | A table whose query failed. It keeps the table's id, so Retry or the next refresh swaps the rows in.
+tableError_ :: Widget -> Text -> Html ()
+tableError_ widget err =
+  div_ [id_ $ maybeToMonoid widget.id, class_ "py-10", role_ "alert"]
+    $ emptyState_ def{size = ESCompact, icon = Just "triangle-exclamation", action = ESCustom retry} "Couldn't load this table" err
+  where
+    retry = button_ [type_ "button", class_ "btn btn-sm btn-ghost w-max mx-auto text-textBrand", [__|on click trigger 'table-sort' on the closest <[data-table-fetch]/>|]] "Retry"
 
 
 renderTableWithDataAndParams :: Widget -> V.Vector Text -> V.Vector (V.Vector Text) -> [(Text, Maybe Text)] -> Html ()
@@ -2187,7 +2245,9 @@ renderTableWithDataAndParams widget headers dataRows params = do
       texts = sortOn (Down . widestOf) $ filter (not . alignsRight) visible
       flexFields = map (.field) $ case filter ((> 40) . widestOf) texts of [] -> take 1 texts; long -> long
       chPad n v = "calc(" <> show n <> "ch + var(" <> v <> "))"
-      colWidths = [(c, c.width <|> (chPad (widestOf c) (bool "--col-pad" "--bar-pad" (Just c.field == barField)) <$ guard (c.field `notElem` flexFields))) | c <- visible]
+      -- A top list is its ranking: the bar takes a fixed share rather than its number's width.
+      colWidths = [(c, c.width <|> ("45%" <$ guard (widget.wType == WTTopList && isBar c)) <|> (chPad (widestOf c) (bool "--col-pad" "--bar-pad" (isBar c)) <$ guard (c.field `notElem` flexFields))) | c <- visible]
+      isBar c = Just c.field == barField
       -- Narrower than every fixed column plus ~12ch per text column, the table scrolls rather
       -- than crush its labels to a letter per line.
       minWidth = "--table-min: calc(" <> T.intercalate " + " [fromMaybe (chPad (min 12 $ widestOf c) "--col-pad") w | (c, w) <- colWidths] <> ")"
@@ -2198,7 +2258,7 @@ renderTableWithDataAndParams widget headers dataRows params = do
         _ -> Nothing
       sections = bool [(Nothing, toList dataRows)] [(Just (getRowValue 0 (head g)), toList g) | g <- NE.groupBy ((==) `on` getRowValue 0) (toList dataRows)] grouped
 
-  table_ [class_ "dashboard-table table table-sm w-full relative [&_:is(th,td):first-child]:pl-4 [&_:is(th,td):last-child]:pr-4 [&_td]:border-b [&_td]:border-strokeWeak/50 [&_tr:last-child_td]:border-b-0", id_ tableId, style_ minWidth] do
+  table_ [class_ $ bool "" "dashboard-table-stacks " (length visible > 2) <> "dashboard-table table table-sm w-full relative [&_:is(th,td):first-child]:pl-4 [&_:is(th,td):last-child]:pr-4 [&_td]:border-b [&_td]:border-strokeWeak/50 [&_tr:last-child_td]:border-b-0", id_ tableId, style_ minWidth] do
     colgroup_ $ forM_ colWidths $ col_ . foldMap (\w -> [style_ $ "width: " <> w]) . snd
     unless (widget.wType == WTTopList) $ sortableTableHead_ widget columns (param "table-sort")
     tbody_ [] $ forM_ sections \(section, rows) -> do

@@ -1,5 +1,5 @@
 # Single source of truth for GHC version: cabal.project's `with-compiler: ghc-X.Y.Z`.
-# Dockerfile.deps and .github/workflows/cli-release.yml must be kept in sync manually.
+# Dockerfile.haskell, Dockerfile.deps and ci/compose.yml must be kept in sync manually.
 GHC_VERSION := $(shell awk '/^with-compiler:[[:space:]]*ghc-/ {sub(/^ghc-/, "", $$2); print $$2}' cabal.project)
 GHC := ghc-$(GHC_VERSION)
 ARCH := $(shell uname -m | sed 's/arm64/aarch64/' | tr '[:upper:]' '[:lower:]')
@@ -30,8 +30,10 @@ css-start:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css --watch 2>&1 | tee css.log
 post-css:
 	./node_modules/.bin/tailwindcss -i ./static/public/assets/css/tailwind.css -o ./static/public/assets/css/tailwind.min.css
-# The conventional name the proof guest's prepare.sh builds before any cabal build.
+# Conventional targets built by the proof guest before Cabal.
+.PHONY: assets
 css: post-css
+assets: build-chart-cli
 
 kill-web-components-watch:
 	@PIDS=$$(pgrep -f '$(CURDIR)/web-components/node_modules/.bin/[v]ite build --watch' 2>/dev/null || true); \
@@ -102,7 +104,7 @@ live-reload: kill-live-reload
 	@GHCI_MAX=$${GHCI_MAX:-6} $(REAP_GHCI)
 	@trap 'exit 130' INT TERM; while :; do \
 	  $(REAP_GHCI); \
-	  ghcid --command 'cabal repl monoscope --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --repl-options="+RTS $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' --test ':! $(REAP_GHCI)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings; \
+	  ghcid --command 'cabal repl monoscope:lib:monoscope monoscope-shared:lib:monoscope-shared --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --repl-options="+RTS $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' --test ':! $(REAP_GHCI)' --test ':run Start.startApp' $(RELOAD_ASSETS) $(RELOAD_ENV) --warnings; \
 	  $(GHCID_RESTART); \
 	done
 
@@ -134,7 +136,7 @@ live-reload-cli:
 	ghcid --command 'cabal repl exe:monoscope --no-semaphore --ghc-options="-O0 -Wno-error=unused-imports -Wno-error=unused-top-binds" --with-compiler=$(GHC)' $(RELOAD_ENV) --warnings 2>&1 | tee build-cli.log
 
 live-test-reload:
-	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl lib:monoscope test/unit/Main.hs --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':run main' $(RELOAD_ENV) --warnings
 
 live-test-reload-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
@@ -173,14 +175,14 @@ live-test-dev: build-chart-cli $(IMPACT_WORKER_DEPS) timefusion-start
 	@trap 'exit 130' INT TERM; while :; do \
 	  $(REAP_GHCI); \
 	  USE_EXTERNAL_DB=true LOG_LEVEL=attention TIMEFUSION_PG_TEST_URL=$(TIMEFUSION_PG_TEST_URL) \
-	  ghcid --command 'cabal repl monoscope:test:test-dev --no-semaphore --ghc-options="-j$(NCPUS) -O0" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
+	  ghcid --command 'cabal repl monoscope:test:test-dev -fdevtest --no-semaphore --ghc-options="-j$(NCPUS) -O0 -Wno-error=unused-imports" --repl-options="-fobject-code -osuf dyn_o -hisuf dyn_hi +RTS -T $(GHCI_RTS) -RTS" --with-compiler=$(GHC)' \
 		--test ':! $(REAP_GHCI)' --test ':cmd Prelude.fmap (":main " Prelude.++) (Prelude.readFile ".test-args")' --reload=.test-args $(RELOAD_ENV) --warnings 2>&1; \
 	  $(GHCID_RESTART); \
 	done | tee -a build-test-dev.log
 
 hot-reload:
 	livereload -f reload.trigger static/public/ & \
-	ghcid --command 'cabal repl --no-semaphore' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
+	ghcid --command 'cabal repl --no-semaphore --ghc-options=-Wno-error=unused-imports' --test ':run Start.startApp' --test ':! (sleep 1 && touch static/public/reload.trigger)' $(RELOAD_ENV) --warnings
 
 watch:
 	# https://github.com/MercuryTechnologies/ghciwatch/issues/143
@@ -293,7 +295,7 @@ live-test-unit:
 	ghcid --test 'cabal test monoscope:unit-tests --test-show-details=streaming' $(RELOAD_ENV)
 
 live-reload-doctests:
-	ghcid --command 'cabal repl lib:monoscope --no-semaphore --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
+	ghcid --command 'cabal repl lib:monoscope --no-semaphore --ghc-options=-Wno-error=unused-imports --with-compiler=$(GHC)' --test ':! cabal test monoscope:doctests --ghc-options="-O0" --test-show-details=streaming' $(RELOAD_ENV)
 
 # One pinned fourmolu for laptops and the fourmolu workflow: a different version
 # reformats nearly every file, so the bot rewrote signed-off trees and the
@@ -397,8 +399,9 @@ show-ghc-version:
 	@echo "GHC Version: $(GHC_VERSION)"
 
 
+CHART_CLI_PATH ?= $(CURDIR)/chart-cli
 build-chart-cli:
-	cd web-components && bun build --compile src/chart-cli.ts --outfile ../chart-cli
+	cd web-components && $(if $(shell command -v bun),bun,npx --yes bun@1.4.5) build --compile src/chart-cli.ts --outfile "$(CHART_CLI_PATH)"
 
 build-chart-cli-linux:
 	cd web-components && bun build --compile --target=bun-linux-x64 src/chart-cli.ts --outfile ../chart-cli
@@ -525,15 +528,10 @@ ci:
 	./scripts/ci/ci.sh local $(CHECKS)
 
 # Run local checks, publish passing results, then show what GitHub still needs.
-# A committed, clean tree also gets its deploy image, built alongside the checks so
-# `make ship` only has to deploy it.
+# Migrations are rehearsed on production's schema here, before merge: GitHub cannot reach it.
 ci-signoff: fmt-check hpack-check
-	@result=0; image_pid=''; mkdir -p .ci; \
-	if [ -z "$$(git status --porcelain)" ]; then \
-	  ./scripts/ci/ci.sh image > .ci/image.log 2>&1 & image_pid=$$!; \
-	else echo "── uncommitted changes: skipping the deploy image (commit and rerun to build it)"; fi; \
-	./scripts/ci/ci.sh local $(CHECKS) || result=$$?; \
-	if [ -n "$$image_pid" ]; then wait $$image_pid && tail -n 1 .ci/image.log || { result=1; tail -n 30 .ci/image.log; }; fi; \
+	@result=0; ./scripts/ci/ci.sh local $(CHECKS) || result=$$?; \
+	./scripts/ci/migration-rehearsal.sh || result=1; \
 	./scripts/ci/ci.sh gate || exit $$?; \
 	exit $$result
 
@@ -560,16 +558,15 @@ ci-clean:
 ci-selftest:
 	./scripts/ci/ci.sh selftest
 
-# Build and push the production image for HEAD locally, so CI's build-image
-# job can resolve the completed registry artifact. Requires a clean
-# tree (the image must match the SHA it is tagged with) and `docker login ghcr.io`.
-# Generate linux/amd64 locally through OrbStack/Rosetta; missing or remote
-# builders are rejected. Set DOCKER_CONTEXT and MONOSCOPE_BUILDER explicitly.
+# Build and push HEAD's production image from this Mac: for `make ship`, or when GitHub cannot, since it
+# builds every master commit itself. Requires a clean tree (the image must match the SHA it is tagged with)
+# and `docker login ghcr.io`. Set DOCKER_CONTEXT and MONOSCOPE_BUILDER explicitly; missing or remote
+# builders are rejected.
 deploy-image:
 	./scripts/ci/ci.sh image $(SHA)
 
-# Builds the image for master's head, and only that one, so deploys never wait on a missing
-# image; a newer head cancels an older build. Leave it running in a pane (tmux-image-follow).
+# Builds the proof worker image for each production image GitHub pushes. Leave it running in a pane
+# (tmux-image-follow) or under launchd.
 image-follow:
 	DOCKER_CONTEXT=$${DOCKER_CONTEXT:-orbstack} MONOSCOPE_BUILDER=$${MONOSCOPE_BUILDER:-monoscope-local-amd64} scripts/ci/image-follow.sh
 
@@ -604,6 +601,11 @@ deploy-status:
 
 deploy-worker:
 	./scripts/ci/ci.sh deploy-worker
+
+# Restart the proof worker (e.g. after editing /etc/monoscope/impact-worker.env) once no review is
+# running, the way worker-follow does; a bare `systemctl restart` kills the reviews in flight.
+worker-restart:
+	./scripts/ci/ci.sh worker-restart
 
 # Install the worker host's timer that follows every production deploy (CI's included) onto the
 # proof worker, restarting it only when the worker's inputs changed. Once per host.
@@ -653,6 +655,6 @@ tf-image:
 builder-rm:
 	./scripts/ci/ci.sh builder rm
 
-.PHONY: ci ci-signoff ci-status ci-shell land ci-down ci-clean ci-selftest deploy-image image-follow image-follow-install image-follow-uninstall tmux-image-follow ship kafka-topics deploy-app rollback-app deploy-status deploy-worker worker-follow-install builder-setup builder-status builder-rm tf-image
+.PHONY: ci ci-signoff ci-status ci-shell land ci-down ci-clean ci-selftest deploy-image image-follow image-follow-install image-follow-uninstall tmux-image-follow ship kafka-topics deploy-app rollback-app deploy-status deploy-worker worker-restart worker-follow-install builder-setup builder-status builder-rm tf-image
 
 .PHONY: all test fmt fmt-check hpack-check lint fix-lint live-reload kill-live-reload live-reload-cli live-reload-doctests live-test-dev tmux-live-test-dev build-chart-cli build-chart-cli-linux tmux-live-reload tmux-live-reload-cli tmux-pin-here tmux-unpin tmux-web-components-watch tmux-minio-local kill-web-components-watch web-components-watch e2e-install test-e2e test-e2e-real test-e2e-ui gen-proto sync-otel-proto update-otel-proto minio-local timefusion-start timefusion-stop test-integration-tf

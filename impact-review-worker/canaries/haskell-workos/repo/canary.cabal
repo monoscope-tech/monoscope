@@ -1,0 +1,11 @@
+cabal-version: 3.0
+name:          canary
+version:       0.1.0.0
+build-type:    Simple
+
+executable canary
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  default-language: GHC2021
+  build-depends:    base, bytestring, http-types, process, wai, warp
+  ghc-options:      -threaded

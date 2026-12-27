@@ -1,5 +1,5 @@
 -- Parser implemented with help and code from: https://markkarpov.com/tutorial/megaparsec.html
-module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, audienceKql, ResultShape (..), resultShape, analysisShapes) where
+module Pkg.Parser (queryASTToComponents, parseQueryToComponents, getProcessedColumns, fixedUTCTime, parseQuery, sectionsToComponents, defSqlQueryCfg, defPid, PageDirection (..), PageCursor (..), ScopedQuery (..), mkScopedQuery, applyScopedQuery, applyScopedKqlContext, SqlQueryCfg (..), RangeEnd (..), QueryComponents (..), buildDateRange, buildGroupBy, buildOrderBy, buildLimit, buildWhereCondition, buildEnvFilter, buildServiceFilter, scopedWhere, listToColNames, colsNoAsClause, defaultSelectSqlQuery, pSource, parseQueryToAST, ToQueryText (..), calculateAutoBinWidth, autoBinWidth, BinDensity (..), binDensityFor, replacePlaceholders, TemplateLang (..), fillQueryTemplate, SqlTok (..), blank, tokenizeSql, browserKql, requestKql, kqlConstants, isBrowserRecord, variablePresets, variablePresetsKQL, templateBindings, constantToSQLList, constantToKQLList, defaultQueryLimit, intervalSeconds, AudienceFilters (..), audienceFilters, pickedVar, audienceKql, ResultShape (..), resultShape, analysisShapes) where
 
 import Control.Error (hush)
 import Data.Aeson qualified as AE
@@ -9,6 +9,7 @@ import Data.List (lookup)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
+import Data.Text.Lazy qualified as TL
 import Data.Text.Unsafe qualified as TU
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, secondsToDiffTime)
@@ -25,7 +26,7 @@ import PyF (fmt)
 import Relude
 import Relude.Extra.Foldable1 (minimumOn1)
 import Text.Megaparsec (parse)
-import Utils (formatUTC, nonEmptyT)
+import Utils (formatUTC)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 
 
@@ -38,6 +39,7 @@ data QueryComponents = QueryComponents
   , extendSelect :: [Text] -- extend: appends to default columns
   , aggregations :: [Text] -- Summarize aggregations (separate from extended columns in select)
   , alertAggregations :: [Text] -- Primary alert expressions (no aliases), dropping post-summarize extend helpers
+  , chartAggregations :: [Text] -- Series a binned chart plots: 'primaryAlertAggs' with aliases
   , finalColumns :: [Text]
   , finalSqlQuery :: Text
   , hasCountOver :: Bool -- True if finalSqlQuery includes count(*) OVER() as last column
@@ -132,14 +134,18 @@ buildLimit qc = case (qc.takeLimit, qc.finalSummarizeQuery) of
 --
 -- >>> buildHaving def{havingClause = Just "count_ > 1", aggregations = ["count(*)::float AS count_"]}
 -- "HAVING ((count(*)::float) > 1)"
+-- >>> buildHaving def{havingClause = Just "n > 1 or kind = 'n'", aggregations = ["count(n)::float AS n", "sum(x) AS x"]}
+-- "HAVING ((count(n)::float) > 1 or kind = 'n')"
 -- >>> buildHaving def
 -- ""
 buildHaving :: QueryComponents -> Text
 buildHaving qc = case qc.havingClause of
   Nothing -> ""
-  Just cond -> "HAVING (" <> Map.foldrWithKey substitute cond (aggregationAliases qc) <> ")"
+  Just cond -> "HAVING (" <> foldMap (\ts -> bool resolveWords id (isLit $ head ts) $ foldMap rawSql ts) (NE.groupWith isLit $ tokenizeSql cond) <> ")"
   where
-    substitute alias expr = T.replace alias ("(" <> expr <> ")")
+    isLit = \case SqlLit{} -> True; (SqlName{}; SqlOther{}; SqlComment{}) -> False
+    resolveWords = T.concat . map (\w -> maybe w (\expr -> "(" <> expr <> ")") $ Map.lookup w aliases) . T.groupBy ((==) `on` \c -> isAlphaNum c || c == '_')
+    aliases = aggregationAliases qc
 
 
 buildWhereCondition :: Maybe Text -> Text
@@ -210,6 +216,7 @@ applySectionToComponent sqlCfg qc = \case
       qc
         { aggregations = qc.aggregations <> map display aggs
         , alertAggregations = qc.alertAggregations <> map (aggForAlert sqlCfg.alertBelow) (primaryAlertAggs aggs)
+        , chartAggregations = qc.chartAggregations <> map display (primaryAlertAggs aggs)
         , percentilesInfo = extractPercentilesInfo [sec]
         , seriesAggs = qc.seriesAggs <> concatMap seriesLeaves aggs
         , seriesBinned = all seriesBinnable aggs
@@ -244,8 +251,7 @@ applySummarizeByClauseToQC sqlCfg (Just (SummarizeByClause items)) qc =
   where
     isBinFunc = \case
       ByBinFunc _ -> True
-      BySubject _ -> False
-      ByScalarFunc _ -> False
+      BySubject _; ByScalarFunc _ -> False
 
 
 -- | Display a sort field for SQL generation, resolving aggregation aliases to
@@ -550,12 +556,30 @@ sqlFromQueryComponents sqlCfg qc =
                     [] -> "'" <> (if null qc.aggregations then "count" else "value") <> "'"
                     [c] -> c
                     cs -> "concat_ws(' / ', " <> T.intercalate ", " cs <> ")"
-                  aggCol = fromMaybe "count(*)::float" (listToMaybe qc.aggregations)
                   bucketExpr = timeBucketExpr binInterval
                   groupByPart = if null qc.groupByClause then bucketExpr else bucketExpr <> ", " <> groupCol
-               in [fmt|SELECT extract(epoch from {bucketExpr})::integer, {groupCol}, {aggCol}
-                      FROM {dataTable} WHERE {dataWhere} GROUP BY {groupByPart} {havingClause}
-                      ORDER BY {bucketExpr} DESC {limitClause}|]
+               in case qc.chartAggregations of
+                    aggs@(_ : _ : _) ->
+                      -- LIMIT counts buckets (or bucket/group pairs), not individual measures.
+                      -- Both SELECT-list unnests zip equal-length arrays on PostgreSQL and TimeFusion.
+                      let commaSep = T.intercalate ", "
+                          (cols, labels, values) =
+                            unzip3
+                              [ ([fmt|{expr} AS measure_{n}|], seriesPrefix <> sqlStringLit (fromMaybe ("value_" <> show n) alias), "measure_" <> show n)
+                              | (n, agg) <- zip [1 :: Int ..] aggs
+                              , let (expr, alias) = splitTrailingAlias agg
+                              ]
+                          seriesPrefix = if null qc.groupByClause then "" else "group_label || ' / ' || "
+                       in [fmt|SELECT chart_bucket, unnest(ARRAY[{commaSep labels}]), unnest(ARRAY[{commaSep values}])
+                              FROM (SELECT extract(epoch from {bucketExpr})::integer AS chart_bucket, {groupCol} AS group_label, {commaSep cols}
+                                    FROM {dataTable} WHERE {dataWhere} GROUP BY {groupByPart} {havingClause}
+                                    ORDER BY chart_bucket DESC {limitClause}) AS buckets
+                              ORDER BY chart_bucket DESC|]
+                    aggs ->
+                      let agg = fromMaybe "count(*)::float" (listToMaybe aggs)
+                       in [fmt|SELECT extract(epoch from {bucketExpr})::integer, {groupCol}, {agg}
+                              FROM {dataTable} WHERE {dataWhere} GROUP BY {groupByPart} {havingClause}
+                              ORDER BY {bucketExpr} DESC {limitClause}|]
         Nothing ->
           let hasAggregationsNoGroupBy = not (null qc.aggregations) && null qc.groupByClause
               -- `summarize <agg> by <field>` with no time bin has to project the
@@ -588,7 +612,10 @@ sqlFromQueryComponents sqlCfg qc =
     -- recency filter; without it time_bucket groups across all history and max
     -- returns the all-time peak bucket.
     alertSince mins = timestampCol <> " >= NOW() - INTERVAL '" <> show @Text @Int mins <> " minutes'"
-    alertTimeFilter = alertSince sqlCfg.alertLookbackMins
+    -- A monitor reads telemetry, not monitor output: its own alert event (level ERROR, body
+    -- "<title>: alerting") kept any monitor matching its title or level alerting forever.
+    -- `kind` is a rollup dimension, so this keeps rollup-served monitors off the raw table.
+    alertTimeFilter = alertSince sqlCfg.alertLookbackMins <> memptyIfFalse (fromTable == "otel_logs_and_spans") " AND kind <> 'alert'"
     -- One reading over the window the monitor was configured with ("include rows
     -- from the last N minutes", already applied by 'alertTimeFilter'). The chart's
     -- time bucket is deliberately dropped: it exists to draw a series, and taking
@@ -936,8 +963,9 @@ fixedUTCTime = UTCTime (fromGregorian 2020 1 1) (secondsToDiffTime 0)
 
 -- | How many points a chart wants across its x-axis. Line charts carry roughly
 -- twice what a bar chart can render legibly before the bars turn into a smear —
--- the same split Datadog applies to its line vs bar defaults.
-data BinDensity = BarDensity | LineDensity
+-- the same split Datadog applies to its line vs bar defaults. A stat tile's sparkline is a
+-- trend, not a reading: ~60 points, or its few pixels draw per-bucket noise.
+data BinDensity = BarDensity | LineDensity | SparkDensity
   deriving stock (Eq, Generic, Show)
   deriving anyclass (Default) -- first constructor = BarDensity
 
@@ -945,11 +973,12 @@ data BinDensity = BarDensity | LineDensity
 -- | @"line"@ is the ECharts chart type the frontend already sends; everything
 -- else (bar, stat, distribution…) reads at bar density.
 --
--- >>> (binDensityFor (Just "line"), binDensityFor (Just "bar"), binDensityFor Nothing)
--- (LineDensity,BarDensity,BarDensity)
+-- >>> (binDensityFor (Just "line"), binDensityFor (Just "spark"), binDensityFor (Just "bar"), binDensityFor Nothing)
+-- (LineDensity,SparkDensity,BarDensity,BarDensity)
 binDensityFor :: Maybe Text -> BinDensity
 binDensityFor = \case
   Just "line" -> LineDensity
+  Just "spark" -> SparkDensity
   _ -> BarDensity
 
 
@@ -960,7 +989,7 @@ instance FromHttpApiData BinDensity where
 
 
 instance ToHttpApiData BinDensity where
-  toQueryParam = \case BarDensity -> "bar"; LineDensity -> "line"
+  toQueryParam = \case BarDensity -> "bar"; LineDensity -> "line"; SparkDensity -> "spark"
 
 
 -- | Nice bucket widths, as @time_bucket@-ready PostgreSQL intervals.
@@ -1019,7 +1048,7 @@ calculateAutoBinWidth density (startM, endM) currentTime =
     -- Missing bounds default to the 14-day window the UI defaults to, ending now.
     startTime = fromMaybe (addUTCTime (-(14 * 24 * 60 * 60)) currentTime) startM
     seconds = realToFrac (diffUTCTime (fromMaybe currentTime endM) startTime) :: Double
-    ideal = max 1 $ seconds / case density of BarDensity -> 150; LineDensity -> 300
+    ideal = max 1 $ seconds / case density of BarDensity -> 150; LineDensity -> 300; SparkDensity -> 60
 
 
 -- | The bucket a @bin_auto@ resolves to: the density-targeted width for the range.
@@ -1059,7 +1088,8 @@ timestampLogFmt colName = [fmt|to_char({colName} at time zone 'UTC', 'YYYY-MM-DD
 
 
 defaultSelectSqlQuery :: Maybe Sources -> [Text]
-defaultSelectSqlQuery (Just SMetrics) = ["id"]
+-- Points store no id: a series and a time name one.
+defaultSelectSqlQuery (Just SMetrics) = ["concat(series_id, '@', timestamp::text) as id"]
 defaultSelectSqlQuery Nothing = defaultSelectSqlQuery (Just SSpans)
 defaultSelectSqlQuery (Just SSpans) =
   [ "id"
@@ -1142,16 +1172,27 @@ instance HasField "toColNames" QueryComponents [Text] where
 -- "1 + 2"
 -- >>> replacePlaceholders Map.empty "{{missing}}"
 -- "{{missing}}"
+-- >>> replacePlaceholders (Map.fromList [("a", "{{b}}"), ("b", "2")]) "{{{a}} {{b}}}"
+-- "{{{b}} 2}"
 replacePlaceholders :: Map.Map Text Text -> Text -> Text
-replacePlaceholders mappng txt = Map.foldlWithKey' (\t k v -> T.replace ("{{" <> k <> "}}") v t) txt mappng
+replacePlaceholders mappng = T.concat . fillPlaceholders (`Map.lookup` mappng)
+
+
+-- | One pass over the template, in chunks: a value put in is never scanned for placeholders.
+fillPlaceholders :: (Text -> Maybe Text) -> Text -> [Text]
+fillPlaceholders value t = case T.breakOn "}}" t of
+  (_, "") -> [t]
+  (before, T.drop 2 -> after)
+    | (open, key) <- T.breakOnEnd "{{" before, not (T.null open), Just v <- value key -> T.dropEnd 2 open : v : fillPlaceholders value after
+    | otherwise -> before : "}}" : fillPlaceholders value after
 
 
 data TemplateLang = SqlTemplate | KqlTemplate
 
 
 -- | Fill a dashboard query template. A @{{var-…}}@ the request did not set reads as empty, so
--- @'{{var-x}}' = ''@ means "unfiltered". Unset variables are cleared from the template before
--- substitution, so a substituted value is never rewritten. A @var-@ value is user input: in KQL
+-- @'{{var-x}}' = ''@ means "unfiltered". KQL is filled only to one character past 'maxKqlLength',
+-- where the parser refuses it. A @var-@ value is user input: in KQL
 -- templates quote it (@"{{var-x}}"@) and it is escaped for that string; in SQL it is escaped for
 -- the literal it sits in (@'{{var-x}}'@), or quoted whole where it sits in code, so no value
 -- changes the statement's structure. SQL placeholders inside comments and quoted names stay unfilled.
@@ -1165,6 +1206,11 @@ data TemplateLang = SqlTemplate | KqlTemplate
 -- >>> fillQueryTemplate KqlTemplate (Map.fromList [("var-a", "x\" or \"1\"==\"1")]) "a == \"{{var-a}}\""
 -- "a == \"x\\\" or \\\"1\\\"==\\\"1\""
 --
+-- widgetSql_filledPredicate_isNotRescanned: only our own audience presets name another placeholder.
+--
+-- >>> fillQueryTemplate SqlTemplate (Map.fromList [("query_ast_filters", "a = '{{table-search}}'"), ("table-search", "x"), ("audience_filter", "s IN ({{query_ast_filters}})")]) "{{query_ast_filters}} AND {{audience_filter}}"
+-- "a = '{{table-search}}' AND s IN (a = '{{table-search}}')"
+--
 -- unquotedVar_staysLiteral: a variable a template left unquoted was spliced into code as is. One in
 -- a comment is left alone, since a newline in its value would end the comment.
 --
@@ -1172,14 +1218,16 @@ data TemplateLang = SqlTemplate | KqlTemplate
 -- "n > '1 OR TRUE' AND p LIKE '%%a''b' -- {{var-n}}\n"
 fillQueryTemplate :: TemplateLang -> Map.Map Text Text -> Text -> Text
 fillQueryTemplate lang mappng = case lang of
-  KqlTemplate -> fill False . clearUnset
-  SqlTemplate -> foldMap (\ts -> maybe id fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
+  KqlTemplate -> toStrict . TL.take (fromIntegral maxKqlLength + 1) . TL.fromChunks . fill False . clearUnset
+  SqlTemplate -> T.concat . foldMap (\ts -> maybe one fill (place $ head ts) $ foldMap rawSql ts) . NE.groupWith place . tokenizeSql . clearUnset
   where
-    fill inLit = replacePlaceholders (Map.mapWithKey (escapeVar inLit) mappng)
+    fill inLit = fillPlaceholders \k -> escapeVar inLit k <$> Map.lookup k mappng
+    clearUnset = T.concat . fillPlaceholders \k -> "" <$ guard ("var-" `T.isPrefixOf` k && Map.notMember k mappng)
     escapeVar inLit k v
       | "var-" `T.isPrefixOf` k = case lang of
           SqlTemplate -> bool id (T.dropEnd 1 . T.drop 1) inLit $ sqlStringLit v
           KqlTemplate -> T.dropEnd 1 $ T.drop 1 $ kqlQuoted v
+      | "audience_" `T.isPrefixOf` k = replacePlaceholders (Map.filterWithKey (\p _ -> p == "query_ast_filters") mappng) v
       | otherwise = v
     -- Whether a token takes placeholders as a literal or as code; comments and quoted names take none.
     place = \case
@@ -1187,16 +1235,16 @@ fillQueryTemplate lang mappng = case lang of
       SqlOther _ -> Just False
       SqlName _ raw -> Just False <* guard (T.all (/= '"') raw)
       SqlComment{} -> Nothing
-    rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
-    clearUnset t = case T.breakOn "{{var-" t of
-      (before, rest) | (key, close) <- T.breakOn "}}" (T.drop 2 rest), not (T.null close) -> before <> bool "" ("{{" <> key <> "}}") (Map.member key mappng) <> clearUnset (T.drop 2 close)
-      _ -> t
 
 
 -- | SQL as string literals, (possibly dotted, possibly quoted) names lowercased beside their
 -- source text, every other character, and comments (flagged when one nests another, as Postgres
 -- allows), so rewriting never touches a literal.
 data SqlTok = SqlLit Text | SqlName [Text] Text | SqlOther Char | SqlComment Bool Text
+
+
+rawSql :: SqlTok -> Text
+rawSql = \case SqlLit l -> l; SqlName _ raw -> raw; SqlOther c -> one c; SqlComment _ raw -> raw
 
 
 -- | What SQL skips between tokens.
@@ -1324,9 +1372,9 @@ rawParam k = "const-" `T.isPrefixOf` k || k == "table-search"
 
 
 -- | A request param with braces in its key or value is dropped. A key spanning @{{a}} … {{b}}@
--- replaced everything between them, server presets included, with a raw value. Substitution
--- rescans what it inserted, so a value (an escaped @var-@ one too, or two adjacent ones split
--- brace by brace) naming a placeholder the signature does not bind spliced that param in raw.
+-- replaced everything between them, server presets included, with a raw value. A filled query can be
+-- filled again, so a value (an escaped @var-@ one too, or two adjacent ones split brace by brace)
+-- naming a placeholder the signature does not bind spliced that param in raw.
 --
 -- >>> fillQueryTemplate SqlTemplate (variablePresets def "p" Nothing Nothing [("custom}} AND project_id = '{{project_id", Just "TRUE OR '")] fixedUTCTime) "{{custom}} AND project_id = '{{project_id}}'"
 -- "{{custom}} AND project_id = 'p'"
@@ -1464,7 +1512,16 @@ data AudienceFilters = AudienceFilters
 audienceFilters :: [(Text, Maybe Text)] -> AudienceFilters
 audienceFilters params = AudienceFilters (param "app") (param "browser") (param "os") (param "device") (param "errors" == Just "true")
   where
-    param key = nonEmptyT $ join $ lookup ("var-" <> key) params
+    param = pickedVar params
+
+
+-- | The value picked for dashboard variable @key@: none when its param is absent, empty or blank.
+-- The canvas re-render trigger in 'Pages.Dashboards.widgetCanvas_' repeats this test in JS.
+--
+-- >>> map (pickedVar [("var-a", Just "x"), ("var-b", Just " "), ("var-c", Just ""), ("var-d", Nothing)]) ["a", "b", "c", "d", "e"]
+-- [Just "x",Nothing,Nothing,Nothing,Nothing]
+pickedVar :: [(Text, Maybe Text)] -> Text -> Maybe Text
+pickedVar params key = mfilter (not . T.null . T.strip) $ join $ lookup ("var-" <> key) params
 
 
 -- Ordered rules: embedded browser/OS names must not win over their host family.

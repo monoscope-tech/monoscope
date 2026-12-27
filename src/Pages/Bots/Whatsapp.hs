@@ -58,7 +58,7 @@ whatsappIncomingPostH projectTools sigM form = do
   let envCfg = authCtx.config
       expected = twilioSignature envCfg.twilioAuthToken (hostPath envCfg.hostUrl "whatsapp/incoming") form
   unless (not (T.null envCfg.twilioAuthToken) && any (constEqText expected) sigM) do
-    Log.logAttention "WhatsApp webhook rejected: bad or missing X-Twilio-Signature" $ AE.object ["hasSignature" AE..= isJust sigM]
+    Log.logWarn "WhatsApp webhook rejected: bad or missing X-Twilio-Signature" $ AE.object ["hasSignature" AE..= isJust sigM]
     throwError err403
   val <- either (\e -> throwError err400{errBody = encodeUtf8 e}) pure $ fromForm @TwilioWhatsAppMessage form
   when (val.accountSid /= envCfg.twilioAccountSid) $ throwError err403

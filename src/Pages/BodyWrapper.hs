@@ -1,4 +1,4 @@
-module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
+module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, dashboardSectionTags, dashboardSection, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
 
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
@@ -24,6 +24,7 @@ import Lucid.Hyperscript (__)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
+import Models.Projects.DashboardTemplates (getDashboardTemplates, withCurrentTags)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (OnboardingStep (..))
@@ -59,13 +60,14 @@ mkPageCtxWithScope :: Bool -> Projects.ProjectId -> ATAuthCtx (Projects.Session,
 mkPageCtxWithScope withScope pid = do
   (sess, project, bw) <- mkAIPageCtx pid
   viewerPermission <- fromMaybe ProjectMembers.PView <$> ProjectMembers.getSessionPermission pid sess.user.id
+  templates <- getDashboardTemplates bw.config
   let now = bw.shellNow
   ((facetsM, (navDashboards, navIssues)), (activationProgressM, conversations)) <-
     concurrently
       ( concurrently
           (if withScope then SchemaCatalog.getFacetSummary (Just [envField, serviceField]) pid "otel_logs_and_spans" now now else pure Nothing)
           ( concurrently
-              (Dashboards.searchNavDashboards pid Nothing (navFlyoutLimit + 1))
+              (Dashboards.selectNavDashboards pid)
               (Issues.searchNavIssues pid Nothing (navFlyoutLimit + 1))
           )
       )
@@ -74,7 +76,7 @@ mkPageCtxWithScope withScope pid = do
           (Issues.listVisibleConversations pid viewerPermission (Investigations.MemberViewer sess.user.id))
       )
   let options field = V.fromList $ sort [v.value | SchemaCatalog.FacetData m <- (.facetJson) <$> maybeToList facetsM, v <- HM.findWithDefault [] field m, not (T.null v.value)]
-  pure (sess, project, bw{activationProgressM, conversations, navDashboards, navIssues, envOptions = options envField, serviceOptions = options serviceField})
+  pure (sess, project, bw{activationProgressM, conversations, navDashboards = withCurrentTags templates <$> navDashboards, navIssues, envOptions = options envField, serviceOptions = options serviceField})
   where
     envField = "resource.deployment.environment.name"
     serviceField = "resource.service.name"
@@ -136,10 +138,34 @@ menu lang pid =
   , ("Real User Monitoring", urls.rumRedirect pid [] [], "web")
   , ("Product Analytics", urls.productRedirect pid [], "users")
   , (I18n.t lang "nav.infrastructure", (urls.traces pid).hostsGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "server")
-  , ("LLM & Agents", (urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "sparkles")
+  , ("LLM & Agents", (urls.traces pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing, "sparkles")
   , (I18n.t lang "nav.api_catalog", apiCatalogUrl pid Nothing, "swap")
   , ("Repositories", urls.repositoriesGet pid Nothing Nothing, "code-branch")
   ]
+
+
+-- | The tags that file a dashboard under a product's 'menu' entry (named in English), most useful first.
+-- @database@ is what the shipped database templates carry.
+dashboardSectionTags :: [(Text, Text)]
+dashboardSectionTags =
+  [ ("rum", "Real User Monitoring")
+  , ("product-analytics", "Product Analytics")
+  , ("infrastructure", "Infrastructure")
+  , ("llm", "LLM & Agents")
+  , ("monitors", "Monitors")
+  , ("endpoints", "API Catalog")
+  , ("database", "Infrastructure")
+  ]
+
+
+-- | The product a dashboard belongs to: its first tag that names one.
+--
+-- >>> dashboardSection ["checkout", "RUM", "llm"]
+-- Just "Real User Monitoring"
+-- >>> dashboardSection ["overview", "http", "logs"]
+-- Nothing
+dashboardSection :: [Text] -> Maybe Text
+dashboardSection = listToMaybe . mapMaybe ((`lookup` dashboardSectionTags) . T.toLower)
 
 
 -- | Every GenAI span in the Explorer (charts, facets, columns, the span drawer), filtered on the
@@ -364,18 +390,6 @@ bodyWrapper bcfg child = do
       link_ [rel_ "preload", href_ (assetUrl "/public/assets/css/tailwind.min.css"), term "as" "style"]
       link_ [rel_ "preload", href_ "/public/assets/fonts/InterVariable-Latin.woff2", term "as" "font", type_ "font/woff2", term "crossorigin" "anonymous"]
 
-      -- View Transitions API (Chrome 111+, graceful fallback for others)
-      meta_ [name_ "view-transition", content_ "same-origin"]
-      style_
-        """
-        @supports (view-transition-name: root) {
-          ::view-transition-old(root) { animation: vt-fade-out 150ms ease-out; }
-          ::view-transition-new(root) { animation: vt-fade-in 150ms ease-in; }
-        }
-        @keyframes vt-fade-out { from { opacity: 1; } to { opacity: 0; } }
-        @keyframes vt-fade-in { from { opacity: 0; } to { opacity: 1; } }
-        """
-
       let css href = link_ [rel_ "stylesheet", type_ "text/css", href_ href]
           -- Toasts and the session replayer are post-interaction UI.
           deferredCss href =
@@ -519,7 +533,7 @@ bodyWrapper bcfg child = do
           end
     |]
 
-    body_ [class_ "h-full w-full bg-bgBase text-textStrong group/pg", term "data-theme" initialTheme, term "hx-preload:inherited" "mouseover"] do
+    body_ [class_ "h-full w-full bg-bgBase text-textStrong group/pg", term "data-theme" initialTheme, term "hx-preload:inherited" "mouseover delay:80ms"] do
       -- Skip to main content link for keyboard users (accessibility)
       a_ [class_ "sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-[100000] focus:bg-bgRaised focus:px-4 focus:py-2 focus:rounded-lg focus:text-textBrand focus:shadow-lg focus:ring-2 focus:ring-strokeFocus", href_ "#main-content"] "Skip to main content"
       -- HTMX progress bar for long operations
@@ -910,11 +924,17 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
             -- Page handlers name the section in English; labels may be translated.
             let sectionTitle = fromMaybe mTitle $ lookup mUrl [(url, title) | (title, url, _) <- menu I18n.En project.id]
                 isActive = fromMaybe pageTitle menuItem == sectionTitle
-                activeCls = bool "" " active" isActive
+                -- A dashboard filed under a product keeps Dashboards lit, quieter, beside it.
+                activeCls
+                  | isActive = " active"
+                  | bcfg.prePageTitle == Just sectionTitle = " bg-fillWeak text-textStrong font-medium active-parent"
+                  | otherwise = ""
                 isDashboards = sectionTitle == "Dashboards"
                 isIssues = sectionTitle == "Issues"
                 isSearchable = isDashboards || isIssues
                 standardItems = navFlyoutItems project.id sectionTitle
+                -- These products' own "Dashboard" link already opens the built-in one.
+                tagged = [d | d <- bcfg.navDashboards, dashboardSection (V.toList d.tags) == Just sectionTitle, d.baseTemplate `notElem` map Just ["rum.yaml", "product-analytics.yaml"]]
                 hasFlyout = if isDashboards then not (null bcfg.navDashboards) else isIssues || not (null standardItems)
             ( if hasFlyout
                 then
@@ -945,17 +965,19 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                     , class_ $ "main-nav-link relative group-has-[#sidenav-toggle:checked]/pg:px-4 gap-3 py-2 flex no-wrap shrink-0 justify-center group-has-[#sidenav-toggle:checked]/pg:justify-start items-center rounded-lg overflow-x-hidden overflow-y-hidden hover:bg-fillWeak hover:text-textStrong transition-colors duration-100" <> activeCls
                     ]
                       <> [term "aria-current" "page" | isActive]
-                      <> if hasFlyout then [] else tippyRight_ mTitle <> navTabAttrs
+                      <> (if hasFlyout then [] else tippyRight_ mTitle)
+                      <> navTabAttrs
                   )
                   do
                     faSprite_ fIcon "regular" "nav-icon w-4 h-4 shrink-0"
                     span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block whitespace-nowrap truncate"] $ toHtml mTitle
                     when hasFlyout $ span_ [class_ "hidden group-has-[#sidenav-toggle:checked]/pg:block ml-auto text-textWeak"] $ faSprite_ "chevron-right" "regular" "w-3 h-3"
                 -- Shown only once placed: a morph after clicking a link resets the inline position while the
-                -- pointer is still over the item, which used to flash the flyout at the viewport's corner.
+                -- pointer is still over the item, which used to flash the flyout at the viewport's corner. Only a
+                -- placed flyout transitions, or losing its place would fade it out from that corner.
                 when hasFlyout
                   $ div_
-                    ( [class_ $ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:data-placed:visible group-hover/flyout:data-placed:opacity-100 [&:focus-within]:data-placed:visible [&:focus-within]:data-placed:opacity-100 max-h-[70vh] flex flex-col fixed top-0 left-0 z-50 bg-bgOverlay border border-strokeWeak rounded-xl shadow-lg transition-[opacity,visibility] duration-100 before:content-[''] before:absolute before:-left-2 before:inset-y-0 before:w-2 " <> bool "min-w-48" "picker-card w-68" isSearchable]
+                    ( [class_ $ "nav-flyout max-md:hidden invisible opacity-0 group-hover/flyout:data-placed:visible group-hover/flyout:data-placed:opacity-100 [&:focus-within]:data-placed:visible [&:focus-within]:data-placed:opacity-100 max-h-[70vh] flex flex-col fixed top-0 left-0 z-50 bg-bgOverlay border border-strokeWeak rounded-xl shadow-lg data-placed:transition-[opacity,visibility] data-placed:duration-100 before:content-[''] before:absolute before:-left-2 before:inset-y-0 before:w-2 " <> bool "min-w-48" "picker-card w-68" isSearchable]
                         <> [Components.listboxNavAttr_ | isSearchable]
                     )
                   $ if
@@ -975,7 +997,13 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
                           (navIssueRows_ project.id bcfg.navIssues)
                     | otherwise -> do
                         div_ [class_ "px-3 pt-2 pb-1 text-2xs font-medium text-textWeak"] $ toHtml mTitle
-                        div_ [class_ "overflow-y-auto overscroll-contain p-1 pt-0.5 flex flex-col gap-0.5"] $ mapM_ (flyoutLink . first toHtml) standardItems
+                        div_ [class_ "overflow-y-auto overscroll-contain p-1 pt-0.5 flex flex-col gap-0.5"] do
+                          mapM_ (flyoutLink . first toHtml) standardItems
+                          unless (null tagged) do
+                            div_ [class_ "px-2 pt-2 pb-1 text-2xs font-medium text-textWeak"] $ toHtml $ I18n.t sess.lang "nav.dashboards"
+                            forM_ tagged \d -> do
+                              let title = Dashboards.dashTitle d.title
+                              flyoutLink (navDashboardIcon_ d >> span_ [class_ "max-w-64 truncate", title_ title] (toHtml title), navDashboardUrl project.id d)
       let (primary, secondary) = splitAt 5 $ menu sess.lang project.id
       mapM_ (uncurry3 renderNavItem) primary
       div_ [class_ "border-t border-strokeWeak/50 my-1.5 mx-2"] ""
@@ -1183,7 +1211,7 @@ sideNav sess project bcfg = aside_ [class_ "group/nav relative z-40 bg-fillWeake
         langLink "en" I18n.En "nav.language.english"
         langLink "es" I18n.Es "nav.language.spanish"
         div_ [class_ "divider my-0"] ""
-        li_ [] $ a_ [href_ "/logout", class_ "flex items-center gap-2 text-textError", [__| on click js posthog.reset(); end |]] do
+        li_ [] $ Components.signOutButton_ [class_ "flex items-center gap-2 text-textError"] do
           faSprite_ "arrow-right-from-bracket" "regular" "w-4 h-4"
           toHtml $ I18n.t sess.lang "nav.logout"
   where
@@ -1301,9 +1329,10 @@ scopePicker_ scope selected options =
           <> popoverTrigger_ popId
       )
       do
-        span_ [class_ "group-aria-busy:hidden"] $ faSprite_ icon "regular" "w-3.5 h-3.5 text-iconNeutral"
+        span_ [class_ $ "group-aria-busy:hidden" <> bool "" " md:max-2xl:hidden" (isJust selected)] $ faSprite_ icon "regular" "w-3.5 h-3.5 text-iconNeutral"
         span_ [class_ "hidden group-aria-busy:block"] $ faSprite_ "spinner" "regular" "w-3.5 h-3.5 animate-spin text-iconBrand"
-        span_ [class_ "max-w-32 truncate font-normal text-textWeak max-md:hidden", id_ $ popId <> "-label"] $ toHtml $ fromMaybe shortFallback selected
+        -- Until the bar has room to spare a scope is its value, or its icon when unset: the page's tabs come first.
+        span_ [class_ $ "truncate font-normal text-textWeak max-md:hidden " <> maybe "max-w-32 max-2xl:hidden" (const "max-w-20 2xl:max-w-32") selected, id_ $ popId <> "-label"] $ toHtml $ fromMaybe shortFallback selected
         faSprite_ "chevron-down" "regular" "w-3 h-3 text-iconNeutral"
     Components.pickerPopover_ popId "dropdown-end mt-1 w-72" []
       $ Components.pickerCard_
@@ -1397,7 +1426,7 @@ loginBanner = do
 settingsWrapper :: Projects.ProjectId -> Text -> Html () -> Html ()
 settingsWrapper pid current pageHtml =
   section_ [class_ "flex max-md:flex-col h-full w-full"] do
-    nav_ [id_ "settings-nav", class_ "md:w-52 shrink-0 md:h-full max-md:px-3 max-md:py-2.5 p-4 md:pt-8 max-md:border-b max-md:border-b-strokeWeak md:border-r md:border-r-strokeWeak max-md:overflow-x-auto max-md:scrollbar-hide", term "hx-preload:inherited" "mouseover"] do
+    nav_ [id_ "settings-nav", class_ "md:w-52 shrink-0 md:h-full max-md:px-3 max-md:py-2.5 p-4 md:pt-8 max-md:border-b max-md:border-b-strokeWeak md:border-r md:border-r-strokeWeak max-md:overflow-x-auto max-md:scrollbar-hide", term "hx-preload:inherited" "mouseover delay:80ms"] do
       h1_ [class_ "text-lg pl-3 font-semibold text-textStrong max-md:hidden"] "Settings"
       ul_ [class_ "flex max-md:flex-row max-md:flex-nowrap md:flex-col md:mt-4 gap-0.5 w-full [&_.settings-nav-link]:hover:bg-fillWeak [&_.settings-nav-link]:text-textWeak [&_.settings-nav-link.active]:bg-fillBrand-weak [&_.settings-nav-link.active]:text-textBrand [&_.settings-nav-link.active]:hover:bg-fillBrand-weak"] do
         li_ [class_ "md:hidden shrink-0"]
@@ -1445,6 +1474,14 @@ navFlyoutLimit :: Int
 navFlyoutLimit = 20
 
 
+navDashboardIcon_ :: Dashboards.NavDashboard -> Html ()
+navDashboardIcon_ d = if d.starred then faSprite_ "star" "solid" "size-3 shrink-0 text-iconWarning" else faSprite_ "dashboard" "regular" "size-3 shrink-0 text-iconNeutral"
+
+
+navDashboardUrl :: Projects.ProjectId -> Dashboards.NavDashboard -> Text
+navDashboardUrl pid d = urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing []
+
+
 navDashboardRows_ :: Projects.ProjectId -> [Dashboards.NavDashboard] -> Html ()
 navDashboardRows_ pid ds
   | null ds = Components.pickerNoMatches_ "No matching dashboards"
@@ -1456,10 +1493,10 @@ navDashboardRows_ pid ds
           def
             { Components.extraClass = "!py-1.5 !px-2.5"
             , Components.filterable = False
-            , Components.leading = if d.starred then faSprite_ "star" "solid" "size-3 shrink-0 text-iconWarning" else faSprite_ "dashboard" "regular" "size-3 shrink-0 text-iconNeutral"
+            , Components.leading = navDashboardIcon_ d
             }
           title
-          (href_ (urls.dashboardsGet pid d.id Nothing Nothing Nothing Nothing []) : title_ title : navTabAttrs)
+          (href_ (navDashboardUrl pid d) : title_ title : navTabAttrs)
       when (length ds > navFlyoutLimit)
         $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
 
@@ -1478,7 +1515,7 @@ navIssueRows_ pid is
             , Components.trailing = maybe mempty (span_ [class_ "max-w-20 shrink-0 truncate text-2xs text-textWeak"] . toHtml) (mfilter (not . T.null) i.service)
             }
           i.title
-          (href_ ((urls.issues pid).detailGet i.id Nothing Nothing Nothing Nothing Nothing) : title_ i.title : navTabAttrs)
+          (href_ ((urls.issues pid).detailGet i.id Nothing Nothing Nothing Nothing Nothing Nothing) : title_ i.title : navTabAttrs)
       when (length is > navFlyoutLimit)
         $ p_ [class_ "px-2.5 py-1.5 text-center text-2xs text-textWeak"] "Showing top 20 \xb7 type to search all"
 
@@ -1498,7 +1535,7 @@ navFlyoutItems pid = \case
   "Infrastructure" -> [(label, link pid Nothing Nothing Nothing) | (label, link) <- Components.infrastructureTabs]
   "Real User Monitoring" -> [("Dashboard", urls.rumRedirect pid [] []), ("Sessions", urls.rumRedirect pid ["sessions"] [])]
   "Product Analytics" -> [("Dashboard", urls.productRedirect pid []), ("People", urls.productRedirect pid [("activeTabSlug", Just "persons")]), ("Cohorts", urls.cohortsGet pid)]
-  "LLM & Agents" -> [(label, (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) | (label, view) <- [("Conversations", "conversations"), ("Topics", "topics"), ("Signals", "signals")]] <> [("LLM calls", llmCallsUrl pid Nothing Nothing Nothing), ("Dashboard", urls.llmDashboardRedirect pid [])]
+  "LLM & Agents" -> [(label, (urls.traces pid).llmGetH (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing) | (label, view) <- [("Conversations", "conversations"), ("Evals", "evals"), ("Datasets", "datasets"), ("Prompts", "prompts")]]
   -- API Docs carries no host: it is the whole project's learned spec. The
   -- per-host and per-endpoint scopes are reached from the catalog rows.
   "API Catalog" -> [("Incoming", apiCatalogUrl pid (Just "Incoming")), ("Outgoing", apiCatalogUrl pid (Just "Outgoing")), ("API Docs", urls.apiCatalogDocs pid Nothing (Just "Incoming") Nothing)]

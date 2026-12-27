@@ -1,7 +1,7 @@
 module System.ServerSpec (spec) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async, race, wait)
+import Control.Concurrent.Async (async, cancel, race)
 import Control.Exception (catch, finally)
 import Data.Default (def)
 import Data.Text qualified as T
@@ -66,16 +66,16 @@ cancelSpec = describe "cancelAllConcurrently" do
   it "cancels later fibers without waiting for an earlier slow-to-die one" do
     fastCancelled <- newIORef False
     fast <- async $ forever (threadDelay 10_000) `finally` writeIORef fastCancelled True
-    -- Swallows its first cancel for 2s (models a slow drain). Listed FIRST — the
+    -- Swallows its first cancel for 10s (models a slow drain). Listed FIRST — the
     -- exact position that used to block sequential cancel and starve `fast`.
-    slow <- async $ forever (threadDelay 10_000) `catch` \(_ :: SomeException) -> threadDelay 2_000_000
-    canceller <- async $ cancelAllConcurrently 10_000_000 [slow, fast]
-    -- Poll rather than sleep a fixed 400ms: a loaded CI runner can miss that
-    -- window and fail a test that is actually passing. Any answer inside 1.5s
-    -- still proves the point, because `slow` swallows its cancel for a full 2s —
-    -- under sequential cancel `fast` could not have died yet.
-    waitUntil 1_500_000 (readIORef fastCancelled) `shouldReturn` True
-    wait canceller
+    slow <- async $ forever (threadDelay 10_000) `catch` \(_ :: SomeException) -> threadDelay 10_000_000
+    canceller <- async $ cancelAllConcurrently 30_000_000 [slow, fast]
+    -- Any answer inside 8s proves the point: `slow` swallows its cancel for a full
+    -- 10s, so under sequential cancel `fast` could not have died yet. The margin is
+    -- for loaded CI runners (a 1.5s window against a 2s drain failed on one,
+    -- 2026-12-12); the test still returns as soon as `fast` is cancelled.
+    waitUntil 8_000_000 (readIORef fastCancelled) `shouldReturn` True
+    cancel canceller >> cancel slow
 
   it "honours its deadline when a fiber refuses to die" do
     -- Eats every cancel and loops forever, so `cancel`'s wait never returns;

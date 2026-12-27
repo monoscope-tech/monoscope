@@ -11,7 +11,19 @@ module Models.Telemetry.Telemetry (
   adjacentHashEvent,
   EventStep (..),
   PerfCandidate (..),
+  HttpComparison (..),
+  httpComparisons,
   selectPerfCandidates,
+  Opportunity (..),
+  improvementOpportunities,
+  traceEnvironment,
+  traceServices,
+  productionRevision,
+  observedRevisions,
+  normalizedQuery,
+  queryExecutionNs,
+  failedResend,
+  repeatedOperation,
   spanAndRootNames,
   selectClickSpans,
   selectNamedRecords,
@@ -60,7 +72,6 @@ module Models.Telemetry.Telemetry (
   exemplarPoints,
   metricExemplars,
   bulkInsertOtelMetrics,
-  mintMetricIds,
   metricSeriesId,
   bulkInsertOtelLogsAndSpansTF,
   TfWrite (..),
@@ -73,7 +84,6 @@ module Models.Telemetry.Telemetry (
   writeFailureDlqHeaders,
   writeBatchIdentity,
   PoisonMsg,
-  deadIdentityReason,
   BulkInsertResult (..),
   SilentUnderPersistError (..),
   unaccountedRows,
@@ -180,7 +190,7 @@ import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, scrubNulText, storableJson, tokenFlow)
+import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, retentionHorizon, scrubNulText, storableJson, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
 import "cryptonite" Crypto.Hash qualified as Crypto
 
@@ -394,8 +404,7 @@ data SpanEvent = SpanEvent
 
 
 data MetricRecord = MetricRecord
-  { id :: Maybe UUID.UUID
-  , projectId :: UUID.UUID
+  { projectId :: UUID.UUID
   , metricName :: Text
   , metricType :: MetricType
   , metricUnit :: Text
@@ -864,6 +873,7 @@ data PerfCandidate = PerfCandidate
   { traceId :: Text
   , parentId :: Maybe Text
   , query :: Text
+  , operationKey :: Text
   , occurrences :: Int
   , durationNs :: Int64
   , at :: UTCTime
@@ -874,6 +884,41 @@ data PerfCandidate = PerfCandidate
   deriving anyclass (HI.DecodeRow)
 
 
+data HttpComparison = HttpComparison
+  { service :: Text
+  , method :: Text
+  , route :: Text
+  , previousRequests :: Double
+  , requests :: Double
+  , previousFailures :: Double
+  , failures :: Double
+  , previousP95 :: Double
+  , p95 :: Double
+  }
+  deriving stock (Generic)
+  deriving anyclass (HI.DecodeRow)
+
+
+-- Compare adjacent hours by route template. Never group by a raw URL.
+httpComparisons :: DB es => Projects.ProjectId -> UTCTime -> Eff es [HttpComparison]
+httpComparisons pid now = do
+  let cutoff = addUTCTime (-3600) now
+  Hasql.interp
+    [HI.sql| SELECT coalesce(resource___service___name, ''), coalesce(attributes___http___request___method, ''), coalesce(attributes___http___route, ''),
+                    count(*) FILTER (WHERE timestamp < #{cutoff})::double precision,
+                    count(*) FILTER (WHERE timestamp >= #{cutoff})::double precision,
+                    count(*) FILTER (WHERE timestamp < #{cutoff} AND attributes___http___response___status_code >= 500)::double precision,
+                    count(*) FILTER (WHERE timestamp >= #{cutoff} AND attributes___http___response___status_code >= 500)::double precision,
+                    (approx_percentile_cont(duration, 0.95) FILTER (WHERE timestamp < #{cutoff}) / 1e6)::double precision,
+                    (approx_percentile_cont(duration, 0.95) FILTER (WHERE timestamp >= #{cutoff}) / 1e6)::double precision
+             FROM otel_logs_and_spans
+             WHERE project_id = #{pid.toText} AND timestamp >= #{addUTCTime (-7200) now} AND timestamp < #{now}
+               AND kind = 'server' AND attributes___http___response___status_code BETWEEN 100 AND 599 AND duration IS NOT NULL
+             GROUP BY 1, 2, 3
+             HAVING count(*) FILTER (WHERE timestamp < #{cutoff}) >= 50 AND count(*) FILTER (WHERE timestamp >= #{cutoff}) >= 50
+             ORDER BY count(*) DESC LIMIT 500 |]
+
+
 -- | N+1 candidates: the same query run at least 5 times under one parent span in one
 -- trace, costing 50ms or more together. Slow candidates: single queries over 1s.
 -- Both read database spans (@db.query.text@) in @[from, to)@ and return the costliest.
@@ -881,14 +926,14 @@ selectPerfCandidates :: DB es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff
 selectPerfCandidates pid from to =
   (,)
     <$> Hasql.interp
-      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
-                      count(*)::bigint, sum(exec_ns)::bigint, min(timestamp), max(resource___service___name), max(attributes___db___system___name)
+      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery}, md5(^{normalizedQuery}),
+                      count(*)::bigint, sum(exec_ns)::bigint, min(timestamp), resource___service___name, max(attributes___db___system___name)
                ^{dbSpans} AND parent_id IS NOT NULL
-               GROUP BY context___trace_id, parent_id, ^{normalizedQuery}
+               GROUP BY context___trace_id, parent_id, ^{normalizedQuery}, resource___service___name
                HAVING count(*) >= 5 AND sum(exec_ns) >= 50000000
                ORDER BY sum(exec_ns) DESC LIMIT 50 |]
     <*> Hasql.interp
-      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery},
+      [HI.sql| SELECT context___trace_id, parent_id, ^{normalizedQuery}, md5(^{normalizedQuery}),
                       1::bigint, exec_ns, timestamp, resource___service___name, attributes___db___system___name
                ^{dbSpans} AND exec_ns > 1000000000
                ORDER BY exec_ns DESC LIMIT 50 |]
@@ -898,13 +943,152 @@ selectPerfCandidates pid from to =
     dbSpans =
       [HI.sql| FROM (SELECT context___trace_id, parent_id, attributes___db___query___summary, attributes___db___query___text, timestamp, resource___service___name, attributes___db___system___name,
                             CASE WHEN own_ns > 0 THEN own_ns ELSE 0 END AS exec_ns
-                     FROM (SELECT *, duration - COALESCE((attributes->'db'->'client'->'connection'->>'wait_time')::float * 1e9, 0)::bigint AS own_ns
+                     FROM (SELECT *, ^{queryExecutionNs} AS own_ns
                            FROM otel_logs_and_spans
                            WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND attributes___db___query___text IS NOT NULL AND context___trace_id IS NOT NULL) own) spans
                WHERE TRUE |]
-    -- Literals out, so `WHERE id = 1` and `WHERE id = 2` group as one query. Both engines
-    -- (Postgres, DataFusion) accept this regexp_replace form.
-    normalizedQuery = [HI.sql|regexp_replace(regexp_replace(COALESCE(attributes___db___query___summary, attributes___db___query___text), '''[^'']*''', '?', 'g'), '[0-9]+', '?', 'g')|]
+
+
+-- Literals out, so `WHERE id = 1` and `WHERE id = 2` group as one query. Both engines
+-- (Postgres, DataFusion) accept this regexp_replace form.
+normalizedQuery :: HI.Sql
+normalizedQuery = [HI.sql|regexp_replace(regexp_replace(COALESCE(attributes___db___query___summary, attributes___db___query___text), '''[^'']*''', '?', 'g'), '[0-9]+', '?', 'g')|]
+
+
+queryExecutionNs :: HI.Sql
+queryExecutionNs = [HI.sql|duration - COALESCE((attributes->'db'->'client'->'connection'->>'wait_time')::float * 1e9, 0)::bigint|]
+
+
+-- | Repeated work is a lead. Its summed span time can overlap, so it is
+-- unsuitable for estimating CPU costs or predicting latency savings.
+traceEnvironment :: HI.Sql
+traceEnvironment = [HI.sql|lower(coalesce(nullif(resource___deployment___environment___name, ''), resource->'deployment'->'environment'->>'name', resource->'deployment'->>'environment'))|]
+
+
+traceServices :: Text -> HI.Sql
+traceServices service = case T.stripPrefix "srv-captain--" service of
+  Just app | not (T.null app) -> [HI.sql|resource___service___name IN (#{service}, #{app})|]
+  _ -> [HI.sql|resource___service___name = #{service}|]
+
+
+productionRevision :: HI.Sql
+productionRevision =
+  [HI.sql|lower(coalesce(nullif(resource->'vcs'->'ref'->'head'->>'revision',''), nullif(resource->'vcs'->'repository'->'ref'->>'revision',''),
+                        nullif(resource->'git'->'commit'->>'sha',''), nullif(resource___service___version,'')))|]
+
+
+-- A trace counts once, and only if all its mapped revision labels agree.
+observedRevisions :: Labeled "timefusion" Hasql :> es => Projects.ProjectId -> NonEmpty (Maybe Text) -> UTCTime -> UTCTime -> Eff es [(Text, Int64)]
+observedRevisions pid services from to =
+  Hasql.boundTimefusion 10000
+    $ Hasql.interpTimefusion
+      [HI.sql|SELECT version, count(*)::bigint FROM (
+        SELECT min(^{productionRevision}) AS version, max(timestamp) AS seen
+        FROM otel_logs_and_spans
+        WHERE project_id = #{pid.toText} AND timestamp BETWEEN #{from} AND #{to}
+          AND ^{traceEnvironment} IN ('prod','production') AND (^{scope})
+          AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
+        GROUP BY context___trace_id HAVING min(^{productionRevision}) = max(^{productionRevision})
+      ) WHERE length(version) IN (40,64) GROUP BY version ORDER BY max(seen) DESC LIMIT 5|]
+  where
+    scope = foldl' (\a b -> [HI.sql|^{a} OR ^{b}|]) [HI.sql|FALSE|] $ maybe [HI.sql|TRUE|] traceServices <$> services
+
+
+failedResend :: HI.Sql
+failedResend =
+  [HI.sql|kind = 'client' AND attributes___http___request___resend_count >= 2
+    AND (attributes___http___response___status_code BETWEEN 500 AND 599 OR attributes___http___response___status_code = 429
+      OR (attributes___http___response___status_code IS NULL AND status_code = 'ERROR'))|]
+
+
+repeatedOperation :: HI.Sql
+repeatedOperation = [HI.sql|parent_id <> '' AND count(*) >= 5 AND sum(ns) >= 50000000|]
+
+
+data Opportunity = Opportunity
+  { signal :: Text
+  , service :: Text
+  , operationKey :: Text
+  , route :: Maybe Text
+  , traces :: Int64
+  , users :: Maybe Int64
+  , userTraces :: Int64
+  , spans :: Int64
+  , pricedCalls :: Int64
+  , costUsd :: Maybe Double
+  , maxCalls :: Int64
+  , p95Ms :: Double
+  , totalMs :: Double
+  , elapsedP95Ms :: Maybe Double
+  , overlapTraces :: Int64
+  , exampleTrace :: Maybe Text
+  , observedAt :: UTCTime
+  , production :: Bool
+  }
+  deriving stock (Generic)
+  deriving anyclass (AE.ToJSON, HI.DecodeRow)
+
+
+-- Group by normalized operations, but send only route templates and opaque
+-- keys to the routine. It can inspect an example inside the project's tools.
+improvementOpportunities :: DB es => Projects.ProjectId -> UTCTime -> UTCTime -> Eff es [Opportunity]
+improvementOpportunities pid from to =
+  Hasql.interp
+    [HI.sql|WITH spans AS (
+       SELECT resource___service___name AS service, context___trace_id AS tid, parent_id, timestamp, start_time, end_time, duration,
+         coalesce(^{traceEnvironment} IN ('prod','production'),false) AS prod, nullif(attributes___user___id,'') AS uid,
+         CASE WHEN attributes___db___query___text <> '' THEN 'db'
+              WHEN kind = 'server' AND attributes___http___route <> '' THEN 'route'
+              WHEN ^{failedResend} THEN 'retry'
+              WHEN kind = 'internal' AND parent_id <> '' AND name <> '' THEN 'work' END AS category,
+         CASE WHEN attributes___db___query___text <> '' THEN ^{normalizedQuery}
+              WHEN kind = 'server' THEN concat(coalesce(attributes___http___request___method, ''), ' ', attributes___http___route)
+              ELSE name END AS op,
+         CASE WHEN attributes___gen_ai___operation___name = ANY(#{V.fromList GenAI.inferenceOps}::text[])
+           THEN concat('model:',attributes___gen_ai___operation___name,':',attributes___gen_ai___request___model) END AS model,
+         attributes___gen_ai___usage___cost AS cost,
+         CASE WHEN attributes___db___query___text <> '' THEN ^{queryExecutionNs} ELSE duration END AS ns,
+         attributes___http___request___resend_count AS resend
+       FROM otel_logs_and_spans
+       WHERE project_id = #{pid.toText} AND timestamp >= #{from} AND timestamp < #{to} AND duration > 0
+         AND resource___service___name <> '' AND context___trace_id <> '' AND context___trace_id <> '00000000000000000000000000000000'
+         AND coalesce(^{traceEnvironment}, 'production') IN ('prod','production')
+     ), attributed AS (
+       SELECT *, CASE WHEN min(uid) OVER per_trace = max(uid) OVER per_trace THEN min(uid) OVER per_trace END AS actor,
+         unnest(CASE WHEN model IS NULL THEN ARRAY[category] ELSE ARRAY[category,'inference'] END) AS source
+       FROM spans WINDOW per_trace AS (PARTITION BY service, tid)
+     ), classified AS (
+       SELECT *, CASE WHEN source='inference' THEN model ELSE op END AS operation,
+         CASE WHEN source='inference' AND cost >= 0 THEN cost END AS usd FROM attributed
+     ), observations AS (
+       SELECT service, tid, max(actor) AS uid, operation, max(timestamp) AS observed, bool_and(prod) AS prod,
+         CASE WHEN source='db' AND ^{repeatedOperation} THEN 'n_plus_one'
+              WHEN source='db' AND max(ns) >= 1000000000 THEN 'slow_query'
+              WHEN source='route' THEN 'slow_endpoint'
+              WHEN source='retry' THEN 'excessive_retries'
+              WHEN source='inference' THEN 'inference_cost'
+              WHEN source='work' AND ^{repeatedOperation} THEN 'repeated_work' END AS signal,
+         CASE WHEN source='retry' THEN max(resend)+1 ELSE count(*) END AS calls,
+         count(*) AS spans, count(usd) AS priced, sum(usd) AS spend,
+         sum(ns) / 1e6 AS ms, sum(duration) / 1e6 AS span_ms,
+         CASE WHEN count(start_time) = count(*) AND count(end_time) = count(*) AND bool_and(end_time > start_time)
+           THEN round((date_part('epoch', max(end_time)) - date_part('epoch', min(start_time))) * 1000, 3) END AS elapsed_ms
+       FROM classified WHERE source IS NOT NULL AND operation <> '' AND ns > 0
+       GROUP BY service, tid, parent_id, operation, source
+     ) SELECT signal, CASE WHEN regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$') THEN service ELSE md5(service) END,
+              md5(operation), CASE WHEN signal='slow_endpoint' AND regexp_like(operation,'^[A-Z]+ /[a-zA-Z0-9/._:{}*-]{0,160}$') THEN operation END,
+              count(DISTINCT tid)::bigint, nullif(count(DISTINCT uid),0)::bigint, count(DISTINCT tid) FILTER (WHERE uid IS NOT NULL)::bigint,
+              sum(spans)::bigint, sum(priced)::bigint, sum(spend)::double precision, max(calls)::bigint,
+              approx_percentile_cont(ms,0.95)::double precision, sum(ms)::double precision,
+              approx_percentile_cont(elapsed_ms,0.95)::double precision, count(DISTINCT tid) FILTER (WHERE span_ms > elapsed_ms + 1)::bigint,
+              first_value(CASE WHEN regexp_like(tid,'^[a-f0-9]{32}$') THEN tid END ORDER BY observed DESC, tid DESC),
+              max(observed), bool_and(prod) AND regexp_like(service,'^[a-zA-Z0-9._-]{1,120}$')
+       FROM observations WHERE signal IS NOT NULL GROUP BY signal, service, operation
+       HAVING count(DISTINCT tid) >= 3 AND (signal <> 'slow_endpoint' OR
+          (count(DISTINCT tid) FILTER (WHERE ms >= 500) >= 3 AND approx_percentile_cont(ms,0.95) >= 500))
+          AND (signal <> 'inference_cost' OR (count(DISTINCT tid) FILTER (WHERE priced > 0) >= 3 AND sum(spend) > 0))
+       ORDER BY (row_number() OVER (PARTITION BY signal ORDER BY CASE WHEN signal='inference_cost' THEN sum(spend) ELSE sum(ms) END DESC, service, operation) = 1) DESC,
+         sum(ms) DESC, service, operation LIMIT 12|]
 
 
 -- | Name of a span in a trace, and the trace's root span name, near @at@.
@@ -928,9 +1112,15 @@ selectClickSpans pid from to =
   Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name IN ('click', 'dead_click') AND attributes___session___id IS NOT NULL ORDER BY timestamp LIMIT 20000 |]
 
 
--- | Spans or logs with this name in @[from, to)@: cron check-ins (@cron.checkin@), user feedback (@user.feedback@).
-selectNamedRecords :: DB es => Projects.ProjectId -> Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
-selectNamedRecords pid name from to = Hasql.interp $ selectOtelSpans pid.toText from to [HI.sql| AND name = #{name} ORDER BY timestamp LIMIT 5000 |]
+-- | The newest 5000 spans or logs with this name in @[from, to)@, optionally one cron monitor's (@monitor.slug@).
+-- The slug filters before the cap: filtered after it, a busy project's other check-ins hide a monitor's run.
+selectNamedRecords :: DB es => Projects.ProjectId -> Text -> Maybe Text -> UTCTime -> UTCTime -> Eff es [OtelLogsAndSpans]
+selectNamedRecords pid name slug from to =
+  Hasql.interp
+    $ selectOtelSpans pid.toText from to
+    $ [HI.sql| AND name = #{name} |]
+    <> foldMap (\s -> [HI.sql| AND attributes->'monitor'->>'slug' = #{s} |]) slug
+    <> [HI.sql| ORDER BY timestamp DESC LIMIT 5000 |]
 
 
 -- | The first error hash (@err:…@) carried by any record of this trace within an hour of @at@.
@@ -971,8 +1161,7 @@ data EventStep = Older | Newer | Recommended
 adjacentHashEvent :: DB es => Projects.ProjectId -> Text -> EventStep -> UTCTime -> Eff es (Maybe (Text, UTCTime))
 adjacentHashEvent pid hashKey step from = case step of
   Recommended -> nearest lo hi
-  Older -> viaBuckets
-  Newer -> viaBuckets
+  Older; Newer -> viaBuckets
   where
     -- With no other event in the window the plain lookup read the whole day raw (57 s on
     -- shipbubble). Look beside @from@ first; failing that, ask which 30-minute buckets hold the
@@ -1249,14 +1438,37 @@ metricExemplars pid scope (lo, hi) limit = do
 -- `ingested_at` because `timestamp` is the sender's: a back-dated row would fall
 -- outside every window. Rows stored before TimeFusion stamped the column fall
 -- back to `timestamp`, as does a store that lacks the column, so this is safe to
--- deploy first. Never prune on `timestamp`: a sender can date a row anywhere.
+-- deploy first. Rows dated before the window's 'retentionHorizon' are not billed:
+-- retention deletes them anyway, and the bound is what lets TimeFusion prune date partitions
+-- (unbounded, a count read a project's whole history and timed out ~40 times an hour).
 receivedIn :: Labeled "timefusion" Hasql :> es => HI.Sql -> Eff es (UTCTime -> UTCTime -> HI.Sql)
 receivedIn tbl = do
   stamped <- isRight <$> trySync (Hasql.withHasqlTimefusion $ void $ Hasql.interpOne @(HI.OneColumn (Maybe UTCTime)) [HI.sql| SELECT ingested_at FROM ^{tbl} LIMIT 0 |])
   pure \s e ->
-    if stamped
-      then [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|]
-      else [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+    let retained = [HI.sql| AND timestamp > #{retentionHorizon s}|]
+     in case receiptFilter stamped s of
+          ByReceipt -> [HI.sql| ingested_at > #{s} AND ingested_at <= #{e}|] <> retained
+          ByReceiptOrLegacyTimestamp -> [HI.sql| ((ingested_at > #{s} AND ingested_at <= #{e}) OR (ingested_at IS NULL AND timestamp > #{s} AND timestamp <= #{e}))|] <> retained
+          ByTimestamp -> [HI.sql| timestamp > #{s} AND timestamp <= #{e}|]
+
+
+data ReceiptFilter = ByReceipt | ByReceiptOrLegacyTimestamp | ByTimestamp
+  deriving stock (Eq, Show)
+
+
+-- | TimeFusion stamps @ingested_at@ on every row it has received since 2026-12-05 (TF #509 rolled
+-- out 12-04), so only windows that start earlier can hold unstamped rows. The legacy fallback
+-- costs ~36x: one day of the busiest project took 21.5s with it and 0.6s without (warm cache),
+-- and a cold day hit TimeFusion's statement timeout and failed the usage report.
+--
+-- >>> let t d = UTCTime (fromGregorian 2026 12 d) 0
+-- >>> [receiptFilter True (t 5), receiptFilter True (addUTCTime (-1) (t 5)), receiptFilter False (t 6)] :: [ReceiptFilter]
+-- [ByReceipt,ByReceiptOrLegacyTimestamp,ByTimestamp]
+receiptFilter :: Bool -> UTCTime -> ReceiptFilter
+receiptFilter stamped windowStart
+  | not stamped = ByTimestamp
+  | windowStart >= UTCTime (fromGregorian 2026 12 5) 0 = ByReceipt
+  | otherwise = ByReceiptOrLegacyTimestamp
 
 
 -- | Split @(start, end]@ into contiguous slices of at most one day.
@@ -1593,13 +1805,6 @@ type WriteFailure = SomeException
 type PoisonMsg =
   (Text, ByteString, Text)
   -- ^ @(ackId, rawBytes, errorReason)@
-
-
--- | Reason prefix for a payload whose every API key is unknown, revoked, or on a deleted
--- project per a fresh database read. The one poison 'Pkg.Queue.retryDestination' drops
--- (counted and logged) instead of parking once the retry tiers are exhausted.
-deadIdentityReason :: Text
-deadIdentityReason = "unknown api key"
 
 
 -- | Rows inserted by a single-side ('bulkInsertOtelLogsAndSpans') bulk write.
@@ -2040,10 +2245,9 @@ roundUTCToMicros (UTCTime day dt) = UTCTime day (picosecondsToDiffTime us)
 
 -- | Timestamp column: microsecond-quantized then bound as ISO-8601 text (see
 -- 'UnnestElem' / 'roundUTCToMicros') and cast back to timestamptz in the SELECT
--- on both engines. Clamped to the nanosecond range TimeFusion stores, which one
--- row past it fails the whole batch's insert for every tenant in it.
+-- on both engines.
 tsColumn :: Text -> (r -> Maybe UTCTime) -> BulkCol r
-tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros . clamp (UTCTime (fromGregorian 1677 9 22) 0, UTCTime (fromGregorian 2262 4 11) 0)) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
+tsColumn nm proj = (column nm (fmap (toText . iso8601Show . roundUTCToMicros . storableTime) . proj)){selectExpr = \_ a -> a <> "::timestamptz"}
 
 
 -- | Text column that PostgreSQL must cast to a native type with no text→T
@@ -2061,10 +2265,16 @@ splitColumn nm proj = (column nm (Just . joinUnit . proj)){selectExpr = \_ a -> 
     joinUnit = T.intercalate "\x1f" . fmap (T.filter (/= '\x1f')) . V.toList
 
 
+-- | Clamped to the nanosecond range TimeFusion stores, which one row past it fails the whole batch's insert
+-- for every tenant in it.
+storableTime :: UTCTime -> UTCTime
+storableTime = clamp (UTCTime (fromGregorian 1677 9 22) 0, UTCTime (fromGregorian 2262 4 11) 0)
+
+
 -- | Date column: sent as ISO-8601 text and cast back on both engines (TF's
 -- pgwire cannot decode a @_date@ bind param — see 'UnnestElem').
-dateColumn :: Text -> (r -> Maybe Text) -> BulkCol r
-dateColumn nm proj = (column nm proj){selectExpr = \_ a -> a <> "::date"}
+dateColumn :: Text -> (r -> UTCTime) -> BulkCol r
+dateColumn nm proj = (column nm (Just . toText . iso8601Show . utctDay . storableTime . proj)){selectExpr = \_ a -> a <> "::date"}
 
 
 -- | Typed numeric array column (@bigint[]@ / @double precision[]@) rebuilt from
@@ -2257,7 +2467,7 @@ otelColumns =
         -- `date` is a Date32 Hive key (its pgwire can't decode _date/_timestamptz bind
         -- params, hence text — see 'UnnestElem'); PG's `date` is TIMESTAMPTZ and
         -- coerces the date to midnight, but that value is never read (see otelSpanColsSql).
-        dateColumn "date" (\r -> Just (toText (iso8601Show (utctDay r.row.date))))
+        dateColumn "date" (\r -> r.row.date)
       , column "message_size_bytes" (\r -> Just r.row.message_size_bytes)
       , jsonField "errors" (unAesonTextMaybe . (.errors))
       ]
@@ -2471,7 +2681,8 @@ atErrorFrom spanObj mechanism handled rawTyp msg stack =
       ua = attr "user_agent.original"
       (uaBrowser, uaOs, uaDevice) = maybe (Nothing, Nothing, Nothing) ((\(b, o, d) -> (known b, known o, Just d)) . classifyUserAgent) ua
       known v = v <$ guard (v /= "Other")
-      hashes = EF.computeErrorHashes spanObj.project_id serviceName spanObj.name rt typ msg stack
+      -- A log's name is its event name; hashing it would re-key the errors grouped before logs had names.
+      hashes = EF.computeErrorHashes spanObj.project_id serviceName (mfilter (const $ spanObj.kind /= Just "log") spanObj.name) rt typ msg stack
    in ErrorPatterns.ATError
         { projectId = UUIDId <$> UUID.fromText spanObj.project_id
         , when = spanObj.timestamp
@@ -2757,10 +2968,8 @@ classifyFrontendSpan :: T.Text -> Maybe (T.Text, T.Text)
 classifyFrontendSpan = \case
   "documentLoad" -> Just ("page load", "badge-info")
   "documentFetch" -> Just ("document", "badge-info")
-  "resourceFetch" -> Just ("resource", "badge-neutral")
-  "resource" -> Just ("resource", "badge-neutral")
-  "navigation" -> Just ("navigation", "badge-info")
-  "route.change" -> Just ("navigation", "badge-info")
+  "resourceFetch"; "resource" -> Just ("resource", "badge-neutral")
+  "navigation"; "route.change" -> Just ("navigation", "badge-info")
   "click" -> Just ("click", "badge-action")
   "submit" -> Just ("submit", "badge-action")
   "keydown" -> Just ("keydown", "badge-action")
@@ -2967,21 +3176,15 @@ methodStyle = \case
   _ -> "badge-neutral"
 
 
--- | Deterministic point ids make retry and DLQ replay safe on both stores.
--- The series hash intentionally excludes timestamps; the point id includes them.
-metricIdNamespace :: UUID.UUID
-metricIdNamespace = [uuid|5a5e99db-2f4d-58c6-9f8a-b9db1f6139aa|]
-
-
--- | v5 id over 0x1F-joined key parts, in 'metricIdNamespace'.
-metricUuid :: [Text] -> UUID.UUID
-metricUuid = generateNamedV5 metricIdNamespace . encodeUtf8 . T.intercalate "\x1f"
-
-
+-- | One timeseries. With its timestamp it identifies a point: TimeFusion dedups on that
+-- pair, so retries and DLQ replays collapse without a stored point id.
 metricSeriesId :: MetricRecord -> Text
 metricSeriesId MetricRecord{projectId, metricName, metricType, metricUnit, resource, attributes, instrumentationScope} =
   UUID.toText
-    $ metricUuid
+    $ generateNamedV5 [uuid|5a5e99db-2f4d-58c6-9f8a-b9db1f6139aa|]
+    $ encodeUtf8
+    $ T.intercalate
+      "\x1f"
       [ "series"
       , UUID.toText projectId
       , metricName
@@ -2993,37 +3196,20 @@ metricSeriesId MetricRecord{projectId, metricName, metricType, metricUnit, resou
       ]
 
 
-metricId :: MetricRecord -> UUID.UUID
-metricId r@MetricRecord{metricTime, startTimestamp, metricValue} =
-  metricUuid
-    [ "point"
-    , metricSeriesId r
-    , toText $ iso8601Show metricTime
-    , maybe "" (toText . iso8601Show) startTimestamp
-    , encodeText $ AE.toJSON metricValue
-    ]
-
-
-mintMetricIds :: V.Vector MetricRecord -> V.Vector MetricRecord
-mintMetricIds = V.map $ \r -> r{id = Just $ fromMaybe (metricId r) r.id}
-
-
 -- | Write raw metrics to TimeFusion, as 'bulkInsertOtelLogsAndSpansTF' does logs and
--- spans. The caller mints ids before calling this function; it is repeated
--- defensively here so ad-hoc producers cannot write random ids.
+-- spans.
 bulkInsertOtelMetrics
   :: (Concurrent :> es, Hasql :> es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es)
   => MetricCatalogBuffer
   -> Bool
   -> V.Vector MetricRecord
   -> Eff es (Either WriteFailure ())
-bulkInsertOtelMetrics catalogBuffer tfPgTypes records0 = do
-  let records = mintMetricIds records0
+bulkInsertOtelMetrics catalogBuffer tfPgTypes records = do
   (result, rawPersisted) <-
     if V.null records
       then pure (Right (), False)
       else
-        withWriteBatch "otel_metrics" ((\r -> (UUID.toText r.projectId, r.metricTime, UUID.toText $ fromMaybe (metricId r) r.id)) <$> records)
+        withWriteBatch "otel_metrics" ((\r -> (UUID.toText r.projectId, r.metricTime, metricSeriesId r)) <$> records)
           $ persist (V.length records) (labeled @"timefusion" @Hasql $ insertOtelMetrics tfPgTypes records)
   -- Raw storage is authoritative. Catalog work is buffered and only a full
   -- threshold batch is flushed on the ingestion path.
@@ -3057,10 +3243,9 @@ metricColumns =
       nums nm ty g = numArrayColumn nm ty (\r -> g r.native)
    in [ fld "project_id" (Just . UUID.toText . (.projectId))
       , tsColumn "timestamp" (Just . (.metricTime) . (.rec))
-      , dateColumn "date" (Just . toText . iso8601Show . utctDay . (.metricTime) . (.rec))
+      , dateColumn "date" (\r -> r.rec.metricTime)
       , tsColumn "start_timestamp" ((.startTimestamp) . (.rec))
       , tsColumn "ingested_at" (Just . (.timestamp) . (.rec))
-      , castColumn "id" "uuid" (\r -> Just (UUID.toText (fromMaybe (metricId r.rec) r.rec.id)))
       , fld "series_id" (Just . metricSeriesId)
       , fld "metric_name" (Just . (.metricName))
       , fld "metric_description" (Just . (.metricDescription))
@@ -3127,30 +3312,12 @@ metricColumns =
 
 -- | Insert metrics into a single store as ONE statement whose text does not
 -- depend on the batch size. See 'unnestInsert' for why that matters.
--- Reports the SUBMITTED count, not @rowsAffected@, and that is load-bearing:
--- the PG leg carries @ON CONFLICT (project_id, timestamp, id) DO NOTHING@, so a
--- replayed export legitimately affects ZERO rows while losing nothing — the
--- conflicting row is already durable. 'unaccountedRows' cannot tell a skipped
--- duplicate from a dropped row, so feeding it @rowsAffected@ makes every replay
--- look like silent under-persistence: it raises 'SilentUnderPersistError', which
--- becomes @Left WriteFailure@, which the gRPC handler reports as
--- @"OTLP write failed: pg-failed"@ and the batch goes to the DLQ.
---
--- The VALUES implementation this replaced used @interpExecute_@ and hard-coded
--- @V.length records@ for exactly this reason, with the same comment ("a chunk
--- either lands whole or throws"); switching to a statement that returns
--- @rowsAffected@ silently changed that contract.
---
--- 'bulkInsertOtelLogsAndSpans' is deliberately NOT changed: it has no
--- @ON CONFLICT@, so affected and submitted are the same number there.
---
--- The statement still throws on a real failure, so a genuinely lost batch is
--- caught by the exception path rather than by row accounting.
+-- Reports the SUBMITTED count, not @rowsAffected@: a chunk lands whole or throws.
 insertOtelMetrics :: DB es => Bool -> V.Vector MetricRecord -> Eff es BulkInsertResult
 insertOtelMetrics usePgTypes records
   | V.null records = pure mempty
   | otherwise = do
-      _affected <- Hasql.use $ HSession.statement () (unnestInsert "otel_metrics" metricColumns " ON CONFLICT (project_id, timestamp, id) DO NOTHING" usePgTypes (V.map (\r -> MetricRow r (jsonToMap r.attributes) (jsonToMap r.resource) (metricValueToNative r.metricValue)) records))
+      _affected <- Hasql.use $ HSession.statement () (unnestInsert "otel_metrics" metricColumns "" usePgTypes (V.map (\r -> MetricRow r (jsonToMap r.attributes) (jsonToMap r.resource) (metricValueToNative r.metricValue)) records))
       pure (BulkInsertResult (fromIntegral (V.length records)))
 
 

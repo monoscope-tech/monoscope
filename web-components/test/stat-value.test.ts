@@ -54,7 +54,7 @@ describe('formatStatValue', () => {
     expect(formatStatValue(2.3, '%')).toBe('2.3 %');
     // 17 errors in 1.38M queries is 0.0012%: never round a non-zero rate down to 0.
     expect(formatStatValue(0.0012, '%')).toBe('<0.01 %');
-    expect([0.06, 0.004, 1500].map((v) => formatStatValue(v, '$'))).toEqual(['$0.06', '<$0.01', '$1.5K']);
+    expect([0.0612, 0.004, 1500].map((v) => formatStatValue(v, '$'))).toEqual(['$0.06', '<$0.01', '$1.5K']);
     // "1 systems" on the Overview: a count of one names its unit in the singular.
     expect([1, 2].map((n) => formatStatValue(n, 'systems'))).toEqual(['1 system', '2 systems']);
     expect(formatStatValue(1, 'ms')).toBe('1.0ms');
@@ -141,3 +141,8 @@ test.each([
 // formatNumber replaced log-list's formatLargeCount; identical below a billion, which now reads as B.
 test.each([[0, '0'], [999, '999'], [1000, '1.0K'], [1550, '1.6K'], [999999, '1000.0K'], [1_550_000, '1.6M'], [123456789, '123.5M'], [1.5e9, '1.5B']])(
   'formatNumber(%d) = %s', (n, out) => expect(formatNumber(n)).toBe(out));
+
+// Regression: a cost axis stepping by 0.005 read "0.01" on four ticks in a row.
+test('small axis steps keep distinct labels', () => {
+  expect([0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.0004, 0.12].map(formatNumber)).toEqual(['0', '0.005', '0.01', '0.015', '0.02', '0.025', '0.0004', '0.12']);
+});

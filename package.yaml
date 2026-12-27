@@ -11,12 +11,12 @@ spec-version: 0.36.0
 
 build-type: Simple
 
-# test-dev exists only for `make live-test-dev`'s GHCi session, so CI turns it off with `-f-devtest`.
+# Only the live watcher needs a second compilation of src/ and every integration spec.
 flags:
   devtest:
-    description: Build the test-dev GHCi target. Off in CI (-f-devtest).
+    description: Build the test-dev GHCi target for make live-test-dev.
     manual: true
-    default: true
+    default: false
 
 extra-source-files:
   # - README.md
@@ -28,7 +28,10 @@ extra-source-files:
   - static/public/assets/web-components/dist/manifest.json
   # Dashboard templates are spliced by TH the same way.
   - static/public/dashboards/*.yaml
+  - static/i18n/*.yaml
+  - static/public/assets/svgs/fa-sprites/*.svg
   - static/model_prices.json
+  - src/Pkg/ActivationEmails.json
   # The frozen proof check is spliced into Data.Effectful.CodeReview.Explanation.
   - src/Data/Effectful/CodeReview/proof.sh
   # - static/public/**/*.png
@@ -81,8 +84,8 @@ ghc-options:
   - -Wno-missing-kind-signatures
   - -Wno-type-defaults
   - -Wno-unused-top-binds
-  - -Wno-unused-imports
-  - -Wno-error=incomplete-record-selectors
+  # Wants `data X` for `pattern X` in import/export lists, which hlint (ghc-lib-parser 9.12) cannot parse.
+  - -Wno-pattern-namespace-specifier
   - -Wno-ambiguous-fields
   # - -plugin-package hiedb-plugin -fplugin Plugin.HieDb
   # - "-prof"
@@ -103,6 +106,7 @@ default-extensions:
   - MultilineStrings
   - MultiWayIf
   - NoImplicitPrelude
+  - OrPatterns
   - OverloadedLabels
   - OverloadedLists
   - OverloadedRecordDot
@@ -165,7 +169,6 @@ tests:
       - monoscope-shared
       - monoscope-cli
       - monoscope-proto
-      - hs-opentelemetry-instrumentation-auto
       - doctest >= 0.20
       - async
       - directory
@@ -205,8 +208,8 @@ tests:
       # CLI.Harness drives the real CLI parser and captures its stdout.
       - optparse-applicative
       - silently
-      - hs-opentelemetry-instrumentation-auto
       - hs-opentelemetry-instrumentation-hasql
+      - hs-opentelemetry-instrumentation-wai
       # HasqlGuardSpec captures the DB spans the pool emits.
       - hs-opentelemetry-api
       - hs-opentelemetry-sdk
@@ -241,12 +244,10 @@ tests:
       - hasql-interpolate
       - hasql-pool
       - hasql-transaction
-      - pg-entity
       - postgresql-simple
       - effectful
       - servant
       - servant-server
-      - servant-htmx
       - resource-pool
       - generic-lens
       - odd-jobs
@@ -280,13 +281,11 @@ tests:
       - base16-bytestring
       - directory
       - filepath
-      - pg-transact
       - openapi3
       - monad-time-effectful
       - ki
       - ki-effectful
       - effectful-core
-      - effectful-postgresql
       - process
       - typed-process
       - unix
@@ -317,7 +316,6 @@ tests:
       - monoscope
       - monoscope-shared
       - base # System.ServerSpec imports Control.Concurrent/Exception directly (not via relude)
-      - hs-opentelemetry-instrumentation-auto
       - hspec
       - langchain-hs
       - relude >= 1.2.0.0
@@ -335,9 +333,6 @@ tests:
       - neat-interpolation
       - aeson-qq
       - extra
-      - effectful-core
-      - log-effectful
-      - log-base
       - vector
       - time
       - hasql
@@ -346,7 +341,6 @@ tests:
       # System.ServerSpec drives hashedAssetMiddleware with a bare Request
       - wai
       - http-types
-      - http-api-data
   # test-dev: lib + integration tests as ONE GHCi target (Jade's cabal test-dev trick).
   # Use via `make live-test-dev`. Library deps come from hpack-includes/lib-deps.yaml
   # (shared with `library`); integration-only extras listed inline. Not run by `make test` / CI.
@@ -394,9 +388,10 @@ benchmarks:
       - -threaded
       - -rtsopts
       - -with-rtsopts=-N
+    build-tools:
+      - hspec-discover:hspec-discover
     dependencies:
       - monoscope
-      - hs-opentelemetry-instrumentation-auto
       - hspec
       - relude >= 1.2.0.0
       - time

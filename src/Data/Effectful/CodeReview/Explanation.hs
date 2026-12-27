@@ -1,16 +1,20 @@
-module Data.Effectful.CodeReview.Explanation (renderExplanation, readExplanationMedia, proofScript, proofCast, proofFailure, Window (..), clipCast, proofAdvice, setupReach, contrastSides, contrastPair, renderProof, BrowserMedia (..), browserMedia, renderVideo) where
+module Data.Effectful.CodeReview.Explanation (renderExplanation, readExplanationMedia, proofScript, proofCast, redactSecrets, redactCast, proofFailure, Window (..), clipCast, proofAdvice, setupReach, contrastSides, contrastPair, renderProof, BrowserMedia (..), browserMedia, renderVideo) where
 
 import Codec.Compression.Zlib.Internal qualified as Zlib
 import Codec.Picture (Image (..), PixelRGBA8 (..), convertRGBA8, decodePng, encodePng, generateImage, pixelAt)
 import Conduit (runConduit, (.|))
+import Control.Lens (transform, (%~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
+import Data.Aeson.Lens (_String)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isControl, isDigit)
 import Data.Conduit.Combinators qualified as CC
+import Data.Effectful.AgentWorkspace (measuredSpeedup)
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), readPrivateArtifact, sha256, verifyArtifacts)
+import Data.Effectful.CodeReview.Policy (browserCallback, missingBrowserHelper)
 import Data.Effectful.CodeReview.Types hiding (sha256)
 import Data.FileEmbed (embedFile)
 import Data.List (lookup)
@@ -63,13 +67,14 @@ data Scene = Scene {name :: Text, title :: Text, heading :: Text, detail :: Text
 
 renderExplanation :: ArtifactStore -> ArtifactRequest -> IO (Either Text Explanation)
 renderExplanation store request = withinBudget $ do
-  either (const invalid) pure =<< verifyArtifacts store request
+  void $ either (const invalid) pure =<< verifyArtifacts store request
   root <- canonicalizePath store.usageDir
   let result = request.result
       checks = root </> "fixes" </> toString result.runId.toText </> "checks"
       captured = checks </> "candidates" </> toString result.candidateId.toText
   assertion <- decode @Assertion =<< readPrivateArtifact (checks </> toString result.checkId.toText) "report.json" 65536
-  let cause = result.rootCause
+  let benchmark = measuredSpeedup request.baseline.runtime request.candidate.runtime
+      cause = result.rootCause
       change = result.summary
       before = assertion.failureMessage
       bounded limit value = not (T.null $ T.strip value) && T.length value <= limit && not (T.any (\c -> isControl c && c /= '\n' && c /= '\t') value)
@@ -85,7 +90,7 @@ renderExplanation store request = withinBudget $ do
     let matches (manifest :: Explanation) = (manifest.source, manifest.rendererSha256, manifest.projectId, manifest.runId, manifest.issueId, manifest.candidateId, manifest.head, manifest.checkId, manifest.regressionSha256, manifest.version, manifest.durationMs, manifest.width, manifest.height) == (source, renderer, result.projectId, result.runId, result.issueId, result.candidateId, result.head, result.checkId, result.regressionSha256, 1, 36000, 1280, 720)
     cached <- tryAny do
       manifest <- decode @Explanation =<< readPrivateArtifact directory "manifest.json" 65536
-      ensure $ matches manifest && validExplanation result manifest
+      ensure $ matches manifest && validExplanation result manifest && manifest.benchmark == benchmark
       sizes <- forM (Map.toList manifest.files) \(name, digest) -> do
         bytes <- readPrivateArtifact directory (toString name) (32 * 1048576)
         ensure $ sha256 bytes == digest
@@ -149,7 +154,7 @@ renderExplanation store request = withinBudget $ do
           pure (name, (sha256 bytes, fromIntegral $ BS.length bytes :: Word64))
         elapsed <- subtract started <$> getMonotonicTimeNSec
         videoBytes <- maybe invalid (pure . snd) $ lookup "explanation.mp4" files
-        let manifest = Explanation{version = 1, source, rendererSha256 = renderer, projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = max 1 $ (elapsed + 999999) `div` 1000000, mediaBytes = sum $ map (snd . snd) files, videoBytes, resourceCostStatus = Unpriced, tools = Map.fromList [("ffmpeg", ffmpeg), ("graphviz", graphviz)], files = Map.fromList $ map (second fst) files}
+        let manifest = Explanation{version = 1, source, benchmark, rendererSha256 = renderer, projectId = result.projectId, runId = result.runId, issueId = result.issueId, candidateId = result.candidateId, head = result.head, checkId = result.checkId, regressionSha256 = result.regressionSha256, durationMs = 36000, width = 1280, height = 720, renderMs = max 1 $ (elapsed + 999999) `div` 1000000, mediaBytes = sum $ map (snd . snd) files, videoBytes, resourceCostStatus = Unpriced, tools = Map.fromList [("ffmpeg", ffmpeg), ("graphviz", graphviz)], files = Map.fromList $ map (second fst) files}
         writeFileLBS (temporary </> "manifest.json") $ AE.encode manifest
         for_ ("manifest.json" : map toString mediaFiles) $ sync . (temporary </>)
         sync temporary
@@ -203,18 +208,40 @@ castLimit = 524288
 -- Right ""
 proofCast :: ByteString -> Either Text (ByteString, Text)
 proofCast logBytes = do
-  encoded <- maybeToRight ("The proof produced no recording. Log tail: " <> decodeUtf8 (BS.takeEnd 600 logBytes)) $ find (not . BS.null) $ map snd $ logSections "cast" logBytes
+  encoded <- maybeToRight ("The proof produced no recording. Log tail: " <> decodeUtf8 (BS.takeEnd 4000 logBytes)) $ find (not . BS.null) $ map snd $ logSections "cast" logBytes
   when (BS.length encoded > castLimit * 4 `div` 3 + 4) $ Left "The proof recording exceeds its size limit"
   cast <- first ("The proof recording is not valid base64: " <>) $ Base64.decodeBase64Untyped encoded
   case BS8.lines cast of
-    header : events
+    header : _
       | Just (meta :: AE.Object) <- AE.decodeStrict header -> do
           let within bound key = case KM.lookup key meta of
                 Just (AE.Number n) -> n > 0 && n <= bound
                 _ -> False
           unless (within 110 "width" && within 32 "height") $ Left "The proof recording's terminal exceeds 110x32"
-          Right (cast, T.concat [output | Just (AE.Array (toList -> [_, AE.String "o", AE.String output])) <- map AE.decodeStrict events])
+          Right (cast, castOutput cast)
     _ -> Left "The proof recording is not an asciinema cast"
+
+
+castOutput :: ByteString -> Text
+castOutput cast = T.concat [output | Just (AE.Array (toList -> [_, AE.String "o", AE.String output])) <- map AE.decodeStrict $ BS8.lines cast]
+
+
+redactSecrets :: [Text] -> Text -> Text
+redactSecrets secrets text = foldl' (\shown secret -> T.replace secret "[redacted]" shown) text secrets
+
+
+-- | A recording without @secrets@. One printed across several writes still shows on screen, so its recording is refused.
+redactCast :: [Text] -> ByteString -> Either Text ByteString
+redactCast [] cast = Right cast
+redactCast secrets cast
+  | any (`T.isInfixOf` castOutput redacted) secrets = Left "The recording shows a repository test credential, so it was not kept. Prove the behaviour without printing the credential."
+  | otherwise = Right redacted
+  where
+    redact = redactSecrets secrets
+    redacted = BS8.unlines $ map row $ BS8.lines cast
+    row line = case AE.decodeStrict @AE.Value line of
+      Nothing -> encodeUtf8 $ redact $ decodeUtf8 line
+      Just event -> let shown = transform (_String %~ redact) event in if shown == event then line else toStrict $ AE.encode shown
 
 
 -- | Where a proof's clip sits in the whole recording, in seconds.
@@ -304,12 +331,22 @@ clipCast highlight cast = case BS8.lines cast of
 -- 1
 -- >>> length $ proofAdvice [] Nothing "Test suite tests: RUNNING...\r\ntests: unexpected argument `a'"
 -- 1
+-- >>> any ("waitIdle is not defined" `T.isInfixOf`) $ proofAdvice [] Nothing ("FAIL waitIdle is not defined\r\n" <> T.replicate 4000 "x")
+-- True
+-- >>> proofAdvice [] Nothing "console errors (1):\n  waitIdle is not defined"
+-- []
+-- >>> map (length . proofAdvice [] Nothing) ["Top-level await is currently not supported with the CommonJS output format", "Error: Cannot find module 'x'\\nRequire stack: /tmp/proof/check.ts", "Cannot find package 'x' imported from /tmp/check.mts", "Cannot find module 'x'"]
+-- [1,1,1,0]
 proofAdvice :: [(Text, ByteString)] -> Maybe ByteString -> Text -> [Text]
 proofAdvice shots card output =
   ["Screenshot \"" <> label <> "\" is too tight to place the change; retake it framing the row, card or panel around it, with the same locator on both sides." | (label, png) <- shots, maybe False ((< 480) . fst) (pngSize png)]
     <> ["The terminal card shows no command; show each step with run 'cmd' (curl, psql, the script) so the card prints the command beside its output." | null shots, isJust card, not (any (T.isPrefixOf "$ " . stripSgr) (lines output))]
+    <> [name <> " is not defined. Bind the helpers you use in the default export: `export default " <> browserCallback <> "`." | name <- take 1 $ mapMaybe missingBrowserHelper (lines output)]
     <> ["The locator matched a hidden element, which sits in a closed dialog, menu, tab or drawer: click the control that opens it first, then wait for it; retrying the same locator fails the same way." | "resolved to hidden" `T.isInfixOf` output]
     <> ["The locator matched several elements (a hidden modal often repeats the text): use the scoped locator Playwright printed for the one you mean, such as locator('#form').getByText(...)." | "strict mode violation" `T.isInfixOf` output]
+    <> ["No tests ran. Check the filter. For a test added or changed in this PR, pass testPath to record_proof and rebuild the test target in setup on both revisions." | isJust (testRunError [(Passed, output)])]
+    <> ["Use an .mts or .mjs fixture for top-level await, or call an async function from CommonJS." | "Top-level await is currently not supported" `T.isInfixOf` output]
+    <> ["Node fixtures in /tmp use the checkout's dependencies. For a nested package, put the fixture in /tmp/proof and link its node_modules there during setup. Import repository files by absolute path." | "/tmp/" `T.isInfixOf` output, any (`T.isInfixOf` output) ["Cannot find module", "Cannot find package"]]
     <> ["Cabal found several targets by that name; name the component, such as cabal test pkg:test:tests." | "Ambiguous target" `T.isInfixOf` output]
     <> ["The test runner got the match text as separate words; pass it as one argument with --test-option=--match --test-option='the full text'." | "unexpected argument" `T.isInfixOf` output, "Test suite" `T.isInfixOf` output]
 
@@ -378,10 +415,13 @@ changedRegions a b = clusters $ S.fromList [(cx, cy) | cy <- [0 .. (h - 1) `div`
        in (24 * x0, 24 * y0, min (w - 1) (24 * x1 + 23), min (h - 1) (24 * y1 + 23))
 
 
--- | The setup outcome proof.sh reports on its marker line; a failed setup's log tail is what came before it.
+-- | The setup outcome proof.sh reports on its marker line; a failed setup's log tail is what came before it, and so
+-- is that of one whose app answered 5xx (Talstack #808), which only ran.
 --
 -- >>> setupReach "building\nmonoscope-setup-reached: 0 12\nmonoscope-proof-failed: setup exited nonzero\n"
 -- Just (SetupReach {stage = SetupFailed, seconds = 12, roles = [], failure = Just "building"})
+-- >>> (.failure) =<< setupReach "monoscope-setup-app: http://127.0.0.1:3000 answered HTTP 500\nKeyError: SECRET\nmonoscope-setup-reached: 1 9\n"
+-- Just "monoscope-setup-app: http://127.0.0.1:3000 answered HTTP 500\nKeyError: SECRET"
 -- >>> setupReach "monoscope-setup-reached: 3 41 admin,member\n::monoscope-cast::\n"
 -- Just (SetupReach {stage = SessionsReady, seconds = 41, roles = ["admin","member"], failure = Nothing})
 -- >>> setupReach "monoscope-setup-reached: 9 1\n"
@@ -398,23 +438,15 @@ setupReach output = case T.breakOnEnd marker output of
     level : took : more
       | Just stage <- find ((== readMaybe (toString level)) . Just . fromEnum) [minBound .. maxBound]
       , Just seconds <- readMaybe (toString took) ->
-          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed) $> T.strip (T.takeEnd 2000 $ T.dropEnd (T.length marker) through)}
+          Just SetupReach{stage, seconds, roles = foldMap (filter (not . T.null) . T.splitOn ",") (listToMaybe more), failure = guard (stage == SetupFailed || "monoscope-setup-app: " `T.isInfixOf` through) $> T.strip (T.takeEnd 4000 $ T.dropEnd (T.length marker) through)}
     _ -> Nothing
   where
     marker = "monoscope-setup-reached: "
 
 
--- | Terminal text without its colour codes.
---
--- >>> stripSgr "\ESC[36m$ curl -si /ping\ESC[0m"
--- "$ curl -si /ping"
-stripSgr :: Text -> Text
-stripSgr text = let parts = T.splitOn "\ESC" text in T.concat $ take 1 parts <> map (T.drop 1 . T.dropWhile (/= 'm')) (drop 1 parts)
-
-
 -- | Whether terminal output only prints and colours text, never moving the cursor.
 plainOutput :: Text -> Bool
-plainOutput printed = all (\escape -> "[" `T.isPrefixOf` escape && T.all (\c -> isDigit c || c == ';') (T.drop 1 (T.takeWhile (/= 'm') escape)) && "m" `T.isInfixOf` escape) (drop 1 (T.splitOn "\ESC" printed))
+plainOutput = not . T.any (== '\ESC') . stripSgr
 
 
 -- | Everything a plain recording printed as one frame, as tall as the rows it fills (wrapped lines
@@ -493,7 +525,7 @@ videoDemuxer bytes
 -- URL. The preview is the deciding few seconds ('previewWindow') as an animated WebP (a GIF of a
 -- scrolling UI runs to several megabytes), at the sharpest setting that fits under GitHub's image
 -- proxy limit. Like a player, it shows the time in the whole video, its track with the preview's
--- part in yellow, filling as it plays, and the full length to watch.
+-- part in blue, filling as it plays, and the full length to watch.
 renderVideo :: Maybe (Text, Text) -> [(Double, Text)] -> ByteString -> IO (Either Text (ByteString, ByteString, Maybe ByteString))
 renderVideo page chapters video = renderMedia video \directory run -> do
   demuxer <- maybe (throwIO $ userError "proof video is neither WebM nor MP4") pure (videoDemuxer video)
@@ -531,8 +563,8 @@ renderVideo page chapters video = renderMedia video \directory run -> do
   writeFileBS (directory </> "proof.clock") $ encodeUtf8 $ "%{eif:floor((t+" <> fixed shown.start <> ")/60):d}:%{eif:mod(floor(t+" <> fixed shown.start <> ")\\,60):d:2}"
   for_ [("proof.end", clock (fromIntegral (round total :: Int))), ("proof.label", "▶  Watch full video")] \(name, label) -> writeFileBS (directory </> name) (encodeUtf8 label)
   let preview (fps, width, quality) = do
-        -- A player bar: the whole video's track with the preview's part bracketed in yellow; a bright
-        -- yellow bar slides across a dim one to fill that part as the preview plays.
+        -- A player bar: the whole video's track with the preview's part bracketed in blue; a bright
+        -- blue bar slides across a dim one to fill that part as the preview plays.
         let track = fromIntegral (width - 420) :: Double
             span' = max 2 (round (track * (shown.end - shown.start) / total)) :: Int
             from = 72 + round (track * shown.start / total) :: Int
@@ -542,14 +574,14 @@ renderVideo page chapters video = renderMedia video \directory run -> do
                 [ "drawbox=x=0:y=ih-46:w=iw:h=46:color=0x0B0B0B@0.82:t=fill"
                 , "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:textfile=proof.clock:fontcolor=white:fontsize=18:x=16:y=h-33"
                 , "drawbox=x=72:y=ih-27:w=iw-420:h=8:color=black:t=fill"
-                , "drawbox=x=" <> show (from - 3) <> ":y=ih-33:w=3:h=20:color=0xF5F56A:t=fill"
-                , "drawbox=x=" <> show (from + span') <> ":y=ih-33:w=3:h=20:color=0xF5F56A:t=fill"
+                , "drawbox=x=" <> show (from - 3) <> ":y=ih-33:w=3:h=20:color=0x3B82F6:t=fill"
+                , "drawbox=x=" <> show (from + span') <> ":y=ih-33:w=3:h=20:color=0x3B82F6:t=fill"
                 , text "textfile=proof.end:fontcolor=white:fontsize=18:x=w-334:y=h-33"
                 , text "textfile=proof.label:fontcolor=0x111111:fontsize=17:box=1:boxcolor=white:boxborderw=8:x=w-tw-18:y=h-32"
                 ]
             bar colour = ["-f", "lavfi", "-i", "color=c=" <> colour <> ":s=" <> show span' <> "x8:r=" <> show fps]
             duration = fixed (shown.end - shown.start)
-        run "ffmpeg" (quiet <> ["-ss", fixed shown.start, "-t", duration, "-i", "proof.mp4"] <> bar "0x77772E" <> bar "0xF5F56A" <> ["-filter_complex", "[0:v]fps=" <> show fps <> ",scale=" <> show width <> ":-2:flags=lanczos," <> timeline <> "[v];[1:v][2:v]overlay=x=-W+W*t/" <> duration <> ":shortest=1[fill];[v][fill]overlay=x=" <> show from <> ":y=H-27:shortest=1", "-c:v", "libwebp_anim", "-quality", show quality, "-loop", "0", "-f", "webp", "proof.gif"])
+        run "ffmpeg" (quiet <> ["-ss", fixed shown.start, "-t", duration, "-i", "proof.mp4"] <> bar "0x1E3A8A" <> bar "0x3B82F6" <> ["-filter_complex", "[0:v]fps=" <> show fps <> ",scale=" <> show width <> ":-2:flags=lanczos," <> timeline <> "[v];[1:v][2:v]overlay=x=-W+W*t/" <> duration <> ":shortest=1[fill];[v][fill]overlay=x=" <> show from <> ":y=H-27:shortest=1", "-c:v", "libwebp_anim", "-quality", show quality, "-loop", "0", "-f", "webp", "proof.gif"])
         (<= 4718592) <$> getFileSize (directory </> "proof.gif")
   unlessM (anyM preview ([(15, 1200, 70), (10, 1200, 60), (8, 960, 50)] :: [(Int, Int, Int)])) $ throwIO $ userError "the preview exceeds GitHub's image size limit"
 

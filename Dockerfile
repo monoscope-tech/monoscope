@@ -4,6 +4,8 @@
 ARG DEPS_IMAGE
 ARG RUNTIME_IMAGE=debian:12-slim
 FROM ${DEPS_IMAGE} AS dependencies
+# The last master build's dist-newstyle: release.sh passes the signed one as this build context. Empty means a cold build.
+FROM scratch AS compile-cache
 FROM dependencies AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -45,7 +47,7 @@ COPY proto ./proto
 
 # Production profiling (Haskell counterpart of timefusion's --features profiling):
 # prof-way build with LATE cost centres on monoscope code only — deps are built
-# prof-way but with no cost centres, so runtime overhead (~2-5%) stays on our
+# prof-way but with no cost centres, so runtime overhead stays on our
 # code. Enables +RTS -p CPU samples and -hc heap censuses (see GHCRTS below).
 # The server links only profiled objects; the vanilla pass exists only to run Template Haskell
 # splices, so it builds at -O0 (package.yaml's ghc-prof-options restores -O1 for the profiled pass).
@@ -73,6 +75,14 @@ COPY package.yaml ./
 COPY src ./src
 COPY test ./test
 COPY app ./app
+
+# Rendering a page enters thousands of small functions, and a cost centre on each costs about a fifth
+# of the response time even with the profiler stopped, so the modules that build HTML carry none; their
+# cost shows under the caller. The pragma joins line 1 to keep the line numbers our spans report.
+RUN if [ "$ENABLE_PROF" = "true" ]; then \
+      grep -rlE '^import (qualified )?Lucid' src | grep -vE '^src/(BackgroundJobs|System/Types)\.hs$' | \
+        xargs sed -i '1s/^/{-# OPTIONS_GHC -fno-prof-late #-} /'; \
+    fi
 
 # Build frontend assets and the PNG renderer from this checkout. The renderer
 # in the dependency image is only a cache and may predate chart source changes.
@@ -104,17 +114,13 @@ RUN entry="$(node -p "require('./static/public/assets/web-components/dist/manife
 # BodyWrapper holds the viteAssetFile splice that embeds the entry path; its cached
 # object can survive with a stale entry (2026-09-08 incident), so evict it and let the
 # splice re-read the manifest this build just wrote. One module recompile is noise here.
-# The dist cache is locked only to copy it in and back out, never across compilation: a
-# BuildKit `sharing=locked` mount made concurrent sessions' builds queue for up to 47 minutes.
-# Copies keep the /build/dist-newstyle path and mtimes, so cabal's incremental state holds;
-# a concurrent build's write-back can lose the other's progress, which only costs a recompile.
-# release.sh writes back only from builds containing master, so a stale base never regresses it.
-ARG CACHE_WRITE_BACK=false
+# DashboardTemplates embeds a directory, and GHC tracks only the files it held when last compiled, not new ones.
+# Copying the compile cache keeps the /build/dist-newstyle path and mtimes, so cabal's incremental state holds.
 RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/.cabal/store \
-    --mount=type=cache,id=monoscope-production-dist-v3,target=/cache \
-    flock /cache/lock sh -c '[ ! -d /cache/dist ] || { rm -rf /build/dist-newstyle && cp -a /cache/dist /build/dist-newstyle; }' && \
+    --mount=type=bind,from=compile-cache,target=/compile-cache \
+    mkdir -p /build/dist-newstyle && cp -a /compile-cache/. /build/dist-newstyle/ && \
     (command -v hpack >/dev/null && hpack || echo "hpack not installed, using committed monoscope.cabal") && \
-    find /build/dist-newstyle -name 'BodyWrapper.*' -delete && \
+    find /build/dist-newstyle \( -name 'BodyWrapper.*' -o -name 'DashboardTemplates.*' \) -delete && \
     find /build/dist-newstyle -path '*/monoscope-0.1.0.0/*/Proto' -type d -exec rm -rf {} + && \
     { cabal build exe:monoscope-server -f-devtest -j --semaphore --ghc-options="+RTS -A128m -n4m -V0 -RTS" || \
       (cabal update && cabal build exe:monoscope-server -f-devtest -j --semaphore --ghc-options="+RTS -A128m -n4m -V0 -RTS"); } && \
@@ -128,9 +134,10 @@ RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/
         echo "manifest entry: $entry" >&2; \
         echo "binary embeds:" >&2; \
         grep -aoE '/public/assets/web-components/dist/[^"]{1,80}\.js' /build/dist/monoscope-server | sort -u >&2; \
-        exit 1; }; } && \
-    { [ "$CACHE_WRITE_BACK" != true ] || flock /cache/lock sh -c 'rm -rf /cache/dist.tmp && cp -a /build/dist-newstyle /cache/dist.tmp && rm -rf /cache/dist && mv /cache/dist.tmp /cache/dist'; } && \
-    rm -rf /build/dist-newstyle
+        exit 1; }; }
+
+FROM scratch AS compile-cache-out
+COPY --from=builder /build/dist-newstyle /
 
 # Native CLI objects use their own cache, separate from the profiled server.
 # Strip the root package (`.`) from cabal.project so root monoscope.cabal edits
@@ -142,7 +149,7 @@ COPY shared ./shared
 COPY cli ./cli
 COPY scripts/cli-bin.sh scripts/package-cli.sh scripts/check-cli-linkage.sh ./scripts/
 RUN --mount=type=cache,from=dependencies,source=/root/.cabal/store,target=/root/.cabal/store \
-    --mount=type=cache,id=monoscope-impact-cli-dist-v1,target=/build/dist-newstyle,sharing=locked \
+    --mount=type=cache,id=monoscope-impact-cli-dist-v2,target=/build/dist-newstyle,sharing=locked \
     sed '/^packages:/s/ \./ /; /^[[:space:]]*proto\/$/d' cabal.project > cabal.project.cli && \
     cabal build --project-file=cabal.project.cli monoscope-cli:exe:monoscope -j --semaphore --ghc-options="-O2 -split-sections -optl-Wl,--gc-sections +RTS -A128m -n4m -V0 -RTS" && \
     scripts/package-cli.sh "$(scripts/cli-bin.sh --project-file=cabal.project.cli --ghc-options="-O2 -split-sections -optl-Wl,--gc-sections +RTS -A128m -n4m -V0 -RTS")" /build/monoscope
@@ -152,10 +159,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /opt/monoscope/impact-review-worker
 COPY impact-review-worker/package.json impact-review-worker/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-COPY impact-review-worker/pi-host.mjs impact-review-worker/jsonl.mjs impact-review-worker/review.mjs impact-review-worker/workspace.mjs impact-review-worker/sandbox.mjs impact-review-worker/prepare.sh ./
+COPY impact-review-worker/pi-host.mjs impact-review-worker/jsonl.mjs impact-review-worker/review.mjs impact-review-worker/workspace.mjs impact-review-worker/sandbox.mjs impact-review-worker/standby.mjs impact-review-worker/cache-disk.mjs impact-review-worker/egress.mjs impact-review-worker/prepare.sh ./
 COPY impact-review-worker/skills ./skills
+COPY impact-review-worker/canaries ./canaries
 RUN node --input-type=module -e "await import('./review.mjs'); await import('./pi-host.mjs')" && \
-    node --check pi-host.mjs && node --check sandbox.mjs && \
+    node --check pi-host.mjs && node --check sandbox.mjs && node --check standby.mjs && \
     test -f skills/superpowers/systematic-debugging/SKILL.md && \
     test -f skills/superpowers/test-driven-development/SKILL.md
 ARG GH_VERSION=2.103.0
@@ -263,17 +271,17 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
 USER 0
 COPY --from=agg /agg /usr/local/bin/agg
+COPY --chmod=755 impact-review-worker/qemu-seccomp.sh /usr/local/libexec/qemu-seccomp/wrapper
 RUN case "$(dpkg --print-architecture)" in \
       amd64) qemu='qemu-system-x86' ;; \
       arm64) qemu='qemu-system-arm' ;; \
       *) exit 1 ;; \
     esac && \
     apt-get update && apt-get install -y --no-install-recommends \
-      "$qemu" qemu-utils git ffmpeg graphviz libstdc++6 && \
+      "$qemu" qemu-utils e2fsprogs zstd git ffmpeg graphviz libstdc++6 && \
     rm -rf /var/lib/apt/lists/* && \
     qemu="qemu-system-$(uname -m)" && mkdir -p /usr/local/libexec/qemu-seccomp && \
-    printf '#!/bin/sh\nexec /usr/bin/%s -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny "$@"\n' "$qemu" > "/usr/local/libexec/qemu-seccomp/$qemu" && \
-    chmod 0755 "/usr/local/libexec/qemu-seccomp/$qemu" && \
+    ln -s wrapper "/usr/local/libexec/qemu-seccomp/$qemu" && \
     mkdir -p /var/lib/monoscope/cache /var/lib/monoscope/usage && \
     chown -R monoscope:monoscope /var/lib/monoscope && \
     chmod 0700 /var/lib/monoscope /var/lib/monoscope/cache /var/lib/monoscope/usage
@@ -284,7 +292,8 @@ COPY --from=impact-sdk --chmod=755 /usr/local/bin/node /usr/local/bin/gh /usr/lo
 COPY --from=impact-sdk /opt/monoscope/impact-review-worker ./impact-review-worker
 # Gondolin runs QEMU by its bare name, so the wrapper first on PATH confines every guest's QEMU with seccomp:
 # guests run pull request code, and QEMU needs no forks, privilege changes or obsolete syscalls (its devices are sockets).
-ENV IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
+ENV PROOF_CACHE_DRIVES=1 \
+    IMPACT_REVIEW_AGENT=/opt/monoscope/impact-review-worker/pi-host.mjs \
     IMPACT_REVIEW_NATIVE_CLI=/usr/local/bin/monoscope \
     IMPACT_REVIEW_CACHE_DIR=/var/lib/monoscope/cache \
     IMPACT_REVIEW_PREPARE_SCRIPT=/opt/monoscope/impact-review-worker/prepare.sh \

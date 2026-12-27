@@ -13,6 +13,7 @@ module Models.Apis.Integrations (
   Channel (..),
   getDiscordChannels,
   foreignDiscordChannels,
+  DiscordChannelRefusal (..),
   getProjectSlackData,
   updateSlackDefaultChannel,
   getDashboardsForDiscord,
@@ -108,6 +109,8 @@ import Models.Projects.ProjectApiKeys qualified as Secrets
 import Models.Projects.ProjectMembers (activeMembership)
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
+import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), responseStatus)
+import Network.HTTP.Types (statusCode)
 import Network.Wreq (FormParam ((:=)))
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (UUIDId, enumLit, liveProjectSql, refineText)
@@ -115,7 +118,7 @@ import Pkg.Slack (SlackTokenLifetime (..), SlackUserGrant (..), slackEvidenceSco
 import Pkg.Slack qualified as Slack
 import Relude
 import System.Config (EnvConfig (..))
-import System.Types (DB)
+import System.Types (DB, Refusal (..))
 import Text.Slugify (slugify)
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
@@ -925,20 +928,35 @@ data Channel = Channel
     via AE.CustomJSON '[AE.OmitNothingFields, AE.FieldLabelModifier '[AE.StripPrefix "channel", AE.CamelToSnake]] Channel
 
 
-getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es [Channel]
-getDiscordChannels token guildId = do
-  r <- HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")
-  either (\err -> [] <$ Log.logAttention ("Error decoding discord channels response: " <> toText err) ()) pure $ Aeson.eitherDecode (r ^. Wreq.responseBody)
+-- | 'Nothing' when Discord gave no list; the cause is logged here. A 429 is routine: Discord limits this
+-- route per guild and a burst of page loads trips it (2026-12-17), so it must not fail the page that asked.
+getDiscordChannels :: (HTTP.HTTP :> es, Log :> es) => Text -> Text -> Eff es (Maybe [Channel])
+getDiscordChannels token guildId =
+  Exception.try (HTTP.getWith (Wreq.defaults & Wreq.header "Authorization" .~ [encodeUtf8 $ "Bot " <> token]) (toString $ "https://discord.com/api/v10/guilds/" <> guildId <> "/channels")) >>= \case
+    Left (HttpExceptionRequest _ (StatusCodeException r _)) | statusCode (responseStatus r) == 429 -> Nothing <$ Log.logInfo "Discord rate-limited the channel list" guildId
+    Left err -> Nothing <$ Log.logAttention "Discord channel list failed" (guildId, show @Text err)
+    Right r -> either (\err -> Nothing <$ Log.logAttention "Error decoding discord channels response" (guildId, err)) (pure . Just) $ Aeson.eitherDecode (r ^. Wreq.responseBody)
+
+
+data DiscordChannelRefusal = DiscordUnverifiable | ForeignDiscordChannels (NonEmpty Text)
+  deriving stock (Eq, Show)
+
+
+instance Refusal DiscordChannelRefusal where
+  refusalMessage = \case
+    DiscordUnverifiable -> "Discord could not confirm the channels; try again in a moment."
+    ForeignDiscordChannels ids -> "Not a channel of this project's Discord server: " <> T.intercalate ", " (toList ids)
 
 
 -- | The submitted channel ids that are not channels of the project's installed guild (all of them
 -- without an install). Alerts post with the operator's bot token, so an unbound id would reach any
--- guild the bot belongs to.
-foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es [Text]
-foreignDiscordChannels _ _ [] = pure []
-foreignDiscordChannels token pid ids = do
-  owned <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (map (.channelId)) . getDiscordChannels token . (.guildId))
-  pure $ filter (`notElem` owned) ids
+-- guild the bot belongs to. An unlistable guild refuses the save rather than trusting the ids.
+foreignDiscordChannels :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> Projects.ProjectId -> [Text] -> Eff es (Maybe DiscordChannelRefusal)
+foreignDiscordChannels _ _ [] = pure Nothing
+foreignDiscordChannels token pid ids =
+  getDiscordDataByProjectId pid
+    >>= maybe (pure $ Just []) (getDiscordChannels token . (.guildId))
+    <&> maybe (Just DiscordUnverifiable) \owned -> viaNonEmpty ForeignDiscordChannels (filter (`notElem` map (.channelId) owned) ids)
 
 
 -- | Shared (d.title, d.id::text) dashboard lookup; each caller supplies the
@@ -968,9 +986,15 @@ deleteSlackData pid =
       AND NOT EXISTS (SELECT 1 FROM apis.slack other WHERE other.team_id = slack_events.team_id AND other.project_id <> #{pid})|]
 
 
--- | Retention for processed receipts received before the cutoff.
+-- | Retention for receipts received before the cutoff, unless unprocessed with a live job still reading them.
 redactSlackEvents :: DB es => UTCTime -> Eff es Int64
-redactSlackEvents cutoff = Hasql.interpExecute $ redactSlackEventsSql [HI.sql|processed_at IS NOT NULL AND received_at < #{cutoff}|]
+redactSlackEvents cutoff =
+  Hasql.interpExecute
+    $ redactSlackEventsSql
+      [HI.sql|received_at < #{cutoff} AND (processed_at IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM background_jobs job WHERE job.status IN ('queued', 'locked', 'retry')
+          AND ((job.payload->>'tag' = 'ProcessSlackEvent' AND job.payload->>'contents' = slack_events.id::text)
+            OR (job.payload->>'tag' = 'ResetSlackSession' AND job.payload->'contents'->>2 = slack_events.id::text))))|]
 
 
 -- | Strip what users wrote (including a shortcut's quoted message). Identity and
@@ -1144,8 +1168,7 @@ syncSlackConnect token staff pid title create emails resend
 -- | Invited or already in the channel: nothing left to send.
 inviteSettled :: InviteStatus -> Bool
 inviteSettled = \case
-  Invited _ -> True
-  AlreadyMember -> True
+  Invited _; AlreadyMember -> True
   InviteFailed _ -> False
 
 

@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.AIThreads (AIPage (..), PolicySaved (..), PromptError (..), NewThreadError (..), TurnError (..), EmptyTitle (..), UnknownTemplate (..), NoReviewClasses (..), EmailOnlyForReports (..), OperationReviewed (..), AIChatForm (..), RoutineForm (..), RoutineTemplateForm (..), RoutineDestinationForm (..), RoutinePolicyForm (..), OperationReviewForm (..), operationReviewPostH, operationGetH, RoutineInstructionsForm (..), TitleForm (..), threadsGetH, threadGetH, routinesGetH, routineRunGetH, routineInstructionsPostH, routineInstallPostH, startThreadPostHWithTools, threadPostHWithTools, threadTitlePostH, threadDeleteH, routinePostH, routinePausePostH, routineCancelPostH, routineResumePostH, routineDestinationPostH, routinePolicyPostH, routineDeleteH, aiSearchH, CopilotForm, CopilotDock (..), RunNow, BrowserAnswer, copilotDockGetH, copilotPostH, copilotBrowserPostH, copilotVisibilityPostH, promptField_, threadUrl) where
 
 import BackgroundJobs qualified
@@ -476,7 +474,7 @@ threadPageGetH pid convId docM runM hxTarget = do
           , conversations
           , pageActions =
               conversationM >>= \conversation -> case Issues.conversationIssueId conversation of
-                Just issueId -> Just $ a_ ([href_ $ (urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing Nothing, class_ "btn btn-sm btn-ghost gap-2 active:scale-[0.96] transition-transform", Aria.label_ "View issue"] <> navTabAttrs) do
+                Just issueId -> Just $ a_ ([href_ $ (urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing Nothing Nothing, class_ "btn btn-sm btn-ghost gap-2 active:scale-[0.96] transition-transform", Aria.label_ "View issue"] <> navTabAttrs) do
                   faSprite_ "bug" "regular" "h-3.5 w-3.5"
                   span_ [class_ "max-md:hidden"] "View issue"
                 Nothing -> scheduleControl_ conversation.conversationId routineM <$ guard (canEdit && conversation.conversationType == Issues.CTWeb && (isNothing conversation.routineKind || isJust conversation.routineInterval))
@@ -1108,8 +1106,7 @@ instance Outcome OperationReviewed where
   outcomeToast r = case r.response of
     Investigations.ReviewSaved{} -> Just "Decision saved."
     Investigations.ReviewAlreadyDecided{} -> Just "This action already has a decision."
-    Investigations.ReviewExpired -> Nothing
-    Investigations.ReviewUnavailable -> Nothing
+    Investigations.ReviewExpired; Investigations.ReviewUnavailable -> Nothing
 
 
 operationReviewPostH :: Projects.ProjectId -> UUIDId "agent_operation" -> OperationReviewForm -> ATAuthCtx (RespHeaders (Done OperationReviewed))

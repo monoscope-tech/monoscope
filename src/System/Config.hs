@@ -1,4 +1,4 @@
-module System.Config (EnvConfig (..), AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), runPendingMigrations) where
+module System.Config (EnvConfig (..), hostedActivation, hostedKitKey, AIPrice, aiPriceMicrousd, TwilioContentSid, mkTwilioContentSid, twilioContentSidText, AuthContext (..), CodeBlobKey, getAppContext, configToEnv, storeHasReceiptColumn, withDemoSlot, withDemoSlotEff, newProbeManagers, resolveHost, DeploymentEnv (..), JobQueues (..), runPendingMigrations) where
 
 import Colourista.IO (blueMessage)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
@@ -121,9 +121,14 @@ data EnvConfig = EnvConfig
   , smtpPassword :: Text
   , smtpSender :: Text
   , googleServiceAccountB64 :: TL.Text
+  , enableHostedActivation :: Bool
+  , activationCutover :: Maybe Text
+  , activationRecover :: Bool
+  , kitApiKey :: Text
   , convertkitApiKey :: Text
   , convertkitApiSecret :: Text
   , enableBackgroundJobs :: Bool
+  , jobQueues :: JobQueues
   , slackClientId :: Text
   , slackClientSecret :: Text
   , slackSigningSecret :: Text
@@ -145,7 +150,8 @@ data EnvConfig = EnvConfig
   , discordClientSecret :: Text
   , discordBotToken :: Text
   , discordPublicKey :: Text
-  , discordWebhookUrl :: Text
+  , slackOpsWebhookUrl :: Text
+  -- ^ Incoming webhook for the team's internal ops channel: signups, daily admin digest, usage audit, pipeline alerts.
   , githubAppId :: Text
   , githubAppPrivateKey :: Text
   , githubAppWebhookSecret :: Text
@@ -179,6 +185,8 @@ data EnvConfig = EnvConfig
   , impactReviewDependencyArchive :: Maybe FilePath
   , impactReviewSkills :: [Text]
   , impactReviewProvider :: Text
+  , gitHash :: Text
+  -- ^ The build this process runs (the image's GIT_HASH): a learned proof setup records the worker build that verified it.
   , impactReviewArtifactBucket :: Maybe Text
   , -- Kill switch for the LLM review of endpoint groups the classifier could
     -- not decide. Report-only regardless; this turns off the spend.
@@ -201,6 +209,11 @@ data EnvConfig = EnvConfig
   , openaiBaseUrl :: Text
   , aiInputMicrousdPerMillionTokens :: AIPrice
   , aiOutputMicrousdPerMillionTokens :: AIPrice
+  , -- TypeSafe System One (Jev): typed judgments with calibrated probabilities. Output is free.
+    typesafeApiKey :: Text
+  , typesafeModel :: Text
+  , proofDecisionPercent :: Maybe Int
+  , decisionInputMicrousdPerMillionTokens :: AIPrice
   , hostUrl :: Text
   , monoscopePusherServiceAccountB64 :: Text
   , twilioAccountSid :: Text
@@ -351,6 +364,20 @@ instance Show EnvConfig where
   showsPrec _ _ = showString "EnvConfig{redacted}"
 
 
+-- | The project plan does not identify a hosted deployment.
+--
+-- >>> let cloud = (defConfig :: EnvConfig) {hostUrl = "https://app.monoscope.tech/"}
+-- >>> let enabled = cloud {enableHostedActivation = True}
+-- >>> map hostedActivation [cloud, enabled, enabled {environment = Dev}, enabled {hostUrl = "https://self.example/"}]
+-- [False,True,False,False]
+hostedActivation :: EnvConfig -> Bool
+hostedActivation cfg = cfg.enableHostedActivation && cfg.environment == Prod && cfg.hostUrl == "https://app.monoscope.tech/"
+
+
+hostedKitKey :: EnvConfig -> Maybe Text
+hostedKitKey cfg = cfg.convertkitApiKey <$ guard (hostedActivation cfg && not (T.null cfg.convertkitApiKey))
+
+
 -- | An unset ENVIRONMENT is production: Dev opens the public @/dev@ routes, so it must be asked for.
 --
 -- >>> (defConfig :: EnvConfig).environment
@@ -382,6 +409,7 @@ instance DefConfig EnvConfig where
       , postmarkFromEmail = "hello@monoscope.tech"
       , openaiModel = "gpt-5.6-luna#high"
       , impactReviewProvider = "openai"
+      , gitHash = "dev"
       , -- "minimal" is not a reasoning effort gpt-5.6-luna accepts; the API 400s
         -- on it, which silently killed every judge call (log- and error-pattern
         -- merge) with "LLM judge failed". "low" is the cheapest one it takes.
@@ -394,6 +422,8 @@ instance DefConfig EnvConfig where
       , uptimeProbeRegion = "eu-west"
       , aiInputMicrousdPerMillionTokens = AIPrice 0
       , aiOutputMicrousdPerMillionTokens = AIPrice 0
+      , typesafeModel = "jev-latest"
+      , decisionInputMicrousdPerMillionTokens = AIPrice 0
       , kafkaGroupConcurrency = 4
       , enableKafkaDeadLetterService = True
       , enableOtlpGrpcService = True
@@ -486,7 +516,7 @@ instance Var LogLevel where
 
 -- Rename to AppContext
 
-type HostStatsKey = (Projects.ProjectId, Endpoints.HostQuery)
+type HostStatsKey = (Projects.ProjectId, Endpoints.Since, Endpoints.Period, Maybe Text)
 
 
 type EndpointStatsKey = (Projects.ProjectId, Endpoints.EndpointQuery)
@@ -520,7 +550,7 @@ data AuthContext = AuthContext
   -- This describes pool wiring, hence it lives here and not on env-decoded EnvConfig.
   , projectCache :: Cache Projects.ProjectId Projects.ProjectCache
   , logsPatternCache :: Cache Projects.ProjectId (V.Vector Text)
-  , hostStatsCache :: Cache HostStatsKey [Endpoints.HostEvents]
+  , hostStatsCache :: Cache HostStatsKey [Endpoints.HostTelRow]
   -- ^ api_catalog per-host traffic stats. The underlying telemetry aggregate scans a
   -- full window of spans (tens of seconds), so tab and period toggles must not re-run
   -- it; a few minutes of staleness is invisible on a rolling 24h count.
@@ -579,6 +609,17 @@ data DeploymentEnv = Prod | Staging | Dev
 
 instance Default DeploymentEnv where
   def = Staging
+
+
+-- | The job tables a process with background jobs runs. The review worker (JOB_QUEUES=long) runs only
+-- reviews and workspace builds, the jobs that need its VM slots, and leaves the general queue to the app.
+data JobQueues = JQAll | JQLong
+  deriving stock (Eq, Generic, Read, Show)
+  deriving (Var) via DeriveUtils.WrappedEnumSC 'Nothing "JQ" JobQueues
+
+
+instance Default JobQueues where
+  def = JQAll
 
 
 -- | Writes stamp @ingested_at@ only once TimeFusion has the column; until then an INSERT naming it fails.

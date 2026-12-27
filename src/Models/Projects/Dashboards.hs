@@ -39,7 +39,6 @@ module Models.Projects.Dashboards (
   SortOrder (..),
   readOnlyTemplate,
   dashTitle,
-  updateTags,
   updateStarredSince,
   getDashboardByBaseTemplate,
   autoProvisionedTemplates,
@@ -56,7 +55,7 @@ import Data.Effectful.Wreq (HTTP)
 import Data.Effectful.Wreq qualified as W
 import Data.Generics.Labels ()
 import Data.Generics.Product.Fields (HasField', field')
-import Data.OpenApi (ToParamSchema)
+import Data.OpenApi (ToParamSchema, ToSchema)
 import Data.Text qualified as T
 import Data.Text.Display (Display, display)
 import Data.Time (UTCTime)
@@ -82,7 +81,7 @@ import Network.HTTP.Client qualified as HC
 import Network.Wreq qualified as Wreq
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (SortField (..), SortOrder (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
+import Pkg.DeriveUtils (JsonValueSchema (..), SortField (..), SortOrder (..), UUIDId (..), WrappedEnumSC (..), selectFrom)
 import Pkg.Parser (TemplateLang (..), fillQueryTemplate, variablePresets, variablePresetsKQL)
 import Relude
 import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err404)
@@ -145,6 +144,8 @@ data Dashboard = Dashboard
   deriving (FromField, ToField) via Aeson Dashboard
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Dashboard
   deriving (HI.DecodeValue, HI.EncodeValue) via HI.AsJsonb Dashboard
+  -- Widget's nested types have no ToSchema; a definition is documented as an open JSON value.
+  deriving (ToSchema) via JsonValueSchema Dashboard
 
 
 data DashboardView = DashboardView
@@ -412,24 +413,20 @@ selectDashboardsSortedBy pid order key =
 
 
 -- | The columns a dashboard picker needs, without the widget schema: every page's nav loads it.
-data NavDashboard = NavDashboard {id :: DashboardId, title :: Text, starred :: Bool}
+data NavDashboard = NavDashboard {id :: DashboardId, title :: Text, starred :: Bool, baseTemplate :: Maybe Text, tags :: V.Vector Text}
   deriving stock (Generic, Show)
   deriving anyclass (HI.DecodeRow)
 
 
 selectNavDashboards :: DB es => Projects.ProjectId -> Eff es [NavDashboard]
-selectNavDashboards pid =
-  Hasql.interp
-    $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
-    <> listOrder
-    <> "title"
+selectNavDashboards pid = searchNavDashboards pid Nothing maxBound
 
 
 searchNavDashboards :: DB es => Projects.ProjectId -> Maybe Text -> Int -> Eff es [NavDashboard]
 searchNavDashboards pid qM lim =
   let pat = ("%" <>) . (<> "%") <$> mfilter (not . T.null) (T.strip <$> qM)
    in Hasql.interp
-        $ [HI.sql| SELECT id, title, starred_since IS NOT NULL FROM projects.dashboards WHERE project_id = #{pid} |]
+        $ [HI.sql| SELECT id, title, starred_since IS NOT NULL, base_template, tags FROM projects.dashboards WHERE project_id = #{pid} |]
         <> foldMap (\p -> [HI.sql| AND title ILIKE #{p} |]) pat
         <> listOrder
         <> [HI.sql| title LIMIT #{lim} |]
@@ -450,7 +447,7 @@ dashTitle t = t
 
 
 -- | The @read_only@ template a built-in dashboard renders, whatever its row stores, so every deploy reaches it.
-readOnlyTemplate :: [Dashboard] -> DashboardVM -> Maybe Dashboard
+readOnlyTemplate :: HasField "baseTemplate" row (Maybe Text) => [Dashboard] -> row -> Maybe Dashboard
 readOnlyTemplate templates vm = vm.baseTemplate >>= \file -> find (\t -> t.readOnly == Just True && t.file == Just file) templates
 
 
@@ -471,10 +468,6 @@ setSavedView pid did viewName variables =
 |]
   where
     replacement = foldMap (V.singleton . DashboardView viewName) variables
-
-
-updateTags :: DB es => Projects.ProjectId -> DashboardId -> V.Vector Text -> Eff es Int64
-updateTags pid dashId tags = Hasql.interpExecute [HI.sql| UPDATE projects.dashboards SET tags = #{tags} WHERE project_id = #{pid} AND id = #{dashId} |]
 
 
 updateStarredSince :: DB es => Projects.ProjectId -> DashboardId -> Maybe UTCTime -> Eff es Int64

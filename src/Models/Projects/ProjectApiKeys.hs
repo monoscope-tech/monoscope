@@ -7,12 +7,14 @@ module Models.Projects.ProjectApiKeys (
   encodeApiKeyB64,
   getProjectIdByApiKey,
   resolveApiKey,
+  browserTelemetryKey,
   wellFormedApiKey,
   maxCachedKeys,
   listenKeyInvalidations,
   activateApiKey,
   restrictToIngest,
   decryptAPIKey,
+  retireLegacyCtr,
   SecretError (..),
   encryptSecret,
   decryptSecret,
@@ -47,6 +49,7 @@ import Database.PostgreSQL.Simple qualified as PG
 import Database.PostgreSQL.Simple.Notification qualified as PG
 import Database.PostgreSQL.Simple.Types (Query (..))
 import Effectful (Eff, IOE, type (:>))
+import Effectful.Exception (trySync)
 import Effectful.Log (Log)
 import Effectful.Reader.Static qualified as Effectful
 import Effectful.Time (Time)
@@ -139,7 +142,7 @@ activateApiKey kid =
 
 
 getProjectApiKey :: DB es => ProjectApiKeyId -> Eff es (Maybe ProjectApiKey)
-getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE id = #{kid} AND active = true |])
+getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE id = #{kid} |])
 
 
 -- | Cache-backed lookup. DB-level failures (connection refused, pool exhausted, …)
@@ -156,6 +159,17 @@ getProjectApiKey kid = Hasql.interp (selectFrom @ProjectApiKey <> [HI.sql| WHERE
 -- pays one in-memory lookup per request; a failed stamp is logged and never fails the request.
 resolveApiKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => KeyUse -> Text -> Eff es (Maybe (Projects.ProjectId, ApiKeyScope))
 resolveApiKey use key = HM.lookup key <$> resolveApiKeys use [key]
+
+
+-- | @key@ if it may be served to browsers, else empty. 'Config.telemetryApiKey' is spliced into every
+-- page, signed in or not, so only a live 'ScopeIngest' key qualifies: a full or read key, an unknown
+-- key, or a failed lookup turns browser monitoring off (2026-12: a full key was served on /login).
+browserTelemetryKey :: (Effectful.Reader Config.AuthContext :> es, IOE :> es, Log :> es) => Text -> Eff es Text
+browserTelemetryKey "" = pure ""
+browserTelemetryKey key =
+  trySync (resolveApiKey UsedToIngest key) >>= \case
+    Right (Just (_, ScopeIngest)) -> pure key
+    r -> "" <$ Log.logAttention "TELEMETRY_API_KEY is not an ingest-only key: browser monitoring is off" ("resolved", either show (maybe "unknown key" (show . snd)) r :: Text)
 
 
 -- | 'resolveApiKey' for many keys at once: every cache miss is read in one query, so a batch naming
@@ -188,7 +202,7 @@ resolveApiKeys use keys = do
                 )
             )
           >>= either (throwIO . Hasql.HasqlException) pure
-  for_ [pid | (_, pid, _, False) <- rows] \pid -> Log.logAttention "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
+  for_ [pid | (_, pid, _, False) <- rows] \pid -> Log.logWarn "api key rejected: project is deactivated or deleted" ("project_id", pid.toText)
   let live = HM.fromList [(k, (pid, scope)) | (k, pid, scope, True) <- rows]
       unknown = filter (not . (`HM.member` live)) misses
   -- Other processes' changes arrive via 'listenKeyInvalidations'; the TTL covers a lost listener.
@@ -220,13 +234,13 @@ maxCachedKeys = 10_000
 
 
 -- | Whether @key@ has the shape of a token 'encodeApiKeyB64' mints (@v1:@ and 92 base64 characters)
--- or minted before it (48). Anything else cannot match a @key_prefix@, so it is refused before it
--- costs a lookup or a cache entry.
+-- or minted before it (48, standard or URL-safe base64).
+-- Anything else cannot match a @key_prefix@, so it is refused before it costs a lookup or a cache entry.
 --
--- >>> map wellFormedApiKey ["z6YeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu+7ugOpZ9jtR94qV", "", "invalid-key", "v1:AAAA", T.replicate 47 "a", T.replicate 49 "a", "00000000-0000-0000-0000-000000000000", "v1:" <> T.replicate 48 "a", T.replicate 48 "-"]
--- [True,False,False,False,False,False,False,False,False]
+-- >>> map wellFormedApiKey ["z6YeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu+7ugOpZ9jtR94qV", "l_VeJcRJNH0zy9JOg6ZsQzxM9GHBHdSeu-7ugOpZ9jtR94qV", "", "invalid-key", "v1:AAAA", T.replicate 47 "a", T.replicate 49 "a", "00000000-0000-0000-0000-000000000000", "v1:" <> T.replicate 48 "a", T.replicate 48 "."]
+-- [True,True,False,False,False,False,False,False,False,False]
 wellFormedApiKey :: Text -> Bool
-wellFormedApiKey key = T.length b64 == (if versioned then 92 else 48) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['+', '/', '='])) b64
+wellFormedApiKey key = T.length b64 == (if versioned then 92 else 48) && T.all (\c -> isAscii c && (isAlphaNum c || c `elem` ['+', '/', '=', '-', '_'])) b64
   where
     (versioned, b64) = maybe (False, key) (True,) $ T.stripPrefix secretVersion key
 
@@ -281,6 +295,25 @@ encryptAPIKey key = Cipher.ctrCombine ctx Cipher.nullIV
 -- | @decryptAPIKey secretKey ciphertext@ — inverse of 'encryptAPIKey'.
 decryptAPIKey :: ByteString -> ByteString -> ByteString
 decryptAPIKey = encryptAPIKey
+
+
+-- | Retire the pre-v1 AES-256-CTR null-IV ciphertexts. They all shared one keystream, which any
+-- legacy key's (id, token) pair gave away. A key whose token is still its id's encryption gets a
+-- fresh id (the token its holders use keeps matching @key_prefix@), and each git PAT is re-sealed
+-- with 'encryptSecret'. Idempotent; yields (keys re-identified, PATs re-sealed, PATs left unreadable).
+retireLegacyCtr :: (DB es, UUIDEff.UUIDEff :> es) => ByteString -> Eff es (Int, Int, Int)
+retireLegacyCtr secret = do
+  keys :: [(UUID.UUID, Text)] <- Hasql.interp [HI.sql| SELECT id, key_prefix FROM projects.project_api_keys WHERE key_prefix NOT LIKE 'v1:%' |]
+  let derived = V.fromList [kid | (kid, tok) <- keys, legacyPlain tok == Just (UUID.toASCIIBytes kid)]
+  unless (V.null derived) $ Hasql.interpExecute_ [HI.sql| UPDATE projects.project_api_keys SET id = gen_random_uuid() WHERE id = ANY(#{derived}) |]
+  pats <- forM [[HI.sql|projects.git_credentials|], [HI.sql|projects.git_sync|]] \table -> do
+    rows :: [(UUID.UUID, Text)] <- Hasql.interp [HI.sql| SELECT id, access_token FROM ^{table} WHERE access_token NOT LIKE 'v1:%' |]
+    (,length rows) . sum <$> forM rows \(rid, old) -> flip (maybe $ pure 0) (legacyPlain old) \plain ->
+      whenRightM 0 (encryptSecret secret plain) \sealed -> Hasql.interpExecute [HI.sql| UPDATE ^{table} SET access_token = #{sealed} WHERE id = #{rid} AND access_token = #{old} |]
+  let sealed = fromIntegral $ sum (map fst pats)
+  pure (V.length derived, sealed, sum (map snd pats) - sealed)
+  where
+    legacyPlain = fmap (decryptAPIKey secret) . rightToMaybe . B64.decodeBase64Untyped . encodeUtf8
 
 
 data SecretError = EmptySecret | InvalidSecretKey | InvalidSecretEnvelope | SecretAuthenticationFailed

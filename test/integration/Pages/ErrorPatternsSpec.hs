@@ -20,6 +20,7 @@ import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns (BaselineState (..))
 import Models.Apis.PatternMerge qualified as PatternMerge
 import Models.Projects.Projects qualified as Projects
+import OddJobs.Types qualified as OddJobs
 import Pages.AIThreads qualified as AIThreads
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Issues qualified
@@ -166,7 +167,11 @@ spec = around withTestResources $ describe "Error patterns" do
     -- The hourly job schedules baselines and spike detection for projects with fresh telemetry.
     bg tr $ BackgroundJobs.runHourlyJob frozenTime 0
     let errorJob = \case BackgroundJobs.ErrorBaselineCalculation p -> [("baseline" :: Text, p)]; BackgroundJobs.ErrorSpikeDetection p -> [("spike", p)]; _ -> []
-    sort . filter ((== testPid) . snd) . concatMap (errorJob . snd) . V.toList <$> getPendingBackgroundJobs tr.trATCtx `shouldReturn` [("baseline", testPid), ("spike", testPid)]
+    pending <- V.toList <$> getPendingBackgroundJobs tr.trATCtx
+    sort (filter ((== testPid) . snd) (concatMap (errorJob . snd) pending)) `shouldBe` [("baseline", testPid), ("spike", testPid)]
+    -- hourlyUsageCount_staggeredAcrossTheHour: every project's whole-history usage scan at :00 saturated
+    -- TimeFusion (2026-12-10: 75% of statement timeouts in :00–:15), so each project takes a slot in the next 45 minutes.
+    [OddJobs.jobRunAt j | (j, BackgroundJobs.ReportUsage p) <- pending, p == testPid] `shouldSatisfy` \ts -> not (null ts) && all (\t -> t >= frozenTime && t < addUTCTime 2700 frozenTime) ts
     void $ runBackgroundJobsWhere frozenTime tr.trATCtx (not . null . errorJob)
 
   it "state: users and releases, resolve in the next release, regress, assign, subscribe and quiet decay" \tr -> do
@@ -309,12 +314,12 @@ spec = around withTestResources $ describe "Error patterns" do
               $ Right
               $ if
                 | "issue titler" `T.isInfixOf` prompt -> "Checkout runtime failure"
-                | "issue describer" `T.isInfixOf` prompt -> "A runtime failure was observed.\nCompare the application trace.\nlow"
-                | "issue-severity" `T.isInfixOf` prompt -> "critical\n0\n0"
-                | otherwise -> "The fixture application dereferenced an absent value.\nruntime"
+                | "issue describer" `T.isInfixOf` prompt -> "A runtime failure was observed.\nCompare the application trace."
+                | otherwise -> "The fixture application dereferenced an absent value."
           LLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
           LLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
-        appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "issue-routine-test-key"}}
+          LLM.Decide _ d -> pure $ Right $ LLM.unmetered $ answeringAll 0.9 d
+        appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "issue-routine-test-key", typesafeApiKey = "issue-routine-test-key"}}
     enhancements `shouldSatisfy` (not . null)
     runTestBg frozenTime tr $ Reader.local (const appCtx) $ provider $ traverse_ (BackgroundJobs.processBackgroundJob appCtx) enhancements
     executions <- runQueryEffect tr $ Issues.listConversationRuns testPid routine.conversationId 100
@@ -420,13 +425,11 @@ spec = around withTestResources $ describe "Error patterns" do
   it "patternJudge_unmeteredOperatorLlm_reviewIsMeteredAndCapped" \tr -> do
     void $ seed tr "BudgetError" (Just "budget-shape") [("budget-a", "budget form a"), ("budget-b", "budget form b")]
     calls <- newIORef (0 :: Int)
-    let appCtx = tr.trATCtx{config = tr.trATCtx.config{openaiApiKey = "group-review-test-key", enableErrorGroupReview = True}}
+    let appCtx = tr.trATCtx{config = tr.trATCtx.config{enableErrorGroupReview = True}}
         review = do
           void $ bg tr $ PatternMerge.setReviewCursor testPid ""
-          runTestBg frozenTime tr $ Reader.local (const appCtx) $ (`interpose` BackgroundJobs.processBackgroundJob appCtx (BackgroundJobs.ErrorGroupReview frozenTime testPid)) \_ -> \case
-            LLM.CallLLM{} -> modifyIORef' calls (+ 1) $> Right "[]"
-            LLM.CallAgenticChat{} -> pure $ Left "Unexpected agent call"
-            LLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+          -- Unsettled answers: the group is kept apart, and nothing is proposed for refutation.
+          runTestBg frozenTime tr $ Reader.local (const appCtx) $ deciding (\d -> modifyIORef' calls (+ 1) $> answeringAll 0.5 d) $ BackgroundJobs.processBackgroundJob appCtx (BackgroundJobs.ErrorGroupReview frozenTime testPid)
         background = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM projects.ai_usage WHERE project_id = ? AND source = 'background'|] (Only testPid)
     -- The demo project's spent allowance stops the operator-key review before the model is called.
     dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 10000000, 0, 0, ?)|] (testPid, frozenTime)
@@ -436,7 +439,22 @@ spec = around withTestResources $ describe "Error patterns" do
     dbExec tr [sql|DELETE FROM projects.ai_usage WHERE project_id = ?|] (Only testPid)
     review
     (,) <$> readIORef calls <*> background `shouldReturn` (1, 1)
+    dbOne tr [sql|SELECT verdict FROM apis.error_group_reviews WHERE project_id = ? AND group_key = 'budget-shape'|] (Only testPid) `shouldReturn` ("routes" :: Text)
     dbOne @_ @Int tr [sql|SELECT sum(cost_microusd)::int FROM projects.ai_usage WHERE project_id = ?|] (Only testPid) `shouldReturn` 0
+
+  -- runtimeErrors_allCritical: 842 of one month's 843 were critical (2026-12-26), so the rating ranked nothing.
+  it "severity: a runtime error's follows its impact, only rises, and leaves one set by hand alone" \tr -> do
+    let hit h n user = bg tr $ BackgroundJobs.processProjectErrors testPid (V.replicate n (mkErr "ImpactError" (Just $ "shape-" <> h) h ("impact " <> h)){ErrorPatterns.userId = user}) frozenTime
+        rating h = ((.severity) &&& (.critical)) <$> issueOf tr h
+        rates h steps = forM steps \(n, user) -> hit h n user >> fst <$> rating h
+    rates "impact-count" [(1, Nothing), (19, Nothing), (979, Nothing), (1, Nothing)] `shouldReturn` [Issues.Info, Issues.Warning, Issues.Warning, Issues.Critical]
+    rates "impact-users" [(1, Just $ "u" <> show @Text n) | n <- [1 .. 5 :: Int]] `shouldReturn` replicate 4 Issues.Warning <> [Issues.Critical]
+    rates "impact-both" [(1, Just "u1"), (99, Nothing)] `shouldReturn` [Issues.Warning, Issues.Critical]
+    rating "impact-both" `shouldReturn` (Issues.Critical, True)
+    void $ hit "impact-hand" 1 Nothing
+    byHand <- issueOf tr "impact-hand"
+    void $ bg tr $ Issues.setIssuePriority testPid [byHand.id] Issues.Low
+    rates "impact-hand" [(1000, Just "u1")] `shouldReturn` [Issues.Low]
 
   it "notifications: Slack and Discord alerts thread their reminders, and a regression alerts again" \tr -> do
     seedSlackChannel tr
@@ -486,9 +504,7 @@ spec = around withTestResources $ describe "Error patterns" do
     bg tr = runTestBg frozenTime tr
     -- LLM-backed jobs read cached responses keyed by their inputs; only the grouping lifecycle runs them.
     quiet = \case
-      BackgroundJobs.PatternEmbeddingAndMerge{} -> False
-      BackgroundJobs.EnhanceIssuesWithLLM{} -> False
-      BackgroundJobs.ErrorGroupReview{} -> False
+      BackgroundJobs.PatternEmbeddingAndMerge{}; BackgroundJobs.EnhanceIssuesWithLLM{}; BackgroundJobs.ErrorGroupReview{} -> False
       _ -> True
     extract tr = drainExtractionWorker tr >> void (runBackgroundJobsWhere frozenTime tr.trATCtx quiet)
     patterns tr pid = bg tr $ ErrorPatterns.getErrorPatterns pid Nothing 200 0
@@ -501,7 +517,7 @@ spec = around withTestResources $ describe "Error patterns" do
     seed tr ty shape hms = do
       void $ bg tr $ ErrorPatterns.batchUpsertErrorPatterns testPid (V.fromList [mkErr ty shape h m | (h, m) <- hms]) frozenTime
       forM hms (byHash tr . fst)
-    detail tr pid iid = (\(PageCtx _ x) -> x) <$> call tr (Pages.Issues.issueDetailGetH pid iid Nothing Nothing Nothing Nothing Nothing)
+    detail tr pid iid = (\(PageCtx _ x) -> x) <$> call tr (Pages.Issues.issueDetailGetH pid iid Nothing Nothing Nothing Nothing Nothing Nothing)
     found = \case
       Pages.Issues.IssueFound v -> pure v
       Pages.Issues.IssueNotFound _ -> fail "issue not found"

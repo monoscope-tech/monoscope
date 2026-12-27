@@ -199,11 +199,9 @@ parseLabels = go . T.stripStart
 -- | Go-style float literal, including @+Inf@/@-Inf@/@NaN@.
 parseValue :: Text -> Maybe Double
 parseValue (T.strip -> t) = case t of
-  "+Inf" -> Just (1 / 0)
-  "Inf" -> Just (1 / 0)
+  "+Inf"; "Inf" -> Just (1 / 0)
   "-Inf" -> Just (-(1 / 0))
-  "NaN" -> Just (0 / 0)
-  "Nan" -> Just (0 / 0)
+  "NaN"; "Nan" -> Just (0 / 0)
   _ -> readMaybe (toString (T.dropWhile (== '+') t))
 
 

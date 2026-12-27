@@ -410,7 +410,7 @@ instance Refusal UptimeRejection where
     BadHeader l -> "Headers are one \"Name: value\" per line; this one isn't: " <> l
     NoBodyToSearch -> "A HEAD response has no body to search; use GET or clear \"Response contains\""
     SecretHeadersMoved -> "Re-enter the masked header values to send them to a different host"
-    CheckLimitReached n -> "This plan allows " <> show n <> " uptime checks per project"
+    CheckLimitReached n -> PromCfg.uptimeLimitMessage n
 
 
 newtype UptimeList = UptimeList UptimeOverview
@@ -460,11 +460,11 @@ validUptime form
 
 -- | Pause or resume; answered by reloading whichever page asked, list or dashboard.
 uptimeCheckToggleH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders (Done Redirected))
-uptimeCheckToggleH pid cid = requireEdit pid >> PromCfg.toggleEnabled pid cid >> done (Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check updated")
+uptimeCheckToggleH pid cid = requireEdit pid >> PromCfg.toggleEnabled pid PromCfg.CKUptime cid >> done (Redirected ((urls.monitors pid).uptimeCheckGet cid Nothing) "Check updated")
 
 
 uptimeCheckDeleteH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders (Done Redirected))
-uptimeCheckDeleteH pid cid = requireEdit pid >> PromCfg.deleteConfig pid cid >> done (Redirected (urls.monitors pid).uptimeGet "Check deleted")
+uptimeCheckDeleteH pid cid = requireEdit pid >> PromCfg.deleteConfig pid PromCfg.CKUptime cid >> done (Redirected (urls.monitors pid).uptimeGet "Check deleted")
 
 
 -- | A change, answered by sending the browser to the page that shows its result.
@@ -638,7 +638,7 @@ requestFields_ teams checkM = div_ [class_ "group/req space-y-3"] do
 
 uptimeCheckGetH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> Maybe Text -> ATAuthCtx (RespHeaders UptimeCheckPage)
 uptimeCheckGetH pid cid sinceM = do
-  check <- PromCfg.getConfigByProject pid cid >>= maybe (throwError Servant.err404) pure
+  check <- PromCfg.getConfigByProject pid PromCfg.CKUptime cid >>= maybe (throwError Servant.err404) pure
   now <- Time.currentTime
   region <- (.config.uptimeProbeRegion) <$> ask @AuthContext
   let uid = cid.unUUIDId
@@ -661,7 +661,7 @@ uptimeCheckEditH pid cid form = act do
   case validUptime form >>= \v -> maybe (Right v) (Left . UnservedRegion) (find (`notElem` served) v.regions) of
     Left r -> pure $ Left r
     Right v -> do
-      storedM <- PromCfg.getConfigByProject pid cid
+      storedM <- PromCfg.getConfigByProject pid PromCfg.CKUptime cid
       let PromCfg.RequestHeaders submitted = v.headers
       if any (\s -> PromCfg.movesMaskedSecret s v.url (map snd submitted)) storedM
         then pure $ Left SecretHeadersMoved
@@ -998,7 +998,12 @@ instance ToHtml StatusPages where
           { health = case p.visibility of Uptime.VPublic -> (NeutralBadge, "globe", "Public"); Uptime.VInternal -> (NeutralBadge, "lock", "Internal")
           , title = a_ [href_ ((urls.monitors d.pid).statusPageGet p.id), class_ "truncate font-medium text-textStrong hover:text-textBrand"] $ toHtml p.title
           , details =
-              [ if Failing `elem` map (checkState d.now) (pageChecks p d.checks) then tonePill_ ErrorBadge "Incident" else tonePill_ SuccessBadge "Operational"
+              [ case map (checkState d.now) (pageChecks p d.checks) of
+                  states
+                    | Failing `elem` states -> tonePill_ ErrorBadge "Incident"
+                    | Pending `elem` states -> statePill_ Pending
+                    | Operational `elem` states -> statePill_ Operational
+                    | otherwise -> tonePill_ NeutralBadge "No active checks"
               , toHtml $ countNoun (V.length p.checkIds) "component"
               , bool mempty (a_ [href_ (hostPath d.host ("/status/" <> p.slug)), target_ "_blank", class_ "text-textBrand hover:underline"] $ toHtml $ "/status/" <> p.slug) (p.visibility == Uptime.VPublic)
               ]

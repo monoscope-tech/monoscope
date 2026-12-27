@@ -17,6 +17,7 @@ module Pkg.TestUtils (
   renderedWidget,
   eventually,
   withSetup,
+  testConnInfo,
   withTestResources,
   telemetryDbExec,
   flushTelemetry,
@@ -82,6 +83,7 @@ module Pkg.TestUtils (
   slackInteraction,
   setupDiscordData,
   withHTTPResponses,
+  githubApp,
   mockResponse,
   signSlackBody,
   signDiscordPayload,
@@ -105,10 +107,12 @@ module Pkg.TestUtils (
   ingestLogWithResource,
   ingestErrorLog,
   ingestLogRecord,
+  ingestLogRecordWith,
   ingestTrace,
   ingestSpanLinked,
   ingestSpanReq,
   withOwnTelemetry,
+  withCapturedLogs,
   withCapturedSpans,
   textAttr,
   withSpanKind,
@@ -142,6 +146,9 @@ module Pkg.TestUtils (
   toNanos,
   -- MinIO test helpers
   requireMinio,
+  deciding,
+  answering,
+  answeringAll,
   slackPayloadViolations,
 )
 where
@@ -157,8 +164,10 @@ import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types (KeyValue (..))
+import Data.Base64.Types (extractBase64)
 import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
 import Data.Cache (Cache (..), newCache)
 import Data.Char (isAlphaNum)
@@ -176,6 +185,7 @@ import Data.Either.Extra
 import Data.Generics.Product.Fields (field)
 import Data.GeoIP2 qualified as GeoIP2
 import Data.HashMap.Strict qualified as HM
+import Data.Map.Strict qualified as Map
 import Data.Pool (Pool, defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
 import Data.ProtoLens (decodeMessage, defMessage, encodeMessage)
 import Data.Text qualified as T
@@ -206,7 +216,8 @@ import Effectful.Time (Time, runTime)
 import Effectful.Time qualified as EffTime
 import Effectful.Timeout qualified as Timeout
 import Log qualified
-import Log.Data (showLogMessage)
+import Log.Backend.LogList qualified as LogList
+import Log.Data (LogMessage, showLogMessage)
 import Log.Logger (mkBulkLogger)
 import Lucid qualified
 import Models.Apis.Incidents qualified as Incidents
@@ -287,7 +298,7 @@ import System.Logging qualified as Logging
 import System.Server qualified as Server
 import System.Tracing (Tracing)
 import System.Tracing qualified as Tracing
-import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ActionResult, Done (..), Refused (..), RespHeaders, atAuthToBase, atAuthToBaseTest, effToServantHandlerTest, effToServantHandlerTestHTTP)
+import System.Types (ATAuthCtx, ATBackgroundCtx, ATBaseCtx, ActionResult, ApiPrincipal (..), Done (..), Refused (..), RespHeaders, atAuthToBase, atAuthToBaseTest, effToServantHandlerTest, effToServantHandlerTestHTTP)
 import Test.Hspec (Expectation, Spec, SpecWith, anyException, around, aroundAll, beforeWith, describe, expectationFailure, it, pendingWith, runIO, sequential, shouldBe, shouldContain, shouldMatchList, shouldNotBe, shouldNotContain, shouldNotSatisfy, shouldReturn, shouldSatisfy, shouldThrow)
 import Text.RE.TDFA.Text (ed, (*=~/))
 import Unsafe.Coerce (unsafeCoerce)
@@ -314,7 +325,8 @@ migrationsChecksum :: IO Text
 migrationsChecksum = do
   files <- sort <$> listDirectory migrationsDirr
   sizes <- mapM (getFileSize . (migrationsDirr <>)) files
-  pure $ toText (show (zip files sizes))
+  -- The suffix versions 'ensureTemplateDatabase''s own setup, which a stored template also carries.
+  pure $ toText (show (zip files sizes)) <> " retention-off"
 
 
 -- | A short, filename-safe fingerprint of the migration set.
@@ -406,15 +418,18 @@ withLocalSetup f = do
       finally (f pool cstr) (destroyAllResources pool) -- match withExternalDBSetup; no per-example leak
 
 
--- Test DB connection info, host configurable via DB_HOST env var
-testConnInfo :: String -> ConnectInfo
-testConnInfo dbName = defaultConnectInfo{connectUser = "postgres", connectPassword = "postgres", connectDatabase = dbName}
+-- The test Postgres comes from DB_HOST and DB_PORT alone, never DATABASE_URL: a local .env points that at production.
+testConnInfo :: IO (String -> ConnectInfo)
+testConnInfo = do
+  host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
+  port <- maybe (pure 5432) (\p -> maybe (fail $ "DB_PORT is not a port: " <> p) pure (readMaybe p)) =<< lookupEnv "DB_PORT"
+  pure \dbName -> defaultConnectInfo{connectHost = host, connectPort = port, connectUser = "postgres", connectPassword = "postgres", connectDatabase = dbName}
 
 
 -- External database setup using template database approach for better isolation and performance
 withExternalDBSetup :: (Pool Connection -> ByteString -> IO ()) -> IO ()
 withExternalDBSetup f = do
-  dbHost <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
+  connInfo <- testConnInfo
   -- The template name carries the migration set's fingerprint, so two checkouts
   -- with different migrations get different templates instead of dropping and
   -- rebuilding each other's forever. Before this, a branch that added a migration
@@ -422,8 +437,7 @@ withExternalDBSetup f = do
   -- every example in both died with `template database ... does not exist` — a
   -- failure that looks exactly like a broken change and is not one.
   migFingerprint <- migrationsFingerprint
-  let connInfo dbName = (testConnInfo dbName){connectHost = dbHost}
-      templateDbName = "monoscope_test_template_" <> migFingerprint
+  let templateDbName = "monoscope_test_template_" <> migFingerprint
 
   -- Create or update template database
   ensureTemplateDatabase connInfo templateDbName
@@ -457,13 +471,7 @@ withExternalDBSetup f = do
   -- Small per-test pool: under `parallel` many test DBs are live at once and the CI
   -- Postgres caps at 100 connections (3 pg + 3×2 hasql ≈ 9 per test).
   pool <- newPool (defaultPoolConfig (connect $ connInfo (toString testDbName)) close 60 3)
-  let cstr =
-        encodeUtf8
-          ( "host="
-              <> toText dbHost
-              <> " user=postgres password=postgres dbname="
-              <> testDbName
-          )
+  let cstr = PGS.postgreSQLConnectionString $ connInfo (toString testDbName)
 
   -- Run tests and cleanup
   finally (f pool cstr) $ do
@@ -541,6 +549,8 @@ ensureTemplateDatabase connInfo templateDbName = do
       Safe.bracket (connect $ connInfo (toString templateDbName)) close $ \templateConn -> do
         _ <- Migration.runMigration templateConn Migration.defaultOptions MigrationInitialization
         _ <- Migration.runMigration templateConn Migration.defaultOptions $ MigrationDirectory migrationsDirr
+        -- Retention runs on the server's clock, so it deletes rows dated around 'frozenTime' mid-test.
+        void (PGS.query_ templateConn "SELECT remove_retention_policy(format('%I.%I', hypertable_schema, hypertable_name)::regclass)::text FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'" :: IO [Only (Maybe Text)])
         -- Nil user as sudo + demo project + test API key.
         void
           $ execute
@@ -573,7 +583,7 @@ testSessionHeader :: MonadIO m => Pool Connection -> OHasql.TracedPool -> m (Ser
 testSessionHeader pool hpool = do
   pSessId <-
     fst
-      <$> Auth.authorizeUserAndPersist Nothing False "firstName" "lastName" "https://placehold.it/500x500" "test@monoscope.tech"
+      <$> Auth.authorizeUserAndPersist Nothing Nothing "firstName" "lastName" "https://placehold.it/500x500" "test@monoscope.tech"
       & runStaticUUID (map (UUID.fromWords 0 0 0) [1 .. 100])
       & runHTTPGolden "./test/golden/"
       & runHasqlPool hpool
@@ -772,6 +782,29 @@ runTestBg t TestResources{..} action = do
   pure result
 
 
+-- | Decision models switched on with a test key, each request answered by @reply@; other model calls pass through.
+deciding :: (ELLM.LLM :> es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es) => (ELLM.Decision -> IO (Map Text ELLM.Answer)) -> Eff es a -> Eff es a
+deciding reply =
+  Effectful.Reader.Static.local (\ctx -> ctx{config = ctx.config{typesafeApiKey = "ts-test-key-not-real"}})
+    . interpose @ELLM.LLM \_ -> \case
+      ELLM.Decide _ d -> Right . ELLM.unmetered <$> liftIO (reply d)
+      request -> send @ELLM.LLM $ coerce request
+
+
+-- | Each Noul at @yes@ of its instructions; each Choice on the first option @pick@ accepts, else its first;
+-- each Score on its lowest level.
+answering :: (Text -> Double) -> (Text -> Bool) -> ELLM.Decision -> Map Text ELLM.Answer
+answering yes pick d =
+  d.questions <&> \case
+    ELLM.Noul i _ -> ELLM.AnswerNoul (yes i)
+    ELLM.Choice _ options -> ELLM.AnswerChoice $ Map.fromList $ take 1 $ map (,1) $ filter pick (Map.keys options) <> Map.keys options
+    ELLM.Score{} -> ELLM.AnswerScore $ Map.singleton "0" 1
+
+
+answeringAll :: Double -> ELLM.Decision -> Map Text ELLM.Answer
+answeringAll p = answering (const p) (const True)
+
+
 -- | Like 'runTestBg' but does NOT reset the clock. Use this in multi-tick
 -- specs that advance time with 'advanceMinutes' / 'advanceHours' / 'advanceDays'
 -- between job runs — otherwise 'runTestBg' would snap the clock back.
@@ -959,7 +992,7 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
         Nothing -> (envConfig0, False)
       -- Bot and billing ingress verify signatures made with the test keys (signSlackBody, signDiscordPayload, BillingSpec).
       -- Tests never use a Kafka broker, whatever KAFKA_BROKERS the local .env sets.
-      envConfig = envConfig1{environment = Dev, kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
+      envConfig = envConfig1{environment = Dev, kafkaBrokers = [], slackSigningSecret = testSlackSigningSecret, slackOpsWebhookUrl = "https://hooks.slack.test/ops", discordPublicKey = testDiscordPublicKeyHex, stripeWebhookSecret = "test-stripe-webhook-secret", lemonSqueezyWebhookSecret = "test-ls-webhook-secret"}
   extractionWorker <- ExtractionWorker.initWorkerState envConfig.extractionWorkerShards envConfig.extractionQueueCapacity
   atomically $ writeTVar extractionWorker.lifecycle ExtractionWorker.Accepting
   traceSessionCache <- QueryCache.newTraceSessionCache
@@ -1016,6 +1049,8 @@ withTestResources f = withSetup $ \pool cstr -> withSharedLogger \logger -> do
               , timefusionPgUrl = "test-db-connection-from-pool"
               , apiKeyEncryptionSecretKey = "monoscope123456123456monoscope12"
               , convertkitApiKey = ""
+              , -- Decisions stay off unless a spec opts in ('deciding', or DecisionsSpec's goldens), as in CI.
+                typesafeApiKey = ""
               , convertkitApiSecret = ""
               , requestPubsubTopics = ["monoscope-prod-default"]
               , -- Without this the field defaults to "" (no .env in CI), so clientMetadataH's
@@ -1413,6 +1448,14 @@ setupDiscordData :: TestResources -> Projects.ProjectId -> Text -> IO ()
 setupDiscordData tr pid guildId = dbExec tr [sql|INSERT INTO apis.discord (project_id, guild_id) VALUES (?,?) ON CONFLICT (project_id) DO UPDATE SET guild_id = EXCLUDED.guild_id|] (pid, guildId)
 
 
+-- | The app's config with a usable GitHub App identity.
+githubApp :: TestResources -> IO EnvConfig
+githubApp tr = do
+  -- Throwaway RSA fixture generated only for these JWT tests; never registered with a GitHub App.
+  pem <- readFileBS "test/fixtures/github-app-test.pem"
+  pure tr.trATCtx.config{githubAppId = "123", githubAppName = "monoscope-bot", githubAppPrivateKey = extractBase64 $ B64.encodeBase64 pem}
+
+
 -- | Override the bodies of the responses @fixture@ answers; every request is still recorded.
 withHTTPResponses :: (HTTP :> es, IOE :> es) => (W.Options -> String -> IO (Maybe LByteString)) -> Eff es a -> Eff es a
 withHTTPResponses fixture = interpose @HTTP \_ -> \case
@@ -1704,7 +1747,12 @@ ingestErrorLog tr apiKey = ingestLogRecord tr apiKey ("ERROR", PL.SEVERITY_NUMBE
 
 -- | One log record with the given severity, body and string attributes.
 ingestLogRecord :: TestResources -> Text -> (Text, PL.SeverityNumber) -> Text -> [(Text, Text)] -> UTCTime -> IO ()
-ingestLogRecord tr apiKey (severityText, severityNumber) bodyText extras timestamp =
+ingestLogRecord = ingestLogRecordWith id
+
+
+-- | 'ingestLogRecord' with the record adjusted first, for its event name or the span it was logged in.
+ingestLogRecordWith :: (PL.LogRecord -> PL.LogRecord) -> TestResources -> Text -> (Text, PL.SeverityNumber) -> Text -> [(Text, Text)] -> UTCTime -> IO ()
+ingestLogRecordWith adjust tr apiKey (severityText, severityNumber) bodyText extras timestamp =
   let attrs = [mkAttr k v | (k, v) <- extras]
       logRecord =
         defMessage
@@ -1718,7 +1766,7 @@ ingestLogRecord tr apiKey (severityText, severityNumber) bodyText extras timesta
           .~ severityNumber
             & PLF.attributes
           .~ attrs
-      scopeLog = defMessage & PLF.logRecords .~ [logRecord]
+      scopeLog = defMessage & PLF.logRecords .~ [adjust logRecord]
       req = defMessage & LSF.resourceLogs .~ [defMessage & PLF.resource .~ mkResource apiKey [] & PLF.scopeLogs .~ [scopeLog]]
    in void $ OtlpServer.logsServiceExport tr.trLogger tr.trATCtx tr.trTracerProvider (Proto req)
 
@@ -1791,6 +1839,13 @@ withOwnTelemetry tr apiKey act = do
   req <- either (fail . ("re-decoding exported spans: " <>)) pure $ decodeMessage $ encodeMessage exported
   ingestSpanReq tr $ req & TSF.resourceSpans . traverse . PTF.resource .~ mkResource apiKey []
   pure result
+
+
+withCapturedLogs :: TestResources -> (TestResources -> IO a) -> IO (a, [LogMessage])
+withCapturedLogs tr action = do
+  messages <- LogList.newLogList
+  result <- LogList.withLogListLogger messages \logger -> action tr{trLogger = logger, trATCtx = tr.trATCtx{config = tr.trATCtx.config{logLevel = Log.LogTrace}}}
+  (result,) <$> LogList.getLogList messages
 
 
 -- | Run @act@ under a tracer provider that keeps every span it ends, installed as the global one
@@ -1875,7 +1930,11 @@ telemetryDbExec tr q args = withResource tr.trATCtx.timefusionPgPool \conn -> vo
 
 -- | Flush TimeFusion's write buffer: a scan without a project filter sees only flushed rows.
 flushTelemetry :: TestResources -> IO ()
-flushTelemetry tr = telemetryDbExec tr "FLUSH" ()
+flushTelemetry tr =
+  try @SomeException (telemetryDbExec tr "FLUSH" ()) >>= \case
+    -- Shards share one TimeFusion, which refuses a flush within ten seconds of another.
+    Left e | "rate-limited" `T.isInfixOf` show e -> threadDelay 10_000_000 >> flushTelemetry tr
+    result -> either throwIO pure result
 
 
 telemetryDbQuery :: forall q r. (PGS.FromRow r, PGS.ToRow q) => TestResources -> PGS.Query -> q -> IO [r]
@@ -2019,20 +2078,20 @@ routeApiV1Write tr verb rest params body = case (verb, T.splitOn "/" rest) of
   ("POST", ["issues", "bulk"]) -> jsonRoute tr (ApiH.apiIssuesBulk ApiKeyPrincipal testPid (decodeBody "BulkAction IssueId"))
   ("POST", ["log_patterns", lpid, "ack"]) -> jsonRoute tr (ApiH.apiLogPatternAck ApiKeyPrincipal testPid (parseIntId lpid))
   ("POST", ["log_patterns", "bulk"]) -> jsonRoute tr (ApiH.apiLogPatternsBulk ApiKeyPrincipal testPid (decodeBody "BulkAction Int64"))
-  ("POST", ["monitors"]) -> jsonRoute tr (ApiH.apiMonitorCreate testPid (decodeBody "MonitorInput"))
-  ("POST", ["monitors", "apply"]) -> jsonRoute tr (ApiH.apiMonitorApply testPid (decodeBody "MonitorInput"))
-  ("POST", ["share"]) -> jsonRoute tr (ApiH.apiShareLinkCreate testPid (decodeBody "ShareLinkCreate"))
-  ("POST", ["dashboards"]) -> jsonRoute tr (ApiH.apiDashboardCreate ApiKeyPrincipal testPid (decodeBody "DashboardInput"))
-  ("POST", ["dashboards", "apply"]) -> jsonRoute tr (ApiH.apiDashboardApply ApiKeyPrincipal testPid (decodeBody "DashboardYAMLDoc"))
-  ("PUT", ["dashboards", did]) -> jsonRoute tr (ApiH.apiDashboardUpdate testPid (parseUUIDId did) (decodeBody "DashboardInput"))
-  ("POST", ["dashboards", did, "duplicate"]) -> jsonRoute tr (ApiH.apiDashboardDuplicate ApiKeyPrincipal testPid (parseUUIDId did))
+  ("POST", ["monitors"]) -> jsonRoute tr (ApiH.apiMonitorCreate cliKey testPid (decodeBody "MonitorInput"))
+  ("POST", ["monitors", "apply"]) -> jsonRoute tr (ApiH.apiMonitorApply cliKey testPid (decodeBody "MonitorInput"))
+  ("POST", ["share"]) -> jsonRoute tr (ApiH.apiShareLinkCreate cliKey testPid (decodeBody "ShareLinkCreate"))
+  ("POST", ["dashboards"]) -> jsonRoute tr (ApiH.apiDashboardCreate cliKey testPid (decodeBody "DashboardInput"))
+  ("POST", ["dashboards", "apply"]) -> jsonRoute tr (ApiH.apiDashboardApply cliKey testPid (decodeBody "DashboardYAMLDoc"))
+  ("PUT", ["dashboards", did]) -> jsonRoute tr (ApiH.apiDashboardUpdate cliKey testPid (parseUUIDId did) (decodeBody "DashboardInput"))
+  ("POST", ["dashboards", did, "duplicate"]) -> jsonRoute tr (ApiH.apiDashboardDuplicate cliKey testPid (parseUUIDId did))
   ("POST", ["dashboards", did, "star"]) -> jsonRoute tr (ApiH.apiDashboardStar testPid (parseUUIDId did))
   ("PUT", ["dashboards", did, "widgets"]) -> jsonRoute tr (ApiH.apiDashboardWidgetUpsert testPid (parseUUIDId did) (decodeBody "Widget"))
-  ("PUT", ["monitors", mid]) -> jsonRoute tr (ApiH.apiMonitorUpdate testPid (monitorId mid) (decodeBody "MonitorInput"))
-  ("POST", ["monitors", mid, "mute"]) -> jsonRoute tr (ApiH.apiMonitorMute testPid (monitorId mid) (pInt "duration_minutes" params))
-  ("POST", ["monitors", mid, "unmute"]) -> jsonRoute tr (ApiH.apiMonitorUnmute testPid (monitorId mid))
-  ("POST", ["monitors", mid, "resolve"]) -> jsonRoute tr (ApiH.apiMonitorResolve testPid (monitorId mid))
-  ("POST", ["monitors", mid, "toggle_active"]) -> jsonRoute tr (ApiH.apiMonitorToggleActive testPid (monitorId mid))
+  ("PUT", ["monitors", mid]) -> jsonRoute tr (ApiH.apiMonitorUpdate cliKey testPid (monitorId mid) (decodeBody "MonitorInput"))
+  ("POST", ["monitors", mid, "mute"]) -> jsonRoute tr (ApiH.apiMonitorMute cliKey testPid (monitorId mid) (pInt "duration_minutes" params))
+  ("POST", ["monitors", mid, "unmute"]) -> jsonRoute tr (ApiH.apiMonitorUnmute cliKey testPid (monitorId mid))
+  ("POST", ["monitors", mid, "resolve"]) -> jsonRoute tr (ApiH.apiMonitorResolve cliKey testPid (monitorId mid))
+  ("POST", ["monitors", mid, "toggle_active"]) -> jsonRoute tr (ApiH.apiMonitorToggleActive cliKey testPid (monitorId mid))
   _ -> error $ "runHTTPtoServant: unhandled " <> verb <> " api/v1/" <> rest
   where
     decodeBody :: AE.FromJSON a => Text -> a
@@ -2054,11 +2113,15 @@ parseISOTime t = fromMaybe (error $ "invalid ISO-8601 timestamp in CLI test path
 routeDeleteRequest :: TestResources -> Text -> IO (Response LBS.ByteString)
 routeDeleteRequest tr path
   | "/api/v1/" `T.isPrefixOf` path = case T.splitOn "/" (T.drop 8 path) of
-      ["monitors", mid] -> jsonRoute tr (AE.Null <$ ApiH.apiMonitorDelete testPid (monitorId mid))
-      ["dashboards", did] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardDelete testPid (parseUUIDId did))
+      ["monitors", mid] -> jsonRoute tr (AE.Null <$ ApiH.apiMonitorDelete cliKey testPid (monitorId mid))
+      ["dashboards", did] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardDelete cliKey testPid (parseUUIDId did))
       ["dashboards", did, "star"] -> jsonRoute tr (AE.Null <$ ApiH.apiDashboardUnstar testPid (parseUUIDId did))
       other -> error $ "runHTTPtoServant: unhandled DELETE api/v1/" <> T.intercalate "/" other
   | otherwise = error $ "runHTTPtoServant: unhandled DELETE path: " <> path
+
+
+cliKey :: Projects.AuditActor
+cliKey = ApiH.apiAuditActor ApiKeyPrincipal (APIKey testPid ScopeFull)
 
 
 ----------------------------------------------------------------------

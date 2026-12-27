@@ -29,6 +29,8 @@ module Models.Apis.Monitors (
   monitorLimitMessage,
   monitorToggleActiveById,
   MonitorBulkAction (..),
+  monitorAuditEvent,
+  monitorAct,
   monitorsBulkUpdate,
   QueryMonitor (..),
   MonitorAlertConfig (..),
@@ -77,8 +79,8 @@ import Models.Apis.Issues qualified as Issues
 import Models.Ids qualified as Projects
 import Models.Projects.Activation qualified as Activation
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (PlanLimits (..), maxMonitorWindowMins, planLimits)
-import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), liveProjectSql, selectFrom)
+import Models.Projects.Projects (AuditActor, AuditEvent (..), AuditTarget (..), AuditTargetKind (ATMonitor), PlanLimits (..), logAuditAs, maxMonitorWindowMins, planLimits, projectLimits)
+import Pkg.DeriveUtils (SnakeSchema (..), UUIDId (..), WrappedEnumSC (..), fairClaimSql, liveProjectSql, selectFrom)
 import Relude
 import Servant (FromHttpApiData, ToHttpApiData (..))
 import System.Types (DB)
@@ -257,15 +259,21 @@ monitorLimitMessage = \case
   MonitorCapReached n -> "This plan allows " <> show n <> " monitors per project"
 
 
--- | The schedule is checked on every save, the count only for a new monitor.
-monitorLimitBreach :: DB es => PlanLimits -> Bool -> QueryMonitor -> Eff es (Maybe MonitorLimit)
-monitorLimitBreach limits isNew qm
-  | qm.checkIntervalMins < limits.minCheckIntervalMins = pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
-  | qm.timeWindowMins > maxMonitorWindowMins = pure $ Just WindowTooLong
-  | not isNew = pure Nothing
-  | otherwise = do
-      n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
-      pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
+-- | What stops @qm@ being saved over @existing@. A schedule value saved before its limit stays until
+-- it is changed, and only a new monitor (or a deleted one brought back) counts against the plan.
+monitorLimitBreach :: DB es => Maybe QueryMonitor -> QueryMonitor -> Eff es (Maybe MonitorLimit)
+monitorLimitBreach existing qm = do
+  limits <- projectLimits qm.projectId
+  if
+    | changed (.checkIntervalMins), qm.checkIntervalMins < limits.minCheckIntervalMins -> pure $ Just $ IntervalBelowPlan limits.minCheckIntervalMins
+    | changed (.timeWindowMins), qm.timeWindowMins > maxMonitorWindowMins -> pure $ Just WindowTooLong
+    | isJust saved -> pure Nothing
+    | otherwise -> do
+        n <- fromMaybe 0 <$> Hasql.interpOne [HI.sql| SELECT count(*) FROM monitors.query_monitors WHERE project_id = #{qm.projectId} AND deleted_at IS NULL |]
+        pure $ MonitorCapReached limits.queryMonitors <$ guard (n >= limits.queryMonitors)
+  where
+    saved = mfilter (isNothing . (.deletedAt)) existing
+    changed field = (field <$> saved) /= Just (field qm)
 
 
 resetEvaluationSql :: HI.Sql
@@ -327,16 +335,19 @@ queryMonitorByProjectId pid mid = Hasql.interpOne (selectFrom @QueryMonitor <> [
 -- authorised on one project could toggle another project's monitor — i.e. silence
 -- someone else's alerting. The web route did exactly that. Scoping here rather than
 -- at the caller makes the mistake unrepresentable for every caller.
-monitorToggleActiveById :: (DB es, Time :> es) => Projects.ProjectId -> QueryMonitorId -> Eff es Int64
-monitorToggleActiveById pid mid = do
+monitorToggleActiveById :: (DB es, Time :> es) => AuditActor -> Projects.ProjectId -> QueryMonitorId -> Eff es ()
+monitorToggleActiveById who pid mid = do
   now <- Time.currentTime
-  Hasql.interpExecute
-    [HI.sql|
+  toggled <-
+    Hasql.interpOne
+      [HI.sql|
         UPDATE monitors.query_monitors SET ^{resetEvaluationSql}, deactivated_at=CASE
             WHEN deactivated_at IS NOT NULL THEN NULL
             ELSE #{now}::timestamptz
         END
-        where id=#{mid} AND project_id=#{pid}|]
+        where id=#{mid} AND project_id=#{pid}
+        RETURNING deactivated_at IS NULL, COALESCE(alert_config->>'title', '')|]
+  whenJust toggled \(active, title) -> logAuditAs who pid (bool AEMonitorDeactivated AEMonitorReactivated active) (Just $ AuditTarget ATMonitor mid.toText title) Nothing
 
 
 -- $setup
@@ -352,6 +363,24 @@ monitorToggleActiveById pid mid = do
 data MonitorBulkAction = BADeactivate | BAReactivate | BAMute | BAUnmute | BAResolve | BADelete
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (FromHttpApiData, ToHttpApiData) via WrappedEnumSC 'Nothing "BA" MonitorBulkAction
+
+
+monitorAuditEvent :: MonitorBulkAction -> AuditEvent
+monitorAuditEvent = \case
+  BADelete -> AEMonitorDeleted
+  BAMute -> AEMonitorMuted
+  BAResolve -> AEMonitorResolved
+  BADeactivate -> AEMonitorDeactivated
+  BAReactivate -> AEMonitorReactivated
+  BAUnmute -> AEMonitorUnmuted
+
+
+-- | 'monitorsBulkUpdate' on a single monitor, logged with the monitor's title as it was.
+monitorAct :: (DB es, Time :> es) => AuditActor -> Projects.ProjectId -> MonitorBulkAction -> Maybe Int -> QueryMonitorId -> Eff es ()
+monitorAct who pid action durationM mid = do
+  titleM <- fmap (.alertConfig.title) <$> queryMonitorByProjectId pid mid
+  void $ monitorsBulkUpdate pid action durationM [mid]
+  logAuditAs who pid (monitorAuditEvent action) (AuditTarget ATMonitor mid.toText <$> titleM) (AE.object . one . ("duration_mins" AE..=) <$> durationM)
 
 
 -- | Apply @action@ to monitors; @durationMinsM@ only matters for 'BAMute'
@@ -512,10 +541,12 @@ claimDueCronMonitors :: DB es => Int -> Eff es [CronMonitor]
 claimDueCronMonitors limit =
   Hasql.interp
     ( [HI.sql| UPDATE apis.cron_monitors SET next_eval_at = now() + interval '1 minute'
-               WHERE id IN (SELECT id FROM apis.cron_monitors cm WHERE next_eval_at <= now() AND ^{liveProjectSql "cm.project_id"} ORDER BY next_eval_at FOR UPDATE SKIP LOCKED LIMIT #{limit})
+               WHERE id IN (^{fairClaimSql "apis.cron_monitors" "next_eval_at" due limit})
                RETURNING |]
         <> cronCols
     )
+  where
+    due = [HI.sql|t.next_eval_at <= now() AND ^{liveProjectSql "t.project_id"}|]
 
 
 recordCronCheckin :: DB es => UUID.UUID -> UTCTime -> CheckinStatus -> Eff es Int64

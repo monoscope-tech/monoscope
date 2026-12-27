@@ -1,4 +1,4 @@
-module Data.Effectful.GitPublication.Types (Credential (..), credentialToken, Stage (..), Failure (..), Authorization (..), Receipt (..), Visibility (..), PullState (..)) where
+module Data.Effectful.GitPublication.Types (Installation (..), Stage (..), Failure (..), Authorization (..), Receipt (..), Visibility (..), PullState (..)) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.CodeReview.Types (Revision)
@@ -7,13 +7,8 @@ import Pkg.Git (PullState (..), Visibility (..))
 import Relude
 
 
--- | Who opens a fix's pull request: a person's token, which makes them its author, or the App installation's,
--- which GitHub reports no repository role.
-data Credential = Personal Text | Installation Text
-
-
-credentialToken :: Credential -> Text
-credentialToken = \case Personal token -> token; Installation token -> token
+-- | The App installation's token, which opens every fix's pull request.
+newtype Installation = Installation {token :: Text}
 
 
 data Stage = Prepare | Discover | Branch | Create | Complete
@@ -39,6 +34,7 @@ data Authorization = Authorization
   , title :: Text
   , description :: Text
   , labels :: [Text]
+  , revisionOf :: Maybe (Word64, Revision, Text)
   , stage :: Stage
   }
   deriving stock (Eq, Generic)

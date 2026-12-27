@@ -2,6 +2,7 @@ module Utils (
   shellQuote,
   safeScrapeUrl,
   sameOrigin,
+  safeRedirect,
   internalAddress,
   addressIn,
   scriptJson,
@@ -80,6 +81,7 @@ module Utils (
   formatOffset,
   navTabAttrs,
   dashboardContentNavAttrs,
+  dashboardSwapTarget,
   DashboardSwap (..),
   navTabStrip_,
   TabStrip (..),
@@ -105,7 +107,7 @@ module Utils (
   renderSummaryElements,
   summaryForDetailView,
   calculateCycleStartDate,
-  usageCountableDays,
+  retentionHorizon,
   usageSettleTime,
   usageWindowStart,
   -- Store-safe text and JSON for PG `jsonb` and TimeFusion ingest paths.
@@ -154,7 +156,7 @@ import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Network.HTTP.Types (urlEncode)
 import Network.HTTP.Types.URI qualified as URI
-import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriAuthority, uriPort, uriRegName, uriScheme)
+import Network.URI (escapeURIString, isUnescapedInURI, parseURI, uriPort, uriRegName)
 import Numeric (showFFloat, showHex)
 import Pkg.CLIFormat (parseSummaryEl)
 import Pkg.DeriveUtils (embedIconEntries)
@@ -762,8 +764,7 @@ freeTierUsageBanner :: Text -> FreeTierStatus -> Html ()
 freeTierUsageBanner billingHref = \case
   FreeTierSampled oneIn limit -> banner "bg-fillWarning-weak text-textWarning" ("Free tier: today\x2019s events are sampled, about 1 in " <> toHtml (fmtInt oneIn) <> " kept, to stay within " <> toHtml (fmtInt limit) <> " a day.") "Upgrade to keep every event \x2192"
   FreeTierExceeded{} -> banner "bg-fillError-weak text-textError" "Daily cap reached \x2014 new events are dropped until 00:00 UTC." "Upgrade to keep sending events \x2192"
-  NotFreeTier -> pass
-  FreeTierOk -> pass
+  NotFreeTier; FreeTierOk -> pass
   where
     banner :: Text -> Html () -> Html () -> Html ()
     banner tone msg cta = div_ [class_ $ "flex w-full text-center items-center px-4 gap-4 py-1 rounded-lg justify-center " <> tone] do
@@ -1593,7 +1594,8 @@ navTabAttrs =
   , hxTarget_ "#main-content"
   , hxSelect_ "#main-content"
   , term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"
-  , hxSwap_ "outerMorph"
+  , -- #main-content outlives the page in it, so a new page would open at the last one's offset.
+    hxSwap_ "outerMorph scroll:top"
   , -- Rewritten just before navigation so the destination inherits the current time and
     -- telemetry scope from the URL, including scope changes made after this link rendered.
     data_ "preserve-page-context" ""
@@ -1616,12 +1618,16 @@ dashboardContentNavAttrs target url =
   , data_ "preserve-page-context" ""
   , [__|on click set my.preloadState to 'DONE'|]
   ]
-    <> case target of
-      TabPanel -> [hxTarget_ "#dashboard-tabs-content"]
-      WholePage -> [hxTarget_ "#main-content", hxSelect_ "#main-content", term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"]
+    <> dashboardSwapTarget target
   where
     (path, qs) = T.breakOn "?" url
     kept = filter (not . (`elem` ["", "since", "from", "to"]) . T.takeWhile (/= '=')) $ T.splitOn "&" $ T.drop 1 qs
+
+
+dashboardSwapTarget :: DashboardSwap -> [Attribute]
+dashboardSwapTarget = \case
+  TabPanel -> [hxTarget_ "#dashboard-tabs-content"]
+  WholePage -> [hxTarget_ "#main-content", hxSelect_ "#main-content", term "hx-select-oob" "#main-sidenav:outerMorph,#main-navbar:outerMorph"]
 
 
 -- | Section navigation is a @nav@ whose current link carries @aria-current@; view tabs
@@ -1632,7 +1638,7 @@ data TabStrip = NavLinks | ViewTabs
 -- | The one link-based tab strip: each tab is (label, href, active) and navigates with
 -- 'navTabAttrs'. @extra@ adds nav classes such as a size modifier.
 navTabStrip_ :: Monad m => TabStrip -> Text -> Text -> [(HtmlT m (), Text, Bool)] -> HtmlT m ()
-navTabStrip_ kind label extra tabs = container [class_ $ "tabs tabs-box tabs-outline flex-nowrap items-center " <> extra, Aria.label_ label, term "hx-preload" "mouseover"] $ forM_ tabs \(name, href, active) ->
+navTabStrip_ kind label extra tabs = container [class_ $ "tabs tabs-box tabs-outline flex-nowrap items-center " <> extra, Aria.label_ label, term "hx-preload" "mouseover delay:80ms"] $ forM_ tabs \(name, href, active) ->
   a_ ([href_ href, class_ $ "tab h-auto! whitespace-nowrap" <> bool "" " tab-active font-semibold text-textStrong" active] <> mark active <> navTabAttrs) name
   where
     (container, mark) = case kind of
@@ -1665,7 +1671,7 @@ drawerRowAttrs_ url =
   [ role_ "button"
   , tabindex_ "0"
   , style_ "cursor:pointer"
-  , onkeydown_ "if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}"
+  , onkeydown_ "if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();this.click()}"
   ]
     <> drawerLoadAttrs_ url
 
@@ -1816,9 +1822,7 @@ summaryFilterPath = \case
   -- B3: accept the dotted OTel-style form the schema endpoint advertises so
   -- @severity.text == "ERROR"@ and @severity_text == "ERROR"@ both resolve
   -- to the actual column. Previously only the underscore form mapped.
-  "severity.text" -> Just "severity.severity_text"
-  "severity.severity_text" -> Just "severity.severity_text"
-  "level" -> Just "severity.severity_text"
+  "severity.text"; "severity.severity_text"; "level" -> Just "severity.severity_text"
   "name" -> Just "name"
   "db.system" -> Just "attributes.db.system.name"
   "db.query.text" -> Just "attributes.db.query.text"
@@ -2034,12 +2038,12 @@ calculateCycleStartDate start current =
    in UTCTime cycleStartDay (timeOfDayToTime timeOfDay)
 
 
--- | Telemetry retention, in days. Usage cannot be counted past this — the rows
--- are deleted — so a billing window that reaches further back can never be
--- satisfied. Enforced infra-side (TimescaleDB/TimeFusion), not by the app, so
--- this mirrors that setting rather than controlling it.
-usageCountableDays :: Integer
-usageCountableDays = 7
+-- | The oldest telemetry still retained at @t@ (7 days). Usage cannot be counted past this — the
+-- rows are deleted — so a billing window that reaches further back can never be satisfied.
+-- Enforced infra-side (TimescaleDB/TimeFusion), not by the app, so this mirrors that setting
+-- rather than controlling it.
+retentionHorizon :: UTCTime -> UTCTime
+retentionHorizon = addUTCTime (-(7 * 86400))
 
 
 -- | How long a usage window waits for its rows to land before it is counted. Ingest runs
@@ -2070,7 +2074,7 @@ usageSettleTime = 900
 -- True
 usageWindowStart :: UTCTime -> UTCTime -> UTCTime -> UTCTime
 usageWindowStart lastReported cycleStart now =
-  lastReported `max` cycleStart `max` addUTCTime (negate . fromInteger $ usageCountableDays * 86400) now
+  lastReported `max` cycleStart `max` retentionHorizon now
 
 
 -- | Drop empty values for @key@ before a form is decoded.
@@ -2281,6 +2285,20 @@ sameOrigin :: Text -> Text -> Bool
 sameOrigin a b = maybe False ((== origin b) . Just) (origin a)
   where
     origin u = parseURI (toString (T.strip u)) <&> \x -> (T.toLower (toText (uriScheme x)), (\au -> (T.toLower (toText (uriRegName au)), uriPort au)) <$> uriAuthority x)
+
+
+-- | A same-site destination (post-login, post-switch, a palette recent): a path, never a scheme,
+-- @//host@ or @/\\host@ (browsers treat both as another origin). Browsers also drop tab, CR and
+-- LF from a URL, so @/\t/host@ was @//host@: no control character, space or backslash passes.
+--
+-- >>> map (safeRedirect . Just) ["/p/x/log_explorer?since=1H", "https://evil.example", "//evil.example", "/\\evil.example", "javascript:alert(1)", ""]
+-- ["/p/x/log_explorer?since=1H","/","/","/","/","/"]
+-- >>> map (safeRedirect . Just) ["data:text/html,x", "/\t/evil.example", "/\t\\evil.example", "/\n/evil.example", "/\r/evil.example", "/ /evil.example", "/p/x\\y"]
+-- ["/","/","/","/","/","/","/"]
+safeRedirect :: Maybe Text -> Text
+safeRedirect = \case
+  Just p | Just rest <- T.stripPrefix "/" p, not ("/" `T.isPrefixOf` rest), T.all (\c -> c > ' ' && c /= '\\' && c /= '\DEL') p -> p
+  _ -> "/"
 
 
 -- | Reject non-http(s) schemes and hosts that resolve to the internal network

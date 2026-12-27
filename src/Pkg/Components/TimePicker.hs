@@ -1,5 +1,6 @@
 module Pkg.Components.TimePicker (
   defaultSince,
+  parseSince,
   parseTimeRange,
   parseTimeRangeWith,
   LiveDataMode (..),
@@ -14,6 +15,7 @@ module Pkg.Components.TimePicker (
 ) where
 
 import Data.Aeson qualified as AE
+import Data.Default (Default)
 import Data.List (lookup)
 import Data.Map qualified as Map
 import Data.Text qualified as T
@@ -45,7 +47,7 @@ data TimePicker = TimePicker
   , to :: Maybe Text
   }
   deriving (Generic, Show, THS.Lift)
-  deriving anyclass (NFData)
+  deriving anyclass (Default, NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake TimePicker
 
 
@@ -113,7 +115,9 @@ parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
   Just s -> toRange (parseSince now s <|> parseSince now fallbackSince)
   Nothing -> case (parseT tp.from, parseT tp.to) of
     (Nothing, Nothing) -> toRange (parseSince now fallbackSince)
-    (f, t) -> (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
+    (from, t) ->
+      let f = from <|> liftA2 (\(a, b, _) -> addUTCTime (diffUTCTime a b)) (parseSince now fallbackSince) t
+       in (f, t, liftA2 (,) (formatUTC <$> f) (formatUTC <$> t))
   where
     parseT = (>>= iso8601ParseM @Maybe @UTCTime . toString)
     toRange = maybe (Nothing, Nothing, Nothing) \(f, t, lbl) -> (Just f, Just t, Just lbl)
@@ -132,6 +136,10 @@ parseTimeRangeWith now fallbackSince tp = case nonEmptyT tp.since of
 -- (Just 2024-10-31 11:00:00 UTC,Just 2024-10-31 12:00:00 UTC,Just ("1H",""))
 -- >>> parseTimeRange epoch (TimePicker Nothing (Just "2025-12-31T22:00:00Z") Nothing)
 -- (Just 2025-12-31 22:00:00 UTC,Nothing,Nothing)
+--
+-- An end alone takes the fallback span back from it; unbounded below, a chart scanned all history:
+-- >>> parseTimeRange epoch (TimePicker Nothing Nothing (Just "2025-12-31T22:00:00Z"))
+-- (Just 2025-12-31 21:00:00 UTC,Just 2025-12-31 22:00:00 UTC,Just ("2025-12-31T21:00:00Z","2025-12-31T22:00:00Z"))
 -- >>> parseTimeRange epoch (TimePicker Nothing (Just "invalid") Nothing) == parseTimeRange epoch (TimePicker Nothing Nothing Nothing)
 -- True
 parseTimeRange :: UTCTime -> TimePicker -> (Maybe UTCTime, Maybe UTCTime, Maybe (Text, Text))
@@ -245,12 +253,12 @@ liveDataControls_ submitForm currentRange targetIdM liveDataMode =
           transportBtn "Previous time window" "" [[__|on click call window.shiftTimeRange(-1, me.closest('[data-time-transport]'))|]]
             $ faSprite_ "chevron-left" "regular" "h-3.5 w-3.5 text-iconNeutral opacity-80"
           transportDivider
-          transportBtn "Pause live updates" " relative isolate min-w-24 overflow-hidden px-3" [data_ "live-toggle" "", term "hx-live:aria-label" "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')", term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]] do
+          transportBtn "Pause live updates" " relative isolate min-w-9 2xl:min-w-24 overflow-hidden px-3" (data_ "live-toggle" "" : [term ("hx-live:" <> a) "closest('[data-time-transport]').data.state == 'live' ? (closest('[data-live-data]').count ? 'Pause live data' : 'Pause live updates') : closest('[data-time-transport]').data.state == 'historical' ? 'Return to live' : (closest('[data-live-data]').count ? 'Resume live data' : 'Resume live updates')" | a <- ["aria-label", "data-tippy-content"]] <> [term "hx-live:aria-pressed" "closest('[data-time-transport]').data.state == 'live'", [__|on click call window.toggleLiveData(me.closest('[data-live-data]'), me.closest('[data-time-transport]'))|]]) do
             -- Fills until the next refresh; main.ts drives it from the refresh timer.
             span_ [class_ "pointer-events-none absolute inset-0 -z-10 hidden origin-left scale-x-0 bg-fillBrand-weak group-data-[state=live]/transport:block", data_ "refresh-progress" "", Aria.hidden_ "true"] ""
             span_ [data_ "pause-icon" "", class_ "hidden items-center justify-center align-middle leading-none group-data-[state=live]/transport:inline-flex"] $ faSprite_ "pause" "solid" "h-3.5 w-3.5 text-iconBrand"
             span_ [data_ "play-icon" "", class_ "inline-flex items-center justify-center align-middle leading-none translate-x-px group-data-[state=live]/transport:hidden"] $ faSprite_ "play" "solid" "h-3.5 w-3.5 text-iconNeutral"
-            span_ [data_ "refresh-label" "", class_ "hidden lg:inline text-xs font-medium leading-none", term "hx-live:text" "closest('[data-time-transport]').data.state == 'live' ? 'Pause' : closest('[data-time-transport]').data.state == 'historical' ? 'Historical' : 'Resume'"] "Pause"
+            span_ [data_ "refresh-label" "", class_ "hidden 2xl:inline text-xs font-medium leading-none", term "hx-live:text" "closest('[data-time-transport]').data.state == 'live' ? 'Pause' : closest('[data-time-transport]').data.state == 'historical' ? 'Historical' : 'Resume'"] "Pause"
           transportDivider
           transportBtn "Next time window" " disabled:bg-transparent disabled:text-textDisabled" [data_ "next-window" "", term "hx-live:disabled" "closest('[data-time-transport]').data.live == 'true'", [__|on click call window.shiftTimeRange(1, me.closest('[data-time-transport]'))|]]
             $ faSprite_ "chevron-right" "regular" "h-3.5 w-3.5 text-iconNeutral opacity-80"
@@ -291,7 +299,7 @@ timepicker_ submitForm currentRange targetPr = do
       faSprite_ "calendar" "regular" "h-4 w-4 text-iconNeutral max-md:hidden"
       let attrs = maybe [] (\(s, e) -> [data_ "start" s, data_ "end" e]) currentRange
       span_ (attrs ++ [class_ "inline-block min-w-0 leading-snug text-left whitespace-normal md:whitespace-nowrap", id_ $ targetPr <> "-currentRange"]) $ toHtml displayRange
-      span_ [id_ $ targetPr <> "-offsetIndicator", class_ "text-xs text-textWeak max-md:hidden"] "UTC+0"
+      span_ [id_ $ targetPr <> "-offsetIndicator", class_ "text-xs text-textWeak max-2xl:hidden"] "UTC+0"
       faSprite_ "chevron-down" "regular" "h-3 w-3"
 
   -- The id stops a cross-page morph soft-matching this wrapper onto its popover; DaisyUI's discrete
@@ -440,8 +448,9 @@ defaultWindow = "5M"
 
 
 mkTimeWindow :: UTCTime -> Maybe Text -> Maybe Text -> Maybe Text -> TimeWindow
-mkTimeWindow now fromQuery toQuery sinceParam =
-  let sinceQuery = nonEmptyT sinceParam <|> (defaultWindow <$ guard (all (isNothing . nonEmptyT) [fromQuery, toQuery]))
+mkTimeWindow now fromParam toParam sinceParam =
+  let (fromQuery, toQuery) = (nonEmptyT fromParam, nonEmptyT toParam)
+      sinceQuery = nonEmptyT sinceParam <|> (defaultWindow <$ guard (all isNothing [fromQuery, toQuery]))
       (fromM, toM, currentRange) = parseTimeRangeWith now defaultWindow $ TimePicker sinceQuery fromQuery toQuery
       defaultFrom = maybe now (\(f, _, _) -> f) (parseSince now defaultWindow)
    in TimeWindow

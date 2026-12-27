@@ -1,7 +1,6 @@
 module Main (main) where
 
 import Control.Concurrent.Async (mapConcurrently)
-import Data.List (sort)
 import Data.Text qualified as T
 import Relude
 import System.Directory (doesDirectoryExist, listDirectory)
@@ -79,6 +78,7 @@ main = do
         , "-XLambdaCase"
         , "-XMultiWayIf"
         , "-XNoImplicitPrelude"
+        , "-XOrPatterns"
         , "-XOverloadedLabels"
         , "-XOverloadedLists"
         , "-XOverloadedRecordDot"

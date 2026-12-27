@@ -57,6 +57,8 @@ import Pages.Home qualified as Home
 import Pages.Infrastructure qualified as Infrastructure
 import Pages.Issues qualified as IssuesPage
 import Pages.LLM qualified as LLM
+import Pages.LLMEvals qualified as LLMEvals
+import Pages.LLMLibrary qualified as LLMLibrary
 import Pages.LogExplorer.LiveTail qualified as LiveTail
 import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
@@ -81,14 +83,15 @@ import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Git qualified as Git
+import Pkg.ImpactReview qualified as ImpactReview
 import Pkg.Parser qualified as Parser
+import Pkg.Tickets qualified as Tickets
 import Pkg.UsageTelemetry qualified as UsageTelemetry
 import Relude hiding (ask)
 import Servant
 import Servant.HTML.Lucid (HTML)
 import Servant.QueryParam.Server.Record ()
 import Servant.Server.Generic (AsServerT, genericServeTWithContext)
-import Servant.Server.Internal.ServerError (responseServerError)
 import System.Config (AuthContext (..), DeploymentEnv (..), EnvConfig (..), withDemoSlotEff)
 import System.Exit (ExitCode (..))
 import System.Logging qualified as Log
@@ -100,7 +103,7 @@ import UnliftIO.Exception (handle)
 import Utils qualified
 import Web.ApiHandlers (ApiV1Routes (..), apiV1OpenApiSpec)
 import Web.ApiHandlers qualified as ApiH
-import Web.ApiTypes (ApiActor (..))
+import Web.ApiTypes (ApiActor (..), RawJSON)
 import Web.ApiTypes qualified as ApiT
 import Web.Auth (APItoolkitAuthContext, ApiKeyAuthContext, apiKeyAuthHandler, authHandler, servantRejection)
 import Web.Auth qualified as Auth
@@ -108,16 +111,9 @@ import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (Form)
 import Web.Links
 import Web.MCP qualified as MCP
+import Web.OAuth qualified as OAuth
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "cryptohash-md5" Crypto.Hash.MD5 qualified as MD5
-
-
-data RawJSON
-  deriving (Accept) via Mime "application/json"
-
-
-instance MimeUnrender RawJSON BS.ByteString where
-  mimeUnrender _ = Right . toStrict
 
 
 -- | Preserve Slack's form bytes until the handler verifies their signature.
@@ -165,11 +161,12 @@ data Routes mode = Routes
   , cookieProtected :: mode :- AuthProtect "optional-cookie-auth" :> Servant.NamedRoutes CookieProtectedRoutes
   , ping :: mode :- "ping" :> Get '[PlainText] Text
   , robots :: mode :- "robots.txt" :> Get '[PlainText] Text
+  , favicon :: mode :- "favicon.ico" :> Servant.Raw
   , status :: mode :- "status" :> Get '[JSON] Status
   , login :: mode :- "login" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QueryFlag "auth0_callback_failure" :> Header "Cookie" ByteString :> Get '[HTML] (PageCtx Auth.AuthPage)
   , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
   , toLogin :: mode :- "to_login" :> QPT "redirect_to" :> SessionRedirect NoContent
-  , logout :: mode :- "logout" :> Header "Cookie" ByteString :> SessionRedirect NoContent
+  , logout :: mode :- "logout" :> Get '[HTML] (Html ())
   , setLanguage :: mode :- "set_language" :> Capture "lang" Text :> QPT "redirect_to" :> SessionRedirect NoContent
   , authCallback :: mode :- "auth_callback" :> QPT "code" :> QPT "state" :> QPT "redirect_to" :> Header "Cookie" ByteString :> Header "User-Agent" ByteString :> Header "CF-IPCountry" ByteString :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] (Html ()))
   , -- OTLP/HTTP ingestion (protobuf) — collector-less SDK exporters
@@ -222,8 +219,20 @@ data Routes mode = Routes
   , emailPreviewList :: mode :- "dev" :> RemoteHost :> "emails" :> Get '[HTML] (Html ())
   , emailPreview :: mode :- "dev" :> RemoteHost :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
   , reportPreview :: mode :- "dev" :> RemoteHost :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
+  , -- OAuth 2.1 for MCP clients, and the documents that let clients and directories find the server
+    oauthProtectedResource :: mode :- ".well-known" :> "oauth-protected-resource" :> CaptureAll "path" Text :> Header "Host" Text :> Get '[JSON] OAuth.ProtectedResource
+  , oauthServerMetadata :: mode :- ".well-known" :> "oauth-authorization-server" :> CaptureAll "path" Text :> Get '[JSON] OAuth.AuthServerMetadata
+  , oauthRegister :: mode :- "oauth" :> "register" :> ReqBody '[JSON] OAuth.ClientRegistration :> PostCreated '[JSON] OAuth.RegisteredClient
+  , oauthToken :: mode :- "oauth" :> "token" :> ReqBody '[FormUrlEncoded] OAuth.TokenRequest :> Post '[JSON] (Headers '[Header "Cache-Control" Text] OAuth.TokenResponse)
+  , oauthRevoke :: mode :- "oauth" :> "revoke" :> ReqBody '[FormUrlEncoded] Form :> Post '[JSON] NoContent
+  , aiCatalog :: mode :- ".well-known" :> "ai-catalog.json" :> Header "Host" Text :> Get '[JSON] AE.Value
+  , openaiAppsChallenge :: mode :- ".well-known" :> "openai-apps-challenge" :> Get '[PlainText] Text
+  , museChallenge :: mode :- ".well-known" :> "muse-challenge" :> Capture "token" Text :> Get '[PlainText] Text
+  , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
+  , -- After 'apiV1': its POST takes MCP calls, so only the other methods (a browser's GET) reach here.
+    mcpSetup :: mode :- "api" :> "v1" :> "mcp" :> RawM
   }
   deriving stock (Generic)
 
@@ -242,11 +251,13 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , -- The demo project and share links are public; crawlers walking their dashboards ran
           -- every widget query (SemrushBot: ~500 requests per 3h on deleted demo dashboards).
           robots = pure "User-agent: *\nDisallow: /p/\nDisallow: /share/\n"
+        , -- Connector directories and MCP clients show the server host's /favicon.ico.
+          favicon = Tagged \_ send -> send (Wai.responseFile H.ok200 [(H.hContentType, "image/x-icon"), (H.hCacheControl, "public, max-age=86400")] "./static/public/favicon.ico" Nothing)
         , status = statusH
         , login = Auth.loginPageH
         , loginStart = Auth.loginH
         , toLogin = Auth.loginRedirectH
-        , logout = Auth.logoutH
+        , logout = pure Auth.logoutConfirmPage
         , setLanguage = Auth.setLanguageH
         , authCallback = Auth.authCallbackH
         , otlpTracesPost = \key realIp -> otlpHttpH otlpTraces key . sender realIp
@@ -295,15 +306,28 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , emailPreviewList = \peer -> guardDevOnly peer *> emailPreviewListH
         , emailPreview = \peer -> (guardDevOnly peer *>) . emailPreviewH
         , reportPreview = \peer pid -> (guardDevOnly peer *>) . reportPreviewH projectTools pid
+        , oauthProtectedResource = OAuth.protectedResourceH
+        , oauthServerMetadata = OAuth.authServerMetadataH
+        , oauthRegister = OAuth.registerH
+        , oauthToken = OAuth.tokenH
+        , oauthRevoke = OAuth.revokeH
+        , aiCatalog = \host -> Reader.asks @AuthContext \ctx -> MCP.aiCatalog ctx.config host
+        , -- Domain-verification token from OpenAI's plugin portal (public; it proves we control api.monoscope.tech)
+          openaiAppsChallenge = pure "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
+        , -- Host-verification file from Muse's connector platform (public; challenge expires 2026-12-20)
+          museChallenge = \t -> if t == "d5d2752de0479f8906bea448083c3dc0bd5f7c7cf510e116879a8fa86663dfe8" then pure ("muse-challenge=" <> t) else Error.throwError err404
+        , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
+        , mcpSetup = MCP.setupPage
         , cookieProtected = \sessionWithCookies ->
-            Servant.hoistServerWithContext
-              (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
-              (Proxy @'[APItoolkitAuthContext])
-              -- The anonymous guest's reads take the demo slot wherever they are made.
-              (bool id (withDemoSlotEff Projects.demoProjectId) (Projects.isDemoGuest (getResponse sessionWithCookies).user) . atAuthToBase sessionWithCookies)
-              (cookieProtectedServer projectTools runNow)
+            let sess = getResponse sessionWithCookies
+             in Servant.hoistServerWithContext
+                  (Proxy @(Servant.NamedRoutes CookieProtectedRoutes))
+                  (Proxy @'[APItoolkitAuthContext])
+                  -- Every read of the demo, and every read the anonymous guest makes, takes the demo slot.
+                  (bool id (withDemoSlotEff Projects.demoProjectId) (sess.readsDemo || Projects.isDemoGuest sess.user) . atAuthToBase sessionWithCookies)
+                  (cookieProtectedServer projectTools runNow)
         }
 
 
@@ -314,19 +338,24 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1ServerAs actor principal =
-  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData \request ->
-    withRunInIO \run -> run $ MCP.handleJsonRpc mcpToolRegistry (apiV1App run actor principal) principal.projectId request
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData ImpactReview.requestProjectReview \origin protocolVersion method name (ApiT.McpBody body) ->
+    withRunInIO \run ->
+      run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId MCP.Envelope{..} >>= \case
+        MCP.Ok v -> Servant.respond (Servant.WithStatus @200 v)
+        MCP.Accepted -> Servant.respond (Servant.WithStatus @202 NoContent)
+        MCP.BadRequest v -> Servant.respond (Servant.WithStatus @400 v)
+        MCP.Forbidden v -> Servant.respond (Servant.WithStatus @403 v)
+        MCP.NotFound v -> Servant.respond (Servant.WithStatus @404 v)
 
 
-apiV1App :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> Servant.Application
--- MCP tool calls reach handlers through here, not through the auth handler.
-apiV1App run actor principal req reply = maybe (app req reply) (reply . responseServerError . ApiT.refusal) (Auth.principalRefusal principal req)
-  where
-    app =
-      genericServeTWithContext
-        (Handler . ExceptT . run . Error.runErrorNoCallStack @ServerError . Eff.inject)
-        (apiV1ServerAs actor principal)
-        Servant.EmptyContext
+-- | MCP tool calls skip the auth handler, so 'MCP.runTool' applies its refusal to each of them.
+apiV1ToolHost :: ProjectToolCtx es => (forall a. Eff es a -> IO a) -> ApiActor -> ApiPrincipal -> MCP.ToolHost
+apiV1ToolHost run actor principal =
+  MCP.ToolHost (fmap ApiT.refusal . Auth.principalRefusal principal)
+    $ genericServeTWithContext
+      (Handler . ExceptT . run . MCP.boundToolReads . Error.runErrorNoCallStack @ServerError . Eff.inject)
+      (apiV1ServerAs actor principal)
+      Servant.EmptyContext
 
 
 -- | MCP tool registry — REST tools (from OpenAPI) + composite workflow tools,
@@ -347,7 +376,7 @@ mcpProjectTools =
           Nothing -> pure $ MCP.toolError $ "Unknown tool: " <> name
           Just tool -> withRunInIO \run ->
             run
-              $ Error.runErrorNoCallStack @ServerError (Eff.inject $ MCP.runTool (apiV1App run principal (Authenticated pid)) pid tool $ KM.fromMapText args)
+              $ Error.runErrorNoCallStack @ServerError (Eff.inject $ MCP.runTool (apiV1ToolHost run principal (Authenticated pid)) pid tool $ KM.fromMapText args)
               <&> either (MCP.toolError . MCP.problemText . errBody) id
     }
 
@@ -459,12 +488,14 @@ cookieProtectedServer projectTools runNow =
     , gitSyncRepositoryRetry = GitSync.gitSyncRepositoryRetryH
     , gitSyncRepositoryPause = GitSync.gitSyncRepositoryPauseH
     , gitSyncRepositoryDelete = GitSync.gitSyncRepositoryDeleteH
+    , codeMappingsInstallations = PageCodeContext.installationGapsGetH
     , codeMappingsSettings = \pid -> PageCodeContext.repositoriesGetH pid (Just PageCodeContext.Overview)
     , codeMappingsEditor = PageCodeContext.codeMappingsEditorGetH
     , codeMappingsPost = PageCodeContext.codeMappingsPostH
     , impactReviewSettingsPost = PageCodeContext.impactReviewSettingsPostH
     , impactReviewRetry = PageCodeContext.impactReviewRetryH
     , impactReviewRating = PageCodeContext.impactReviewRatingH
+    , issueFixesGet = PageCodeContext.issueFixesGetH
     , issueFixGet = PageCodeContext.issueFixGetH
     , issueFixMedia = PageCodeContext.issueFixMediaH
     , issueFixPackage = PageCodeContext.issueFixPackageH
@@ -515,20 +546,19 @@ cookieProtectedServer projectTools runNow =
     , aiRoutinePolicyPost = AIThreads.routinePolicyPostH
     , aiRoutineDestinationPost = AIThreads.routineDestinationPostH
     , aiRoutineDelete = AIThreads.routineDeleteH
+    , logoutPost = Auth.logoutH
     , -- Device auth
       deviceApprove = Auth.deviceApproveH Nothing
     , deviceApprovePost = Auth.deviceApproveH . Just
+    , oauthAuthorize = \responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource -> OAuth.authorizeH (OAuth.AuthorizeRequest responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource)
+    , oauthAuthorizePost = OAuth.authorizePostH
     , -- Sub-route handlers
       projects = projectsServer
-    , logExplorer = slotted (Proxy @LogExplorerRoutes) logExplorerServer
+    , logExplorer = logExplorerServer
     , issues = issuesServer projectTools
     , monitors = monitorsServer
-    , traces = slotted (Proxy @TelemetryRoutes) telemetryServer
+    , traces = telemetryServer
     }
-  where
-    -- Signed-in visitors read the demo too, and only the guest's whole session is slotted.
-    slotted :: HasServer api '[APItoolkitAuthContext] => Proxy api -> (Projects.ProjectId -> ServerT api ATAuthCtx) -> Projects.ProjectId -> ServerT api ATAuthCtx
-    slotted api srv pid = hoistServerWithContext @_ @_ @ATAuthCtx @ATAuthCtx api (Proxy @'[APItoolkitAuthContext]) (withDemoSlotEff pid) (srv pid)
 
 
 logExplorerServer :: Projects.ProjectId -> Servant.ServerT LogExplorerRoutes ATAuthCtx
@@ -537,6 +567,7 @@ logExplorerServer pid =
     { logExplorerGet = Log.apiLogH pid
     , -- 'LogQueries.BrowserParams' is only echoed back to the browser; the handlers read scope from the session.
       logExplorerDataGet = const $ Log.logExplorerDataH pid
+    , logExplorerHistoryPost = Log.logExplorerHistoryPostH pid
     , logExplorerPatternsGet = const $ Log.logPatternsH pid
     , logExplorerSessionsGet = const $ Log.logSessionsH pid
     , logExplorerSchemaGet = Log.logExplorerSchemaH pid
@@ -574,14 +605,17 @@ issuesServer projectTools pid =
     , viewSavePost = IssuesPage.saveViewPostH pid
     , viewDeletePost = IssuesPage.deleteViewPostH pid
     , linkPost = IssuesPage.linkPostH pid
+    , ticketPost = IssuesPage.ticketPostH pid
     , unarchiveGet = \iid -> IssuesPage.archiveIssueGetH pid iid Nothing
     , bulkActionsPost = IssuesPage.issueBulkActionsPostH pid
     , listGet = IssuesPage.issueListGetH pid
     , detailGet = IssuesPage.issueDetailGetH pid
+    , signalsGet = IssuesPage.issueSignalsGetH pid
     , stepGet = IssuesPage.issueStepGetH pid
     , detailHashGet = IssuesPage.issueDetailHashGetH pid
     , assignErrorPost = IssuesPage.assignErrorPostH pid
     , resolveErrorPost = IssuesPage.resolveErrorPostH pid
+    , reopenErrorPost = IssuesPage.reopenErrorPostH pid
     , errorSubscriptionPost = IssuesPage.errorSubscriptionPostH pid
     , aiChatPost = IssuesPage.aiChatPostHWithTools projectTools pid
     , aiChatHistoryGet = IssuesPage.aiChatHistoryGetH pid
@@ -607,7 +641,21 @@ telemetryServer pid =
     , metricServicesGetH = Metrics.metricServicesGetH pid
     , llmGetH = LLM.llmGetH pid
     , llmSignalPost = LLM.llmSignalPostH pid
+    , llmSignalTryPost = LLM.llmSignalTryH pid
+    , llmSignalEditPost = LLM.llmSignalEditH pid
+    , llmSignalDelete = LLM.llmSignalDeleteH pid
     , llmSignalRunPost = LLM.llmSignalRunPostH pid
+    , llmConversationRatePost = LLMEvals.conversationRatePostH pid
+    , llmExperimentGetH = LLMEvals.experimentGetH pid
+    , llmDatasetGetH = LLMLibrary.datasetGetH pid
+    , llmDatasetExportGetH = LLMLibrary.datasetExportGetH pid
+    , llmDatasetDelete = LLMLibrary.datasetDeleteH pid
+    , llmDatasetCasePost = LLMLibrary.datasetCasePostH pid
+    , llmDatasetCaseDelete = LLMLibrary.datasetCaseDeleteH pid
+    , llmPromptGetH = LLMLibrary.promptGetH pid
+    , llmPromptPost = LLMLibrary.promptPostH pid
+    , llmPromptLivePost = LLMLibrary.promptLivePostH pid
+    , llmPromptDelete = LLMLibrary.promptDeleteH pid
     , llmConversationGetH = LLM.conversationGetH pid
     , hostsGetH = Infrastructure.hostsGetH pid
     , hostDetailGetH = Infrastructure.hostDetailGetH pid
@@ -671,6 +719,10 @@ projectsServer =
     , notificationsUpdateChannelPost = Integrations.updateNotificationsChannel
     , pagerdutyConnect = Integrations.pagerdutyConnectH
     , pagerdutyDisconnect = Integrations.pagerdutyDisconnectH
+    , linearConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectLinear pid
+    , githubIssuesConnect = \pid -> Integrations.trackerConnectH pid . Tickets.connectGitHub pid
+    , trackerSettings = Integrations.trackerSettingsH
+    , trackerDisconnect = Integrations.trackerDisconnectH
     , slackDisconnect = Integrations.slackDisconnectH
     , notificationsTestPost = Settings.notificationsTestPostH
     , notificationsTestHistoryGet = Settings.notificationsTestHistoryGetH
@@ -684,6 +736,7 @@ projectsServer =
     , manageSubscriptionGet = ManageMembers.manageSubGetH
     , stripeCheckout = ManageMembers.stripeCheckoutInitH
     , onboading = \pid -> Onboarding.onboardingGetH pid . (rightToMaybe =<<)
+    , onboardingRepositories = \pid -> Onboarding.onboardingWithAccountH pid (Just Projects.AutoInstrument)
     , onboardingQuickStartPost = Onboarding.onboardingQuickStartPostH
     , onboardingDiscoverUrlsPost = Onboarding.onboardingDiscoverUrlsPostH
     , onboardingCreateUptimesPost = Onboarding.onboardingCreateUptimesPostH
@@ -695,6 +748,7 @@ projectsServer =
     , onboardingInfoPost = Onboarding.onboardingInfoPostH
     , onboardingConfPost = Onboarding.onboardingConfPostH
     , onboardingPhoneEmailsPost = Onboarding.phoneEmailPostH
+    , onboardingPromptCopied = Onboarding.promptCopiedH
     , onboardingIntegrationCheck = Onboarding.checkIntegrationGet
     , onboardingPricingUpdate = CreateProject.pricingUpdateH
     , onboardingDismissChecklist = Onboarding.dismissChecklistH
@@ -896,17 +950,9 @@ widgetGetH pid widgetJsonM widgetZM sinceStr fromDStr toDStr allParams = do
   -- The page's query filters the widget's own, as the browser composes them for /chart_data:
   -- the explorer's top list has no query but the page's.
   let pageQuery = Utils.nonEmptyT $ join $ L.lookup "query" allParams
-      widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query])
-      isEager = widgetWithPid.eager == Just True || widgetWithPid.wType `elem` [Widget.WTTable, Widget.WTTopList, Widget.WTStat, Widget.WTAnomalies]
-  processedWidget <-
-    if
-      -- A widget asking for pickers re-asks on each change; it runs once the last one is set.
-      | Just still <- Dashboards.stillAwaiting allParams =<< widget.awaitingInput -> pure $ widgetWithPid & #awaitingInput ?~ still
-      | isEager -> Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams (widgetWithPid & #awaitingInput .~ Nothing)
-      | otherwise ->
-          Dashboards.widgetMetrics pid (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
-            <&> \m -> widgetWithPid & #awaitingInput .~ Nothing & #dataset ?~ Widget.toWidgetDataset m
-  addRespHeaders processedWidget
+      widgetWithPid = widget & #_projectId ?~ pid & #query .~ Utils.nonEmptyT (Just $ T.intercalate " | " $ catMaybes [pageQuery, widget.query]) & #awaitingInput .~ (Dashboards.stillAwaiting allParams =<< widget.pickers)
+  -- Still waiting on a picker: run nothing, as the page render would not ('Dashboards.markAwaiting').
+  addRespHeaders =<< if isJust widgetWithPid.awaitingInput then pure widgetWithPid else Dashboards.processEagerWidget pid now (sinceStr, fromDStr, toDStr) scopedParams widgetWithPid
 
 
 -- | Verify both the HMAC signature and that the project is still active: a signed link carries no
@@ -1103,6 +1149,7 @@ errorFormatters env =
 
 -- The page-defined types "Web.Links" names but cannot import.
 type instance Opaque "AIThreads.AIChatForm" = AIThreads.AIChatForm
+type instance Opaque "OAuth.Consent" = OAuth.Consent
 type instance Opaque "AIThreads.AIPage" = AIThreads.AIPage
 type instance Opaque "AIThreads.CopilotDock" = AIThreads.CopilotDock
 type instance Opaque "AIThreads.CopilotForm" = AIThreads.CopilotForm
@@ -1186,10 +1233,24 @@ type instance Opaque "GitSync.RepositoryDashboardForm" = GitSync.RepositoryDashb
 type instance Opaque "GitSync.RepositoryDashboardGet" = GitSync.RepositoryDashboardGet
 type instance Opaque "GitSync.SelectRejection" = GitSync.SelectRejection
 type instance Opaque "GitSync.SyncPanels" = GitSync.SyncPanels
+type instance Opaque "LLMEvals.ExperimentGet" = LLMEvals.ExperimentGet
+type instance Opaque "LLMEvals.Rated" = LLMEvals.Rated
+type instance Opaque "LLMEvals.RatingForm" = LLMEvals.RatingForm
+type instance Opaque "LLMEvals.RatingRejection" = LLMEvals.RatingRejection
+type instance Opaque "LLMLibrary.DatasetExport" = ApiT.DatasetExport
+type instance Opaque "LLMLibrary.CaseForm" = LLMLibrary.CaseForm
+type instance Opaque "LLMLibrary.DatasetGet" = LLMLibrary.DatasetGet
+type instance Opaque "LLMLibrary.LibraryRejection" = LLMLibrary.LibraryRejection
+type instance Opaque "LLMLibrary.LiveForm" = LLMLibrary.LiveForm
+type instance Opaque "LLMLibrary.PromptForm" = LLMLibrary.PromptForm
+type instance Opaque "LLMLibrary.PromptGet" = LLMLibrary.PromptGet
+type instance Opaque "LLMLibrary.Saved" = LLMLibrary.Saved
 type instance Opaque "LLM.LLMGet" = LLM.LLMGet
 type instance Opaque "LLM.ConversationGet" = LLM.ConversationGet
 type instance Opaque "LLM.SignalForm" = LLM.SignalForm
+type instance Opaque "LLM.SignalEdit" = LLM.SignalEdit
 type instance Opaque "LLM.SignalQueued" = LLM.SignalQueued
+type instance Opaque "LLM.SignalTrial" = LLM.SignalTrial
 type instance Opaque "LLM.SignalRejection" = LLM.SignalRejection
 type instance Opaque "Infrastructure.DetailGet" = Infrastructure.DetailGet
 type instance Opaque "Infrastructure.HostMapGet" = Infrastructure.HostMapGet
@@ -1201,6 +1262,10 @@ type instance Opaque "Integrations.IntegrationsConfig" = Integrations.Integratio
 type instance Opaque "Integrations.IntegrationsSaved" = Integrations.IntegrationsSaved
 type instance Opaque "Integrations.NotifListForm" = Integrations.NotifListForm
 type instance Opaque "Integrations.PagerdutyConnectForm" = Integrations.PagerdutyConnectForm
+type instance Opaque "Tickets.LinearForm" = Tickets.LinearForm
+type instance Opaque "Tickets.GitHubForm" = Tickets.GitHubForm
+type instance Opaque "Tickets.TrackerSettings" = Tickets.TrackerSettings
+type instance Opaque "Tickets.TicketError" = Tickets.TicketError
 type instance Opaque "Integrations.PagerdutyKeyTooShort" = Integrations.PagerdutyKeyTooShort
 type instance Opaque "Integrations.SlackNotInstalled" = Integrations.SlackNotInstalled
 type instance Opaque "IssuesPage.AIChatForm" = IssuesPage.AIChatForm
@@ -1210,6 +1275,7 @@ type instance Opaque "IssuesPage.CommentForm" = IssuesPage.CommentForm
 type instance Opaque "IssuesPage.ErrorGroupMembers" = IssuesPage.ErrorGroupMembers
 type instance Opaque "IssuesPage.ErrorPatternRejection" = IssuesPage.ErrorPatternRejection
 type instance Opaque "IssuesPage.ErrorResolved" = IssuesPage.ErrorResolved
+type instance Opaque "IssuesPage.ErrorReopened" = IssuesPage.ErrorReopened
 type instance Opaque "IssuesPage.ErrorSubscribed" = IssuesPage.ErrorSubscribed
 type instance Opaque "IssuesPage.ErrorSubscriptionForm" = IssuesPage.ErrorSubscriptionForm
 type instance Opaque "IssuesPage.IssueAction" = IssuesPage.IssueAction
@@ -1218,6 +1284,7 @@ type instance Opaque "IssuesPage.IssueBulkForm" = IssuesPage.IssueBulkForm
 type instance Opaque "IssuesPage.IssueChatHistory" = IssuesPage.IssueChatHistory
 type instance Opaque "IssuesPage.IssueDetail" = IssuesPage.IssueDetail
 type instance Opaque "IssuesPage.IssueSample" = IssuesPage.IssueSample
+type instance Opaque "IssuesPage.IssueSignals" = IssuesPage.IssueSignals
 type instance Opaque "IssuesPage.IssueTriage" = IssuesPage.IssueTriage
 type instance Opaque "IssuesPage.IssueVM" = IssuesPage.IssueVM
 type instance Opaque "IssuesPage.LinkForm" = IssuesPage.LinkForm
@@ -1261,6 +1328,7 @@ type instance Opaque "Metrics.RelatedMetrics" = Metrics.RelatedMetrics
 type instance Opaque1 "NavigationResponse" = NavigationResponse
 type instance Opaque "Onboarding.ChecklistDismissed" = Onboarding.ChecklistDismissed
 type instance Opaque "Onboarding.IntegrationCheck" = Onboarding.IntegrationCheck
+type instance Opaque "Onboarding.InvalidAlertPhone" = Onboarding.InvalidAlertPhone
 type instance Opaque "Onboarding.NoEventsYet" = Onboarding.NoEventsYet
 type instance Opaque "Onboarding.NotifChannelForm" = Onboarding.NotifChannelForm
 type instance Opaque "Onboarding.OnboardingConfForm" = Onboarding.OnboardingConfForm
@@ -1283,6 +1351,7 @@ type instance Opaque "PageCodeContext.FolderForm" = PageCodeContext.FolderForm
 type instance Opaque "PageCodeContext.FrameSource" = PageCodeContext.FrameSource
 type instance Opaque "PageCodeContext.MappingRejection" = PageCodeContext.MappingRejection
 type instance Opaque "PageCodeContext.MappingsPanel" = PageCodeContext.MappingsPanel
+type instance Opaque "PageCodeContext.InstallationGaps" = PageCodeContext.InstallationGaps
 type instance Opaque "PageCodeContext.MemoryForm" = PageCodeContext.MemoryForm
 type instance Opaque "PageCodeContext.RepositoriesGet" = PageCodeContext.RepositoriesGet
 type instance Opaque "PageCodeContext.ReviewRating" = PageCodeContext.ReviewRating

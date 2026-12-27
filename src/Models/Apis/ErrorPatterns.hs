@@ -13,6 +13,7 @@ module Models.Apis.ErrorPatterns (
   updateOccurrenceCountsBatch,
   propagateMergedCountsBatch,
   updateErrorPatternState,
+  reopenErrorPattern,
   getErrorPatternLByHash,
   ErrorTraceRefs (..),
   selectErrorTraceRefs,
@@ -374,6 +375,16 @@ updateErrorPatternState eid newState now =
           updated_at = #{now}
         WHERE id = #{eid} AND state IS DISTINCT FROM #{newState}::text
       |]
+
+
+-- | Undo a resolve; False when the error is not resolved. It is ongoing, not regressed: nothing new
+-- happened, so nobody is alerted.
+reopenErrorPattern :: DB es => ErrorPatternId -> UTCTime -> Eff es Bool
+reopenErrorPattern eid now =
+  (> 0)
+    <$> Hasql.interpExecute
+      [HI.sql| UPDATE apis.error_patterns SET state = #{ESOngoing}, resolved_at = NULL, resolved_by = NULL, resolved_in_release = NULL, updated_at = #{now}
+               WHERE id = #{eid} AND state = #{ESResolved} |]
 
 
 setErrorPatternAssignee :: DB es => ErrorPatternId -> Maybe Projects.UserId -> UTCTime -> Eff es Int64

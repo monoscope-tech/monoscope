@@ -14,9 +14,19 @@ module Web.ApiTypes (
   refusal,
   refuse,
   readOnlyMessage,
+  RawJSON,
+  McpBody (..),
+  McpResponses,
   -- Monitor types
   MonitorInput (..),
   MonitorPatch (..),
+  -- LLM datasets and prompts
+  DatasetSummary (..),
+  DatasetExport (..),
+  ExportCase (..),
+  exportDataset,
+  PromptSummary (..),
+  PromptTemplate (..),
   -- Dashboard types
   DashboardInput (..),
   DashboardPatch (..),
@@ -74,6 +84,7 @@ import Data.Default (Default)
 import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (ToParamSchema, ToSchema)
+import Data.OpenApi.Internal.Schema (GToSchema)
 import Data.Time (UTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -81,9 +92,11 @@ import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful (Eff, (:>))
 import Effectful.Error.Static (Error, throwError)
+import GHC.Generics (Rep)
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (MonitorInput (..))
 import Models.Apis.Monitors qualified as Monitors
@@ -97,17 +110,20 @@ import Pages.Charts.Types qualified as Charts
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (CamelSchema (..), JsonValueSchema (..), SnakeJSON (..), SnakeSchema (..), WrappedEnumSC (..))
 import Relude
-import Servant (FromHttpApiData, ServerError (..), ToHttpApiData (..), err400, err401, err403, err404)
+import Servant (Accept, FromHttpApiData, MimeUnrender (..), NoContent, ServerError (..), ToHttpApiData (..), WithStatus, err400, err401, err403, err404)
+import System.Types (Mime)
 import Web.Wire (ApiProblem (..), ApiProblemBody (..), Paged (..), ProblemCode (..))
 
 
-data ApiActor = ApiKeyPrincipal | MemberPrincipal Projects.UserId
+-- | Who is behind a call. An agent acts for the member who asked, if any, and may show its conversation
+-- only what the permission allows; its operations are authorized before they reach the API.
+data ApiActor = ApiKeyPrincipal | AgentPrincipal (Maybe Projects.UserId) PM.Permissions
   deriving stock (Eq, Show)
 
 
 principalUser :: ApiActor -> Maybe Projects.UserId
 principalUser ApiKeyPrincipal = Nothing
-principalUser (MemberPrincipal userId) = Just userId
+principalUser (AgentPrincipal userM _) = userM
 
 
 -- | The one error body JSON endpoints refuse with. @code@ is the stable snake_case
@@ -116,7 +132,7 @@ problem :: ServerError -> ApiProblem -> ServerError
 problem status p = status{errBody = AE.encode (ApiProblemBody p), errHeaders = [("Content-Type", "application/json")]}
 
 
-data Resource = RMonitor | RDashboard | RApiKey | REvent | RProject | REndpoint | RLogPattern | RIncident | RIssue | RTeam | RMember | RUser
+data Resource = RMonitor | RDashboard | RApiKey | REvent | RProject | REndpoint | RLogPattern | RIncident | RIssue | RDataset | RPrompt | RTeam | RMember | RUser
   deriving stock (Eq, Show)
 
 
@@ -189,9 +205,33 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       RLogPattern -> "Log pattern"
       RIncident -> "Incident"
       RIssue -> "Issue"
+      RDataset -> "Dataset"
+      RPrompt -> "Prompt"
       RTeam -> "Team"
       RMember -> "Member"
       RUser -> "User"
+
+
+-- | A JSON request body kept as bytes, for handlers that verify or parse it themselves.
+data RawJSON
+  deriving (Accept) via Mime "application/json"
+
+
+instance MimeUnrender RawJSON ByteString where
+  mimeUnrender _ = Right . toStrict
+
+
+-- | An MCP POST body, undecoded: the protocol answers malformed JSON with its own error.
+newtype McpBody = McpBody ByteString
+  deriving newtype (MimeUnrender RawJSON)
+  deriving (ToSchema) via JsonValueSchema McpBody
+
+
+-- | servant-openapi3 documents a 'NoContent' 'Verb' but has no schema for one inside a 'UVerb'.
+deriving via JsonValueSchema NoContent instance ToSchema NoContent
+
+
+type McpResponses = '[WithStatus 200 AE.Value, WithStatus 202 NoContent, WithStatus 400 AE.Value, WithStatus 403 AE.Value, WithStatus 404 AE.Value]
 
 
 readOnlyMessage :: Text
@@ -266,7 +306,7 @@ data DashboardData = DashboardData
   , widgets :: [RenderedWidget]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardData
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardData
 
 
 -- | One widget, flattened to what a non-browser renderer needs: what to draw,
@@ -293,7 +333,7 @@ data RenderedWidget = RenderedWidget
   -- ^ Group widgets nest a sub-grid; child layouts are relative to the parent.
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema RenderedWidget
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema RenderedWidget
 
 
 -- | Full dashboard view: summary + schema body/sha.
@@ -303,7 +343,7 @@ data DashboardFull = DashboardFull
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardFull
 
 
 data DashboardInput = DashboardInput
@@ -314,7 +354,7 @@ data DashboardInput = DashboardInput
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardInput
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardInput
 
 
 data DashboardPatch = DashboardPatch
@@ -325,7 +365,7 @@ data DashboardPatch = DashboardPatch
   , schema :: Maybe Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardPatch
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardPatch
 
 
 -- | Upsert-by-file-path payload for `monoscope dashboards apply`.
@@ -337,7 +377,7 @@ data DashboardYAMLDoc = DashboardYAMLDoc
   , schema :: Dashboards.Dashboard
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema DashboardYAMLDoc
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DashboardYAMLDoc
 
 
 -- | x/y/w/h used by widget reorder endpoint.
@@ -460,7 +500,10 @@ data BulkFailure a = BulkFailure
   , error :: Text
   }
   deriving stock (Eq, Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema (BulkFailure a)
+  deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkFailure a)
+
+
+deriving via SnakeSchema (BulkFailure a) instance (GToSchema (Rep (BulkFailure a)), Typeable a) => ToSchema (BulkFailure a)
 
 
 data BulkResult a = BulkResult
@@ -468,7 +511,10 @@ data BulkResult a = BulkResult
   , failed :: [BulkFailure a]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema (BulkResult a)
+  deriving (AE.FromJSON, AE.ToJSON) via SnakeJSON SnakeSchema (BulkResult a)
+
+
+deriving via SnakeSchema (BulkResult a) instance (ToSchema (BulkFailure a), ToSchema [a], Typeable a) => ToSchema (BulkResult a)
 
 
 data UserRef = UserRef
@@ -542,7 +588,7 @@ data EndpointFull = EndpointFull
   , updatedAt :: UTCTime
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema EndpointFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema EndpointFull
 
 
 data LogPatternSummary = LogPatternSummary
@@ -620,7 +666,7 @@ data IssueApiFull = IssueApiFull
   , activity :: [IssueApiActivity]
   }
   deriving stock (Generic, Show)
-  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON JsonValueSchema IssueApiFull
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema IssueApiFull
 
 
 data IncidentSummary = IncidentSummary
@@ -661,6 +707,36 @@ data TeamFull = TeamFull
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema TeamFull
+
+
+data DatasetSummary = DatasetSummary {name :: Text, cases :: Int64, updatedAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetSummary
+
+
+-- | Evaluation SDKs load this shape as it is, so its field names are a contract.
+data DatasetExport = DatasetExport {name :: Text, cases :: [ExportCase]}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema DatasetExport
+
+
+data ExportCase = ExportCase {name :: Text, inputs :: Text, expectedOutput :: Maybe Text, metadata :: Maybe (Map Text Text)}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema ExportCase
+
+
+exportDataset :: Text -> [Library.DatasetCase] -> DatasetExport
+exportDataset name cases = DatasetExport{name, cases = [ExportCase{name = c.name, inputs = c.input, expectedOutput = c.expected, metadata = one . ("conversation",) <$> c.conversation} | c <- cases]}
+
+
+data PromptSummary = PromptSummary {name :: Text, liveVersion :: Int32, latestVersion :: Int32, updatedAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema PromptSummary
+
+
+data PromptTemplate = PromptTemplate {name :: Text, version :: Int32, live :: Bool, template :: Text, variables :: [Text], note :: Maybe Text, createdAt :: UTCTime}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON, ToSchema) via SnakeJSON SnakeSchema PromptTemplate
 
 
 data TeamInput = TeamInput

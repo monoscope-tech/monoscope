@@ -5,6 +5,10 @@ module Models.Apis.PrometheusScrapeConfigs (
   updateConfig,
   UptimeSpec (..),
   insertUptime,
+  ensureUptime,
+  uptimeLimitBreach,
+  uptimeLimitMessage,
+  overdueConfigs,
   updateUptime,
   HttpMethod (..),
   methodName,
@@ -54,11 +58,12 @@ import Effectful.Time (Time)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers (TeamId)
+import Models.Projects.Projects (PlanLimits (..), projectLimits)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.HTTP.Client (Manager)
 import Network.Wreq (defaults, header)
 import Network.Wreq qualified as Wreq
-import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), liveProjectSql, unUUIDId)
+import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), fairClaimSql, liveProjectSql, unUUIDId)
 import Pkg.Prometheus qualified as Prom
 import ProcessMessage (fetchIngestCaches, sampleMetrics)
 import Relude
@@ -220,19 +225,41 @@ updateConfig pid cid name url interval authHeader extraLabels =
   Hasql.interpExecute
     [HI.sql|UPDATE apis.prometheus_scrape_configs
             SET name = #{name}, url = #{url}, scrape_interval_seconds = #{interval}, auth_header = #{authHeader}, extra_labels = #{extraLabels}
-            WHERE id = #{cid} AND project_id = #{pid}|]
+            WHERE id = #{cid} AND project_id = #{pid} AND kind = 'prometheus'|]
 
 
 -- | Inserts nothing (0 rows) once the project holds @cap@ checks.
 insertUptime :: DB es => Int -> Projects.ProjectId -> UptimeSpec -> Eff es Int64
-insertUptime cap pid u =
-  Hasql.interpExecute
-    ( [HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |]
-        <> uptimeCols
-        <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
-        <> uptimeVals u
-        <> [HI.sql| WHERE (SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime') < #{cap}|]
-    )
+insertUptime cap pid u = Hasql.interpExecute $ insertUptimeSql cap pid u
+
+
+ensureUptime :: DB es => Int -> Projects.ProjectId -> UptimeSpec -> Eff es ()
+ensureUptime cap pid u = Hasql.interpExecute_ $ insertUptimeSql cap pid u <> [HI.sql| AND NOT EXISTS (SELECT 1 FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime' AND url = #{u.url}) ON CONFLICT (project_id, name) DO NOTHING |]
+
+
+insertUptimeSql :: Int -> Projects.ProjectId -> UptimeSpec -> HI.Sql
+insertUptimeSql cap pid u =
+  [HI.sql|INSERT INTO apis.prometheus_scrape_configs (project_id, kind, extra_labels, |]
+    <> uptimeCols
+    <> [HI.sql|) SELECT #{pid}, 'uptime', '{}', |]
+    <> uptimeVals u
+    <> [HI.sql| WHERE (^{uptimeCountSql pid}) < #{cap}|]
+
+
+uptimeCountSql :: Projects.ProjectId -> HI.Sql
+uptimeCountSql pid = [HI.sql|SELECT count(*) FROM apis.prometheus_scrape_configs WHERE project_id = #{pid} AND kind = 'uptime'|]
+
+
+-- | The plan's number of uptime checks, once the project holds that many.
+uptimeLimitBreach :: DB es => Projects.ProjectId -> Eff es (Maybe Int)
+uptimeLimitBreach pid = do
+  cap <- (.uptimeChecks) <$> projectLimits pid
+  n <- fromMaybe 0 <$> Hasql.interpOne (uptimeCountSql pid)
+  pure $ cap <$ guard (n >= cap)
+
+
+uptimeLimitMessage :: Int -> Text
+uptimeLimitMessage n = "This plan allows " <> show n <> " uptime checks per project"
 
 
 -- | Edit an uptime check in place; history is keyed by id, so it carries over.
@@ -272,13 +299,14 @@ getConfig cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid}|])
 
 
 -- | Project-scoped lookup for request handlers, so a foreign id can never load another
--- project's row (and its auth token) into the request context.
-getConfigByProject :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es (Maybe PrometheusScrapeConfig)
-getConfigByProject pid cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid} AND project_id = #{pid}|])
+-- project's row (and its auth token) into the request context. Both kinds of check share the
+-- table and the id type, so a handler names the kind it serves here and in the writes below.
+getConfigByProject :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es (Maybe PrometheusScrapeConfig)
+getConfigByProject pid kind cid = Hasql.interpOne (selectFrom <> [HI.sql|WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|])
 
 
-deleteConfig :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es Int64
-deleteConfig pid cid = Hasql.interpExecute [HI.sql|DELETE FROM apis.prometheus_scrape_configs WHERE id = #{cid} AND project_id = #{pid}|]
+deleteConfig :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es Int64
+deleteConfig pid kind cid = Hasql.interpExecute [HI.sql|DELETE FROM apis.prometheus_scrape_configs WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|]
 
 
 setEnabled :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Bool -> Eff es Int64
@@ -287,8 +315,8 @@ setEnabled pid cid en = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrap
 
 -- | Flip enabled atomically in one statement — two concurrent toggles can't read the
 -- same value and cancel out (the read-modify-write race a getConfig+setEnabled would have).
-toggleEnabled :: DB es => Projects.ProjectId -> PrometheusScrapeConfigId -> Eff es Int64
-toggleEnabled pid cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrape_configs SET enabled = NOT enabled WHERE id = #{cid} AND project_id = #{pid}|]
+toggleEnabled :: DB es => Projects.ProjectId -> CheckKind -> PrometheusScrapeConfigId -> Eff es Int64
+toggleEnabled pid kind cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrape_configs SET enabled = NOT enabled WHERE id = #{cid} AND project_id = #{pid} AND kind = #{kind}|]
 
 
 -- | Atomically claim up to @limit@ enabled targets whose interval has elapsed (or that
@@ -297,31 +325,34 @@ toggleEnabled pid cid = Hasql.interpExecute [HI.sql|UPDATE apis.prometheus_scrap
 -- nodes/pods concurrently: each due row is handed to exactly one caller, and the lease
 -- (the @last_scraped_at@ bump) keeps the next dispatcher tick from re-picking it before
 -- its interval elapses — so a crashed worker just retries on the next interval rather than
--- being hammered. Round-robin across projects, each project's oldest-scraped first, so one project's
--- backlog can't take the batch from everyone else's. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
+-- being hammered. Only targets this node's @region@ serves: Prometheus targets and region-less checks anywhere,
 -- a check naming regions only where one of them runs. The lease is still one per target.
 claimDueConfigs :: DB es => Text -> Int -> Eff es [PrometheusScrapeConfig]
 claimDueConfigs region limit =
   Hasql.interp
     ( [HI.sql|UPDATE apis.prometheus_scrape_configs SET last_scraped_at = now()
-              WHERE id IN (
-                SELECT id FROM apis.prometheus_scrape_configs psc
-                WHERE ^{due} AND id IN (
-                  SELECT id FROM (
-                    SELECT id, last_scraped_at, row_number() OVER (PARTITION BY project_id ORDER BY last_scraped_at NULLS FIRST) AS turn
-                    FROM apis.prometheus_scrape_configs psc WHERE ^{due}) ranked
-                  ORDER BY turn, last_scraped_at NULLS FIRST
-                  LIMIT #{limit})
-                -- Rechecked under the lock: a concurrent claim may have just leased the row.
-                FOR UPDATE SKIP LOCKED)
+              WHERE id IN (^{fairClaimSql "apis.prometheus_scrape_configs" "last_scraped_at" (dueSql region <> notInHand) limit})
               RETURNING |]
         <> selectCols
     )
   where
-    -- A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
-    due =
-      [HI.sql|psc.enabled AND ^{liveProjectSql "psc.project_id"} AND (psc.regions = '{}' OR #{region} = ANY(psc.regions))
-              AND (psc.last_scraped_at IS NULL OR psc.last_scraped_at < now() - make_interval(secs => psc.scrape_interval_seconds))|]
+    -- A lease lasts one interval, so a batch still in hand past it would be leased and queued again.
+    -- No batch runs two minutes: one locked that long belongs to a worker that stopped.
+    notInHand =
+      [HI.sql| AND t.project_id::text <> ALL (ARRAY(
+                 SELECT payload->'contents'->>0 FROM background_jobs WHERE (status IN ('queued', 'retry') OR status = 'locked' AND locked_at > now() - interval '2 minutes') AND payload->>'tag' = 'PrometheusScrapeProject'))|]
+
+
+-- | How many targets of each project a claim left behind, still due.
+overdueConfigs :: DB es => Text -> Eff es [(Projects.ProjectId, Int64)]
+overdueConfigs region = Hasql.interp [HI.sql|SELECT project_id, count(*) FROM apis.prometheus_scrape_configs t WHERE ^{dueSql region} GROUP BY project_id|]
+
+
+-- | A deleted project's checks kept probing its URLs (with stored auth headers) and alerting.
+dueSql :: Text -> HI.Sql
+dueSql region =
+  [HI.sql|t.enabled AND ^{liveProjectSql "t.project_id"} AND (t.regions = '{}' OR #{region} = ANY(t.regions))
+          AND (t.last_scraped_at IS NULL OR t.last_scraped_at < now() - make_interval(secs => t.scrape_interval_seconds))|]
 
 
 -- | Record a scrape outcome. Uses the DB clock for @last_scraped_at@ (not a host
@@ -342,7 +373,7 @@ ingestScrapedBody cfg now body = do
   let (finite, nonFinite) = partition Prom.isFiniteSample (Prom.parsePrometheus (decodeUtf8 body))
   unless (null nonFinite) $ Log.logInfo "Prometheus scrape dropped non-finite samples" (AE.object ["config_id" AE..= cfg.id.toText, "dropped" AE..= length nonFinite])
   caches <- fetchIngestCaches [cfg.projectId]
-  records <- sampleMetrics caches $ V.fromList (sampleToMetricRecord cfg now <$> finite)
+  records <- sampleMetrics appCtx.ingestBudget caches $ V.fromList (sampleToMetricRecord cfg now <$> finite)
   Telemetry.bulkInsertOtelMetrics appCtx.metricCatalogBuffer appCtx.timefusionWrite.pgTypes records >>= \case
     Left failure -> throwIO failure
     Right () -> pure (V.length records)
@@ -354,8 +385,7 @@ ingestScrapedBody cfg now body = do
 sampleToMetricRecord :: PrometheusScrapeConfig -> UTCTime -> Prom.Sample -> Telemetry.MetricRecord
 sampleToMetricRecord cfg now s =
   Telemetry.MetricRecord
-    { id = Nothing
-    , projectId = unUUIDId cfg.projectId
+    { projectId = unUUIDId cfg.projectId
     , metricName = s.name
     , metricType = mtype
     , metricUnit = ""

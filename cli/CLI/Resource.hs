@@ -11,7 +11,7 @@ module CLI.Resource (
 import Relude
 
 import CLI.Config (CLIConfig (..))
-import CLI.Core (APIError, OutputMode (..), apiDelete, apiGetJson, apiPatchJson, apiPostJson, apiPutJson, dieWith, printError, renderAPIError, renderByMode, renderWith)
+import CLI.Core (APIError, OutputMode (..), apiDelete, apiGetJson, apiPatchJson, apiPostJson, apiPutJson, dieWith, printError, renderAPIError, renderByMode, renderWith, urlEncode)
 import CLI.Table (Align (..), CellStyle (..), RichTableOpts (..), brand, defaultRichTableOpts, level, muted, numeric, paginationFooter, parseSeverity, plain, renderRichTableWith)
 import CLI.UI (Picker, pickItem, pickerAvailable)
 import Control.Lens (has, (^..), (^?))
@@ -45,7 +45,7 @@ runCall cfg mode call = do
   ids <- case Op.pathParams o.path of
     [] -> pure []
     _ -> (: call.pathArgs) <$> selectResourceId cfg (T.takeWhile (/= '/') (T.drop 1 o.path)) mode call.ident
-  let url = "/api/v1" <> T.intercalate "/" (fill ids (T.splitOn "/" o.path))
+  let url = "/api/v1" <> T.intercalate "/" (fill (map urlEncode ids) (T.splitOn "/" o.path))
       query = [(k, v) | QueryParam k v <- call.inputs]
       fields = [(k, v) | BodyField k v <- call.inputs]
   case (o.method, [p | ApplyFrom p <- call.inputs]) of

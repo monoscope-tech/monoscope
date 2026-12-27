@@ -2,13 +2,13 @@
 -- rather than "Pkg.TestUtils" because it straddles both packages: the CLI is
 -- 'monoscope-cli' (which must never link libpq) while the fake transport routes
 -- into lib:monoscope's servant handlers.
-module CLI.Harness (runCLILifecycle, runCLILifecycleLive, runCLILifecyclePicking, withCliBin) where
+module CLI.Harness (runCLILifecycle, runCLILifecycleLive, runCLILifecyclePicking, runCLILifecycleRecording, withCliBin) where
 
 import CLI.Core (runIngestion)
 import CLI.Main qualified as CLIMain
 import CLI.UI (Picker, runPicker, runPickerWith)
 import Data.Effectful.AgentWorkspace qualified as Workspace
-import Data.Effectful.Wreq (HTTP, runHTTPWreq)
+import Data.Effectful.Wreq (HTTP, runHTTPRecordWith, runHTTPWreq)
 import Data.Text qualified as T
 import Data.UUID qualified as UUID
 import Data.Version (makeVersion)
@@ -36,6 +36,14 @@ runCLILifecycle tr = runCLILifecycleWith (runEff . runHTTPtoServant tr) runPicke
 
 runCLILifecycleLive :: [String] -> IO (ExitCode, Text)
 runCLILifecycleLive = runCLILifecycleWith (runEff . runHTTPWreq) runPicker
+
+
+-- | The requests a command sends, each answered with @reply@.
+runCLILifecycleRecording :: Text -> [String] -> IO ([(Text, LByteString)], (ExitCode, Text))
+runCLILifecycleRecording reply args = do
+  sent <- newIORef []
+  result <- runCLILifecycleWith (runEff . runHTTPRecordWith (const reply) sent) runPicker args
+  (,result) . reverse <$> readIORef sent
 
 
 runCLILifecyclePicking :: TestResources -> (Text -> [(Text, Text)] -> IO (Maybe Text)) -> [String] -> IO (ExitCode, Text)

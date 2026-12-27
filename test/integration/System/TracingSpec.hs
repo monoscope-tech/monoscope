@@ -11,9 +11,11 @@ import Database.PostgreSQL.Simple qualified as PG
 import Effectful (runEff)
 import Network.HTTP.Client (defaultManagerSettings)
 import Network.HTTP.Types (status200, status400)
-import Network.Wai (requestHeaders, responseLBS)
+import Network.Wai (defaultRequest, requestHeaders, responseLBS)
 import Network.Wai.Handler.Warp qualified as Warp
+import Network.Wai.Internal (ResponseReceived (..))
 import OpenTelemetry.Exporter.InMemory.Span (inMemoryListExporter)
+import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware)
 import OpenTelemetry.Propagator (setGlobalTextMapPropagator)
 import OpenTelemetry.Propagator.W3CTraceContext (w3cTraceContextPropagator)
 import OpenTelemetry.Trace (SpanKind (..), SpanStatus (..), createTracerProvider, emptyTracerProviderOptions)
@@ -23,6 +25,7 @@ import Pkg.DeriveUtils (pgSpan)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.TestUtils
 import System.Config (AuthContext (..))
+import System.Server qualified as Server
 import System.Tracing qualified as Tracing
 import System.Types (runBackground)
 
@@ -73,6 +76,17 @@ spec = around withTestResources do
       void $ try @SomeException $ Tracing.inRootSpan tp "tick.cancelled" (throwIO ThreadKilled)
       void $ try @SomeException $ Tracing.inRootSpan tp "tick.failed" (throwIO $ ErrorCall "boom")
     [(hotName h, hotStatus h) | (_, h) <- spans, "tick." `T.isPrefixOf` hotName h] `shouldMatchList` [("tick.cancelled", Unset), ("tick.failed", Error "boom")]
+
+  -- Dec 2026: ~2k request spans a week ended ERROR with InvalidRequest "Client closed connection prematurely":
+  -- a client left mid-response (a page navigated away, a stream closed). That is not a server failure; a handler
+  -- failing still is. The exception still reaches Warp, which needs it to finish the connection.
+  it "a request the client left is not an error; a failing one still is" \_ -> do
+    (outcomes, spans) <- withCapturedSpans \_ -> do
+      traced <- newOpenTelemetryWaiMiddleware
+      forM [throwIO Warp.ConnectionClosedByPeer, throwIO $ ErrorCall "boom"] \failure ->
+        isLeft <$> try @SomeException (traced (Server.clientDisconnects \_ _ -> failure) defaultRequest (const $ pure ResponseReceived))
+    outcomes `shouldBe` [True, True]
+    [hotStatus h | (Server, h) <- spans] `shouldMatchList` [Ok, Error "boom"]
 
   -- 2026-11-22: per-call helpers were ~60% of prod's 620k self-spans/hour.
   it "AutoInstrument skips NotInstrumented helpers but still wraps the rest" \tr -> do

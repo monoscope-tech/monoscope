@@ -11,6 +11,10 @@ module Web.ApiHandlers (
   ApiV1Routes (..),
   apiV1OpenApiSpec,
   apiV1Server,
+  apiAuditActor,
+  apiReviewRequest,
+  ReviewAsk (..),
+  ReviewAsked (..),
   -- Monitors
   apiMonitorsList,
   apiMonitorGet,
@@ -61,6 +65,10 @@ module Web.ApiHandlers (
   apiProjectPatch,
   apiEndpointsList,
   apiEndpointGet,
+  apiDatasetsList,
+  apiDatasetGet,
+  apiPromptsList,
+  apiPromptGet,
   apiLogPatternsList,
   apiLogPatternGet,
   apiLogPatternAck,
@@ -102,13 +110,17 @@ import Control.Lens ((%~), (.~), (?~))
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
+import Data.Aeson.Types qualified as AET
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
+import Data.Char (isAlphaNum)
+import Data.Data.Lens qualified as DataLens
 import Data.Default (def)
 import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
 import Data.Generics.Labels ()
 import Data.Generics.Product.Subtype (upcast)
+import Data.HashMap.Strict.InsOrd qualified as IOH
 import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (OpenApi, SecurityDefinitions (..), SecurityScheme (..), SecuritySchemeType (..), ToSchema (..))
@@ -129,14 +141,16 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations (foreignDiscordChannels)
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.Issues qualified as Issues
+import Models.Apis.LLMLibrary qualified as Library
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.MonitorDefinitions (monitorConfig, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Apis.ShareEvents qualified as ShareEvents
 import Models.Projects.ApiKeyScope (ApiKeyScope (..))
-import Models.Projects.DashboardTemplates (duplicate, requireEditable, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (askTemplates, create, duplicate, requireEditable, templateList, updateSchema, updateTags, updateTitle, withCurrentTags)
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.ImpactReviews qualified as ImpactReviews
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
@@ -152,14 +166,14 @@ import Pkg.MonitorConfig (MonitorConfig)
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude hiding (ask, id)
-import Servant (Capture, Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam, QueryParam', ReqBody, ServerT, Strict, addHeader, (:-), (:>))
+import Servant (Capture', Delete, Description, Get, HasServer (..), Header, Headers, JSON, NamedRoutes, NoContent (..), Optional, Patch, Post, Put, QueryParam', ReqBody, ReqBody', Required, ServerT, StdMethod (POST), Strict, UVerb, Union, addHeader, (:-), (:>))
 import Servant.OpenApi (HasOpenApi (..), toOpenApi)
 import System.Config (AuthContext (..), EnvConfig (..))
-import System.Types (ATBaseCtx, ApiPrincipal (..))
+import System.Types (ATBaseCtx, ApiPrincipal (..), Refusal (..))
 import Utils (hostPath)
 import Web.ApiTypes hiding (count)
 import Web.FacetsFallback (facetsFallback)
-import Web.Links (AllQueryParams, QPT, QPage)
+import Web.Links (AllQueryParams, CookieProtectedRoutes (..), QPage, urls)
 import Web.Wire qualified as Wire
 
 
@@ -174,181 +188,196 @@ data Refuses (status :: Nat)
 
 type ApiV1Routes :: Type -> Type
 data ApiV1Routes mode = ApiV1Routes
-  { ingestionKey :: mode :- Refuses 401 :> Refuses 403 :> Refuses 404 :> "ingestion-key" :> Get '[JSON] (Headers '[Header "Cache-Control" Text] Wire.IngestionKey)
+  { ingestionKey :: mode :- Description "Get the project's telemetry ingestion key (prefers an ingest-only key) for configuring an OpenTelemetry SDK or collector. Returns {key}. Only admin or editor sessions may call it; API-key callers are refused. Use list_api_keys to see or manage all keys." :> Refuses 401 :> Refuses 403 :> Refuses 404 :> "ingestion-key" :> Get '[JSON] (Headers '[Header "Cache-Control" Text] Wire.IngestionKey)
   , eventsSearch
       :: mode
-        :- Refuses 400
+        :- Description "Search logs and spans with a KQL query over a time window, newest first. Returns a table: cols (column names), logsData (rows), hasMore, and traces (span trees). The main tool for investigating errors and requests. Use search_events for very long queries, get_event_context for one full record, get_schema for field names."
+          :> Refuses 400
           :> "events"
-          :> QPT "query"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "source"
-          :> QueryParam "limit" Int
-          :> QueryParam "with_children" Bool
-          :> QueryParam "include_attributes" Bool
-          :> QPT "environment"
-          :> QPT "service"
+          :> QueryParam' '[Optional, Strict, Description "KQL filter or pipeline over logs and spans, e.g. `level == \"ERROR\" and resource.service.name == \"checkout\"` or `kind == \"server\" | summarize count() by bin_auto(timestamp)`. Omit to return the newest events. get_schema lists field names; list_facets lists common values."] "query" Text
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Data source: spans (default; logs and spans) or metrics."] "source" Text
+          :> QueryParam' '[Optional, Strict, Description "Maximum rows to return. Default 100, capped at 500. Ignored when the KQL has its own take/limit."] "limit" Int
+          :> QueryParam' '[Optional, Strict, Description "When true, also return the descendant spans of each matched span (its sub-tree). Default false returns only matching rows."] "with_children" Bool
+          :> QueryParam' '[Optional, Strict, Description "When true, include each row's full attributes map. Default false keeps responses small."] "include_attributes" Bool
+          :> QueryParam' '[Optional, Strict, Description "Only include telemetry from this deployment environment, e.g. production. Omit for all environments."] "environment" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include telemetry from this service (resource.service.name), e.g. checkout-api. Omit for all services."] "service" Text
           :> Get '[JSON] LogResult
   , eventGet
       :: mode
-        :- Refuses 404
+        :- Description "Fetch one log or span record in full (body, attributes, resource, trace and span ids) by its id and exact timestamp, both taken from a list_events or search_events row. Use after a search to inspect a single event. Returns 404 when no record matches."
+          :> Refuses 404
           :> "events"
-          :> Capture "event_id" UUID.UUID
+          :> Capture' '[Description "Which event: copy the id field of a list_events or search_events row."] "event_id" UUID.UUID
           :> "time"
-          :> Capture "timestamp" UTCTime
+          :> Capture' '[Description "The event's exact stored timestamp as ISO-8601 UTC, e.g. 2026-12-01T10:15:30.123456Z, from the same row's timestamp column."] "timestamp" UTCTime
           :> Get '[JSON] AE.Value
   , metricsQuery
       :: mode
-        :- "metrics"
+        :- Description "Run a KQL query over OpenTelemetry metrics (or spans) and return chart-ready results: headers, dataset rows of [timestamp, values...], rowsCount and stats. Use list_metrics first to find exact metric names and types; use list_events for raw log/span rows."
+          :> "metrics"
           :> QueryParam' '[Optional, Strict, Description "KQL over the metrics source, e.g. metrics | where metric_name == \"http.server.requests\" | summarize rate(value) by bin_auto(timestamp). Use rate(value) (per second) or increase(value) (per bin) for counters, last(value) for gauges; they are computed per series and reset-aware. rateif/increaseif/lastif(value, predicate) aggregate only the matching series, for ratios."] "query" Text
-          :> QueryParam "data_type" Charts.DataType
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "source"
-          :> QPT "environment"
-          :> QPT "service"
+          :> QueryParam' '[Optional, Strict, Description "Result shape: metric (default) for time series; float for a single number; text or json for tabular results."] "data_type" Charts.DataType
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Default data source when the query does not name one: metrics or spans."] "source" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include series from this deployment environment, e.g. production. Omit for all environments."] "environment" Text
+          :> QueryParam' '[Optional, Strict, Description "Only include series from this service (resource.service.name), e.g. checkout-api. Omit for all services."] "service" Text
           :> Get '[JSON] Charts.MetricsData
   , metricsCatalog
       :: mode
-        :- "metrics"
+        :- Description "List the metrics this project reports, with metricName, metricType (gauge, sum, histogram...), metricUnit, metricDescription, metricLabels and lastSeen. Paginated with limit/offset; returns {metrics, total, hasMore}. Use before query_metrics to get exact metric names."
+          :> "metrics"
           :> "catalog"
-          :> QPT "service"
-          :> QPT "search"
-          :> QueryParam "limit" Int
-          :> QueryParam "offset" Int
-          :> QueryParam "active" Bool
+          :> QueryParam' '[Optional, Strict, Description "Only list metrics emitted by this service (resource.service.name), e.g. checkout-api."] "service" Text
+          :> QueryParam' '[Optional, Strict, Description "Substring to match against metric names, e.g. http.server or memory."] "search" Text
+          :> QueryParam' '[Optional, Strict, Description "Page size. Default 20."] "limit" Int
+          :> QueryParam' '[Optional, Strict, Description "Number of metrics to skip, for paging; add limit to it while hasMore is true. Default 0."] "offset" Int
+          :> QueryParam' '[Optional, Strict, Description "true (default) lists metrics that reported recently; false lists metrics that have stopped reporting."] "active" Bool
           :> Get '[JSON] Telemetry.MetricCatalogResponse
-  , schemaGet :: mode :- "schema" :> Get '[JSON] Schema.Schema
+  , schemaGet :: mode :- Description "Return the telemetry field schema: every queryable field path on logs and spans (e.g. level, resource.service.name, attributes.http.response.status_code) with its type, description and example values. Call before writing KQL for list_events, query_metrics or create_monitor." :> "schema" :> Get '[JSON] Schema.Schema
   , facetsGet
       :: mode
-        :- "facets"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
-          :> QPT "field"
+        :- Description "Return the most frequent values of faceted log/span fields (services, levels, status codes, hosts...) over a time window, as {field: [{value, count}]} sorted by count. Use to discover valid filter values before writing KQL. Returns {} when nothing is known."
+          :> "facets"
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 1h, 24h, 7d. Defaults to 24h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
+          :> QueryParam' '[Optional, Strict, Description "Return only this field's values, as a dotted path, e.g. resource.service.name or level. Omit for all faceted fields."] "field" Text
           :> Get '[JSON] AE.Value
-  , rrwebPost :: mode :- "rrweb" :> ReqBody '[JSON] Replay.ReplayPost :> Post '[JSON] AE.Value
+  , rrwebPost :: mode :- Description "Upload a batch of browser session-replay (rrweb) events for one session. Meant for the browser SDK, not for investigation; it does not read data." :> "rrweb" :> ReqBody' '[Required, Strict, Description "{events: [rrweb event objects], sessionId: UUID, timestamp: ISO-8601, user: {id, email, name} (optional)}."] '[JSON] Replay.ReplayPost :> Post '[JSON] AE.Value
   , -- Monitors (CRUD + lifecycle)
-    monitorsList :: mode :- "monitors" :> Get '[JSON] [Monitors.QueryMonitor]
-  , monitorGet :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> Get '[JSON] Monitors.QueryMonitor
-  , monitorCreate :: mode :- Refuses 400 :> "monitors" :> ReqBody '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
-  , monitorApply :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> "apply" :> ReqBody '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
-  , monitorYaml :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "yaml" :> Get '[JSON] MonitorConfig
+    monitorsList :: mode :- Description "List all alert monitors in the project with their KQL query, thresholds, schedule, alert config (title, severity, recipients) and current state (last triggered, muted, active). Not paginated. Use get_monitor for one monitor or get_monitor_yaml for its applyable config." :> "monitors" :> Get '[JSON] [Monitors.QueryMonitor]
+  , monitorGet :: mode :- Description "Get one monitor's full configuration and current alert state. Use list_monitors to find ids, get_monitor_yaml for an editable copy, and patch_monitor or mute_monitor to change it. An unknown id returns not found." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> Get '[JSON] Monitors.QueryMonitor
+  , monitorCreate :: mode :- Description "Create a new alert monitor that runs a KQL query on a schedule and notifies when the result crosses a threshold. Returns the created monitor. Use apply_monitor instead to create-or-update by title." :> Refuses 400 :> "monitors" :> ReqBody' '[Required, Strict, Description "Monitor definition. Required: title, query (KQL, e.g. `level == \"ERROR\" | summarize count()`), alert_threshold, trigger_less_than (false fires above the threshold), check_interval_mins, time_window_mins (>0), emails, slack_channels, teams (team UUIDs, may be []). Optional: warning_threshold, severity, subject, message, service, environment, active. Also accepts the get_monitor_yaml shape."] '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
+  , monitorApply :: mode :- Description "Create or update a monitor keyed by its title (monitors-as-code upsert): updates the monitor with the same title, otherwise creates one. Returns the resulting monitor. Pairs with get_monitor_yaml for round-tripping." :> Refuses 400 :> Refuses 404 :> "monitors" :> "apply" :> ReqBody' '[Required, Strict, Description "Monitor definition, same as create_monitor: flat {title, query, alert_threshold, trigger_less_than, check_interval_mins, time_window_mins, emails, slack_channels, teams, ...} or the get_monitor_yaml shape {title, condition, evaluation, notify}."] '[JSON] MonitorInput :> Post '[JSON] Monitors.QueryMonitor
+  , monitorYaml :: mode :- Description "Export a monitor as its applyable configuration {title, severity, condition: {query, thresholds}, evaluation: {intervals}, notify: {recipients}}. Edit and send it back through apply_monitor or update_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> "yaml" :> Get '[JSON] MonitorConfig
   -- ^ /yaml returns the applyable configuration as JSON (same for dashboards);
   -- the CLI renders it as YAML client-side via runYamlDump.
-  , monitorUpdate :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> ReqBody '[JSON] MonitorInput :> Put '[JSON] Monitors.QueryMonitor
-  , monitorPatch :: mode :- Refuses 400 :> Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> ReqBody '[JSON] MonitorPatch :> Patch '[JSON] Monitors.QueryMonitor
-  , monitorDelete :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> Delete '[JSON] NoContent
-  , monitorToggleActive :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "toggle_active" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorMute :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "mute" :> QueryParam "duration_minutes" Int :> Post '[JSON] Monitors.QueryMonitor
-  , monitorUnmute :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "unmute" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorResolve :: mode :- Refuses 404 :> "monitors" :> Capture "monitor_id" Monitors.QueryMonitorId :> "resolve" :> Post '[JSON] Monitors.QueryMonitor
-  , monitorBulk :: mode :- Refuses 400 :> "monitors" :> "bulk" :> ReqBody '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
+  , monitorUpdate :: mode :- Description "Replace a monitor's whole definition (PUT); omitted optional fields are cleared. Use patch_monitor to change only some fields. Returns the updated monitor." :> Refuses 400 :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> ReqBody' '[Required, Strict, Description "Full monitor definition, same fields as create_monitor: title, query, alert_threshold, trigger_less_than, check_interval_mins, time_window_mins, emails, slack_channels, teams, plus optional fields."] '[JSON] MonitorInput :> Put '[JSON] Monitors.QueryMonitor
+  , monitorPatch :: mode :- Description "Change selected fields of a monitor; fields left out keep their current values. Returns the updated monitor. Use mute_monitor/toggle_monitor_active for silencing instead of editing." :> Refuses 400 :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> ReqBody' '[Required, Strict, Description "Any subset of monitor fields, e.g. {alert_threshold: 50, time_window_mins: 10, emails: [\"oncall@example.com\"]}. Same names as create_monitor."] '[JSON] MonitorPatch :> Patch '[JSON] Monitors.QueryMonitor
+  , monitorDelete :: mode :- Description "Delete a monitor; it stops evaluating and notifying. This cannot be undone through the API. To pause it instead, use toggle_monitor_active or mute_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor to delete: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> Delete '[JSON] NoContent
+  , monitorToggleActive :: mode :- Description "Flip a monitor between active and deactivated. A deactivated monitor is not evaluated at all; call again to reactivate. Returns the monitor with its new state. To keep evaluating but silence notifications, use mute_monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> "toggle_active" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorMute :: mode :- Description "Silence a monitor's notifications for a number of minutes, or indefinitely; it keeps evaluating. Reverse with unmute_monitor. Returns the updated monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> "mute" :> QueryParam' '[Optional, Strict, Description "Mute for this many minutes, e.g. 60. Omit to mute until unmute_monitor is called."] "duration_minutes" Int :> Post '[JSON] Monitors.QueryMonitor
+  , monitorUnmute :: mode :- Description "Resume notifications for a muted monitor (reverses mute_monitor). Returns the updated monitor." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> "unmute" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorResolve :: mode :- Description "Mark a triggered monitor's current alert as resolved, so it is normal again until it next crosses its threshold. To silence it for a while instead, use mute_monitor. An unknown id returns not found." :> Refuses 404 :> "monitors" :> Capture' '[Description "Which monitor: copy the id field of a list_monitors result."] "monitor_id" Monitors.QueryMonitorId :> "resolve" :> Post '[JSON] Monitors.QueryMonitor
+  , monitorBulk :: mode :- Description "Apply one action to many monitors in one call; for a single monitor use the matching tool (delete_monitor, mute_monitor, ...). Each id succeeds or fails on its own. delete is permanent; mute is undone by unmute and deactivate by activate." :> Refuses 400 :> "monitors" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action, ids: [monitor UUIDs from list_monitors], duration_minutes (optional, mute only)}. action is one of delete, activate, deactivate, mute, unmute, resolve."] '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
   , -- Events body variant (avoids URL length limits)
-    eventsQuery :: mode :- Refuses 400 :> "events" :> "query" :> ReqBody '[JSON] EventsQuery :> Post '[JSON] LogResult
+    eventsQuery :: mode :- Description "Search logs and spans with KQL, with the query in a JSON body so long queries fit. Same results as list_events, which suits short queries; use search_events_nl to turn a plain-English question into KQL first." :> Refuses 400 :> "events" :> "query" :> ReqBody' '[Required, Strict, Description "{query (KQL, e.g. `level == \"ERROR\"`), since (e.g. 1h, default 1h), from, to (ISO-8601, used when since is absent), source (spans or metrics), limit (default 100, max 500), with_children, include_attributes, environment, service}. All optional."] '[JSON] EventsQuery :> Post '[JSON] LogResult
   , -- Share links
-    shareLinkCreate :: mode :- Refuses 404 :> "share" :> ReqBody '[JSON] ShareLinkCreate :> Post '[JSON] ShareLinkCreated
+    shareLinkCreate :: mode :- Description "Create a public, read-only link to one stored event that expires after 48 hours, for sharing with people without an account. Returns {id, url}." :> Refuses 404 :> "share" :> ReqBody' '[Required, Strict, Description "{event_id: UUID, event_created_at: the event's ISO-8601 timestamp, event_type: request, log or span (default request)}. Take id and timestamp from a list_events row."] '[JSON] ShareLinkCreate :> Post '[JSON] ShareLinkCreated
   , -- Dashboards (CRUD + IaC apply + widgets)
     dashboardsList
       :: mode
-        :- "dashboards"
-          :> QueryParam "sort" Dashboards.DashboardSort
-          :> QPT "team_id"
+        :- Description "List the project's dashboards with id, title, tags, teams, starred and timestamps. Not paginated. Use get_dashboard for widgets and get_dashboard_data for rendered values."
+          :> "dashboards"
+          :> QueryParam' '[Optional, Strict, Description "Sort order: title (A-Z), created_at or updated_at (default; newest first). Ignored when team_id is set."] "sort" Dashboards.DashboardSort
+          :> QueryParam' '[Optional, Strict, Description "Only list dashboards assigned to this team, by team UUID from list_teams."] "team_id" Text
           :> Get '[JSON] [DashboardSummary]
-  , dashboardGet :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> Get '[JSON] DashboardFull
+  , dashboardGet :: mode :- Description "Get one dashboard's definition: title, tags, teams and schema (variables, tabs and widgets with their KQL queries and layout). Does not run the queries; use get_dashboard_data for values." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> Get '[JSON] DashboardFull
   , -- Widget data resolved server-side, for clients that can't run the widget JS
     -- (the CLI renders these straight into the terminal).
     dashboardData
       :: mode
-        :- Refuses 404
+        :- Description "Run a dashboard's widget queries server-side and return their values for a time window: per widget its title, type, query, value, headers, rows and any error. Use to read what a dashboard shows; use get_dashboard for its definition."
+          :> Refuses 404
           :> "dashboards"
-          :> Capture "dashboard_id" Dashboards.DashboardId
+          :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId
           :> "data"
-          :> QPT "tab"
-          :> QPT "widget"
-          :> QPT "since"
-          :> QPT "from"
-          :> QPT "to"
+          :> QueryParam' '[Optional, Strict, Description "Tab to render, by slug of its name, for dashboards with tabs. Defaults to the first tab."] "tab" Text
+          :> QueryParam' '[Optional, Strict, Description "Render only this widget, by widget id or slugified title, e.g. p95-latency. Omit for all widgets."] "widget" Text
+          :> QueryParam' '[Optional, Strict, Description "Relative time window ending now: a number plus unit s, m, h or d, e.g. 15m, 1h, 24h, 7d. Defaults to 1h. Takes precedence over from/to."] "since" Text
+          :> QueryParam' '[Optional, Strict, Description "Start of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T00:00:00Z. Used with to when since is not set."] "from" Text
+          :> QueryParam' '[Optional, Strict, Description "End of an absolute window as an ISO-8601 UTC timestamp, e.g. 2026-12-01T06:00:00Z. Used with from when since is not set."] "to" Text
           :> AllQueryParams
           :> Get '[JSON] DashboardData
-  , dashboardCreate :: mode :- Refuses 400 :> "dashboards" :> ReqBody '[JSON] DashboardInput :> Post '[JSON] DashboardFull
-  , dashboardApply :: mode :- Refuses 404 :> "dashboards" :> "apply" :> ReqBody '[JSON] DashboardYAMLDoc :> Post '[JSON] DashboardFull
-  , dashboardUpdate :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> ReqBody '[JSON] DashboardInput :> Put '[JSON] DashboardFull
-  , dashboardPatch :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> ReqBody '[JSON] DashboardPatch :> Patch '[JSON] DashboardFull
-  , dashboardDelete :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> Delete '[JSON] NoContent
-  , dashboardDuplicate :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "duplicate" :> Post '[JSON] DashboardFull
-  , dashboardStar :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "star" :> Post '[JSON] DashboardFull
-  , dashboardUnstar :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "star" :> Delete '[JSON] NoContent
-  , dashboardYaml :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "yaml" :> Get '[JSON] DashboardYAMLDoc
-  , dashboardWidgetUpsert :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> ReqBody '[JSON] Widget.Widget :> Put '[JSON] Widget.Widget
-  , dashboardWidgetDelete :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> Capture "widget_id" Text :> Delete '[JSON] NoContent
-  , dashboardWidgetsReorder :: mode :- Refuses 404 :> "dashboards" :> Capture "dashboard_id" Dashboards.DashboardId :> "widgets" :> "order" :> ReqBody '[JSON] (Map Text WidgetPosition) :> Patch '[JSON] NoContent
-  , dashboardBulk :: mode :- Refuses 400 :> "dashboards" :> "bulk" :> ReqBody '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
+  , dashboardCreate :: mode :- Description "Create a new dashboard. Returns the created dashboard with its id. Use apply_dashboard instead to create-or-update by file_path." :> Refuses 400 :> "dashboards" :> ReqBody' '[Required, Strict, Description "{title (required), tags: [text], teams: [team UUIDs], file_path, schema: {widgets: [{type, title, query, layout: {x, y, w, h}}]}}. type is e.g. timeseries, timeseries_line, stat, table, logs or top_list; query is KQL."] '[JSON] DashboardInput :> Post '[JSON] DashboardFull
+  , dashboardApply :: mode :- Description "Create or update a dashboard keyed by file_path (dashboards-as-code upsert): overwrites the title, schema and tags of the dashboard with that file_path, otherwise creates one. The previous definition is not kept, so call get_dashboard_yaml first if you may need it. Pairs with get_dashboard_yaml." :> Refuses 404 :> "dashboards" :> "apply" :> ReqBody' '[Required, Strict, Description "{file_path (required, the upsert key, e.g. dashboards/api.yaml), title (defaults to the file name), tags, teams, schema: {widgets: [{type, title, query}]}} - the get_dashboard_yaml shape."] '[JSON] DashboardYAMLDoc :> Post '[JSON] DashboardFull
+  , dashboardUpdate :: mode :- Description "Replace a dashboard's title and schema (PUT), and its tags when given (omitted tags are kept). The whole widget list is replaced; use upsert_dashboard_widget to change one widget or patch_dashboard for some fields. Returns the updated dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> ReqBody' '[Required, Strict, Description "{title (required), tags, schema: {widgets: [{type, title, query, layout}]}} - same shape as create_dashboard."] '[JSON] DashboardInput :> Put '[JSON] DashboardFull
+  , dashboardPatch :: mode :- Description "Change some of a dashboard's fields; omitted fields keep their values. Prefer upsert_dashboard_widget to change one widget: a schema given here replaces the whole definition (widgets, tabs and variables), as update_dashboard does. Returns the updated dashboard; an unknown id returns not found." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> ReqBody' '[Required, Strict, Description "Any of {title, tags: [text], schema: {widgets: [...]}}; schema, when given, replaces the whole schema."] '[JSON] DashboardPatch :> Patch '[JSON] DashboardFull
+  , dashboardDelete :: mode :- Description "Permanently delete a dashboard and its widgets. This cannot be undone; get_dashboard_yaml first if you may need to recreate it." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard to delete: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> Delete '[JSON] NoContent
+  , dashboardDuplicate :: mode :- Description "Copy a dashboard, with all its widgets, into a new dashboard. Returns the new dashboard and its id; the original is unchanged." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard to duplicate: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "duplicate" :> Post '[JSON] DashboardFull
+  , dashboardStar :: mode :- Description "Star (favorite) a dashboard; starred shows as true in list_dashboards. Reverse with unstar_dashboard. Returns the dashboard." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "star" :> Post '[JSON] DashboardFull
+  , dashboardUnstar :: mode :- Description "Remove the star from a dashboard, undoing star_dashboard. Unstarring a dashboard that is not starred changes nothing. An unknown id returns not found." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "star" :> Delete '[JSON] NoContent
+  , dashboardYaml :: mode :- Description "Export a dashboard as the document apply_dashboard accepts, for editing or keeping in Git. Use get_dashboard to read it as JSON. An unknown id returns not found." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "yaml" :> Get '[JSON] DashboardYAMLDoc
+  , dashboardWidgetUpsert :: mode :- Description "Add a widget to a dashboard, or replace the existing widget with the same id. Other widgets are unchanged. Returns the widget." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> ReqBody' '[Required, Strict, Description "One widget: {id (set it to replace an existing widget), type (e.g. timeseries, stat, table, logs, top_list), title, query (KQL, e.g. `level == \"ERROR\" | summarize count() by bin_auto(timestamp)`), unit, layout: {x, y, w, h}}."] '[JSON] Widget.Widget :> Put '[JSON] Widget.Widget
+  , dashboardWidgetDelete :: mode :- Description "Remove one widget from a dashboard; the rest are unchanged. This cannot be undone, so copy it first with get_dashboard if you may need it back. An unknown dashboard or widget returns not found." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> Capture' '[Description "The widget's id, from the widgets in get_dashboard."] "widget_id" Text :> Delete '[JSON] NoContent
+  , dashboardWidgetsReorder :: mode :- Description "Move and resize widgets on a dashboard's grid without touching their queries. Only the widgets named in the body change; to edit a widget's content use upsert_dashboard_widget. An unknown dashboard returns not found." :> Refuses 404 :> "dashboards" :> Capture' '[Description "Which dashboard: copy the id field of a list_dashboards result."] "dashboard_id" Dashboards.DashboardId :> "widgets" :> "order" :> ReqBody' '[Required, Strict, Description "Map of widget id to grid position: {\"<widget id>\": {x, y, w, h}}, integers in grid units, e.g. {\"errors\": {\"x\": 0, \"y\": 0, \"w\": 6, \"h\": 4}}."] '[JSON] (Map Text WidgetPosition) :> Patch '[JSON] NoContent
+  , dashboardBulk :: mode :- Description "Apply one action to many dashboards at once. The only action is delete, which is permanent. Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "dashboards" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: \"delete\", ids: [dashboard UUIDs from list_dashboards]}."] '[JSON] (BulkAction UUID.UUID) :> Post '[JSON] (BulkResult UUID.UUID)
   , -- API keys
-    apiKeysList :: mode :- "api_keys" :> Get '[JSON] [ApiKeySummary]
-  , apiKeyGet :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> Get '[JSON] ApiKeySummary
-  , apiKeyCreate :: mode :- "api_keys" :> ReqBody '[JSON] ApiKeyCreate :> Post '[JSON] ApiKeyCreated
-  , apiKeyActivate :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> "activate" :> Post '[JSON] ApiKeySummary
-  , apiKeyDeactivate :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> "deactivate" :> Post '[JSON] ApiKeySummary
-  , apiKeyDelete :: mode :- Refuses 404 :> "api_keys" :> Capture "key_id" ProjectApiKeys.ProjectApiKeyId :> Delete '[JSON] NoContent
+    apiKeysList :: mode :- Description "List the project's API keys with id, title, key_prefix (first characters only), active, scope (full, read or ingest) and created_at. Secrets are never returned." :> "api_keys" :> Get '[JSON] [ApiKeySummary]
+  , apiKeyGet :: mode :- Description "Get one API key's metadata, such as its scope and whether it is active; the secret itself is never returned. Use list_api_keys to find ids. An unknown id returns not found." :> Refuses 404 :> "api_keys" :> Capture' '[Description "Which API key: copy the id field of a list_api_keys result."] "key_id" ProjectApiKeys.ProjectApiKeyId :> Get '[JSON] ApiKeySummary
+  , apiKeyCreate :: mode :- Description "Create a new API key. Returns its metadata and the plaintext key, which is shown only in this response; store it securely. Revoke with deactivate_api_key." :> "api_keys" :> ReqBody' '[Required, Strict, Description "{title (required, e.g. \"ci-pipeline\"), scope: full (default), read or ingest}."] '[JSON] ApiKeyCreate :> Post '[JSON] ApiKeyCreated
+  , apiKeyActivate :: mode :- Description "Re-enable a deactivated API key so it authenticates again (reverses deactivate_api_key). Returns the key's metadata." :> Refuses 404 :> "api_keys" :> Capture' '[Description "Which API key: copy the id field of a list_api_keys result."] "key_id" ProjectApiKeys.ProjectApiKeyId :> "activate" :> Post '[JSON] ApiKeySummary
+  , apiKeyDeactivate :: mode :- Description "Revoke an API key immediately; requests using it are rejected. Reversible with activate_api_key. Returns the key with active=false." :> Refuses 404 :> "api_keys" :> Capture' '[Description "Which API key: copy the id field of a list_api_keys result."] "key_id" ProjectApiKeys.ProjectApiKeyId :> "deactivate" :> Post '[JSON] ApiKeySummary
+  , apiKeyDelete :: mode :- Description "Permanently delete an API key; any client using it stops authenticating at once. To pause a key reversibly, use deactivate_api_key instead. An unknown id returns not found." :> Refuses 404 :> "api_keys" :> Capture' '[Description "Which API key: copy the id field of a list_api_keys result."] "key_id" ProjectApiKeys.ProjectApiKeyId :> Delete '[JSON] NoContent
   , -- /me + /project (singular) + /issues + /endpoints + /log_patterns
-    meGet :: mode :- Refuses 404 :> "me" :> Get '[JSON] MeResponse
-  , projectGet :: mode :- Refuses 404 :> "project" :> Get '[JSON] ProjectFull
-  , projectPatch :: mode :- Refuses 404 :> "project" :> ReqBody '[JSON] Projects.ProjectPatch :> Patch '[JSON] ProjectFull
+    meGet :: mode :- Description "Identify the current caller's project: returns projectId, a project summary (title, plan, time zone) and the Monoscope host URL. Call first to confirm which project the credentials act on." :> Refuses 404 :> "me" :> Get '[JSON] MeResponse
+  , projectGet :: mode :- Description "Get the current project's settings: title, description, plan, time zone, notification emails and daily/weekly report and alert toggles. Change them with patch_project." :> Refuses 404 :> "project" :> Get '[JSON] ProjectFull
+  , projectPatch :: mode :- Description "Change some project settings, such as its name or time zone; omitted fields keep their values. Use get_project to see the current settings. Returns the updated project." :> Refuses 404 :> "project" :> ReqBody' '[Required, Strict, Description "Any of {title, description, time_zone (IANA name, e.g. Europe/Berlin), daily_notif, weekly_notif, endpoint_alerts, error_alerts (booleans)}."] '[JSON] Projects.ProjectPatch :> Patch '[JSON] ProjectFull
   , endpointsList
       :: mode
-        :- "endpoints"
-          :> QPT "search"
-          :> QueryParam "outgoing" Bool
+        :- Description "List API endpoints discovered from traffic (method, host, url_path, service and environment). Paginated; returns {items, total_count, page, per_page, has_more}. Use get_endpoint for details."
+          :> "endpoints"
+          :> QueryParam' '[Optional, Strict, Description "Substring filter on the endpoint, e.g. /users or api.example.com."] "search" Text
+          :> QueryParam' '[Optional, Strict, Description "true lists outgoing calls this project makes to other services; false (default) lists incoming endpoints it serves."] "outgoing" Bool
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 100."] "per_page" Int
           :> Get '[JSON] (Paged EndpointSummary)
-  , endpointGet :: mode :- Refuses 404 :> "endpoints" :> Capture "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
+  , endpointGet :: mode :- Description "Get one API endpoint Monoscope discovered from traffic, including the path parameters detected in its URL. Use list_endpoints to find ids, then search_events with its url_path to see the requests behind it. An unknown id returns not found." :> Refuses 404 :> "endpoints" :> Capture' '[Description "Which endpoint: copy the id field of a list_endpoints result."] "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
+  , datasetsList :: mode :- Description "List the datasets of LLM test cases the team saved from production conversations, most recently added to first. Open one with get_llm_dataset." :> "llm_datasets" :> Get '[JSON] [DatasetSummary]
+  , datasetGet :: mode :- Description "Get a dataset's test cases, to run through your agent: each case's inputs, expected output and source conversation. An unknown name returns not found." :> Refuses 404 :> "llm_datasets" :> Capture' '[Description "Which dataset: copy the name field of a list_llm_datasets result."] "dataset" Text :> Get '[JSON] DatasetExport
+  , promptsList :: mode :- Description "List the project's managed LLM prompts with their live and latest versions, most recently changed first. Read a template with get_llm_prompt." :> "llm_prompts" :> Get '[JSON] [PromptSummary]
+  , promptGet :: mode :- Description "Get a prompt's template: the live version, or the one named by version. Fill in its {{variables}} yourself, and record the returned name and version on the model call as gen_ai.prompt.name and gen_ai.prompt.version so its usage is counted. An unknown name or version returns not found." :> Refuses 404 :> "llm_prompts" :> Capture' '[Description "Which prompt: copy the name field of a list_llm_prompts result."] "prompt" Text :> QueryParam' '[Optional, Strict, Description "Version number to read. Omit for the live version."] "version" Int32 :> Get '[JSON] PromptTemplate
   , logPatternsList
       :: mode
-        :- "log_patterns"
+        :- Description "List log patterns (log lines grouped by template), paginated, to spot noisy or new messages. For what is spiking right now use find_error_patterns; open one with get_log_pattern."
+          :> "log_patterns"
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 200."] "per_page" Int
           :> Get '[JSON] (Paged LogPatternSummary)
-  , logPatternGet :: mode :- Refuses 404 :> "log_patterns" :> Capture "pattern_id" Int64 :> Get '[JSON] LogPatternFull
-  , logPatternAck :: mode :- Refuses 404 :> "log_patterns" :> Capture "pattern_id" Int64 :> "ack" :> Post '[JSON] LogPatternFull
-  , logPatternsBulk :: mode :- Refuses 400 :> "log_patterns" :> "bulk" :> ReqBody '[JSON] (BulkAction Int64) :> Post '[JSON] (BulkResult Int64)
+  , logPatternGet :: mode :- Description "Get one log pattern by id, with a sample message and its counts. Use list_log_patterns or find_error_patterns to find ids; use ack_log_pattern or bulk_log_patterns to act on it. An unknown id returns not found." :> Refuses 404 :> "log_patterns" :> Capture' '[Description "Which log pattern: copy the id field of a list_log_patterns result."] "pattern_id" Int64 :> Get '[JSON] LogPatternFull
+  , logPatternAck :: mode :- Description "Acknowledge a log pattern, marking it as reviewed so it no longer shows as new. Returns the updated pattern. Use bulk_log_patterns for many patterns or to ignore one." :> Refuses 404 :> "log_patterns" :> Capture' '[Description "Which log pattern: copy the id field of a list_log_patterns result."] "pattern_id" Int64 :> "ack" :> Post '[JSON] LogPatternFull
+  , logPatternsBulk :: mode :- Description "Acknowledge or ignore many log patterns in one call; for a single pattern use ack_log_pattern. Each id succeeds or fails on its own, so one bad id does not stop the rest." :> Refuses 400 :> "log_patterns" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: acknowledge (or ack) or ignore, ids: [numeric pattern ids from list_log_patterns]}."] '[JSON] (BulkAction Int64) :> Post '[JSON] (BulkResult Int64)
   , -- Issues
     issuesList
       :: mode
-        :- "issues"
-          :> QueryParam "status" IssueStatus
-          :> QPT "type"
-          :> QPT "service"
+        :- Description "List issues (grouped errors, exceptions, API changes and alerts) with title, type, severity, service, affected requests and ack/archive state, most recently seen first. Paginated; returns {items, total_count, page, per_page, has_more}. Use get_issue for stack traces and details."
+          :> "issues"
+          :> QueryParam' '[Optional, Strict, Description "Which issues: open (default; unacknowledged and unarchived), acknowledged, archived or all."] "status" IssueStatus
+          :> QueryParam' '[Optional, Strict, Description "Only this issue type, e.g. runtime_exception, api_change, query_alert."] "type" Text
+          :> QueryParam' '[Optional, Strict, Description "Only issues from this service (resource.service.name), e.g. checkout-api."] "service" Text
           :> QPage
-          :> QueryParam "per_page" Int
+          :> QueryParam' '[Optional, Strict, Description "Items per page. Default 50, max 200."] "per_page" Int
           :> Get '[JSON] (Paged IssueApiSummary)
-  , issueGet :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> Get '[JSON] IssueApiFull
-  , issueAck :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "ack" :> QueryParam "duration_minutes" Int :> Post '[JSON] IssueApiFull
-  , issueUnack :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "unack" :> Post '[JSON] IssueApiFull
-  , issueArchive :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "archive" :> Post '[JSON] IssueApiFull
-  , issueUnarchive :: mode :- Refuses 404 :> "issues" :> Capture "issue_id" Issues.IssueId :> "unarchive" :> Post '[JSON] IssueApiFull
-  , issuesBulk :: mode :- Refuses 400 :> "issues" :> "bulk" :> ReqBody '[JSON] (BulkAction Issues.IssueId) :> Post '[JSON] (BulkResult Issues.IssueId)
-  , incidentsList :: mode :- "incidents" :> QueryParam "phase" Incidents.EpisodePhase :> QueryParam "limit" Int :> Get '[JSON] [IncidentSummary]
-  , incidentGet :: mode :- Refuses 404 :> "incidents" :> Capture "incident_id" Incidents.EpisodeId :> Get '[JSON] IncidentSummary
-  , auditEventsList :: mode :- "audit_events" :> QueryParam "source" Projects.ActivitySource :> QueryParam "actor" Text :> QueryParam "before" UTCTime :> QueryParam "limit" Int :> Get '[JSON] [Projects.ActivityEntry]
+  , issueGet :: mode :- Description "Get one issue in full, including the stack trace, a sample request and its activity history. Use list_issues to find ids; use analyze_issue for an AI diagnosis, or ack_issue and archive_issue to act on it. An unknown id returns not found." :> Refuses 404 :> "issues" :> Capture' '[Description "Which issue: copy the id field of a list_issues result."] "issue_id" Issues.IssueId :> Get '[JSON] IssueApiFull
+  , issueAck :: mode :- Description "Acknowledge an issue, pausing its notifications for a time or until it regresses. Reverse with unack_issue. Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "Which issue: copy the id field of a list_issues result."] "issue_id" Issues.IssueId :> "ack" :> QueryParam' '[Optional, Strict, Description "Pause notifications for this many minutes, e.g. 120. Omit to stay acknowledged until the issue regresses."] "duration_minutes" Int :> Post '[JSON] IssueApiFull
+  , issueUnack :: mode :- Description "Remove an issue's acknowledgement so it is open and notifies again (reverses ack_issue). Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "Which issue: copy the id field of a list_issues result."] "issue_id" Issues.IssueId :> "unack" :> Post '[JSON] IssueApiFull
+  , issueArchive :: mode :- Description "Archive an issue, hiding it from the open list. Reverse with unarchive_issue. Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "Which issue: copy the id field of a list_issues result."] "issue_id" Issues.IssueId :> "archive" :> Post '[JSON] IssueApiFull
+  , issueUnarchive :: mode :- Description "Restore an archived issue to the open list (reverses archive_issue). Returns the updated issue." :> Refuses 404 :> "issues" :> Capture' '[Description "Which issue: copy the id field of a list_issues result."] "issue_id" Issues.IssueId :> "unarchive" :> Post '[JSON] IssueApiFull
+  , issuesBulk :: mode :- Description "Apply one action to many issues: acknowledge, unacknowledge, archive, unarchive, merge (fold duplicates into the earliest-seen issue, which stays open) or unmerge (restore merged issues). Returns {succeeded: [ids], failed: [{id, error}]}." :> Refuses 400 :> "issues" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action, ids: [issue UUIDs from list_issues], duration_minutes (acknowledge only, optional), reason (merge only: the shared root cause)}. action is acknowledge (ack), unacknowledge (unack), archive, unarchive, merge or unmerge."] '[JSON] (BulkAction Issues.IssueId) :> Post '[JSON] (BulkResult Issues.IssueId)
+  , incidentsList :: mode :- Description "List recent incidents (episodes of an issue or alert firing), newest first. Use it to answer what is or was on fire; follow issue_id with get_issue for the cause." :> "incidents" :> QueryParam' '[Optional, Strict, Description "Only incidents in this phase: active while firing, recovered once quiet but not yet closed, resolved when closed. Omit for all."] "phase" Incidents.EpisodePhase :> QueryParam' '[Optional, Strict, Description "Maximum incidents to return. Default 20, max 100."] "limit" Int :> Get '[JSON] [IncidentSummary]
+  , incidentGet :: mode :- Description "Get one incident: when an issue or alert started firing, its phase and when it closed. Use list_incidents to find ids and get_issue on its issue_id for the cause. An unknown id returns not found." :> Refuses 404 :> "incidents" :> Capture' '[Description "Which incident: copy the id field of a list_incidents result."] "incident_id" Incidents.EpisodeId :> Get '[JSON] IncidentSummary
+  , reviewRequest :: mode :- Description "Ask Monoscope to review a GitHub pull request now, whatever the repository's review trigger is. The result is posted on the pull request. The repository must be connected to this project. Asking again reviews the same commit again. Returns {status: queued or already_queued, url}, where url lists the project's reviews." :> Refuses 400 :> "reviews" :> ReqBody' '[Required, Strict, Description "{pull_request: the pull request's GitHub URL, or owner/repo#number}"] '[JSON] ReviewAsk :> Post '[JSON] ReviewAsked
+  , auditEventsList :: mode :- Description "List who changed what in the project, newest first: people's edits to monitors, dashboards, keys and members, issue status changes and AI agent operations. Page backwards with before; filter with source or actor." :> "audit_events" :> QueryParam' '[Optional, Strict, Description "Which ledger to read: audit holds people's changes to monitors, dashboards, keys and members; issue holds issue state changes; agent holds the AI agent's operations. Omit for all three."] "source" Projects.ActivitySource :> QueryParam' '[Optional, Strict, Description "Only entries whose actor email contains this text, e.g. alice@."] "actor" Text :> QueryParam' '[Optional, Strict, Description "Only entries before this ISO-8601 UTC time; pass the oldest entry's time to get the next page."] "before" UTCTime :> QueryParam' '[Optional, Strict, Description "Maximum entries. Default 100, max 500."] "limit" Int :> Get '[JSON] [Projects.ActivityEntry]
   , -- Teams + Members
-    teamsList :: mode :- "teams" :> Get '[JSON] [TeamSummary]
-  , teamGet :: mode :- Refuses 404 :> "teams" :> Capture "team_id" TeamId :> Get '[JSON] TeamFull
-  , teamCreate :: mode :- Refuses 400 :> "teams" :> ReqBody '[JSON] TeamInput :> Post '[JSON] TeamFull
-  , teamUpdate :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> ReqBody '[JSON] TeamInput :> Put '[JSON] TeamFull
-  , teamPatch :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> ReqBody '[JSON] TeamPatch :> Patch '[JSON] TeamFull
-  , teamDelete :: mode :- Refuses 400 :> Refuses 404 :> "teams" :> Capture "team_id" TeamId :> Delete '[JSON] NoContent
-  , teamsBulk :: mode :- Refuses 400 :> "teams" :> "bulk" :> ReqBody '[JSON] (BulkAction TeamId) :> Post '[JSON] (BulkResult TeamId)
-  , membersList :: mode :- "members" :> Get '[JSON] [MemberSummary]
-  , memberGet :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> Get '[JSON] MemberSummary
-  , memberAdd :: mode :- Refuses 400 :> Refuses 404 :> "members" :> ReqBody '[JSON] MemberAdd :> Post '[JSON] MemberSummary
-  , memberPatch :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> ReqBody '[JSON] MemberPatch :> Patch '[JSON] MemberSummary
-  , memberRemove :: mode :- Refuses 404 :> "members" :> Capture "user_id" Projects.UserId :> Delete '[JSON] NoContent
+    teamsList :: mode :- Description "List the project's teams, including the built-in everyone team. Teams group members and notification channels that monitors and dashboards alert. Open one with get_team; create one with create_team." :> "teams" :> Get '[JSON] [TeamSummary]
+  , teamGet :: mode :- Description "Get one team with its members and notification channels. Use list_teams to find ids; change it with patch_team or update_team. An unknown id returns not found." :> Refuses 404 :> "teams" :> Capture' '[Description "Which team: copy the id field of a list_teams result."] "team_id" TeamId :> Get '[JSON] TeamFull
+  , teamCreate :: mode :- Description "Create a team so monitors and dashboards can notify a group of members through shared channels. Use update_team or patch_team to change an existing one. A handle already in use is refused, so nothing is overwritten. Returns the new team." :> Refuses 400 :> "teams" :> ReqBody' '[Required, Strict, Description "{name, handle (required, e.g. backend), description, members: [user UUIDs from list_members], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamInput :> Post '[JSON] TeamFull
+  , teamUpdate :: mode :- Description "Replace a team's whole definition (PUT); omitted lists are cleared. Use patch_team to change only some fields. Returns the updated team." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "Which team: copy the id field of a list_teams result."] "team_id" TeamId :> ReqBody' '[Required, Strict, Description "Full team: {name, handle (required), description, members: [user UUIDs], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamInput :> Put '[JSON] TeamFull
+  , teamPatch :: mode :- Description "Change some of a team's fields; omitted fields keep their values, and a list given replaces the whole list. Use update_team to replace the team entirely. An unknown id returns not found." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "Which team: copy the id field of a list_teams result."] "team_id" TeamId :> ReqBody' '[Required, Strict, Description "Any of {name, handle, description, members: [user UUIDs from list_members], notify_emails, slack_channels, discord_channels, phone_numbers, pagerduty_services}."] '[JSON] TeamPatch :> Patch '[JSON] TeamFull
+  , teamDelete :: mode :- Description "Permanently delete one team; monitors and dashboards stop notifying it. For many at once use bulk_teams. The built-in everyone team cannot be deleted, and an unknown id returns not found." :> Refuses 400 :> Refuses 404 :> "teams" :> Capture' '[Description "Which team to delete: copy the id field of a list_teams result."] "team_id" TeamId :> Delete '[JSON] NoContent
+  , teamsBulk :: mode :- Description "Permanently delete many teams in one call; for one team use delete_team. The built-in everyone team is always skipped, and each id succeeds or fails on its own." :> Refuses 400 :> "teams" :> "bulk" :> ReqBody' '[Required, Strict, Description "{action: \"delete\", ids: [team UUIDs from list_teams]}."] '[JSON] (BulkAction TeamId) :> Post '[JSON] (BulkResult TeamId)
+  , membersList :: mode :- Description "List everyone with access to this project and their role. Use it to find a user_id for get_member, patch_member, remove_member or a team's members; use add_member to invite someone." :> "members" :> Get '[JSON] [MemberSummary]
+  , memberGet :: mode :- Description "Get one project member's role and profile. Use list_members to find user ids and patch_member to change the role. A user who is not a member returns not found." :> Refuses 404 :> "members" :> Capture' '[Description "Which member: copy the user_id field of a list_members result."] "user_id" Projects.UserId :> Get '[JSON] MemberSummary
+  , memberAdd :: mode :- Description "Add a user to the project by email or user id; an unknown email creates the user. Returns the new member. Undo with remove_member." :> Refuses 400 :> Refuses 404 :> "members" :> ReqBody' '[Required, Strict, Description "{email or user_id (one is required), permission: view (default), edit or admin}."] '[JSON] MemberAdd :> Post '[JSON] MemberSummary
+  , memberPatch :: mode :- Description "Change a project member's role, which takes effect on their next request. Returns the member (user_id, email, name) with the new permission." :> Refuses 404 :> "members" :> Capture' '[Description "Which member: copy the user_id field of a list_members result."] "user_id" Projects.UserId :> ReqBody' '[Required, Strict, Description "{permission: view, edit or admin}."] '[JSON] MemberPatch :> Patch '[JSON] MemberSummary
+  , memberRemove :: mode :- Description "Remove a member from the project; they lose access immediately. Re-add with add_member." :> Refuses 404 :> "members" :> Capture' '[Description "Which member: copy the user_id field of a list_members result."] "user_id" Projects.UserId :> Delete '[JSON] NoContent
   , -- Model Context Protocol endpoint (JSON-RPC; tools derived from this OpenAPI spec)
-    mcp :: mode :- "mcp" :> ReqBody '[JSON] AE.Value :> Post '[JSON] AE.Value
+    mcp :: mode :- "mcp" :> Header "Origin" Text :> Header "MCP-Protocol-Version" Text :> Header "Mcp-Method" Text :> Header "Mcp-Name" Text :> ReqBody '[RawJSON] McpBody :> UVerb 'POST '[JSON] McpResponses
   }
   deriving stock (Generic)
 
@@ -365,6 +394,12 @@ apiV1OpenApiSpec =
     .~ SecurityDefinitions (fromList [("BearerAuth", SecurityScheme (SecuritySchemeApiKey (OA.ApiKeyParams "Authorization" OA.ApiKeyHeader)) Nothing)])
       & OA.security
     .~ [OA.SecurityRequirement (fromList [("BearerAuth", [])])]
+      & (OA.components . OA.schemas %~ IOH.fromList . map (first componentName) . IOH.toList)
+      & (DataLens.template %~ \(OA.Reference r) -> OA.Reference (componentName r))
+  where
+    -- openapi3 names a parameterised schema after its type, e.g. BulkAction_(UUIDId_"issue"); component
+    -- names must match [A-Za-z0-9._-]+, and OpenAI rejects the whole MCP tool list over one that doesn't.
+    componentName = T.filter \c -> isAlphaNum c || c `elem` ("._-" :: String)
 
 
 instance HasServer api ctx => HasServer (Refuses s :> api) ctx where
@@ -383,9 +418,13 @@ type EventsSearchHandler = Projects.ProjectId -> Maybe Text -> Maybe Text -> May
 type DashboardDataHandler = Projects.ProjectId -> Dashboards.DashboardId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> [(Text, Maybe Text)] -> ATBaseCtx DashboardData
 
 
+-- | Injected: the review agent's module depends on this one.
+type ReviewHandler = Projects.ProjectId -> (Text, Text, Int) -> ATBaseCtx (Either Text ImpactReviews.Reception)
+
+
 -- API v1 server
-apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> (AE.Value -> ATBaseCtx AE.Value) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
-apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
+apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> ReviewHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
+apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
   ApiV1Routes
     { ingestionKey = apiIngestionKey principal
     , eventsSearch = queryEvents pid
@@ -408,49 +447,53 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , -- Monitors
       monitorsList = apiMonitorsList pid
     , monitorGet = apiMonitorGet pid
-    , monitorCreate = apiMonitorCreate pid
-    , monitorApply = apiMonitorApply pid
+    , monitorCreate = apiMonitorCreate who pid
+    , monitorApply = apiMonitorApply who pid
     , monitorYaml = apiMonitorYaml pid
-    , monitorUpdate = apiMonitorUpdate pid
-    , monitorPatch = apiMonitorPatch pid
-    , monitorDelete = apiMonitorDelete pid
-    , monitorToggleActive = apiMonitorToggleActive pid
-    , monitorMute = apiMonitorMute pid
-    , monitorUnmute = apiMonitorUnmute pid
-    , monitorResolve = apiMonitorResolve pid
-    , monitorBulk = apiMonitorBulk pid
+    , monitorUpdate = apiMonitorUpdate who pid
+    , monitorPatch = apiMonitorPatch who pid
+    , monitorDelete = apiMonitorDelete who pid
+    , monitorToggleActive = apiMonitorToggleActive who pid
+    , monitorMute = apiMonitorMute who pid
+    , monitorUnmute = apiMonitorUnmute who pid
+    , monitorResolve = apiMonitorResolve who pid
+    , monitorBulk = apiMonitorBulk who pid
     , eventsQuery = apiEventsQuery queryEvents pid
-    , shareLinkCreate = apiShareLinkCreate pid
+    , shareLinkCreate = apiShareLinkCreate who pid
     , -- Dashboards
       dashboardsList = apiDashboardsList pid
     , dashboardGet = apiDashboardGet pid
     , dashboardData = dashboardRenderer pid
-    , dashboardCreate = apiDashboardCreate actor pid
-    , dashboardApply = apiDashboardApply actor pid
-    , dashboardUpdate = apiDashboardUpdate pid
-    , dashboardPatch = apiDashboardPatch pid
-    , dashboardDelete = apiDashboardDelete pid
-    , dashboardDuplicate = apiDashboardDuplicate actor pid
+    , dashboardCreate = apiDashboardCreate who pid
+    , dashboardApply = apiDashboardApply who pid
+    , dashboardUpdate = apiDashboardUpdate who pid
+    , dashboardPatch = apiDashboardPatch who pid
+    , dashboardDelete = apiDashboardDelete who pid
+    , dashboardDuplicate = apiDashboardDuplicate who pid
     , dashboardStar = apiDashboardStar pid
     , dashboardUnstar = apiDashboardUnstar pid
     , dashboardYaml = apiDashboardYaml pid
     , dashboardWidgetUpsert = apiDashboardWidgetUpsert pid
     , dashboardWidgetDelete = apiDashboardWidgetDelete pid
     , dashboardWidgetsReorder = apiDashboardWidgetsReorder pid
-    , dashboardBulk = apiDashboardBulk pid
+    , dashboardBulk = apiDashboardBulk who pid
     , -- API keys
       apiKeysList = apiKeysList pid
     , apiKeyGet = apiKeyGet pid
-    , apiKeyCreate = apiKeyCreate pid
-    , apiKeyActivate = apiKeyActivate pid
-    , apiKeyDeactivate = apiKeyDeactivate pid
-    , apiKeyDelete = apiKeyDelete pid
+    , apiKeyCreate = apiKeyCreate who pid
+    , apiKeyActivate = apiKeyActivate who pid
+    , apiKeyDeactivate = apiKeyDeactivate who pid
+    , apiKeyDelete = apiKeyDelete who pid
     , -- Project, endpoints, log patterns
       meGet = apiMe pid
     , projectGet = apiProjectGet pid
-    , projectPatch = apiProjectPatch pid
+    , projectPatch = apiProjectPatch who pid
     , endpointsList = apiEndpointsList pid
     , endpointGet = apiEndpointGet pid
+    , datasetsList = apiDatasetsList pid
+    , datasetGet = apiDatasetGet pid
+    , promptsList = apiPromptsList pid
+    , promptGet = apiPromptGet pid
     , logPatternsList = apiLogPatternsList pid
     , logPatternGet = apiLogPatternGet pid
     , logPatternAck = apiLogPatternAck actor pid
@@ -465,8 +508,11 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , issuesBulk = apiIssuesBulk actor pid
     , incidentsList = apiIncidentsList pid
     , incidentGet = apiIncidentGet pid
+    , reviewRequest = apiReviewRequest askReview pid
     , auditEventsList = \source actorM before limit -> do
-        let role = case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
+        let role = case actor of
+              AgentPrincipal _ audience -> audience
+              ApiKeyPrincipal -> case principal of Authenticated{} -> PM.PAdmin; Editor{} -> PM.PEdit; APIKey{} -> PM.PView; Viewer{} -> PM.PView; DemoReader{} -> PM.PView
         visible <- Investigations.visibleConversationIds pid role $ maybe Investigations.ProjectViewer Investigations.MemberViewer (principalUser actor)
         Projects.projectActivity pid visible source actorM before (maybe 100 (max 1 . min 500) limit)
     , -- Teams + Members
@@ -479,13 +525,27 @@ apiV1Server actor principal queryEvents dashboardRenderer mcpHandler =
     , teamsBulk = apiTeamsBulk pid
     , membersList = apiMembersList pid
     , memberGet = apiMemberGet pid
-    , memberAdd = apiMemberAdd pid
-    , memberPatch = apiMemberPatch pid
-    , memberRemove = apiMemberRemove pid
+    , memberAdd = apiMemberAdd who pid
+    , memberPatch = apiMemberPatch who pid
+    , memberRemove = apiMemberRemove who pid
     , mcp = mcpHandler
     }
   where
     pid = principal.projectId
+    who = apiAuditActor actor principal
+
+
+-- | The audit log's actor for an @/api/v1@ or MCP write. A session bearer reaches here as
+-- 'ApiKeyPrincipal' with only its role, so it is named by that role.
+apiAuditActor :: ApiActor -> ApiPrincipal -> Projects.AuditActor
+apiAuditActor actor principal = maybe (Projects.ByApi viaApi) Projects.ByUser $ principalUser actor
+  where
+    viaApi = case principal of
+      APIKey _ scope -> "API key (" <> display scope <> ")"
+      Authenticated _ -> "API session (admin)"
+      Editor _ -> "API session (editor)"
+      Viewer _ -> "API session (viewer)"
+      DemoReader _ -> "Demo visitor"
 
 
 -- | Return the value or refuse with a 404 for @r@.
@@ -548,23 +608,23 @@ apiMonitorGet pid mid = ownedOr RMonitor pid =<< Monitors.queryMonitorById mid
 
 -- | Persist a monitor built from @inp@; @existingM@ carries over the fields an
 -- input can't supply (createdAt, trigger history, status).
-saveMonitor :: Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-saveMonitor pid mid existingM inp = do
+saveMonitor :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Monitors.QueryMonitor -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+saveMonitor who pid mid existingM inp = do
   when (inp.timeWindowMins <= 0) $ refuse NonPositiveTimeWindow
   now <- Time.currentTime
   mon <- either (refuse . InvalidMonitorQuery) pure $ monitorFromInput pid now mid existingM inp
-  limits <- Projects.planLimits . maybe "" (.paymentPlan) <$> Projects.projectById pid
-  whenJustM (Monitors.monitorLimitBreach limits (isNothing existingM) mon) (refuse . MonitorOverLimit)
+  whenJustM (Monitors.monitorLimitBreach existingM mon) (refuse . MonitorOverLimit)
   void $ Monitors.queryMonitorUpsert mon
+  Projects.logAuditAs who pid Projects.AEMonitorSaved (Just $ Projects.AuditTarget Projects.ATMonitor mid.toText mon.alertConfig.title) (Just $ AE.object ["created" AE..= isNothing existingM])
   apiMonitorGet pid mid
 
 
-apiMonitorCreate :: Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorCreate pid inp = UUID.genUUID >>= \uuid -> saveMonitor pid (Monitors.QueryMonitorId uuid) Nothing inp
+apiMonitorCreate :: Projects.AuditActor -> Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorCreate who pid inp = UUID.genUUID >>= \uuid -> saveMonitor who pid (Monitors.QueryMonitorId uuid) Nothing inp
 
 
-apiMonitorUpdate :: Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorUpdate pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonitor pid mid (Just existing) inp
+apiMonitorUpdate :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorUpdate who pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonitor who pid mid (Just existing) inp
 
 
 -- | Upsert keyed by alert title — the monitors-as-code analogue of
@@ -572,11 +632,11 @@ apiMonitorUpdate pid mid inp = apiMonitorGet pid mid >>= \existing -> saveMonito
 -- Lookup+insert is racy under concurrent same-title applies (no unique index
 -- on title to hang ON CONFLICT off); accepted for this human/CI-driven path —
 -- the loser just creates a duplicate to clean up.
-apiMonitorApply :: Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorApply pid inp =
+apiMonitorApply :: Projects.AuditActor -> Projects.ProjectId -> MonitorInput -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorApply who pid inp =
   Monitors.queryMonitorByTitle pid inp.title >>= \case
-    Just existing -> apiMonitorUpdate pid existing.id inp
-    Nothing -> apiMonitorCreate pid inp
+    Just existing -> apiMonitorUpdate who pid existing.id inp
+    Nothing -> apiMonitorCreate who pid inp
 
 
 -- | Inverse of 'monitorFromInput': dump a monitor as the applyable input
@@ -588,13 +648,13 @@ apiMonitorYaml pid mid = do
 
 
 -- | PATCH — merge fields into existing monitor.
-apiMonitorPatch :: Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorPatch -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorPatch pid mid patch = do
+apiMonitorPatch :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> MonitorPatch -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorPatch who pid mid patch = do
   existing <- apiMonitorGet pid mid
   let i = monitorToInput existing
       (<?) :: Maybe a -> a -> a
       (<?) = flip fromMaybe
-  saveMonitor pid mid (Just existing)
+  saveMonitor who pid mid (Just existing)
     $ MonitorInput
       { unit = patch.unit <|> i.unit
       , title = patch.title <? i.title
@@ -623,8 +683,8 @@ apiMonitorPatch pid mid patch = do
       }
 
 
-apiMonitorDelete :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx NoContent
-apiMonitorDelete pid mid = withRefetchNoContent (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BADelete Nothing [mid])
+apiMonitorDelete :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx NoContent
+apiMonitorDelete who pid mid = withRefetchNoContent (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BADelete Nothing mid)
 
 
 -- | Verify a resource belongs to the project via @fetch@, run a mutation,
@@ -640,27 +700,27 @@ withRefetchNoContent :: Applicative m => m a -> m b -> m NoContent
 withRefetchNoContent fetch mutate = fetch *> mutate $> NoContent
 
 
-apiMonitorToggleActive :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorToggleActive pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorToggleActiveById pid mid)
+apiMonitorToggleActive :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorToggleActive who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorToggleActiveById who pid mid)
 
 
-apiMonitorMute :: Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Int -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorMute pid mid durationM = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAMute durationM [mid])
+apiMonitorMute :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> Maybe Int -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorMute who pid mid durationM = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAMute durationM mid)
 
 
-apiMonitorUnmute :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorUnmute pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAUnmute Nothing [mid])
+apiMonitorUnmute :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorUnmute who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAUnmute Nothing mid)
 
 
-apiMonitorResolve :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
-apiMonitorResolve pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorsBulkUpdate pid Monitors.BAResolve Nothing [mid])
+apiMonitorResolve :: Projects.AuditActor -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATBaseCtx Monitors.QueryMonitor
+apiMonitorResolve who pid mid = withRefetch (apiMonitorGet pid mid) (Monitors.monitorAct who pid Monitors.BAResolve Nothing mid)
 
 
-apiMonitorBulk :: Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
-apiMonitorBulk pid ba =
+apiMonitorBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
+apiMonitorBulk who pid ba =
   bulkExec
     ba
-    [ (slug, count $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
+    [ (slug, count $ Projects.auditedBulk who pid (Monitors.monitorAuditEvent act) ba.ids $ Monitors.monitorsBulkUpdate pid act ba.durationMinutes qIds)
     | (slug, act) <- [("delete", Monitors.BADelete), ("activate", Monitors.BAReactivate), ("deactivate", Monitors.BADeactivate), ("mute", Monitors.BAMute), ("unmute", Monitors.BAUnmute), ("resolve", Monitors.BAResolve)]
     ]
   where
@@ -691,7 +751,7 @@ apiDashboardsList pid sortM teamIdM = do
     Just teamId -> Dashboards.selectDashboardsByTeam pid teamId
     -- Titles read A-Z; dates newest first.
     Nothing -> Dashboards.selectDashboardsSortedBy pid (bool Dashboards.Desc Dashboards.Asc (sortM == Just Dashboards.DSTitle)) (fromMaybe Dashboards.DSUpdatedAt sortM)
-  pure $ toSummary <$> ds
+  askTemplates <&> \templates -> toSummary . withCurrentTags (templateList templates) <$> ds
 
 
 apiDashboardGet :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
@@ -699,34 +759,41 @@ apiDashboardGet pid did = toFull <$> dashboardVM pid did
 
 
 dashboardVM :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx Dashboards.DashboardVM
-dashboardVM pid did = notFoundOr RDashboard =<< Dashboards.getDashboardByProjectId pid did
+dashboardVM pid did = withCurrentTags . templateList <$> askTemplates <*> (notFoundOr RDashboard =<< Dashboards.getDashboardByProjectId pid did)
 
 
 -- | Insert a new dashboard row from an input.
-insertDashboard :: Projects.ProjectId -> Projects.UserId -> UTCTime -> Dashboards.DashboardId -> Text -> Maybe [Text] -> Maybe [PM.TeamId] -> Maybe Text -> Maybe Dashboards.Dashboard -> ATBaseCtx DashboardFull
-insertDashboard pid uid now did title tags teams filePath schema = do
+insertDashboard :: Projects.AuditActor -> Projects.ProjectId -> UTCTime -> Dashboards.DashboardId -> Text -> Maybe [Text] -> Maybe [PM.TeamId] -> Maybe Text -> Maybe Dashboards.Dashboard -> ATBaseCtx DashboardFull
+insertDashboard who pid now did title tags teams filePath schema = do
   let d =
-        (Dashboards.mkDashboardVM did pid now uid)
+        (Dashboards.mkDashboardVM did pid now (creatorOf who))
           { Dashboards.schema = schema
           , Dashboards.tags = V.fromList (fromMaybe [] tags)
           , Dashboards.title = title
           , Dashboards.teams = V.fromList (fromMaybe [] teams)
           , Dashboards.filePath = filePath
           }
-  toFull <$> Dashboards.insert d
+  toFull <$> create who d
 
 
-apiDashboardCreate :: ApiActor -> Projects.ProjectId -> DashboardInput -> ATBaseCtx DashboardFull
-apiDashboardCreate principal pid inp = do
+-- | A dashboard's creator: the caller when it is a person.
+creatorOf :: Projects.AuditActor -> Projects.UserId
+creatorOf = \case
+  Projects.ByUser uid -> uid
+  Projects.ByApi _ -> Projects.systemUserId
+
+
+apiDashboardCreate :: Projects.AuditActor -> Projects.ProjectId -> DashboardInput -> ATBaseCtx DashboardFull
+apiDashboardCreate who pid inp = do
   when (T.null inp.title) $ refuse $ Required "title"
   now <- Time.currentTime
   did <- UUIDId <$> UUID.genUUID
-  insertDashboard pid (fromMaybe Projects.systemUserId $ principalUser principal) now did inp.title inp.tags inp.teams inp.filePath inp.schema
+  insertDashboard who pid now did inp.title inp.tags inp.teams inp.filePath inp.schema
 
 
 -- | Upsert keyed by file_path.
-apiDashboardApply :: ApiActor -> Projects.ProjectId -> DashboardYAMLDoc -> ATBaseCtx DashboardFull
-apiDashboardApply principal pid doc = do
+apiDashboardApply :: Projects.AuditActor -> Projects.ProjectId -> DashboardYAMLDoc -> ATBaseCtx DashboardFull
+apiDashboardApply who pid doc = do
   now <- Time.currentTime
   existingM <- Dashboards.getDashboardByFilePath pid doc.filePath
   let newTitle = fromMaybe (T.takeWhileEnd (/= '/') doc.filePath) doc.title
@@ -734,41 +801,43 @@ apiDashboardApply principal pid doc = do
     Just existing -> do
       ed <- requireEditable existing
       _ <- updateSchema ed doc.schema (Just now)
-      _ <- updateTitle ed newTitle
-      whenJust doc.tags (void . Dashboards.updateTags pid existing.id . V.fromList)
+      updateTitle who ed newTitle
+      whenJust doc.tags $ updateTags ed
       apiDashboardGet pid existing.id
     Nothing -> do
       did <- UUIDId <$> UUID.genUUID
-      insertDashboard pid (fromMaybe Projects.systemUserId $ principalUser principal) now did newTitle doc.tags doc.teams (Just doc.filePath) (Just doc.schema)
+      insertDashboard who pid now did newTitle doc.tags doc.teams (Just doc.filePath) (Just doc.schema)
 
 
-apiDashboardUpdate :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardInput -> ATBaseCtx DashboardFull
-apiDashboardUpdate pid did inp =
-  apiDashboardPatch pid did DashboardPatch{title = Just inp.title, tags = inp.tags, teams = inp.teams, filePath = inp.filePath, schema = inp.schema}
+apiDashboardUpdate :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> DashboardInput -> ATBaseCtx DashboardFull
+apiDashboardUpdate who pid did inp =
+  apiDashboardPatch who pid did DashboardPatch{title = Just inp.title, tags = inp.tags, teams = inp.teams, filePath = inp.filePath, schema = inp.schema}
 
 
-apiDashboardPatch :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardPatch -> ATBaseCtx DashboardFull
-apiDashboardPatch pid did patch = do
+apiDashboardPatch :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> DashboardPatch -> ATBaseCtx DashboardFull
+apiDashboardPatch who pid did patch = do
   vm <- dashboardVM pid did
   now <- Time.currentTime
-  when (isJust patch.title || isJust patch.schema) do
+  when (isJust patch.title || isJust patch.schema || isJust patch.tags) do
     ed <- requireEditable vm
-    whenJust patch.title $ void . updateTitle ed
+    whenJust patch.title $ updateTitle who ed
     whenJust patch.schema $ \s -> void $ updateSchema ed s (Just now)
-  whenJust patch.tags $ void . Dashboards.updateTags pid did . V.fromList
+    whenJust patch.tags $ updateTags ed
   apiDashboardGet pid did
 
 
-apiDashboardDelete :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx NoContent
-apiDashboardDelete pid did = withRefetchNoContent (apiDashboardGet pid did) (Dashboards.deleteDashboardsByIds pid (V.singleton did))
+apiDashboardDelete :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx NoContent
+apiDashboardDelete who pid did = do
+  d <- apiDashboardGet pid did
+  NoContent <$ Dashboards.deleteDashboardsByIds pid (V.singleton did) <* Projects.logAuditAs who pid Projects.AEDashboardDeleted (Just $ Projects.AuditTarget Projects.ATDashboard did.toText d.summary.title) Nothing
 
 
-apiDashboardDuplicate :: ApiActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
-apiDashboardDuplicate principal pid did = do
+apiDashboardDuplicate :: Projects.AuditActor -> Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
+apiDashboardDuplicate who pid did = do
   existing <- dashboardVM pid did
   now <- Time.currentTime
   newId <- UUIDId <$> UUID.genUUID
-  toFull <$> (Dashboards.insert =<< duplicate (fromMaybe Projects.systemUserId $ principalUser principal) now newId existing)
+  toFull <$> (create who =<< duplicate (creatorOf who) now newId existing)
 
 
 apiDashboardStar :: Projects.ProjectId -> Dashboards.DashboardId -> ATBaseCtx DashboardFull
@@ -844,30 +913,31 @@ apiKeyGet :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx A
 apiKeyGet pid kid = toApiKeySummary <$> (ownedOr RApiKey pid =<< ProjectApiKeys.getProjectApiKey kid)
 
 
-apiKeyCreate :: Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
-apiKeyCreate pid inp = do
+apiKeyCreate :: Projects.AuditActor -> Projects.ProjectId -> ApiKeyCreate -> ATBaseCtx ApiKeyCreated
+apiKeyCreate who pid inp = do
   authCtx <- ask @AuthContext
   keyUUID <- UUID.genUUID
   encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 authCtx.config.apiKeyEncryptionSecretKey keyUUID
   k <- ProjectApiKeys.newProjectApiKeys pid keyUUID inp.title (fromMaybe ScopeFull inp.scope) encryptedKeyB64
   ProjectApiKeys.insertProjectApiKey k
+  Projects.logAuditAs who pid Projects.AEApiKeyCreated Nothing (Just $ AE.object ["key_title" AE..= inp.title, "scope" AE..= k.keyScope])
   pure ApiKeyCreated{summary = toApiKeySummary k, key = encryptedKeyB64}
 
 
-apiKeyActivate :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
-apiKeyActivate pid kid = withRefetch (apiKeyGet pid kid) (ProjectApiKeys.activateApiKey kid)
+apiKeyActivate :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
+apiKeyActivate who pid kid = withRefetch (apiKeyGet pid kid) (ProjectApiKeys.activateApiKey kid <* auditKey who pid Projects.AEApiKeyActivated kid)
 
 
-apiKeyDeactivate :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
-apiKeyDeactivate pid kid = do
-  s <- apiKeyGet pid kid
-  _ <- revokeKey kid
-  -- getProjectApiKey filters to active keys, so return pre-fetched summary with active=False
-  pure $ s & #active .~ False
+apiKeyDeactivate :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ApiKeySummary
+apiKeyDeactivate who pid kid = withRefetch (apiKeyGet pid kid) (revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid)
 
 
-apiKeyDelete :: Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx NoContent
-apiKeyDelete pid kid = withRefetchNoContent (apiKeyGet pid kid) (revokeKey kid)
+apiKeyDelete :: Projects.AuditActor -> Projects.ProjectId -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx NoContent
+apiKeyDelete who pid kid = withRefetchNoContent (apiKeyGet pid kid) (revokeKey kid <* auditKey who pid Projects.AEApiKeyRevoked kid)
+
+
+auditKey :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> ProjectApiKeys.ProjectApiKeyId -> ATBaseCtx ()
+auditKey who pid event kid = Projects.logAuditAs who pid event Nothing (Just $ AE.object ["key_id" AE..= kid])
 
 
 -- | Revoking in the database alone left the key authenticating from 'projectKeyCache' for up
@@ -884,9 +954,9 @@ apiEventsQuery queryEvents pid q = queryEvents pid q.query q.since q.from q.to q
 
 
 -- | Bulk action: currently supports "delete".
-apiDashboardBulk :: Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
-apiDashboardBulk pid ba =
-  bulkExec ba [("delete", count $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
+apiDashboardBulk :: Projects.AuditActor -> Projects.ProjectId -> BulkAction UUID.UUID -> ATBaseCtx (BulkResult UUID.UUID)
+apiDashboardBulk who pid ba =
+  bulkExec ba [("delete", count $ Projects.auditedBulk who pid Projects.AEDashboardDeleted ba.ids $ Dashboards.deleteDashboardsByIds pid (V.fromList $ UUIDId <$> ba.ids))]
 
 
 -- | Payload for POST /share. event_type defaults to "request" (log/span also accepted).
@@ -912,14 +982,41 @@ data ShareLinkCreated = ShareLinkCreated
   deriving (ToSchema) via SnakeSchema ShareLinkCreated
 
 
-apiShareLinkCreate :: Projects.ProjectId -> ShareLinkCreate -> ATBaseCtx ShareLinkCreated
-apiShareLinkCreate pid req = do
+apiShareLinkCreate :: Projects.AuditActor -> Projects.ProjectId -> ShareLinkCreate -> ATBaseCtx ShareLinkCreated
+apiShareLinkCreate who pid req = do
   authCtx <- ask @AuthContext
   _ <- notFoundOr REvent =<< Telemetry.otelRecordByProjectAndId pid req.eventCreatedAt req.eventId
   shareId <- UUID.genUUID
   ShareEvents.createShareLink shareId pid req.eventId (fromMaybe ShareEvents.ShareRequest req.eventType) req.eventCreatedAt
+  Projects.logAuditAs who pid Projects.AEShareLinkCreated (Just $ Projects.AuditTarget Projects.ATShareLink (UUID.toText shareId) (UUID.toText req.eventId)) Nothing
   let url = hostPath authCtx.config.hostUrl $ "share/r/" <> UUID.toText shareId
   pure ShareLinkCreated{id = shareId, url}
+
+
+newtype ReviewAsk = ReviewAsk {pullRequest :: Text}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake ReviewAsk
+  deriving (ToSchema) via SnakeSchema ReviewAsk
+
+
+data ReviewAsked = ReviewAsked {status :: Text, url :: Text}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake ReviewAsked
+  deriving (ToSchema) via SnakeSchema ReviewAsked
+
+
+apiReviewRequest :: ReviewHandler -> Projects.ProjectId -> ReviewAsk -> ATBaseCtx ReviewAsked
+apiReviewRequest askReview pid req = do
+  authCtx <- ask @AuthContext
+  target <- maybe (refuse $ InvalidRequest "pull_request must be a GitHub pull request URL or owner/repo#number") pure $ ImpactReviews.parsePullRequest req.pullRequest
+  status <-
+    askReview pid target >>= \case
+      Left err -> refuse $ InvalidRequest err
+      Right ImpactReviews.RunQueued -> pure "queued"
+      Right ImpactReviews.JoinedRun -> pure "already_queued"
+      Right ImpactReviews.NotReviewable -> refuse $ InvalidRequest "Only an open pull request can be reviewed"
+      Right ImpactReviews.Unmapped -> refuse $ InvalidRequest "Connect this repository to a service in Monoscope first"
+  pure ReviewAsked{status, url = hostPath authCtx.config.hostUrl $ urls.codeMappingsSettings pid Nothing}
 
 
 toProjectFull :: Projects.Project -> [Text] -> ProjectFull
@@ -967,11 +1064,12 @@ apiProjectGet pid = do
 
 
 -- | Partial update: only provided fields change. 0 rows affected ⇒ 404.
-apiProjectPatch :: Projects.ProjectId -> Projects.ProjectPatch -> ATBaseCtx ProjectFull
-apiProjectPatch pid patch = do
+apiProjectPatch :: Projects.AuditActor -> Projects.ProjectId -> Projects.ProjectPatch -> ATBaseCtx ProjectFull
+apiProjectPatch who pid patch = do
   now <- Time.currentTime
   n <- Projects.patchProjectSettings pid patch now
   when (n == 0) $ refuse $ NotFound RProject
+  Projects.logAuditAs who pid Projects.AEProjectUpdated Nothing Nothing
   apiProjectGet pid
 
 
@@ -1002,6 +1100,27 @@ apiEndpointGet :: Projects.ProjectId -> Endpoints.EndpointId -> ATBaseCtx Endpoi
 apiEndpointGet pid eid = do
   e <- notFoundOr REndpoint =<< Endpoints.getEndpointById pid eid
   pure EndpointFull{summary = endpointToSummary e, urlParams = e.urlParams, createdAt = e.createdAt, updatedAt = e.updatedAt}
+
+
+apiDatasetsList :: Projects.ProjectId -> ATBaseCtx [DatasetSummary]
+apiDatasetsList pid = map (\d -> DatasetSummary{name = d.name, cases = d.cases, updatedAt = d.updatedAt}) <$> Library.datasets pid Nothing
+
+
+apiDatasetGet :: Projects.ProjectId -> Text -> ATBaseCtx DatasetExport
+apiDatasetGet pid name = do
+  dataset <- notFoundOr RDataset =<< Library.datasetByName pid name
+  exportDataset name <$> Library.datasetCases Nothing dataset.id
+
+
+apiPromptsList :: Projects.ProjectId -> ATBaseCtx [PromptSummary]
+apiPromptsList pid = map (\p -> PromptSummary{name = p.name, liveVersion = p.live, latestVersion = p.latest, updatedAt = p.updatedAt}) <$> Library.prompts pid Nothing
+
+
+apiPromptGet :: Projects.ProjectId -> Text -> Maybe Int32 -> ATBaseCtx PromptTemplate
+apiPromptGet pid name versionM = do
+  prompt <- notFoundOr RPrompt =<< Library.promptByName pid name
+  v <- notFoundOr RPrompt . listToMaybe =<< Library.promptVersions prompt.id (Just $ fromMaybe prompt.live versionM)
+  pure PromptTemplate{name, version = v.version, live = v.version == prompt.live, template = v.template, variables = Library.templateVariables v.template, note = v.note, createdAt = v.createdAt}
 
 
 logPatternToSummary :: LogPatterns.LogPattern -> LogPatternSummary
@@ -1134,7 +1253,7 @@ fetchIssue pid iid = notFoundOr RIssue =<< Issues.selectIssueById pid iid
 apiIssueGet :: Projects.ProjectId -> Issues.IssueId -> ATBaseCtx IssueApiFull
 apiIssueGet pid iid = do
   i <- fetchIssue pid iid >>= enrichIssue pid
-  activity <- map (\entry -> IssueApiActivity (show entry.event) entry.createdBy entry.createdAt) <$> Issues.selectIssueActivity pid iid
+  activity <- map (\entry -> IssueApiActivity (case entry.event of Issues.Lifecycle e -> display e; Issues.Episode k -> "episode:" <> display k) entry.createdBy entry.createdAt) <$> Issues.selectIssueActivity pid iid
   pure IssueApiFull{summary = issueToSummary i, recommendedAction = i.recommendedAction, migrationComplexity = i.migrationComplexity, issueData = coerce i.issueData, activity}
 
 
@@ -1332,7 +1451,7 @@ phonesE164 ns = case Notify.partitionPhones ns of
 
 
 assertDiscordChannelsOwned :: Projects.ProjectId -> [Text] -> ATBaseCtx ()
-assertDiscordChannelsOwned pid ids = ask @AuthContext >>= \ctx -> foreignDiscordChannels ctx.config.discordBotToken pid ids >>= \unbound -> unless (null unbound) $ refuse $ InvalidRequest $ "Not a channel of this project's Discord server: " <> T.intercalate ", " unbound
+assertDiscordChannelsOwned pid ids = ask @AuthContext >>= \ctx -> foreignDiscordChannels ctx.config.discordBotToken pid ids >>= traverse_ (refuse . InvalidRequest . refusalMessage)
 
 
 apiTeamCreate :: Projects.ProjectId -> TeamInput -> ATBaseCtx TeamFull
@@ -1418,8 +1537,8 @@ apiMemberGet pid uid = toMemberSummary <$> fetchMemberByUserId pid uid
 
 -- | Add a member by email or user_id. Email lookup creates a stub user if no
 -- matching row exists (mirrors the HTML manage-members flow).
-apiMemberAdd :: Projects.ProjectId -> MemberAdd -> ATBaseCtx MemberSummary
-apiMemberAdd pid req = do
+apiMemberAdd :: Projects.AuditActor -> Projects.ProjectId -> MemberAdd -> ATBaseCtx MemberSummary
+apiMemberAdd who pid req = do
   uid <- case (req.userId, req.email) of
     (Just u, _) -> u <$ (notFoundOr RUser =<< Projects.userById u)
     (Nothing, Just e) ->
@@ -1428,20 +1547,26 @@ apiMemberAdd pid req = do
       refuse MemberIdentityMissing
   _ <- PM.insertProjectMembers [PM.CreateProjectMembers{projectId = pid, userId = uid, permission = fromMaybe PM.PView req.permission}]
   Jobs.insertJob $ Jobs.SlackConnectSync pid False
+  auditMember who pid Projects.AEMemberAdded uid ["permission" AE..= fromMaybe PM.PView req.permission]
   apiMemberGet pid uid
 
 
-apiMemberPatch :: Projects.ProjectId -> Projects.UserId -> MemberPatch -> ATBaseCtx MemberSummary
-apiMemberPatch pid uid p = do
+apiMemberPatch :: Projects.AuditActor -> Projects.ProjectId -> Projects.UserId -> MemberPatch -> ATBaseCtx MemberSummary
+apiMemberPatch who pid uid p = do
   m <- fetchMemberByUserId pid uid
   PM.updateProjectMembersPermissons [(m.id, p.permission)]
+  auditMember who pid Projects.AEMemberPermissionChanged uid ["permission" AE..= p.permission]
   apiMemberGet pid uid
 
 
-apiMemberRemove :: Projects.ProjectId -> Projects.UserId -> ATBaseCtx NoContent
-apiMemberRemove pid uid = do
+apiMemberRemove :: Projects.AuditActor -> Projects.ProjectId -> Projects.UserId -> ATBaseCtx NoContent
+apiMemberRemove who pid uid = do
   m <- fetchMemberByUserId pid uid
-  NoContent <$ PM.softDeleteProjectMembers (m.id :| [])
+  NoContent <$ PM.softDeleteProjectMembers (m.id :| []) <* auditMember who pid Projects.AEMemberRemoved uid []
+
+
+auditMember :: Projects.AuditActor -> Projects.ProjectId -> Projects.AuditEvent -> Projects.UserId -> [AET.Pair] -> ATBaseCtx ()
+auditMember who pid event uid = Projects.logAuditAs who pid event Nothing . Just . AE.object . (("user_id" AE..= uid) :)
 
 
 -- | GET /api/v1/facets — return the precomputed facet summary for a project.

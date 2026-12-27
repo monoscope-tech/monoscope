@@ -57,6 +57,7 @@ module Pkg.Git (
   DeploymentEvidence (..),
   DeploymentReadError (..),
   EvidencePage (..),
+  DeploymentFilter (..),
   listDeployments,
   PullRequest (..),
   CommitRef (..),
@@ -72,20 +73,30 @@ module Pkg.Git (
   PublicationPullRequest (..),
   OpenPullRequest (..),
   githubJson,
+  createIssue,
+  setIssueClosed,
   PullNumber (..),
   getRepositoryAccess,
   getPublicationPullRequest,
   listOpenPullRequests,
+  openPullRequestsPage,
   getPullRequest,
   getPullRequestFiles,
   filesBetween,
   descends,
+  deploymentAnchor,
   BranchComparison,
   advanced,
   listPullRequestComments,
   CommentThread (..),
   CommentAuthor (..),
   publishPullRequestComment,
+  CheckRun (..),
+  CheckStatus (..),
+  CheckConclusion (..),
+  publishCheckRun,
+  failedChecks,
+  CommentTarget (..),
   reactToComment,
   canWrite,
   ConfigurationPullRequest (..),
@@ -94,7 +105,10 @@ module Pkg.Git (
   publishPullRequest,
   editPullRequest,
   PullRequestEdit (..),
+  Label (..),
   addLabels,
+  removeLabel,
+  labelsOn,
 
   -- * Webhooks
   WebhookReq (..),
@@ -113,6 +127,7 @@ import Data.Aeson.Lens (AsValue, key, values, _Bool, _Integer, _String)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.Char (isAlphaNum)
+import Data.Effectful.AgentWorkspace qualified as Workspace (revisionText)
 import Data.Effectful.Wreq qualified as W
 import Data.Text qualified as T
 import Data.Time (UTCTime)
@@ -527,8 +542,7 @@ encPath = T.intercalate "/" . map enc . T.splitOn "/"
 -- "projects/acme%2Fplatform%2Fcheckout"
 repoSegment :: GitHost -> RepoRef -> Text
 repoSegment h r = case h of
-  GitHub -> "repos/" <> enc r.owner <> "/" <> enc r.repo
-  Gitea -> "repos/" <> enc r.owner <> "/" <> enc r.repo
+  GitHub; Gitea -> "repos/" <> enc r.owner <> "/" <> enc r.repo
   Bitbucket -> "repositories/" <> enc r.owner <> "/" <> enc r.repo
   GitLab -> "projects/" <> enc (r.owner <> "/" <> r.repo)
 
@@ -682,6 +696,8 @@ data PullRequest = PullRequest
   , body :: Maybe Text
   , merged :: Maybe Bool
   , mergeCommitSha :: Maybe Text
+  , mergedAt :: Maybe UTCTime
+  , user :: Maybe CommentAuthor
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequest
@@ -691,9 +707,10 @@ data PullRequestFile = PullRequestFile
   { filename :: Text
   , status :: Text
   , patch :: Maybe Text
+  , previousFilename :: Maybe Text
   }
   deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake PullRequestFile
 
 
 data PullRequestComment = PullRequestComment
@@ -715,6 +732,8 @@ newtype CommentAuthor = CommentAuthor {login :: Text}
 
 -- | A pull request's conversation, or the review comments attached to diff lines.
 data CommentThread = Conversation | Inline
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data Visibility = Public | Private | Internal
@@ -758,7 +777,7 @@ data PublicationPullRequest = PublicationPullRequest {number :: Word64, htmlUrl 
   deriving (AE.FromJSON) via DAE.Snake PublicationPullRequest
 
 
-data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor}
+data OpenPullRequest = OpenPullRequest {number :: Word64, title :: Text, body :: Maybe Text, htmlUrl :: Text, head :: CommitRef, user :: Maybe CommentAuthor, draft :: Maybe Bool}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake OpenPullRequest
 
@@ -772,7 +791,11 @@ getPublicationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> 
 
 
 listOpenPullRequests :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [OpenPullRequest])
-listOpenPullRequests conn repo = paginate 100 \page -> githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
+listOpenPullRequests conn repo = paginate 100 $ openPullRequestsPage conn repo
+
+
+openPullRequestsPage :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [OpenPullRequest])
+openPullRequestsPage conn repo page = githubJson conn repo ("/pulls?state=open&per_page=100&page=" <> show page)
 
 
 getPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text PullRequest)
@@ -796,20 +819,62 @@ newtype CommitComparison = CommitComparison {files :: [PullRequestFile]}
 
 -- | Whether @to@ still contains @from@, i.e. the branch only moved forward from it.
 descends :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text Bool)
-descends conn repo from to = fmap advanced <$> githubJson @BranchComparison conn repo ("/compare/" <> from <> "..." <> to <> "?per_page=1")
+descends conn repo from to = fmap advanced <$> compareRevisions conn repo from to
 
 
-newtype BranchComparison = BranchComparison {status :: Text}
-  deriving stock (Generic)
-  deriving anyclass (AE.FromJSON)
+-- A prebuilt PR head may be a sibling of its squash. Check branch ancestry
+-- from the merge in that case, and run any replay on the observed revision.
+deploymentAnchor :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Text -> Eff es (Either Text (Maybe Text))
+deploymentAnchor conn repo merged reviewed observed
+  | merged == observed = pure $ Right $ Just merged
+  | otherwise = fmap anchor <$> compareRevisions conn repo merged observed
+  where
+    anchor c
+      | advanced c = Just observed
+      | reviewed == observed && c == SameBuild merged observed = Just merged
+      | otherwise = Nothing
+
+
+compareRevisions :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text BranchComparison)
+compareRevisions conn repo from to = githubJson conn repo ("/compare/" <> from <> "..." <> to <> "?per_page=1")
+
+
+data BranchComparison = Forward | SameBuild Text Text | OtherHistory
+  deriving stock (Eq)
+
+
+instance AE.FromJSON BranchComparison where
+  parseJSON = AE.withObject "Branch comparison" \o -> do
+    status <- o AE..: "status"
+    case status :: Text of
+      "ahead"; "identical" -> pure Forward
+      "diverged" -> siblings o <|> pure OtherHistory
+      _ -> pure OtherHistory
+    where
+      single obj field = do
+        [item] :: [AE.Object] <- obj AE..: field
+        pure item
+      objectId obj = Workspace.revisionText <$> obj AE..: "sha"
+      build obj = do
+        revision <- objectId obj
+        parent <- single obj "parents" >>= objectId
+        tree <- obj AE..: "commit" >>= (AE..: "tree") >>= objectId
+        pure (revision, (parent, tree))
+      siblings obj = do
+        1 :: Int <- obj AE..: "ahead_by"
+        1 :: Int <- obj AE..: "behind_by"
+        (base, a) <- obj AE..: "base_commit" >>= build
+        (tip, b) <- single obj "commits" >>= build
+        guard $ a == b
+        pure $ SameBuild base tip
 
 
 advanced :: BranchComparison -> Bool
-advanced c = c.status `elem` ["ahead", "identical"]
+advanced = (== Forward)
 
 
 listPullRequestComments :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int -> Eff es (Either Text [PullRequestComment])
-listPullRequestComments conn repo thread number = paginate 100 \page -> githubJson conn repo ((case thread of Conversation -> "/issues/"; Inline -> "/pulls/") <> show number <> "/comments?per_page=100&page=" <> show page)
+listPullRequestComments conn repo thread number = paginate 100 \page -> githubJson conn repo (commentResource thread <> show number <> "/comments?per_page=100&page=" <> show page)
 
 
 githubJson :: (AE.FromJSON a, W.HTTP :> es) => GitConn -> RepoRef -> Text -> Eff es (Either Text a)
@@ -829,6 +894,87 @@ publishPullRequestComment conn repo number commentId body
       pure $ result >>= fmap (.id) . first (const "GitHub did not return a comment ID") . AE.eitherDecode @GitHubObjectId . (^. W.responseBody)
 
 
+data CreatedIssue = CreatedIssue {number :: Int, htmlUrl :: Text}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CreatedIssue
+
+
+-- | Open a GitHub issue, returning its number and page.
+createIssue :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Text -> Eff es (Either Text (Int, Text))
+createIssue conn repo title body
+  | conn.host /= GitHub = pure $ Left "Issues require GitHub"
+  | otherwise =
+      tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/issues") $ AE.object ["title" AE..= title, "body" AE..= body])
+        <&> (>>= bimap toText (\issue -> (issue.number, issue.htmlUrl)) . AE.eitherDecode @CreatedIssue . (^. W.responseBody))
+
+
+-- | Close a GitHub issue as completed, or open it again. Setting the state it already has changes nothing.
+setIssueClosed :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Bool -> Eff es (Either Text ())
+setIssueClosed conn repo number closed =
+  void <$> tryHttp (W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number)) $ AE.object ["state" AE..= bool @Text "open" "closed" closed, "state_reason" AE..= bool @Text "reopened" "completed" closed])
+
+
+data CommitChecks = CommitChecks {totalCount :: Int, checkRuns :: [CommitCheck]}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CommitChecks
+
+
+newtype CheckApp = CheckApp {slug :: Maybe Text}
+  deriving stock (Generic)
+  deriving anyclass (AE.FromJSON)
+
+
+data CommitCheck = CommitCheck {headSha :: Text, name :: Text, status :: Text, conclusion :: Maybe Text, app :: Maybe CheckApp}
+  deriving stock (Generic)
+  deriving (AE.FromJSON) via DAE.Snake CommitCheck
+
+
+-- Ignore a partial, superseded or still-running suite. Never ingest CI logs.
+failedChecks :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text [Text])
+failedChecks conn repo = do
+  response <- githubJson @CommitChecks conn repo ("/commits/" <> enc repo.ref <> "/check-runs?per_page=100&filter=latest")
+  pure do
+    suite <- response
+    unless (suite.totalCount == length suite.checkRuns && all (\job -> job.headSha == repo.ref && job.status == "completed" && isJust job.conclusion) suite.checkRuns) $ Left "Waiting for a complete check suite"
+    pure $ take 5 [T.take 120 $ T.filter (>= ' ') job.name | job <- suite.checkRuns, (job.app >>= (.slug)) == Just "github-actions", Just conclusion <- [job.conclusion], conclusion `elem` ["failure", "timed_out"]]
+
+
+data CheckConclusion = CheckSuccess | CheckFailure | CheckNeutral
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "Check" CheckConclusion
+
+
+-- | 'StopPending' ends only a check still running; 'Reopen' restarts only one already concluded.
+data CheckStatus = CheckRunning | CheckDone CheckConclusion | StopPending CheckConclusion | Reopen
+  deriving stock (Eq, Show)
+
+
+-- | A GitHub check run on the ref's commit. @externalId@ finds it again, so every update of one run edits one check.
+data CheckRun = CheckRun {name :: Text, externalId :: Text, detailsUrl :: Maybe Text, status :: CheckStatus, title :: Text, summary :: Text}
+  deriving stock (Eq, Show)
+
+
+publishCheckRun :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> CheckRun -> Eff es (Either Text ())
+publishCheckRun conn repo appId check = runExceptT do
+  found <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref <> "/check-runs?per_page=100&filter=all&app_id=" <> show appId <> "&check_name=" <> enc check.name)
+  let (applies, fields) = case check.status of
+        CheckRunning -> (const True, running)
+        CheckDone conclusion -> (const True, completed conclusion)
+        StopPending conclusion -> ((== Just "in_progress"), completed conclusion)
+        Reopen -> ((== Just "completed"), running)
+      running = ["status" AE..= ("in_progress" :: Text)]
+      completed conclusion = ["status" AE..= ("completed" :: Text), "conclusion" AE..= conclusion]
+      payload extra =
+        AE.object
+          $ ["name" AE..= check.name, "external_id" AE..= check.externalId, "output" AE..= AE.object ["title" AE..= T.take 255 check.title, "summary" AE..= T.take 65000 check.summary]]
+          <> ["details_url" AE..= link | Just link <- [check.detailsUrl]]
+          <> fields
+          <> extra
+  ExceptT $ tryHttp case [(i, c ^? key "status" . _String) | c <- found ^.. key "check_runs" . values, c ^? key "external_id" . _String == Just check.externalId, Just i <- [c ^? key "id" . _Integer]] of
+    (existing, remoteStatus) : _ -> when (applies remoteStatus) $ void $ W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/check-runs/" <> show existing)) (payload [])
+    [] -> when (applies Nothing) $ void $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/check-runs") (payload ["head_sha" AE..= repo.ref])
+
+
 newtype CollaboratorPermission = CollaboratorPermission {permission :: Text}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
@@ -841,11 +987,19 @@ canWrite conn repo login
   | otherwise = fmap ((`elem` ["admin", "maintain", "write"]) . (.permission)) <$> githubJson @CollaboratorPermission conn repo ("/collaborators/" <> login <> "/permission")
 
 
--- | Acknowledge a comment with a reaction, e.g. @eyes@ when an ask is queued.
-reactToComment :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> Text -> Eff es (Either Text ())
-reactToComment conn repo commentId content
+data CommentTarget = Comment CommentThread Int64 | SubmittedReview Int64
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
+
+
+reactToComment :: W.HTTP :> es => GitConn -> RepoRef -> CommentThread -> Int64 -> Text -> Eff es (Either Text ())
+reactToComment conn repo thread cid content
   | conn.host /= GitHub = pure $ Left "Pull request reviews require GitHub"
-  | otherwise = void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/comments/" <> show commentId <> "/reactions")) (AE.object ["content" AE..= content]))
+  | otherwise = void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo $ commentResource thread <> "comments/" <> show cid <> "/reactions") (AE.object ["content" AE..= content]))
+
+
+commentResource :: CommentThread -> Text
+commentResource = \case Conversation -> "/issues/"; Inline -> "/pulls/"
 
 
 data ConfigurationPullRequest = ConfigurationPullRequest
@@ -862,10 +1016,38 @@ getConfigurationPullRequest :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff 
 getConfigurationPullRequest conn repo number = githubJson conn repo ("/pulls/" <> show number)
 
 
--- | Adds labels to an issue or pull request, creating any the repository lacks.
-addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Text] -> Eff es (Either Text ())
-addLabels conn repo number labels =
-  void <$> tryHttp (W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) (AE.object ["labels" AE..= labels]))
+-- | A label as a repository defines it: a hex color without its @#@, and what it means.
+data Label = Label {name :: Text, color :: Text, description :: Text}
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.ToJSON)
+
+
+-- | The color GitHub gives a label it creates because an issue was given one the repository lacks.
+unstyled :: Text
+unstyled = "ededed"
+
+
+-- | Adds labels to an issue or pull request, defining those the repository lacks and coloring those it has
+-- in GitHub's default gray. A color someone chose is kept.
+addLabels :: W.HTTP :> es => GitConn -> RepoRef -> Int -> [Label] -> Eff es (Either Text ())
+addLabels _ _ _ [] = pure $ Right ()
+addLabels conn repo number labels = runExceptT do
+  for_ labels \label -> do
+    let at = "/labels/" <> enc label.name
+        endpoint = toString . repoUrl conn repo
+    lift (githubJson @AE.Value conn repo at) >>= \case
+      Left _ -> void $ ExceptT $ tryHttp $ W.postWith (gitOpts conn) (endpoint "/labels") $ AE.toJSON label
+      Right found -> when (found ^? key "color" . _String == Just unstyled && label.color /= unstyled) $ void $ ExceptT $ tryHttp $ W.patchWith (gitOpts conn) (endpoint at) $ AE.toJSON label
+  void $ ExceptT $ tryHttp $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels")) $ AE.object ["labels" AE..= map (.name) labels]
+
+
+removeLabel :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Text -> Eff es (Either Text ())
+removeLabel conn repo number name = void <$> tryHttp (W.deleteWith (gitOpts conn) (toString $ repoUrl conn repo ("/issues/" <> show number <> "/labels/" <> enc name)))
+
+
+-- | The names of the labels an issue or pull request carries.
+labelsOn :: W.HTTP :> es => GitConn -> RepoRef -> Int -> Eff es (Either Text [Text])
+labelsOn conn repo number = fmap (\found -> (found :: AE.Value) ^.. values . key "name" . _String) <$> githubJson conn repo ("/issues/" <> show number <> "/labels?per_page=100")
 
 
 -- | The pull request fields an edit sets; the rest stay as they are.
@@ -1003,13 +1185,16 @@ getJson :: (AE.FromJSON a, W.HTTP :> es) => GitConn -> Text -> Eff es (Either De
 getJson conn endpoint = (first DeploymentRequestFailed >=> first (InvalidDeploymentResponse . toText) . AE.eitherDecode) <$> get_ conn endpoint
 
 
+data DeploymentFilter = InEnvironment Text | AtRevision Text
+
+
 -- | GitHub deployment requests plus reported execution states. A status lookup
 -- failure stays explicit for its deployment; it is not an empty successful history.
-listDeployments :: W.HTTP :> es => GitConn -> RepoRef -> Maybe Text -> Eff es (Either DeploymentReadError (EvidencePage DeploymentEvidence))
-listDeployments conn repo environment
+listDeployments :: W.HTTP :> es => GitConn -> RepoRef -> Maybe DeploymentFilter -> Eff es (Either DeploymentReadError (EvidencePage DeploymentEvidence))
+listDeployments conn repo scope
   | conn.host /= GitHub = pure $ Left $ UnsupportedDeploymentHost conn.host
   | otherwise = runExceptT do
-      deployments <- ExceptT $ getJson @[Deployment] conn $ repoUrl conn repo ("/deployments?per_page=5" <> foldMap (("&environment=" <>) . enc) environment)
+      deployments <- ExceptT $ getJson @[Deployment] conn $ repoUrl conn repo ("/deployments?per_page=5" <> foldMap (\case InEnvironment name -> "&environment=" <> enc name; AtRevision commit -> "&sha=" <> enc commit) scope)
       evidence <- lift $ forM (take 5 deployments) \deployment -> do
         let requestUrl = repoUrl conn repo ("/deployments/" <> show deployment.id)
         statuses <- getJson @[DeploymentStatus] conn (requestUrl <> "/statuses?per_page=10")
@@ -1091,8 +1276,7 @@ fetchTree conn r prefix = runExceptT do
 -- the source that threw and the source as it is today.
 fetchFile :: W.HTTP :> es => GitConn -> RepoRef -> Text -> Eff es (Either Text ByteString)
 fetchFile conn r path = case conn.host of
-  GitHub -> contents
-  Gitea -> contents
+  GitHub; Gitea -> contents
   GitLab -> raw <$> get_ conn (repoUrl conn r ("/repository/files/" <> enc path <> "/raw?ref=" <> enc r.ref))
   Bitbucket -> raw <$> get_ conn (repoUrl conn r ("/src/" <> enc r.ref <> "/" <> encPath path))
   where
@@ -1116,8 +1300,7 @@ fetchFile conn r path = case conn.host of
 pushFile :: W.HTTP :> es => GitConn -> RepoRef -> Text -> ByteString -> Maybe Text -> Text -> Eff es (Either Text (Text, Text))
 pushFile conn r path content existingSha message = runExceptT do
   shaM <- ExceptT $ case conn.host of
-    GitHub -> contentsPut
-    Gitea -> contentsPut
+    GitHub; Gitea -> contentsPut
     GitLab ->
       noSha
         $ maybe W.postWith (const W.putWith) existingSha (gitOpts conn) (toString $ repoUrl conn r ("/repository/files/" <> enc path))
@@ -1151,9 +1334,7 @@ listRepos conn = case conn.host of
 listTokenRepos :: W.HTTP :> es => GitConn -> Eff es (Either Text [GitRepo])
 listTokenRepos conn = case conn.host of
   GitHub -> pagedJson conn 100 (toListOf values) (parseRepository conn.host) \p -> url conn ("user/repos?per_page=100&page=" <> show p)
-  GitLab -> listRepos conn
-  Gitea -> listRepos conn
-  Bitbucket -> listRepos conn
+  GitLab; Gitea; Bitbucket -> listRepos conn
 
 
 fetchRepository :: W.HTTP :> es => GitConn -> RepoRef -> Eff es (Either Text GitRepo)
@@ -1168,8 +1349,7 @@ parseRepository host v = do
   let private = case host of
         GitLab -> v ^? key "visibility" . _String /= Just "public"
         Bitbucket -> v ^? key "is_private" . _Bool == Just True
-        GitHub -> v ^? key "private" . _Bool == Just True
-        Gitea -> v ^? key "private" . _Bool == Just True
+        GitHub; Gitea -> v ^? key "private" . _Bool == Just True
   pure $ GitRepo full name private (fromMaybe "main" $ branchOf host v)
 
 
@@ -1186,9 +1366,7 @@ fetchDefaultBranch conn r = get_ conn (repoUrl conn r "") <&> (>>= maybeToRight 
 branchOf :: AsValue v => GitHost -> v -> Maybe Text
 branchOf h v = case h of
   Bitbucket -> v ^? key "mainbranch" . key "name" . _String
-  GitHub -> dflt
-  Gitea -> dflt
-  GitLab -> dflt
+  GitHub; Gitea; GitLab -> dflt
   where
     dflt = v ^? key "default_branch" . _String
 
@@ -1236,8 +1414,7 @@ isPushEvent :: GitHost -> Maybe Text -> Bool
 isPushEvent h = (== Just expected)
   where
     expected = case h of
-      GitHub -> "push"
-      Gitea -> "push"
+      GitHub; Gitea -> "push"
       GitLab -> "Push Hook"
       Bitbucket -> "repo:push"
 
@@ -1259,9 +1436,7 @@ isPushEvent h = (== Just expected)
 parseWebhookRepo :: GitHost -> ByteString -> Maybe Text
 parseWebhookRepo h raw = case h of
   GitLab -> raw ^? key "project" . key "path_with_namespace" . _String
-  GitHub -> full
-  Gitea -> full
-  Bitbucket -> full
+  GitHub; Gitea; Bitbucket -> full
   where
     full = raw ^? key "repository" . key "full_name" . _String
 
@@ -1293,8 +1468,7 @@ parseWebhookRepo h raw = case h of
 -- Nothing
 parseWebhookRevision :: GitHost -> ByteString -> Maybe Text
 parseWebhookRevision h raw = mfilter (T.any (/= '0')) $ case h of
-  GitHub -> after
-  Gitea -> after
+  GitHub; Gitea -> after
   GitLab -> raw ^? key "checkout_sha" . _String
   Bitbucket -> raw ^? key "push" . key "changes" . values . key "new" . key "target" . key "hash" . _String
   where
@@ -1309,9 +1483,7 @@ parseWebhookRevision h raw = mfilter (T.any (/= '0')) $ case h of
 -- True
 webhookTargetsBranch :: GitHost -> Text -> ByteString -> Bool
 webhookTargetsBranch host branch body = case host of
-  GitHub -> ref == Just ("refs/heads/" <> branch)
-  Gitea -> ref == Just ("refs/heads/" <> branch)
-  GitLab -> ref == Just ("refs/heads/" <> branch)
+  GitHub; Gitea; GitLab -> ref == Just ("refs/heads/" <> branch)
   Bitbucket -> branch `elem` (body ^.. key "push" . key "changes" . values . key "new" . key "name" . _String)
   where
     ref = body ^? key "ref" . _String
@@ -1379,8 +1551,7 @@ webhookTargetsBranch host branch body = case host of
 verifyWebhook :: GitHost -> Maybe Text -> WebhookReq -> Either WebhookRejection ()
 verifyWebhook _ Nothing _ = Right ()
 verifyWebhook h (Just secret) req = case h of
-  GitHub -> hmacOf "sha256="
-  Bitbucket -> hmacOf "sha256="
+  GitHub; Bitbucket -> hmacOf "sha256="
   Gitea -> hmacOf ""
   GitLab -> gitlab
   where
@@ -1407,7 +1578,7 @@ verifyWebhook h (Just secret) req = case h of
 
 
 -- | Why a delivery was not accepted as coming from the repository's host.
-data WebhookRejection = SignatureMissing | WebhookIdMissing | TimestampMissing | MalformedSecret | SignatureMismatch
+data WebhookRejection = SignatureMissing | WebhookIdMissing | TimestampMissing | MalformedSecret | SecretNotConfigured | SignatureMismatch
   deriving stock (Eq, Show)
 
 
@@ -1417,6 +1588,7 @@ webhookRejectionMessage = \case
   WebhookIdMissing -> "webhook-id required but not provided"
   TimestampMissing -> "webhook-timestamp required but not provided"
   MalformedSecret -> "webhook secret is not valid base64"
+  SecretNotConfigured -> "GitHub App webhook secret is not configured"
   SignatureMismatch -> "invalid signature"
 
 

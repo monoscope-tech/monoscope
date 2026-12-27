@@ -41,7 +41,7 @@ export const providers = {
     },
   },
   workos: {
-    env: base => { const { hostname, port } = new URL(base); return { WORKOS_API_HOSTNAME: hostname, WORKOS_API_PORT: port, WORKOS_API_HTTPS: 'false', WORKOS_API_URL: base, WORKOS_API_KEY: 'sk_test_proof', WORKOS_CLIENT_ID: 'client_proof', WORKOS_COOKIE_PASSWORD: 'proof-cookie-password-at-least-32-chars' }; },
+    env: base => { const { hostname, port } = new URL(base); return { WORKOS_API_HOSTNAME: hostname, WORKOS_API_PORT: port, WORKOS_API_HTTPS: 'false', WORKOS_API_URL: base, WORKOS_API_ROOT: base, WORKOS_BASE_URL: base, WORKOS_API_KEY: 'sk_test_proof', WORKOS_CLIENT_ID: 'client_proof', WORKOS_COOKIE_PASSWORD: 'proof-cookie-password-at-least-32-chars' }; },
     handle: (method, path, query, base) => {
       const workosUser = { object: 'user', id: 'user_proof', email: user.email, first_name: 'Proof', last_name: 'User', email_verified: true };
       if (path === '/user_management/authorize' || path === '/sso/authorize') return redirect(query);

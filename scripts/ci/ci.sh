@@ -57,9 +57,8 @@ sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -
 # into rendered pages, so a bundle change is a Haskell-visible change. The three
 # static/ dirs are TH-embedded outright — dashboard templates by DashboardTemplates,
 # translations by Web.I18n, icon sprites by Utils — so editing one recompiles.
-# monoscope.cabal is NOT an input: hpack regenerates it from package.yaml + hpack-includes
-# (both listed) at the start of every run, and a differing hpack version rewrites its header,
-# which the end-of-run inputs_unchanged guard would otherwise report as a concurrent edit.
+# monoscope.cabal is NOT an input: repo-lint holds it to package.yaml + hpack-includes (both listed),
+# and a differing hpack version rewrites its header.
 PATHSET_hs='app src shared cli test config proto static/migrations static/public/dashboards static/i18n static/public/assets/svgs/fa-sprites package.yaml cabal.project cabal.project.freeze hpack-includes shared/monoscope-shared.cabal cli/monoscope-cli.cabal'
 PATHSET_fe='web-components/src web-components/test web-components/package.json web-components/package-lock.json web-components/vite.config.mjs web-components/tsconfig.json web-components/vitest.config.ts web-components/index.html package.json package-lock.json config/tailwind.config.js static/public/assets/css/tailwind.css'
 # What the frontend checks read outside web-components: the hyperscript guard parses every
@@ -73,7 +72,7 @@ PATHSET_cli='cli shared cabal.project cabal.project.freeze'
 # — an edit to the Claude review or CLI release workflow says nothing about the
 # test suite, and invalidating a 40-minute suite over it would train people to
 # distrust the cache.
-PATHSET_meta='Makefile Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml .github/workflows/verified-deps.yml'
+PATHSET_meta='Makefile Dockerfile.haskell Dockerfile.deps ci/checks.tsv ci/compose.yml scripts/ci .github/workflows/pullrequest.yml .github/workflows/haskell.yml .github/workflows/deps-image.yml .github/workflows/production-image.yml .github/workflows/verified-deps.yml'
 
 pathset() { eval "printf '%s' \"\${PATHSET_$1:-}\""; }
 
@@ -333,7 +332,7 @@ CABAL_OPTS="--ghc-options=-O0 -j$CI_CORES +RTS -A64m -n2m -RTS"
 # invocation or the steps invalidate each other.
 #
 # `build-type: Custom` makes `cabal test <suite>` build EVERY suite in the
-# package, so without -f-devtest `cabal test doctests` compiles test-dev — src/
+# package, so keep test-dev off explicitly. Otherwise doctests also build src/
 # plus every integration spec, 210 modules — before running one doctest.
 # (Verified: a minimal Custom package builds its 'slow' suite when asked only for
 # 'fast'; adding the flag stops it.)
@@ -378,7 +377,7 @@ prepare_frontend() {
   export CI_FRONTEND_PREPARED=true
 }
 
-release_tests() { node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs scripts/kill-live-reload-test.mjs; }
+release_tests() { node --test scripts/ci/release-test.mjs scripts/disk-guard/disk-guard.test.mjs scripts/kill-live-reload-test.mjs scripts/reap-ghci-test.mjs; }
 
 run_body() { # <check>
   # Prune stale Proto.* generated files left in shared dist-newstyle from before the monoscope-proto
@@ -413,12 +412,14 @@ run_body() { # <check>
       # modules this tree lacks (reported dead) and lack them for modules it has (GHC can
       # recompile a module without rewriting its .hie, hiding every reference it makes).
       cabal build integration-tests unit-tests -j $CABAL_FLAGS "$CABAL_OPTS"
+      # Only this compiler's output: weeder refuses .hie files another GHC version left behind.
+      local dist; dist=$(echo dist-newstyle/build/*/"ghc-$(ghc --numeric-version)")
       rebuilt=$(python3 -c '
-import os, re, subprocess
+import os, re, subprocess, sys
 srcs = {re.sub(r"\.hs$", "", re.sub(r"^(src|shared/src|cli/exe|cli/test|cli|test/[a-z]+|app)/", "", p))
         for p in subprocess.check_output(["git", "ls-files", "*.hs"], text=True).splitlines()}
 missing = 0
-for root, _, files in os.walk("dist-newstyle"):
+for root, _, files in os.walk(sys.argv[1]):
     for fn in files:
         if not fn.endswith(".o"): continue
         o = os.path.join(root, fn)
@@ -433,24 +434,23 @@ for root, _, files in os.walk("dist-newstyle"):
                 if os.path.exists(p): os.remove(p)
             missing += 1
 print(missing)
-')
+' "$dist")
       [ "$rebuilt" -eq 0 ] || cabal build integration-tests unit-tests -j $CABAL_FLAGS "$CABAL_OPTS"
       command -v weeder >/dev/null 2>&1 || cabal install weeder --install-method=copy --installdir=/usr/local/bin --overwrite-policy=always
       python3 -c '
-import os, re, subprocess
+import os, re, subprocess, sys
 srcs = {re.sub(r"\.hs$", "", re.sub(r"^(src|shared/src|cli/exe|cli/test|cli|test/[a-z]+|app)/", "", p))
         for p in subprocess.check_output(["git", "ls-files", "*.hs"], text=True).splitlines()}
-for root, _, files in os.walk("dist-newstyle"):
+for root, _, files in os.walk(sys.argv[1]):
     for fn in files:
         if not fn.endswith(".hie"): continue
         f = os.path.join(root, fn)
         m = f[:-4]
         for sep in ("/build/", "/hie/", "-tmp/"):
             if sep in m: m = m.split(sep)[-1]
-        if m.startswith(("Proto/", "Paths_")) or "/autogen/" in m: continue
         if m not in srcs: os.remove(f)
-'
-      weeder --config weeder.toml --hie-directory dist-newstyle
+' "$dist"
+      weeder --config weeder.toml --hie-directory "$dist"
       ;;
     release-tests) release_tests ;;
     hlint)   hlint -j src/ shared/src cli ;;
@@ -465,7 +465,8 @@ for root, _, files in os.walk("dist-newstyle"):
       # though a fresh checkout leaves every source newer by mtime, which e2e.sh's guard (meant for
       # local runs) refused, failing a deploy whose build was attested.
       local bin=${E2E_SERVER_BIN:-}
-      [ -n "$bin" ] || { cabal build monoscope-server -j $CABAL_FLAGS "$CABAL_OPTS" && bin=$(cabal list-bin monoscope-server); }
+      # Same flags as the build, last line only: see the build check's list-bin calls.
+      [ -n "$bin" ] || { cabal build monoscope-server -j $CABAL_FLAGS "$CABAL_OPTS" && bin=$(cabal list-bin monoscope-server $CABAL_FLAGS | tail -n 1); }
       prepare_browser
       E2E_SERVER_BIN=$bin scripts/e2e.sh
       ;;
@@ -484,7 +485,7 @@ for root, _, files in os.walk("dist-newstyle"):
 # resource-pool lifecycle (see test/integration/Main.hs). Keep shards * ~9 conns
 # under the server's max_connections.
 run_integration() {
-  local shards bin i shard_rc=0
+  local shards bin i crash_so shard_rc=0
   local -a shard_pids=()
   shards=${CI_SHARDS:-4}
   # Without a reachable TimeFusion the URL must go, or every example dies dialling
@@ -511,15 +512,20 @@ run_integration() {
   # The checkout is bind-mounted from the host: building to ./chart-cli here would
   # replace the developer's native binary with a Linux one and break their PNG tests.
   export CHART_CLI_PATH=/tmp/ci-chart-cli
-  (cd web-components && bun build --compile src/chart-cli.ts --outfile "$CHART_CLI_PATH")
+  make assets
+  [ -x "$CHART_CLI_PATH" ] || die "No chart renderer at $CHART_CLI_PATH"
   [ -n "${CI_INTEGRATION_BIN:-}" ] || cabal build integration-tests -j $CABAL_FLAGS "$CABAL_OPTS"
   # Same flags as the build above: list-bin resolves against a plan, and a
   # different one points at a path the build never wrote.
   bin=${CI_INTEGRATION_BIN:-$(cabal list-bin integration-tests $CABAL_FLAGS | tail -n 1)}
   rm -f build-shard-*.log
+  # Evidence for the rare abort at shutdown; a shard runs without it when it does not compile.
+  crash_so=/tmp/crash-backtrace.so
+  gcc -shared -fPIC -O1 -o "$crash_so" scripts/ci/crash-backtrace.c || crash_so=''
   for i in $(seq 0 $((shards - 1))); do
-    ( start=$(date +%s); SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1
-      rc=$?
+    ( rc=0 start=$(date +%s); SHARD_INDEX=$i SHARD_TOTAL=$shards timeout 40m env ${crash_so:+"LD_PRELOAD=$crash_so"} "$bin" +RTS -N1 -RTS --color > "build-shard-$i.log" 2>&1 || rc=$?
+      # Static functions have no dynamic symbol, so name the binary's own frames from their addresses.
+      [ "$rc" -le 128 ] || sed -n "s|^$bin.*\[\(0x[0-9a-f]*\)\]\$|\1|p" "build-shard-$i.log" | addr2line -apfe "$bin" >> "build-shard-$i.log" || true
       echo "[shard-time] $(( $(date +%s) - start ))s" >> "build-shard-$i.log"
       echo "[shard-exit] $rc" >> "build-shard-$i.log"
       exit "$rc" ) &
@@ -590,7 +596,8 @@ cmd_gate() {
   echo "skip_all=$skip_all" >> "$out"
 }
 
-stop_early() { [ "$1" -ne 0 ] && [ "${CI_KEEP_GOING:-}" != true ]; }
+# One run reports every failure; only these leave nothing for the rest to run against.
+stops_sweep() { case "$1" in frontend|build) ;; *) return 1 ;; esac; }
 
 # Background lanes live in $BG_DIR as <check>.{pid,log,result}.
 start_background() { # <check>
@@ -641,7 +648,6 @@ cmd_run() {
       if [ "${CI_ALLOW_DEGRADED:-}" != "true" ]; then
         note "CANNOT RUN $c here — needs [$req], have [$CAPS]"
         unrunnable="$unrunnable $c"; rc=1
-        stop_early "$rc" && break
         continue
       fi
       note "running $c DEGRADED — needs [$req], have [$CAPS]; result will not be attested"
@@ -682,7 +688,6 @@ cmd_run() {
       if ! inputs_unchanged "$c"; then
         note "PASSED $c, but inputs changed during the run — NOT attested; rerun required"
         rc=1
-        stop_early "$rc" && break
         continue
       fi
       # A green check stays green even if we cannot record it. Publishing touches
@@ -699,8 +704,8 @@ cmd_run() {
     else
       rc=1
       note "FAILED $c"
+      ! stops_sweep "$c" || break
     fi
-    stop_early "$rc" && break
   done
   for c in $bg; do collect_background "$c" || rc=1; done
   [ -z "$unrunnable" ] || note "not run here (CI will still have to):$unrunnable"
@@ -737,7 +742,14 @@ cmd_gc() {
 
 COMPOSE_FILE=ci/compose.yml
 COMPOSE_PROJECT="monoscope-ci-$(printf '%s' "$ROOT" | sha256 | cut -c1-12)"
-SHARED_VOLUMES=(monoscope-ci_cabal monoscope-ci_npm monoscope-ci_dist monoscope-ci_playwright)
+# dist-newstyle is incremental against whichever tree last wrote it, so interleaved sessions on
+# different branches undid each other's builds. A branch hashes to one of three dist volumes (the
+# first is the original): its next sign-off starts warm, and disk stays bounded at three sets.
+DIST_VOLUMES=(monoscope-ci_dist monoscope-ci_dist-1 monoscope-ci_dist-2)
+export MONOSCOPE_CI_DIST_VOLUME=${DIST_VOLUMES[$(( $( (git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD) | cksum | cut -d' ' -f1) % 3 ))]}
+# Docker seeds only an empty volume from the image, so each GHC gets its own store volume.
+export MONOSCOPE_CI_CABAL_VOLUME=monoscope-ci_cabal-$(sed -n 's/^with-compiler: *//p' cabal.project)
+SHARED_VOLUMES=("$MONOSCOPE_CI_CABAL_VOLUME" monoscope-ci_npm "$MONOSCOPE_CI_DIST_VOLUME" monoscope-ci_playwright)
 # The runner holds the checkout and .git read-write, so it runs the deps image master signed, by digest:
 # the latest tag is one any GH_TOKEN holder can move.
 runner_image() { MONOSCOPE_CI_DEPS_IMAGE=$(scripts/ci/release.sh deps-image) && export MONOSCOPE_CI_DEPS_IMAGE; }
@@ -807,16 +819,7 @@ cmd_local() {
   # Host checks and fully attested selections never queue behind another session.
   if [ "${CI_LOCAL_LOCKED:-}" != true ]; then
     local rc=0
-    python3 -c '
-import fcntl, os, sys
-with open(sys.argv[1], "w") as lock:
-    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("ci: waiting for another local CI run", file=sys.stderr)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    os.set_inheritable(lock.fileno(), True)
-    os.execvpe(sys.argv[2], [sys.argv[2], "local", *sys.argv[3:]], {**os.environ, "CI_LOCAL_LOCKED": "true"})
-' "${TMPDIR:-/tmp}/monoscope-ci-$(id -u).lock" "$0" "${container_checks[@]}" || rc=$?
+    locked ci env CI_LOCAL_LOCKED=true "$0" local "${container_checks[@]}" || rc=$?
     collect_host "$host_pid" "$host_log" || host_rc=$?
     rm -f "$host_fp"
     collect_host "$release_pid" "$release_log" || host_rc=$?
@@ -846,21 +849,13 @@ with open(sys.argv[1], "w") as lock:
     compose rm -sf postgres minio timefusion >/dev/null 2>&1 || true
   fi
   if [ "$needs_tf" = true ]; then
-    # Pick up a native arm64 TimeFusion image when available (even under a Rosetta x86_64 shell),
-    # unless it is older than TimeFusion master: a stale build tested this suite against last week's TF.
-    local host_arm64=false built want
+    # Pick up a native arm64 TimeFusion image (even under a Rosetta x86_64 shell).
+    local host_arm64=false
     [ "$(uname -m)" = arm64 ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && host_arm64=true
-    if [ -z "${MONOSCOPE_CI_TF_IMAGE:-}" ] && [ "$host_arm64" = true ] \
-       && docker image inspect "$TF_LOCAL_IMAGE" >/dev/null 2>&1; then
-      built=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TF_LOCAL_IMAGE" 2>/dev/null || true)
-      want=$(timeout 15 git ls-remote "$TF_REMOTE" refs/heads/master 2>/dev/null | cut -f1 || true)
-      if [ -n "$want" ] && [ "$built" != "$want" ]; then
-        note "WARNING: $TF_LOCAL_IMAGE is from ${built:-an unlabelled build}, TimeFusion master is ${want:0:9}; using the published image (emulated, slower). \`make tf-image\` rebuilds it"
-      else
-        export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
-        note "using locally built $TF_LOCAL_IMAGE (native arm64)"
-      fi
-    fi
+    [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || [ "$host_arm64" = false ] || use_native_tf
+    # compose never re-pulls a tag it already has: the published :latest stayed at its first pull (12-13), and
+    # every sign-off tested master's 12-26 metric-point change against it (21 specs "tf-failed").
+    [ -n "${MONOSCOPE_CI_TF_IMAGE:-}" ] || compose pull -q timefusion || note "WARNING: could not refresh the published TimeFusion image; using the local copy"
     note "starting Postgres and TimeFusion…"
     compose up -d postgres timefusion || note "TimeFusion did not start — integration-tests will report missing capabilities"
   fi
@@ -868,7 +863,6 @@ with open(sys.argv[1], "w") as lock:
     wait "$host_pid" || host_rc=$?
     cat "$host_log"
     rm -f "$host_log" "$host_fp"
-    [ "$host_rc" -eq 0 ] || [ "${CI_KEEP_GOING:-}" = true ] || return "$host_rc"
   fi
   rm -f .ci/attest.tsv
   local rc=0
@@ -889,7 +883,7 @@ with open(sys.argv[1], "w") as lock:
   # long enough that editing it meanwhile is a normal thing to do, not a mistake.
   compose run --rm ${git_mount[@]+"${git_mount[@]}"} ${refs_mount[@]+"${refs_mount[@]}"} \
     -e CI_ROOT=/build \
-    -e "CI_ALLOW_DEGRADED=${CI_ALLOW_DEGRADED:-}" -e "CI_FORCE=${CI_FORCE:-}" -e "CI_KEEP_GOING=${CI_KEEP_GOING:-}" \
+    -e "CI_ALLOW_DEGRADED=${CI_ALLOW_DEGRADED:-}" -e "CI_FORCE=${CI_FORCE:-}" \
     -e "CI_NO_ATTEST=${CI_NO_ATTEST:-}" -e "CI_LOCAL_ASYNC_SERVICES=$needs_integration" \
     -e "E2E_WORKERS=${E2E_WORKERS:-6}" \
     runner sh -c 'cp scripts/ci/ci.sh /tmp/ci-run.sh && exec bash /tmp/ci-run.sh run "$@"' ci-run "$@" || rc=$?
@@ -914,7 +908,7 @@ cmd_shell() {
 # Volumes survive `down` on purpose: they hold the cabal store and dist-newstyle,
 # and losing them means the next `make ci` is a cold build. `clean` is the nuke.
 cmd_down() { compose down --remove-orphans && prune_orphan_stacks; }
-cmd_clean() { compose down -v --remove-orphans && docker volume rm "${SHARED_VOLUMES[@]}"; }
+cmd_clean() { compose down -v --remove-orphans && docker volume rm -f "${SHARED_VOLUMES[@]}" "${DIST_VOLUMES[@]}"; }
 
 # ---------------------------------------------------------------- deploy image
 
@@ -934,13 +928,53 @@ BUILDER=${MONOSCOPE_BUILDER-monoscope-local-amd64}
 TF_LOCAL_IMAGE=${MONOSCOPE_TF_LOCAL_IMAGE:-timefusion:local-arm64}
 TF_REMOTE=${MONOSCOPE_TF_REMOTE:-https://github.com/monoscope-tech/timefusion}
 
+# Use the native image, first rebuilding it when older than TimeFusion master (a stale build tests
+# against last week's TF). The published image runs emulated, too slow for the suite's TF writes.
+use_native_tf() {
+  local built want
+  tf_rev() { docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TF_LOCAL_IMAGE" 2>/dev/null || true; }
+  want=$(timeout 15 git ls-remote "$TF_REMOTE" refs/heads/master 2>/dev/null | cut -f1 || true)
+  built=$(tf_rev)
+  if [ -n "$want" ] && [ "$built" != "$want" ]; then
+    note "$TF_LOCAL_IMAGE is from ${built:-no build}, TimeFusion master is ${want:0:9}: rebuilding it (make tf-image)"
+    [ -d "${TF_REPO:-../timefusion}" ] && make -s tf-image >&2 || true
+    built=$(tf_rev)
+  fi
+  if [ -n "$built" ] && { [ -z "$want" ] || [ "$built" = "$want" ]; }; then
+    export MONOSCOPE_CI_TF_IMAGE="$TF_LOCAL_IMAGE" MONOSCOPE_CI_TF_PLATFORM=linux/arm64
+    note "using locally built $TF_LOCAL_IMAGE (native arm64)"
+  else
+    note "!!!!!!!! WARNING: no current $TF_LOCAL_IMAGE (\`make tf-image\` builds it from the TimeFusion checkout at TF_REPO, default ../timefusion)"
+    note "!!!!!!!! using the EMULATED amd64 TimeFusion image: expect integration-tests to fail with 'OTLP write failed: tf-failed'"
+  fi
+}
+
 image_exists() { docker manifest inspect "$IMAGE:$1" >/dev/null 2>&1; }
 
+# Run argv holding the host-wide <name> lock, waiting (and saying so) while another run holds it.
+# The descriptor is inherited, so the lock lasts until argv exits.
+locked() { # <name> <argv...>
+  python3 -c '
+import fcntl, os, sys
+with open(sys.argv[1], "w") as lock:
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"ci: waiting for another {sys.argv[2]} run", file=sys.stderr)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    os.set_inheritable(lock.fileno(), True)
+    os.execvp(sys.argv[3], sys.argv[3:])
+' "${TMPDIR:-/tmp}/monoscope-$1-$(id -u).lock" "$1" "${@:2}"
+}
+
+# GitHub builds every master commit's image; this is the by-hand route for `make ship` or a GitHub outage.
 cmd_image() { # [sha] — build and push the production image for a commit
+  # One build at a time: concurrent builds split the emulated builder (four ran at 346s/module),
+  # and a build queued behind one of the same tree reuses the image it pushed.
+  [ "${CI_IMAGE_LOCKED:-}" = true ] || { locked image env CI_IMAGE_LOCKED=true "$0" image "$@"; return; }
   local sha
   sha=${1:-HEAD}
   sha=$(git rev-parse "$sha^{commit}")
-  builder_keeps_cache_mounts || note "WARNING: builder '$BUILDER' evicts the compile cache, so this is a cold ~40-minute build; run \`make builder-setup\`"
+  builder_keeps_cache_mounts || note "WARNING: builder '$BUILDER' evicts the worker CLI's compile cache; run \`make builder-setup\`"
   # Deploys wait for this image, so a migration that cannot apply to production stops here, before merge.
   scripts/ci/migration-rehearsal.sh "$sha" || die "$sha has a migration that fails on production's schema"
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh build "$sha"
@@ -951,9 +985,8 @@ cmd_image() { # [sha] — build and push the production image for a commit
     || note "WARNING: no worker image for $sha — the proof worker stays on its build until \`make deploy-worker\`"
 }
 
-# Keep image-follow running under launchd, so every master head gets its image whether or not
-# anyone has a pane open: CI deploys wait for that image, and nobody running image-follow is how
-# master's deploys timed out. It runs master's copy of the script from its own clone.
+# Keep image-follow running under launchd, so every deploy gets its proof worker image whether or not
+# anyone has a pane open. It runs master's copy of the script from its own clone.
 FOLLOW_AGENT=tech.monoscope.image-follow
 cmd_image_follow_install() {
   local dir=${IMAGE_FOLLOW_DIR:-$HOME/.cache/monoscope-image-follow} plist=$HOME/Library/LaunchAgents/$FOLLOW_AGENT.plist
@@ -1157,43 +1190,59 @@ cmd_deploy_worker() { # [sha]
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || { note "IMPACT_WORKER_HOST unset — proof worker not redeployed"; return 0; }
   MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh worker "$sha"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow
+  # The host's copy follows this checkout's, so a change to how workers are gated reaches the next deploy.
+  git show "$sha:scripts/ci/worker-follow.sh" | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow.new && chmod 755 /usr/local/bin/monoscope-worker-follow.new && mv /usr/local/bin/monoscope-worker-follow.new /usr/local/bin/monoscope-worker-follow'"
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo /usr/local/bin/monoscope-worker-follow now
   refresh_guest "$sha"
 }
 
 # The proof guest bakes the toolchains, proof kit and browsers these files define; a stale one fails
-# proofs on missing tools (cargo-nextest in Nov 2026). When they change, the worker rebuilds it from
-# $sha in the background, swaps it in keeping one previous guest, and restarts once idle. Checkpoints
+# proofs on missing tools (cargo-nextest in Nov 2026). Build locally from $sha. The worker runs
+# canaries, keeps one previous guest, then restarts once idle. Checkpoints
 # are keyed by guest build, so the next workspace build after a swap is cold. The cabal files decide
 # the dependency image whose store seeds the guest's; package.yaml, not monoscope.cabal, since the
 # generated file also changes with every new module and migration.
-GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/package-lock.json impact-review-worker/proof-kit'
+GUEST_INPUTS='package.yaml hpack-includes cabal.project cabal.project.freeze shared/monoscope-shared.cabal cli/monoscope-cli.cabal proto/monoscope-proto.cabal impact-review-worker/Dockerfile.browser impact-review-worker/build-guest.mjs impact-review-worker/guest-init.sh impact-review-worker/guest-init.mjs impact-review-worker/package-lock.json impact-review-worker/proof-kit'
 refresh_guest() { # <sha>
   local inputs deps
   # shellcheck disable=SC2086
   inputs=$(git ls-tree -r "$1" -- $GUEST_INPUTS | sha256 | cut -c1-16)
   [ "$(ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" cat /srv/monoscope/guest.inputs 2>/dev/null)" != "$inputs" ] || return 0
-  deps=$(scripts/ci/release.sh deps-image)
-  git archive --format=tar "$1" -- impact-review-worker \
-    | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'systemctl is-active -q monoscope-guest-rebuild && { cat >/dev/null; exit 0; }; rm -rf /srv/monoscope/guest-src && mkdir -p /srv/monoscope/guest-src && tar -xf - -C /srv/monoscope/guest-src'"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" "$deps" <<'REMOTE'
-set -e
-systemctl is-active -q monoscope-guest-rebuild && { echo "guest rebuild already running"; exit 0; }
+  MONOSCOPE_BUILDER=$BUILDER scripts/ci/release.sh local-builder || return 1
+  deps=$(scripts/ci/release.sh deps-image) || return 1
+  local stage
+  stage=$(mktemp -d) || return 1
+  (
+    trap 'rm -rf "$stage"' EXIT
+    git archive "$1" -- impact-review-worker | tar xf - -C "$stage" || exit 1
+    cd "$stage/impact-review-worker" || exit 1
+    npm ci --ignore-scripts --no-audit --no-fund || exit 1
+    DOCKER_DEFAULT_PLATFORM=linux/amd64 MONOSCOPE_BUILDER=$BUILDER IMPACT_REVIEW_DEPS_IMAGE=$deps IMPACT_REVIEW_CONTAINER_ENGINE=docker \
+      node build-guest.mjs browser "$stage/assets" || exit 1
+    COPYFILE_DISABLE=1 tar -C "$stage/assets" -cf - . | gzip -1 | ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" \
+      "sudo bash -ec 'mkdir -p /srv/monoscope/guest.$inputs && tar -xSzf - -C /srv/monoscope/guest.$inputs'"
+  ) || return 1
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s "$inputs" <<'REMOTE'
+set -eu
+systemctl is-active -q monoscope-guest-rebuild && { echo "guest installation already running"; exit 1; }
 cat > /srv/monoscope/guest-rebuild.sh <<'SCRIPT'
 set -eu
-cd /srv/monoscope/guest-src/impact-review-worker && npm ci --ignore-scripts --no-audit --no-fund
-docker pull -q "$IMPACT_REVIEW_DEPS_IMAGE"
 rm -rf /srv/monoscope/guest.next
-IMPACT_REVIEW_CONTAINER_ENGINE=docker nice -n 10 npx -y node@22 build-guest.mjs browser /srv/monoscope/guest.next
+mv "/srv/monoscope/guest.$INPUTS" /srv/monoscope/guest.next
 chown -R root:root /srv/monoscope/guest.next && chmod 755 /srv/monoscope/guest.next && chmod 644 /srv/monoscope/guest.next/*
+# A new guest replaces the running one only after the canaries prove it with the running worker.
+mkdir -p /var/lib/monoscope
+if ! /usr/local/bin/monoscope-worker-follow canaries ghcr.io/monoscope-tech/monoscope-impact-worker:current /srv/monoscope/guest.next > /var/lib/monoscope/guest-canaries.log 2>&1; then
+  /usr/local/bin/monoscope-worker-follow report "Proof guest canaries failed: the worker keeps its current guest" /var/lib/monoscope/guest-canaries.log
+  echo "guest canaries failed; keeping the current guest (/var/lib/monoscope/guest-canaries.log)"; exit 1
+fi
 rm -rf /srv/monoscope/guest.prev && mv /srv/monoscope/guest /srv/monoscope/guest.prev && mv /srv/monoscope/guest.next /srv/monoscope/guest
 echo "$INPUTS" > /srv/monoscope/guest.inputs
 # The worker bind-mounts the old directory until it restarts.
-for _ in $(seq 200); do docker top monoscope-impact-worker -o pid,args | grep -qE "pi-host|sandbox.mjs" || break; sleep 15; done
-systemctl restart monoscope-impact-worker
+/usr/local/bin/monoscope-worker-follow restart
 SCRIPT
-systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" --setenv=IMPACT_REVIEW_DEPS_IMAGE="$2" bash /srv/monoscope/guest-rebuild.sh
-echo "guest rebuild started (journalctl -u monoscope-guest-rebuild)"
+systemd-run --quiet --collect --unit monoscope-guest-rebuild --setenv=HOME=/root --setenv=INPUTS="$1" bash /srv/monoscope/guest-rebuild.sh
+echo "guest installation started (journalctl -u monoscope-guest-rebuild)"
 REMOTE
 }
 
@@ -1202,7 +1251,7 @@ cmd_worker_follow_install() {
   caprover_env
   [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"
   [ -f scripts/ci/cosign.pub ] || die "scripts/ci/cosign.pub is missing; worker-follow only runs builder-signed images (docs/local-ci.md)"
-  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow && chmod 755 /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
+  ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'cat > /usr/local/bin/monoscope-worker-follow.new && chmod 755 /usr/local/bin/monoscope-worker-follow.new && mv /usr/local/bin/monoscope-worker-follow.new /usr/local/bin/monoscope-worker-follow'" < scripts/ci/worker-follow.sh
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -c "'mkdir -p /etc/monoscope && cat > /etc/monoscope/cosign.pub'" < scripts/ci/cosign.pub
   ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s <<'REMOTE'
 set -e
@@ -1242,11 +1291,7 @@ cmd_ship() {
     cmd_image "$sha" > "$ship_image_log" 2>&1 &
     ship_image_pid=$!
   fi
-  # Keep going past a failure. The sweep runs in checks.tsv order, so stopping at
-  # the first one would let a red `weeder` — which does not gate the deploy —
-  # prevent `e2e`, which does, from ever running. Decide what blocks below, on
-  # evidence, rather than on which check happened to fail first.
-  CI_KEEP_GOING=true cmd_local "$@" || rc=$?
+  cmd_local "$@" || rc=$?
   # weeder and hlint are not on the deploy path (they gate pull requests, not
   # this), so a failure there must not block a ship the same way a failed test
   # does. Anything on the deploy path failing is fatal.
@@ -1270,6 +1315,9 @@ cmd_ship() {
   if [ -n "$ship_image_pid" ]; then
     wait "$ship_image_pid" || { tail -n 40 "$ship_image_log" >&2; die "production image build failed"; }
     tail -n 3 "$ship_image_log"
+  elif image_exists "$sha"; then
+    # Published before the checks started, or while they ran (GitHub builds every master commit).
+    note "image for $sha is already published — skipping the build"
   else
     cmd_image "$sha"
   fi
@@ -1349,8 +1397,20 @@ cmd_selftest() {
   assert "kafka-topics runs without SASL creds" ok "$(env -i PATH="$BG_DIR:$PATH" HOME="$HOME" KAFKA_BROKERS=stub:1 /bin/bash scripts/kafka-topics.sh >/dev/null 2>&1 && echo ok)"
   assert "kafka-topics converges live_tail" yes "$(grep -q 'alter-config live_tail' "$BG_DIR/calls" 2>/dev/null && echo yes || echo no)"
   rm -rf "$BG_DIR"
-  assert "failure stops sweep" yes "$(stop_early 1 && echo yes)"
-  assert "keep-going continues sweep" no "$(CI_KEEP_GOING=true stop_early 1 && echo yes || echo no)"
+  # A stale native TimeFusion image is rebuilt, not swapped for the emulated one (2026-12-26:
+  # every shard failed "OTLP write failed: tf-failed"); stubs stand in for docker, git and make.
+  BG_DIR=$(mktemp -d -t ci-selftest-tf.XXXXXX)
+  printf '#!/bin/sh\ncat "%s/rev"\n' "$BG_DIR" > "$BG_DIR/docker"
+  printf '#!/bin/sh\nprintf "new\\trefs/heads/master\\n"\n' > "$BG_DIR/git"
+  printf '#!/bin/sh\n[ -z "$TF_FAIL" ] && echo new > "%s/rev"\n' "$BG_DIR" > "$BG_DIR/make"
+  chmod +x "$BG_DIR/docker" "$BG_DIR/git" "$BG_DIR/make"
+  echo old > "$BG_DIR/rev"
+  assert "stale native TF image is rebuilt and used" "$TF_LOCAL_IMAGE" "$(PATH="$BG_DIR:$PATH"; unset MONOSCOPE_CI_TF_IMAGE; use_native_tf 2>/dev/null; echo "${MONOSCOPE_CI_TF_IMAGE:-}")"
+  assert "unbuildable native TF image falls back loudly" "|1" \
+    "$(PATH="$BG_DIR:$PATH"; export TF_FAIL=1; unset MONOSCOPE_CI_TF_IMAGE; echo old > "$BG_DIR/rev"; use_native_tf 2> "$BG_DIR/err"; echo "${MONOSCOPE_CI_TF_IMAGE:-}|$(grep -c EMULATED "$BG_DIR/err")")"
+  rm -rf "$BG_DIR"
+  assert "a failed build stops the sweep" yes "$(stops_sweep build && echo yes || echo no)"
+  assert "other failures continue it" no "$(stops_sweep weeder && echo yes || echo no)"
 
   assert "caps superset"      ok "$(caps_satisfy 'ghc pg minio tf-real' 'ghc pg' && echo ok)"
   assert "caps exact"         ok "$(caps_satisfy 'ghc' 'ghc' && echo ok)"
@@ -1426,6 +1486,10 @@ with open(sys.argv[1], "w") as lock:
   #    src/ + every integration spec (210 modules) in front of the doctests.
   assert "test-dev is flag-gated" yes \
     "$(grep -q 'flag(devtest)' monoscope.cabal && echo yes)"
+  assert "ordinary builds skip the duplicate GHCi test target" False \
+    "$(awk '/^flag devtest$/ {f=1} f && /default:/ {print $2; exit}' monoscope.cabal)"
+  assert "the live test watcher enables test-dev" yes \
+    "$(grep -q 'repl monoscope:test:test-dev -fdevtest' Makefile && echo yes)"
   assert "cabal flags pass -f-devtest" yes \
     "$(printf '%s' "$CABAL_FLAGS" | grep -q -- '-f-devtest' && echo yes)"
   # 2. The deps image must pre-build BOTH ways. `profiling: True` is part of a
@@ -1500,6 +1564,7 @@ case "$cmd" in
   deploy-rollback) cmd_deploy "${1:?rollback needs a SHA}" rollback ;;
   deploy-status) cmd_deploy_status ;;
   deploy-worker) cmd_deploy_worker "$@" ;;
+  worker-restart) caprover_env; [ -n "${IMPACT_WORKER_HOST:-}" ] || die "IMPACT_WORKER_HOST is unset"; ssh -o BatchMode=yes "$IMPACT_WORKER_HOST" sudo bash -s restart < scripts/ci/worker-follow.sh ;;
   worker-follow-install) cmd_worker_follow_install ;;
   image-follow-install) cmd_image_follow_install ;;
   image-follow-uninstall) cmd_image_follow_uninstall ;;

@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Models.Apis.Investigations (
   Scope (..),
   Turn (..),

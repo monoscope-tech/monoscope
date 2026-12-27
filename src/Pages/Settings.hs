@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Settings (
   billingUrl,
   -- Audit log
@@ -83,7 +81,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Notify qualified as Notify
 import Data.List (lookup)
 import Data.Text qualified as T
-import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, utc, utcToZonedTime)
+import Data.Time (Day, UTCTime (..), addDays, addUTCTime, diffUTCTime, nominalDay, utc, utcToZonedTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
@@ -218,7 +216,8 @@ brings3PostH pid submitted = do
 
 brings3RemoveH :: Projects.ProjectId -> ATAuthCtx (RespHeaders StorageGet)
 brings3RemoveH pid = do
-  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  -- An admin, as for the plan: without its own bucket a project falls under its plan's retention, which deletes.
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PAdmin pid
   page <- storagePage pid
   void $ Projects.updateProjectS3Bucket pid Nothing
   Projects.logAuditS pid Projects.AES3Removed sess Nothing
@@ -261,7 +260,7 @@ instance ToHtml StorageGet where
               button_ [type_ "submit", class_ "btn btn-sm btn-primary gap-1"] do
                 "Validate & Save"
                 htmxIndicator_ "indicator" LdXS
-            when (isJust page.savedBucket) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
+            when (isJust page.savedBucket && page.permission == Just ProjectMembers.PAdmin) $ dangerAction_ "remove-modal" "trash" "Remove" "Remove bucket?" "This will disconnect your S3 bucket. Data already stored will remain in your bucket. If your plan limits retention, telemetry older than that is then deleted from Monoscope." [hxDelete_ (urls.bringS3Remove pid), hxSwap_ "outerHTML", hxTarget_ "#storage-connection-content"] "Remove bucket"
     where
       pid = page.projectId
       canEdit = maybe False (>= ProjectMembers.PEdit) page.permission
@@ -375,8 +374,7 @@ instance Outcome ApiMut where
   outcomeBody = toHtml
   outcomeToast =
     Just . \case
-      ApiPost{} -> "Created API Key successfully"
-      ApiPostCopy _ -> "Created API Key successfully"
+      ApiPost{}; ApiPostCopy _ -> "Created API Key successfully"
       ApiKeyToggled ActivateApiKey _ _ -> "Activated API Key Successfully"
       ApiKeyToggled RevokeApiKey _ _ -> "Revoked API Key Successfully"
       ApiKeyToggled RestrictToIngest _ _ -> "Restricted the API key to ingest"
@@ -649,7 +647,7 @@ auditLogPage_ pid sourceM actorM entries = settingsSection_ do
     div_ [class_ "flex flex-col gap-1"] do
       settingsH2_ "Audit log"
       p_ [class_ "text-sm text-textWeak text-pretty"] "Every change people, AI agents and Monoscope made in this project: settings, members, keys, dashboards, monitors, routines and issue status."
-    a_ [href_ $ urls.auditLogCsvGet pid sourceM actorM, class_ "btn btn-sm"] "Export CSV"
+    a_ [href_ $ urls.auditLogCsvGet pid sourceM actorM, download_ "", class_ "btn btn-sm"] "Export CSV"
   form_ [method_ "get", action_ $ urls.auditLogGet pid Nothing Nothing Nothing, class_ "flex flex-wrap items-end gap-2"] do
     label_ [class_ "flex flex-col gap-1 text-xs text-textWeak"] do
       "Source"
@@ -688,10 +686,12 @@ auditLogPage_ pid sourceM actorM entries = settingsSection_ do
       Projects.AKUser -> "user"
       Projects.AKAgent -> "sparkles"
       Projects.AKSystem -> "gear"
+      Projects.AKApi -> "key"
     actorLabel = \case
       Projects.AKUser -> "Unknown user"
       Projects.AKAgent -> "AI agent"
       Projects.AKSystem -> "Monoscope"
+      Projects.AKApi -> "API"
 
 
 requireSettingsWrite :: Projects.ProjectId -> ATAuthCtx Projects.Session
@@ -725,7 +725,7 @@ prometheusPostH pid form = promSave pid form "Added" \t -> Right <$> PromCfg.ins
 
 prometheusUpdateH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> PrometheusForm -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusUpdateH pid cid form = promSave pid form "Updated" \t -> do
-  stored <- PromCfg.getConfigByProject pid cid
+  stored <- PromCfg.getConfigByProject pid PromCfg.CKPrometheus cid
   if any (\s -> PromCfg.movesMaskedSecret s t.url (toList t.authHeader)) stored
     then pure $ Left ScrapeSecretMoved
     else Right <$> PromCfg.updateConfig pid cid t.name t.url t.interval (PromCfg.unmask (stored >>= (.authHeader)) =<< t.authHeader) t.labels
@@ -809,7 +809,7 @@ instance Outcome ScrapeProbe where outcomeBody = prometheusTestResult . Just
 prometheusDeleteH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusDeleteH pid cid = do
   void $ requireSettingsWrite pid
-  void $ PromCfg.deleteConfig pid cid
+  void $ PromCfg.deleteConfig pid PromCfg.CKPrometheus cid
   addSuccessToast "Removed Prometheus target" Nothing
   prometheusMut pid
 
@@ -817,7 +817,7 @@ prometheusDeleteH pid cid = do
 prometheusToggleH :: Projects.ProjectId -> PromCfg.PrometheusScrapeConfigId -> ATAuthCtx (RespHeaders PrometheusMut)
 prometheusToggleH pid cid = do
   void $ requireSettingsWrite pid
-  void $ PromCfg.toggleEnabled pid cid
+  void $ PromCfg.toggleEnabled pid PromCfg.CKPrometheus cid
   prometheusMut pid
 
 
@@ -1211,6 +1211,7 @@ data Attributes = Attributes
   , productName :: Maybe Text
   , orderId :: Maybe Int
   , userEmail :: Text
+  , status :: Maybe Text
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake Attributes
@@ -1354,6 +1355,8 @@ webhookPostH sigHeaderM rawBody = do
       when (rows == 0) $ Log.logInfo "LS upgrade made no plan transition" (show orderId :: Text, subItem.subscriptionId, plan)
       when (rows > 1) $ Log.logAttention "LS upgrade touched multiple rows" (show orderId :: Text, rows)
       pure "upgraded"
+    -- Failed dunning ends here, at status unpaid; Lemon Squeezy sends no cancellation or expiry for it.
+    Right LSSubscriptionUpdated | attrs.status == Just "unpaid" -> downgrade Projects.SubscriptionUnpaid
     Right LSSubscriptionUpdated -> do
       Log.logInfo "LS subscription_updated (no-op)" (ids, attrs.productName)
       pure "updated"
@@ -1896,8 +1899,12 @@ handleStripeCheckout envConfig obj = do
             whenJust projectM $ cancelProjectSubscription envConfig
             subDetails <- BJ.getStripeSubDetails envConfig.stripeSecretKey subId
             when (isNothing subDetails) $ Log.logAttention "Stripe sub fetch failed after checkout" (pid.toText, subId)
+            now <- Time.currentTime
             let subItemId = maybe "" (.subItemId) subDetails
-            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) (posixSecondsToUTCTime . fromIntegral <$> (subDetails >>= (.trialEnd)))
+                -- Unread, it counts as the trial this checkout may have granted until subscription.updated tells.
+                unreadTrialEnd = addUTCTime (30 * nominalDay) now <$ guard (grantsTrial (null settledInvoices) plan)
+                trialEnd = maybe unreadTrialEnd (fmap (posixSecondsToUTCTime . fromIntegral) . (.trialEnd)) subDetails
+            void $ Projects.updateStripeProjectBilling pid (Projects.PlanName plan) (Projects.SubId subId) (Projects.SubItemId subItemId) (Projects.CustomerId customerId) trialEnd
             void $ ProjectMembers.activateAllMembers pid
             case subDetails of
               Just BJ.StripeSubDetails{trialEnd = Just epoch} -> BJ.scheduleTrialReminders pid epoch

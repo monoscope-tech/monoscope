@@ -42,7 +42,7 @@ where
 import Control.Exception.Annotated (checkpoint, try)
 import Data.Aeson qualified as AE
 import Data.Annotation (toAnnotation)
-import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
+import Data.Char (isDigit)
 import Data.Default
 import Data.Effectful.Hasql (Hasql, SecuredSql (..), SqlSource (..))
 import Data.Effectful.Hasql qualified as Hasql
@@ -62,6 +62,8 @@ import Database.PostgreSQL.Simple.ToField (ToField)
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAE
 import Effectful
+import Effectful.Concurrent (Concurrent)
+import Effectful.Concurrent.Async (pooledForConcurrentlyN)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
 import Effectful.Time qualified as Time
@@ -81,7 +83,7 @@ import Pkg.Parser.Stats (Section (TakeCommand), Sources (..))
 import Relude hiding (many, some)
 import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
-import System.Tracing (Tracing, withSpan_)
+import System.Tracing (Tracing, carryCtx, concurrentlyWithCtx, withSpan_)
 import Utils (listToIndexHashMap, lookupVecNonEmptyText, replaceAllFormats, truncateHour)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (FromHttpApiData (..))
@@ -354,8 +356,8 @@ tenantTables = ["otel_logs_and_spans", "otel_metrics", "apis.endpoints", "apis.e
 -- hit the shared store's control plane. Only SELECT/WITH leads, and a WITH-prefixed DML is
 -- refused; GROUP BY ROLLUP stays legal because only a leading ROLLUP is rejected.
 --
--- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
--- [True,True,True,True,True,True,True,True,True,True,True]
+-- >>> map (isLeft . scopeUserSql False pid) (["HANDOFF", "FLUSH", "EXPIRE PROJECT 'p' OLDER THAN 30 DAYS", "VACUUM otel_metrics RETAIN 0 HOURS", "OPTIMIZE otel_metrics", "FLAG SET x off", "ROLLUP PAUSE", "DELTA HISTORY otel_metrics", "SET statement_timeout = 0", "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '/etc'", "COPY otel_metrics TO '/tmp/x'", "WITH x AS (SELECT 1) DELETE FROM otel_metrics WHERE project_id = x"] :: [Text])
+-- [True,True,True,True,True,True,True,True,True,True,True,True]
 --
 -- Mixed case, SELECT … INTO, and EXPLAIN ANALYZE DELETE (which runs the delete) are refused;
 -- a quoted identifier named like a verb is conservatively refused too (telemetry never needs it):
@@ -401,9 +403,7 @@ scopeUserSql postgres pid sql = do
     isSemicolon = \case SqlOther ';' -> True; _ -> False
     dropTrailingSemicolon ts = case dropWhile blank (reverse ts) of SqlOther ';' : rest -> reverse rest; _ -> ts
     unlexable a b = case (a, b) of
-      (SqlName ["e"] _, SqlLit _) -> True
-      (SqlName ["u"] _, SqlOther '&') -> True
-      (SqlOther '$', _) -> True
+      (SqlName ["e"] _, SqlLit _); (SqlName ["u"] _, SqlOther '&'); (SqlOther '$', _) -> True
       _ -> False
     bare = \case SqlName [k] raw | T.all (/= '"') raw -> Just k; _ -> Nothing
     -- A quoted word, or any word straight after AS, is a name: as a keyword, the alias in
@@ -524,7 +524,7 @@ selectLogTable pid typedAST queryText cursorM dateRange projectedColsByUser sour
         $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
     let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)
         paged = case result of
-          Left e -> Left $ show e
+          Left e -> Left $ Hasql.failureMessage e
           Right logItemsV
             | queryComponents.hasCountOver ->
                 let count = fromMaybe 0 do
@@ -729,6 +729,40 @@ data SessionAggRow = SessionAggRow
   deriving anyclass (HI.DecodeRow)
 
 
+-- | One session seen from two pieces of a window: what a single read of both would have returned.
+instance Semigroup SessionAggRow where
+  a <> b =
+    SessionAggRow
+      { sessionId = a.sessionId
+      , userId = max a.userId b.userId
+      , userEmail = max a.userEmail b.userEmail
+      , userName = max a.userName b.userName
+      , eventCount = a.eventCount + b.eventCount
+      , errorCount = a.errorCount + b.errorCount
+      , firstSeen = min a.firstSeen b.firstSeen
+      , lastSeen = max a.lastSeen b.lastSeen
+      , services = V.fromList . ordNub . V.toList <$> a.services <> b.services
+      }
+
+
+-- | Two-day pieces of a window, newest first, as today's is the slowest to read: each lower bound, and
+-- the exclusive upper bound of all but the newest, which ends where the window does. An open window is
+-- one piece.
+--
+-- >>> import Data.Time (UTCTime (..))
+-- >>> let day n = addUTCTime (n * 86400) (UTCTime (toEnum 60000) 0)
+-- >>> sessionPieces (Just $ day 0, Just $ day 5) == [(Just $ day 4, Nothing), (Just $ day 2, Just $ day 4), (Just $ day 0, Just $ day 2)]
+-- True
+-- >>> map (length . sessionPieces) [(Just $ day 0, Just $ day 2), (Just $ day 0, Just $ day 0), (Nothing, Just $ day 9), (Just $ day 0, Nothing)]
+-- [1,1,1,1]
+sessionPieces :: (Maybe UTCTime, Maybe UTCTime) -> [(Maybe UTCTime, Maybe UTCTime)]
+sessionPieces = \case
+  (Just from, Just to) ->
+    let cuts = takeWhile (< to) $ drop 1 $ iterate (addUTCTime 172800) from
+     in reverse $ zip (Just <$> from : cuts) $ map Just cuts <> [Nothing]
+  (from, _) -> [(from, Nothing)]
+
+
 -- | Build a WHERE body always scoped to the project, ANDed with the user
 -- filters and the date-range clause. `QueryComponents.whereClause` carries only
 -- user-supplied filters (see `Pkg.Parser.sqlFromQueryComponents` where
@@ -835,7 +869,9 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
         Just (Left colExpr) ->
           Hasql.interp $ rawSql ("SELECT " <> colExpr <> "::text, " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere <> " AND " <> colExpr <> " IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000")
         Just (Right pathParts) ->
-          Hasql.interp $ [HI.sql|SELECT attributes #>> #{pathParts}, |] <> rawSql (bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere) <> [HI.sql| AND attributes #>> #{pathParts} IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
+          -- One text parameter per segment: TimeFusion reads a text[] parameter (`#>> $1`) as NULL.
+          let path = [HI.sql|attributes|] <> foldMap (\p -> [HI.sql|->#{p}|]) (init pathParts) <> [HI.sql|->>#{last pathParts}|]
+           in Hasql.interp $ [HI.sql|SELECT |] <> path <> rawSql (", " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere) <> [HI.sql| AND |] <> path <> [HI.sql| IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
         Nothing -> pure []
       Log.logTrace "fetchLogPatterns: on-the-fly query done" $ AE.object ["raw_results" AE..= length rawResults]
       -- Level and service arrive per (pattern, bucket, level, service) group rather than
@@ -867,7 +903,7 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
       pure (HM.size merged, [PatternRow{logPattern = pat, count = fromIntegral cnt, level = modal lvls, service = modal svcs, volume = densifyBuckets range bs, mergedCount = 0, isError = maybe False ((== "error") . T.toLower) (modal lvls), hashes = []} | (pat, (cnt, lvls, svcs, bs)) <- sorted])
   where
     -- SAFETY: All Left branches produce safe column names from hardcoded whitelists
-    -- (flattenedOtelAttributes, the inline root-column list). Right branch uses parameterized #>> operator.
+    -- (flattenedOtelAttributes, the inline root-column list). Right branch binds each path segment as a parameter.
     -- User input never reaches SQL as raw text — only as column lookups or parameterized values.
     resolveFieldExpr f
       | f == "url_path" = Just $ Left "attributes___url___path"
@@ -875,7 +911,7 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
       | f == "summary" = Just $ Left "array_to_string(summary, chr(30))"
       | f `S.member` flattenedOtelAttributes = Just $ Left $ transformFlattenedAttribute f
       | f `elem` (["body", "level", "kind", "name", "status_code", "status_message"] :: [Text]) = Just $ Left f
-      | Just rest <- T.stripPrefix "attributes." f, not (T.null rest) = Just $ Right $ T.splitOn "." rest
+      | Just rest <- T.stripPrefix "attributes." f, Just parts <- nonEmpty (T.splitOn "." rest), not (T.null rest) = Just $ Right parts
       | otherwise = Nothing
 
 
@@ -930,54 +966,59 @@ sessionSortLabel ordering = T.toUpper (T.take 1 label) <> T.drop 1 label
     label = T.replace "_" " " $ display ordering
 
 
-fetchSessions :: (DB es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
+fetchSessions :: (Concurrent :> es, DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Time.Time :> es) => Projects.ProjectId -> [Section] -> (Maybe UTCTime, Maybe UTCTime) -> Maybe Text -> Maybe Text -> Maybe SessionSort -> Int -> SessionsRead -> Eff es (Maybe SessionSummary, Int, [SessionRow])
 fetchSessions pid queryAST dateRange environment service sortByM skip readKind = do
   now <- Time.currentTime
-  let scope = mkScopedQuery pid dateRange environment service
-      whereSql = rawSql $ scopedQueryWhere now (Just SSpans) scope queryAST
+  let whereIn range = rawSql $ scopedQueryWhere now (Just SSpans) (mkScopedQuery pid range environment service) queryAST
       keySql = rawSql sessionKeyExpr
       bucketW = bucketWidthSecs dateRange now
       ordering = fromMaybe SortLastSeen sortByM
   Log.logTrace "fetchSessions: start"
     $ AE.object ["project_id" AE..= pid, "skip" AE..= skip, "date_range" AE..= show dateRange, "sort_by" AE..= sortByM]
-  -- One raw scan of the window keyed by 'sessionKeyExpr' (an expression, so no rollup can
+  -- A raw scan of the window keyed by 'sessionKeyExpr' (an expression, so no rollup can
   -- serve it). Each session's services ride along for ~5% of the scan, which is cheaper than
   -- the separate full-window service scan the header used to fork beside it.
   -- FILTER, not ARRAY_REMOVE(…, NULL): TimeFusion returns an empty array for the latter.
-  telemetry :: [SessionAggRow] <-
-    Hasql.withHasqlTimefusion
-      $ Hasql.interp
-      $ [HI.sql|SELECT |]
-      <> keySql
-      <> [HI.sql| AS session_id,
-          MAX(attributes___user___id), MAX(attributes___user___email),
-          MAX(COALESCE(NULLIF(attributes___user___full_name, ''), NULLIF(attributes___user___name, ''))),
-          COUNT(*)::BIGINT,
-          COUNT(*) FILTER (WHERE |]
-      <> rawSql isErrorSql
-      <> [HI.sql|)::BIGINT,
-          MIN(timestamp), MAX(GREATEST(timestamp, COALESCE(end_time, timestamp))),
-          ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
-        FROM otel_logs_and_spans
-        WHERE |]
-      <> whereSql
-      <> [HI.sql| AND |]
-      <> keySql
-      <> [HI.sql| IS NOT NULL
-        GROUP BY 1|]
+  -- Read in pieces, four at a time: over twice as fast as one read of 30 days.
+  carryPiece <- carryCtx
+  let readPieces = pooledForConcurrentlyN 4 (sessionPieces dateRange) \(from, before) ->
+        carryPiece
+          $ Hasql.withHasqlTimefusion
+          $ Hasql.interp
+          $ [HI.sql|SELECT |]
+          <> keySql
+          <> [HI.sql| AS session_id,
+              MAX(attributes___user___id), MAX(attributes___user___email),
+              MAX(COALESCE(NULLIF(attributes___user___full_name, ''), NULLIF(attributes___user___name, ''))),
+              COUNT(*)::BIGINT,
+              COUNT(*) FILTER (WHERE |]
+          <> rawSql isErrorSql
+          <> [HI.sql|)::BIGINT,
+              MIN(timestamp), MAX(GREATEST(timestamp, COALESCE(end_time, timestamp))),
+              ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)
+            FROM otel_logs_and_spans
+            WHERE |]
+          <> whereIn (from, before <|> snd dateRange)
+          <> foldMap (\t -> [HI.sql| AND timestamp < #{t}|]) before
+          <> [HI.sql| AND |]
+          <> keySql
+          <> [HI.sql| IS NOT NULL
+            GROUP BY 1|]
   -- A recording whose spans never arrived is still a session a reader can replay. It carries no
   -- attributes, so only an unscoped list that is unfiltered or exactly browser-scoped holds it.
   let fromT = fromMaybe (addUTCTime (-3600) now) (fst dateRange)
       toT = fromMaybe now (snd dateRange)
-  recordings :: [SessionAggRow] <-
-    if isNothing environment && isNothing service && (null queryAST || Right queryAST == browserAst)
-      then
-        Hasql.interp
-          [HI.sql| SELECT session_id::text, user_id, user_email, user_name, 0::bigint, 0::bigint, created_at, last_event_at, NULL::text[]
-            FROM projects.replay_sessions
-            WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
-              AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
-      else pure []
+      readRecordings =
+        if isNothing environment && isNothing service && (null queryAST || Right queryAST == browserAst)
+          then
+            Hasql.interp
+              [HI.sql| SELECT session_id::text, user_id, user_email, user_name, 0::bigint, 0::bigint, created_at, last_event_at, NULL::text[]
+                FROM projects.replay_sessions
+                WHERE project_id = #{pid} AND last_event_at >= #{fromT} AND created_at <= #{toT}
+                  AND (event_file_count > 0 OR cardinality(file_keys) > 0 OR cardinality(shard_keys) > 0) |]
+          else pure []
+  (pieces, recordings) <- concurrentlyWithCtx readPieces readRecordings
+  let telemetry = HM.elems $ HM.fromListWith (<>) [(row.sessionId, row) | row <- fold pieces]
   let telemetryIds = S.fromList $ map (.sessionId) telemetry
       sessions = telemetry <> filter ((`S.notMember` telemetryIds) . (.sessionId)) recordings
   Log.logTrace "fetchSessions: query done" $ AE.object ["rows" AE..= length sessions]
@@ -987,28 +1028,39 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
       pageIds = map (.sessionId) page
   -- First-observed context for the page only, bounded to the page's own span: a session's rows
   -- all lie inside it. Ordered first-values for every session in the window cost ~65% more scan.
-  context :: [(Text, Maybe Text, Maybe Text, Maybe Text)] <-
+  -- Errors are read apart: few rows match, and testing for them in the first query doubled its cost.
+  (context :: [(Text, Maybe Text, Maybe Text)], firstErrors :: [(Text, Maybe Text)]) <-
     case nonEmpty page of
-      Nothing -> pure []
+      Nothing -> pure ([], [])
       Just rows ->
-        Hasql.withHasqlTimefusion
-          $ Hasql.interp
-          $ [HI.sql|SELECT |]
-          <> keySql
-          <> [HI.sql|,
-            (ARRAY_AGG(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path IS NOT NULL AND attributes___url___path <> ''))[1],
-            (ARRAY_AGG(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original IS NOT NULL AND attributes___user_agent___original <> ''))[1],
-            (ARRAY_AGG(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp) FILTER (WHERE (|]
-          <> rawSql isErrorSql
-          <> [HI.sql|) AND COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL))[1]
-          FROM otel_logs_and_spans
-          WHERE |]
-          <> whereSql
-          <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
-            AND |]
-          <> keySql
-          <> [HI.sql| = ANY(#{pageIds}::text[])
-          GROUP BY 1|]
+        let onPage columns extra =
+              [HI.sql|SELECT |]
+                <> keySql
+                <> columns
+                <> [HI.sql| FROM otel_logs_and_spans WHERE |]
+                <> whereIn dateRange
+                <> [HI.sql| AND timestamp >= #{minimum1 $ fmap (.firstSeen) rows} AND timestamp <= #{maximum1 $ fmap (.lastSeen) rows}
+                  AND |]
+                <> keySql
+                <> [HI.sql| = ANY(#{pageIds}::text[])|]
+                <> extra
+                <> [HI.sql| GROUP BY 1|]
+         in concurrentlyWithCtx
+              ( Hasql.withHasqlTimefusion
+                  $ Hasql.interp
+                  $ onPage
+                    [HI.sql|,
+                      FIRST_VALUE(attributes___url___path ORDER BY timestamp) FILTER (WHERE attributes___url___path <> ''),
+                      FIRST_VALUE(attributes___user_agent___original ORDER BY timestamp) FILTER (WHERE attributes___user_agent___original <> '')|]
+                    mempty
+              )
+              ( Hasql.withHasqlTimefusion
+                  $ Hasql.interp
+                  $ onPage
+                    [HI.sql|, FIRST_VALUE(COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) ORDER BY timestamp)
+                      FILTER (WHERE COALESCE(NULLIF(status_message, ''), NULLIF(body::text, '')) IS NOT NULL)|]
+                    ([HI.sql| AND |] <> rawSql isErrorSql)
+              )
   -- Which of this page's sessions actually have a screen recording. Lives in
   -- Postgres (projects.replay_sessions), never in telemetry, so it's a second
   -- lookup over the page's ids only. Non-UUID session keys (sessions derived
@@ -1017,7 +1069,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
   unless (length context == length (filter ((`S.member` telemetryIds) . (.sessionId)) page))
     $ Log.logAttention "fetchSessions: page rows without context"
     $ AE.object ["project_id" AE..= pid, "page" AE..= length page, "context" AE..= length context]
-  let contextById = HM.fromList [(sid, (landing, agent, firstError)) | (sid, landing, agent, firstError) <- context]
+  let contextById = HM.fromList [(sid, (landing, agent)) | (sid, landing, agent) <- context]
+      errorById = HM.fromList firstErrors
       durations = V.fromList $ Relude.sort $ map durationNs sessions
       events = V.fromList $ Relude.sort $ map (.eventCount) sessions
       -- Densify the header's over-time buckets across the full picker range so
@@ -1043,7 +1096,8 @@ fetchSessions pid queryAST dateRange environment service sortByM skip readKind =
             , errored = buckets True
             }
       toRow r@SessionAggRow{..} =
-        let (landingUrl, userAgent, firstError) = fromMaybe (Nothing, Nothing, Nothing) $ HM.lookup sessionId contextById
+        let (landingUrl, userAgent) = fromMaybe (Nothing, Nothing) $ HM.lookup sessionId contextById
+            firstError = join $ HM.lookup sessionId errorById
          in SessionRow{durationNs = durationNs r, services = fold services, hasReplay = maybe False (`S.member` replayed) (UUID.fromText sessionId), ..}
   pure (summary, length sessions, map toRow page)
 

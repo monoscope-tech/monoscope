@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Bots.Utils (BotEmoji (..), BotType (..), BotReply (..), botReplyPayload, BotResponse (..), Channel (..), authHeader, contentTypeHeader, dcContainer, dcText, dcGallery, dcLinkButton, processAIQuery, processAIQueryWithTools, processAIQueryWithMode, buildIssuePrompt, verifyWidgetSignature, BotErrorType (..), formatBotError, queryTableReply, botEmoji, runBotQueryWithTools, slackResponse, withBotThread, withDashboardTemplate, parseInstallState, installedResponse) where
 
 import Control.Lens ((.~))
@@ -11,6 +9,7 @@ import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Wreq (Options, header)
 import Data.HashMap.Strict qualified as HM
+import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Text.Display (display)
 import Data.Time (UTCTime, addUTCTime)
@@ -23,7 +22,7 @@ import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, runErrorNoCallStack, throwError)
 import Effectful.Labeled (Labeled)
 import Effectful.Log (Log)
-import Effectful.Reader.Static (Reader)
+import Effectful.Reader.Static (Reader, ask)
 import Effectful.Time qualified as Time
 import Lucid hiding (for_)
 import Models.Apis.Cohorts qualified as Cohorts
@@ -46,6 +45,7 @@ import Pkg.AI qualified as AI
 import Pkg.CLIFormat qualified as CLIFormat
 import Pkg.Components.TimePicker qualified as TP
 import Pkg.Components.Widget qualified as Widget
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (UUIDId (..), idFromText)
 import Pkg.Mail (arr, dcGallery, inertCode, plainTxt, slackActions, slackContext, slackEscape, slackHeader, slackImage, slackSection)
 import Pkg.Parser (parseQueryToAST)
@@ -226,13 +226,20 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
     Just issueId -> do
       issue <- Issues.selectIssueById pid issueId >>= maybe (throwIO AI.AgentStopped) pure
       Just <$> buildIssuePrompt pid issue now
-    Nothing -> pure Nothing
+    Nothing -> do
+      -- A message about one open issue gets that issue's context, as an issue conversation does.
+      config <- maybe ((.config) <$> ask @AuthContext) pure sourceConfig
+      (open, _) <- if T.null config.typesafeApiKey then pure ([], 0) else Issues.selectIssues pid Issues.PIssue Issues.inboxFilters{Issues.order = Just "-updated_at", Issues.limit = 30}
+      let byTitle = Map.fromList [(i.title, i) | i <- open]
+      referenced <- Decisions.decideOr "Issue reference check failed; answering without issue context" Nothing config pid Projects.UsageInteractive (AE.object ["message" AE..= userQuery, "open_issues" AE..= Map.keys byTitle]) (bool (Decisions.referencedIssue $ Map.keys byTitle) (pure Nothing) (null open))
+      traverse (\issue -> buildIssuePrompt pid issue now) $ referenced >>= (`Map.lookup` byTitle)
   facetSummaryM <- if isNothing issuePrompt then SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now else pure Nothing
   let defaults = AI.defaultAgenticConfig pid
       config =
         defaults
           { AI.facetContext = facetSummaryM
-          , AI.systemPromptOverride = issuePrompt
+          , AI.systemPromptOverride = fst <$> issuePrompt
+          , AI.projectData = snd <$> issuePrompt
           , AI.conversationType = (.conversationType) <$> conversation
           , AI.conversationId = conversationId
           , AI.access = access
@@ -247,8 +254,9 @@ processAIQueryWithMode sourceConfig projectTools invocationMode access pid userQ
   result <$ whenLeft_ result \err -> Log.logAttention "processAIQuery failed" $ AE.object ["error" AE..= err, "userQuery" AE..= userQuery, "projectId" AE..= pid.toText]
 
 
--- | Issue context shared by HTTP previews and durable agent execution.
-buildIssuePrompt :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Issues.Issue -> UTCTime -> Eff es Text
+-- | An issue's instructions and its context, shared by HTTP previews and durable agent execution. Senders wrote
+-- the context, so it is data to the agent.
+buildIssuePrompt :: (DB es, IOE :> es, Labeled "timefusion" Hasql.Hasql :> es, Log :> es, Reader AuthContext :> es, Time.Time :> es, Tracing :> es) => Projects.ProjectId -> Issues.Issue -> UTCTime -> Eff es (Text, Text)
 buildIssuePrompt pid issue now = do
   errorM <- bool (pure Nothing) (ErrorPatterns.getErrorPatternByHash pid issue.endpointHash) (issue.issueType == Issues.RuntimeException)
   (traceDataM, spans) <- maybe (pure (Nothing, V.empty)) fetchTrace errorM
@@ -268,15 +276,15 @@ buildIssuePrompt pid issue now = do
     (Nothing; Just Issues.ApiChangeP{}; Just Issues.RuntimeExceptionP{}; Just Issues.LogPatternP{}; Just Issues.LogPatternRateChangeP{}; Just Issues.PerformanceP{}; Just Issues.FrontendP{}; Just Issues.FeedbackP{}; Just Issues.UptimeP{}; Just Issues.CronP{}) -> pure Nothing
   facetSummaryM <- SchemaCatalog.getFacetSummary Nothing pid "otel_logs_and_spans" (addUTCTime (-86400) now) now
   pure
-    $ unlines
-      [ guide
-      , ""
-      , "--- FACET SUMMARY ---"
-      , maybe "" formatFacetSummaryForAI facetSummaryM
-      , ""
-      , "--- ISSUE CONTEXT ---"
-      , buildAIContext issue errorM traceDataM spans alertContextM
-      ]
+    ( guide
+    , unlines
+        [ "--- FACET SUMMARY ---"
+        , maybe "" formatFacetSummaryForAI facetSummaryM
+        , ""
+        , "--- ISSUE CONTEXT ---"
+        , buildAIContext issue errorM traceDataM spans alertContextM
+        ]
+    )
   where
     fetchTrace err =
       fromMaybe (Nothing, V.empty) <$> runMaybeT do

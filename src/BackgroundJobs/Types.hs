@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module BackgroundJobs.Types (BgJobs (..), Conversion (..), JobTiming (..), queueJobTx, enqueueJob, enqueueJobAt, insertJob, queuePlanChange, scheduleJob, longJob, jobTable, jobTableSql, reviewOperation, deferOperationReview, wakeStoppedReviews, startConversation, startCommand) where
 
 import Data.Aeson qualified as AE
@@ -35,7 +33,7 @@ import System.Tracing (MessagingOp (Send), MessagingSystem (OddJobs), messagingA
 data BgJobs
   = InviteUserToProject Projects.UserId Projects.ProjectId Text Text
   | CreatedProjectSuccessfully Projects.UserId Projects.ProjectId Text Text
-  | SendDiscordData Projects.UserId Projects.ProjectId Text [Text] Text
+  | AnnounceNewProject Projects.UserId Projects.ProjectId Text [Text] Text
   | SyncProjectContacts Projects.ProjectId
   | NewAnomaly
       { projectId :: Projects.ProjectId
@@ -71,10 +69,18 @@ data BgJobs
   | PrepareReviewWorkspace (UUIDId "pr_review")
   | -- | A merged pull request's merge commit, built before the next pull request is reviewed against it.
     PrepareBaseWorkspace Projects.ProjectId Text Text Text
+  | -- | A proof worker build that just started: every learned setup another build verified is re-checked under it.
+    RevalidateProofSetups Text
   | FixIssue Projects.ProjectId (UUIDId "issue_fix")
   | AutofixIssues Projects.ProjectId
   | PublishFix Projects.ProjectId (UUIDId "issue_fix")
   | RefreshFixPullRequest Projects.ProjectId (UUIDId "issue_fix")
+  | -- | Record a published fix on its issue's ticket: the pull request's title and URL.
+    FileFixTicket Projects.ProjectId Issues.IssueId Text Text
+  | -- | Post one @apis.issue_activity_log@ row on its issue's ticket. Queued by a trigger on that table.
+    UpdateTicket Int64
+  | -- | New commits make a pull request's proof and risk labels say more than was checked.
+    ClearReviewLabels Projects.ProjectId Text Text Int
   | PrepareFixWorkspace Projects.ProjectId (UUIDId "issue_fix")
   | UsageReport
   | AnalyzeRepository Projects.ProjectId (UUIDId "repository")
@@ -88,6 +94,7 @@ data BgJobs
   | CompressReplaySessions
   | MergeReplaySession Projects.ProjectId UUID.UUID
   | ExpireReplayData
+  | ExpireTelemetry
   | ExpireShareEvents
   | LogPatternPeriodicProcessing UTCTime Projects.ProjectId
   | LogPatternHourlyProcessing UTCTime Projects.ProjectId
@@ -102,10 +109,13 @@ data BgJobs
   | EndpointTemplateDiscovery UTCTime Projects.ProjectId
   | EndpointMergeCleanup UTCTime Projects.ProjectId
   | -- | Per-minute dispatcher: atomically lease due Prometheus targets (SKIP LOCKED,
-    -- multi-node safe) and fan out one PrometheusScrapeOne per target.
+    -- multi-node safe) and fan out one PrometheusScrapeProject per project.
     PrometheusScrapeTick UTCTime
-  | -- | Scrape a single Prometheus target; drained by workers across all pods.
+  | -- | Scrape a single Prometheus target.
     PrometheusScrapeOne PromCfg.PrometheusScrapeConfigId
+  | -- | Scrape a project's due targets; drained by workers across all pods. 'PromCfg.claimDueConfigs'
+    -- reads the project from this payload.
+    PrometheusScrapeProject Projects.ProjectId [PromCfg.PrometheusScrapeConfigId]
   | -- | Five-minute dispatcher: fan out one 'ServiceMapRollup' per active project for the
     -- last closed bucket, so the expensive span self-join runs once per project per slice
     -- instead of once per service-map page view.
@@ -304,12 +314,12 @@ data JobTiming = WakeNow | DeferUntil UTCTime
 -- sandbox. Every other job is short, so a new constructor defaults to the main queue.
 longJob :: BgJobs -> Bool
 longJob = \case
-  ReviewPullRequest{} -> True
-  PrepareReviewWorkspace{} -> True
-  PrepareBaseWorkspace{} -> True
-  FixIssue{} -> True
-  PrepareFixWorkspace{} -> True
-  PublishFix{} -> True
+  ReviewPullRequest{}
+  PrepareReviewWorkspace{}
+  PrepareBaseWorkspace{}
+  FixIssue{}
+  PrepareFixWorkspace{}
+  PublishFix{}
   AutofixIssues{} -> True
   _ -> False
 

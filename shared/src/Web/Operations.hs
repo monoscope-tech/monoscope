@@ -156,6 +156,11 @@ operations =
   , -- Endpoints
     op "list_endpoints" GET "/endpoints" (Just View) "List endpoints" [list "endpoints list" (paging <> [flag "search" "TEXT" "Substring filter" (Query "search") Str, flag "outgoing" "" "Only outgoing endpoints" (Query "outgoing") Switch]) "id" [self "method" Plain, self "host" Brand, self "url_path" Plain, col "service" "service_name" Muted]]
   , op "get_endpoint" GET "/endpoints/{endpoint_id}" (Just View) "Get endpoint by ID" [at "endpoints get" []]
+  , -- LLM datasets and prompts
+    op "list_llm_datasets" GET "/llm_datasets" (Just View) "List LLM test-case datasets" [list "llm-datasets list" [] "name" [col "cases" "cases" Numeric, col "updated" "updated_at" Muted]]
+  , op "get_llm_dataset" GET "/llm_datasets/{dataset}" (Just View) "Get a dataset's test cases, to run through your agent" [at "llm-datasets get" []]
+  , op "list_llm_prompts" GET "/llm_prompts" (Just View) "List managed LLM prompts" [list "llm-prompts list" [] "name" [col "live" "live_version" Numeric, col "latest" "latest_version" Numeric, col "updated" "updated_at" Muted]]
+  , op "get_llm_prompt" GET "/llm_prompts/{prompt}" (Just View) "Get a prompt's live template, or another version" [at "llm-prompts get" [flag "version" "N" "Version to read (default: the live one)" (Query "version") Int]]
   , -- Log patterns
     op "list_log_patterns" GET "/log_patterns" (Just View) "List log patterns" [list "log-patterns list" paging "id" [col "count" "occurrence_count" Numeric, col "last" "last_seen_at" Muted, col "pattern" "pattern_hash" Plain]]
   , op "get_log_pattern" GET "/log_patterns/{pattern_id}" (Just View) "Get log pattern by ID" [at "log-patterns get" []]
@@ -172,6 +177,8 @@ operations =
   , -- Incidents
     op "list_incidents" GET "/incidents" (Just View) "List recent incidents" [list "incidents list" [flag "phase" "PHASE" "active|recovered|resolved" (Query "phase") Str, Opt (Option ("limit" :| ["n"]) Optional "N" "Maximum incidents (default: 20)" (Query "limit") Int)] "id" [self "phase" State, col "started" "started_at" Muted, col "last_event" "last_event_at" Muted]]
   , op "get_incident" GET "/incidents/{incident_id}" (Just View) "Get incident by ID" [at "incidents get" []]
+  , -- Pull request reviews
+    op "request_review" (Write POST) "/reviews" (Just Edit) "Review a GitHub pull request now" [at "reviews request" [Pos (Positional "PULL_REQUEST" "GitHub URL or owner/repo#number" (BodyText "pull_request"))]]
   , -- Audit trail
     op "list_audit_events" GET "/audit_events" (Just View) "List the project's audit trail: people's changes, issue status changes and AI agent operations, newest first" [list "audit list" [flag "source" "SOURCE" "audit|issue|agent" (Query "source") Str, flag "actor" "TEXT" "Actor email contains" (Query "actor") Str, flag "before" "TIME" "Only entries before this ISO-8601 time (for paging)" (Query "before") Str, Opt (Option ("limit" :| ["n"]) Optional "N" "Maximum entries (default: 100, at most 500)" (Query "limit") Int)] "at" [self "event" Plain, col "actor" "actor" Brand, col "target" "target_title" Plain, col "source" "source" Muted]]
   , -- Teams

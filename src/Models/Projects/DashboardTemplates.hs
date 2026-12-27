@@ -1,17 +1,21 @@
-module Models.Projects.DashboardTemplates (Templates, askTemplates, templateList, getDashboardTemplates, loadDashboardFromVM, detach, duplicate, ReadOnly (..), Editable, editableIn, requireEditable, updateSchema, updateTitle, dashboardTemplatesCompiled, templateTab) where
+module Models.Projects.DashboardTemplates (Templates, askTemplates, templateList, getDashboardTemplates, loadDashboardFromVM, withCurrentTags, detach, create, duplicate, ReadOnly (..), Editable, editableIn, requireEditable, updateSchema, updateTitle, updateTags, dashboardTemplatesCompiled, templateTab) where
 
-import Control.Lens ((%~))
+import Control.Lens ((%~), (.~))
+import Data.Aeson qualified as AE
 import Data.Effectful.Hasql qualified as Hasql
 import Data.FileEmbed (embedDir)
 import Data.Generics.Labels ()
+import Data.Generics.Product.Fields (HasField', field')
 import Data.Map.Strict qualified as Map
 import Data.Time (UTCTime)
+import Data.Vector qualified as V
 import Effectful (Eff, IOE, type (:>))
 import Effectful.Error.Static (Error)
 import Effectful.Reader.Static (Reader, ask)
+import GHC.Records (HasField)
 import Hasql.Interpolate qualified as HI
-import Models.Ids qualified as Projects
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.Projects qualified as Projects
 import Pkg.Components.Widget qualified as Widget
 import Pkg.Parser (TemplateLang (..), fillQueryTemplate)
 import Relude hiding (Reader, ask)
@@ -27,9 +31,14 @@ loadDashboardFromVM :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Maybe
 loadDashboardFromVM templates dashVM = Dashboards.readOnlyTemplate templates dashVM <|> (dashVM.schema <&> \d -> d{Dashboards.readOnly = Nothing}) <|> find (\d -> d.file == dashVM.baseTemplate) templates
 
 
+-- | A built-in's row keeps the tags it was created with; its template has today's.
+withCurrentTags :: (HasField "baseTemplate" row (Maybe Text), HasField' "tags" row (V.Vector Text)) => [Dashboards.Dashboard] -> row -> row
+withCurrentTags templates row = maybe row (\t -> row & field' @"tags" .~ V.fromList (fold t.tags)) $ Dashboards.readOnlyTemplate templates row
+
+
 -- | An editable copy's row: the dashboard as it renders, cut loose from its template.
 detach :: [Dashboards.Dashboard] -> Dashboards.DashboardVM -> Dashboards.DashboardVM
-detach templates vm = vm{Dashboards.baseTemplate = Nothing, Dashboards.schema = loadDashboardFromVM templates vm <&> \d -> d{Dashboards.readOnly = Nothing}}
+detach templates vm = (withCurrentTags templates vm){Dashboards.baseTemplate = Nothing, Dashboards.schema = loadDashboardFromVM templates vm <&> \d -> d{Dashboards.readOnly = Nothing}}
 
 
 -- | The copier's own detached copy, outside any repository: a shared (repository, file) key is unique.
@@ -54,6 +63,11 @@ duplicate uid now did vm =
     copied = (<> " (Copy)")
 
 
+-- | Insert a dashboard someone made, logged as theirs.
+create :: DB es => Projects.AuditActor -> Dashboards.DashboardVM -> Eff es Dashboards.DashboardVM
+create who vm = Dashboards.insert vm <* Projects.logAuditAs who vm.projectId Projects.AEDashboardCreated (Just $ Projects.AuditTarget Projects.ATDashboard vm.id.toText vm.title) Nothing
+
+
 -- | The one refusal for writing a built-in dashboard; @/api/v1@ answers it as 'ApiT.DashboardReadOnly'.
 data ReadOnly = ReadOnly
   deriving stock (Eq, Show)
@@ -63,7 +77,7 @@ instance Refusal ReadOnly where refusalMessage _ = ApiT.readOnlyMessage
 
 
 -- | Proof a dashboard's content may be written; only this module makes one, never for a built-in read-only dashboard.
-newtype Editable = Editable Dashboards.DashboardId
+newtype Editable = Editable Dashboards.DashboardVM
 
 
 -- | The templates one request loads; only 'askTemplates' makes them, so an empty list cannot grant write access.
@@ -75,7 +89,7 @@ templateList (Templates ts) = ts
 
 
 editableIn :: Templates -> Dashboards.DashboardVM -> Either ReadOnly Editable
-editableIn (Templates templates) vm = maybe (Right $ Editable vm.id) (const $ Left ReadOnly) (Dashboards.readOnlyTemplate templates vm)
+editableIn (Templates templates) vm = maybe (Right $ Editable vm) (const $ Left ReadOnly) (Dashboards.readOnlyTemplate templates vm)
 
 
 -- | For @/api/v1@: a built-in dashboard is the 403 'ApiT.DashboardReadOnly'.
@@ -87,15 +101,21 @@ requireEditable vm = askTemplates >>= either (const $ ApiT.refuse ApiT.Dashboard
 -- 'Nothing' so reordering a chart does not reshuffle the "recently updated" list; git sync and
 -- the API pass the sync clock.
 updateSchema :: DB es => Editable -> Dashboards.Dashboard -> Maybe UTCTime -> Eff es Int64
-updateSchema (Editable dashId) dashboard updatedAt =
+updateSchema (Editable vm) dashboard updatedAt =
   Hasql.interpExecute
     $ [HI.sql| UPDATE projects.dashboards SET schema = #{Dashboards.withWidgetIds dashboard} |]
     <> foldMap (\t -> [HI.sql| , updated_at = #{t} |]) updatedAt
-    <> [HI.sql| WHERE id = #{dashId} |]
+    <> [HI.sql| WHERE id = #{vm.id} |]
 
 
-updateTitle :: DB es => Editable -> Text -> Eff es Int64
-updateTitle (Editable dashId) title = Hasql.interpExecute [HI.sql| UPDATE projects.dashboards SET title = #{title} WHERE id = #{dashId} |]
+updateTitle :: DB es => Projects.AuditActor -> Editable -> Text -> Eff es ()
+updateTitle who (Editable vm) title = when (title /= vm.title) do
+  Hasql.interpExecute_ [HI.sql| UPDATE projects.dashboards SET title = #{title} WHERE id = #{vm.id} |]
+  Projects.logAuditAs who vm.projectId Projects.AEDashboardRenamed (Just $ Projects.AuditTarget Projects.ATDashboard vm.id.toText title) (Just $ AE.object ["from" AE..= vm.title])
+
+
+updateTags :: DB es => Editable -> [Text] -> Eff es ()
+updateTags (Editable vm) (V.fromList -> tags) = when (tags /= vm.tags) $ Hasql.interpExecute_ [HI.sql| UPDATE projects.dashboards SET tags = #{tags} WHERE id = #{vm.id} |]
 
 
 -- Embedded raw and decoded at runtime: a home-module splice here would have to link every page.

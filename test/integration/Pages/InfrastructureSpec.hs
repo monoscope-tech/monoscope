@@ -218,7 +218,8 @@ spec = do
       ((\w -> (Widget.id w, Widget.hideValue w, Widget.standalone w, Widget.legendPosition w)) <$> renderedWidget containerHtml) `shouldReturn` (Just "container-detail-cpu", Just True, Just True, Just "top-right")
       (shellHtml tr (Containers.containerDetailGetH pid (Just "ghost") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)) >>= (`shouldContainAll` ["no longer reporting"])
 
-      -- The first request renders chrome and a self-fetching skeleton, not rows.
+      -- With nothing cached, the first request renders chrome and a self-fetching skeleton, not rows.
+      Cache.purge tr.trATCtx.infrastructureCache
       firstLoads <-
         sequence
           [ shellHtml tr $ Infrastructure.hostsGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
@@ -229,6 +230,10 @@ spec = do
           ]
       map (\h -> map (`T.isInfixOf` h) ["vps-bare-01", "checkout-7fb5b4f859-nlcjs", "data-visible-host-label"]) firstLoads `shouldBe` replicate 5 [False, False, False]
       goldenParts "infrastructure-skeletons" $ concatMap (ordNub . tagsWith ["hx-trigger=\"load, update-query from:window\"", "data-deferred-shell", "Loading host map"]) firstLoads
+      -- Once one view has loaded the window (the skeleton spells it from=&to=), the others answer with their rows.
+      _ <- call tr $ Infrastructure.imagesGetH pid Nothing Nothing (Just "") (Just "") (Just "5M") (Just "1")
+      warm <- shellHtml tr $ Infrastructure.hostsGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "5M") Nothing
+      map (`T.isInfixOf` warm) ["vps-bare-01", "data-deferred-shell"] `shouldBe` [True, False]
 
       -- Host CPU charts normalise across logical cores and repeated samples; a host with no idle
       -- series (or no host metrics at all) gets the empty state, not a chart.
@@ -462,6 +467,12 @@ spec = do
       -- Catch-up passes and DLQ replays re-roll existing buckets: replace, never accumulate.
       ((\g' -> [e.stats.requests | e <- V.toList g'.edges]) <$> roll main' frozenTime) `shouldReturn` [e.stats.requests | e <- V.toList g.edges]
 
+      -- Postgres adds the buckets up; a hop's histogram has several bins, and may have none.
+      wide <- createTestProject tr "service-map-buckets"
+      for_ @[] [(60, 10, 1, "{\"80\":6,\"90\":4}"), (120, 20, 2, "{\"80\":20}"), (180, 5, 0, "{}")] \(ago, reqs, errors, hist) ->
+        dbExec tr [sql|INSERT INTO apis.service_dependency_edges_env (project_id, bucket, env, source_key, source_kind, target_key, target_kind, req_count, error_count, sum_duration_ns, lat_hist) VALUES (?, ?, 'prod', 'a', 'service', 'b', 'service', ?, ?, 100, ?::jsonb)|] (wide, addUTCTime (-ago) frozenTime, reqs :: Int, errors :: Int, hist :: Text)
+      ((\w -> [(e.stats.requests, e.stats.errors) | e <- V.toList w.edges]) <$> graphFor wide Nothing) `shouldReturn` [(35, 3)]
+
       (old, oldKey) <- seeded "service-map-old"
       ingestCheckoutTrace tr oldKey (addUTCTime (-86400) frozenTime)
       (V.toList . (.edges) <$> roll old frozenTime) `shouldReturn` []
@@ -504,7 +515,7 @@ spec = do
       goldenParts "service-map-page"
         . ordNub
         $ tagsWith ["data-service-map", "global-service-map-data", "global-service-map-colors", "aria-label=\"Service colors\"", "data-service-color=", "data-menu-action=\"repositories\"", "aria-label=\"Filter services\""] mapHtml
-        <> tagsWith ["?env="] envHtml
+        <> tagsWith ["env="] envHtml
 
       -- An endpoint's map is a rollup read with one synthetic entry and its direct edge only.
       (ep, epKey) <- seeded "endpoint dependency rollup"

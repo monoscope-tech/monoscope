@@ -13,7 +13,10 @@ module System.Tracing (
   SpanKind (..),
 
   -- * Cross-thread context propagation
+  carryCtx,
+  concurrentlyWithCtx,
   forkWithCtx,
+  forConcurrentlyWithCtx,
   inRootSpan,
   forkBackground,
   forkBackgroundFor,
@@ -33,9 +36,11 @@ module System.Tracing (
 import Data.Aeson qualified as AE
 import Data.Char (isAsciiLower)
 import Data.HashMap.Strict qualified as HM
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Effectful
 import Effectful.Concurrent (Concurrent, forkIO)
+import Effectful.Concurrent.Async (concurrently)
 import Effectful.Dispatch.Dynamic
 import Effectful.Ki qualified as Ki
 import Effectful.Log (Log)
@@ -107,21 +112,34 @@ withSpan_ :: Tracing :> es => Text -> [(Text, Attribute)] -> Eff es a -> Eff es 
 withSpan_ name attrs action = withSpan name attrs $ const action
 
 
--- | Effectful 'Ki.fork' that copies the OTel thread-local context into the
--- child fiber. Without this, hasql/inSpan spans emitted from the child have
--- no parent because 'Context.ThreadLocal' is keyed by 'ThreadId'. The detach
--- token returned by 'attachContext' is restored on exit so the entry doesn't
--- linger if the runtime ever pools fork threads.
+-- | A wrapper that runs an action on another thread under this thread's OTel context.
+-- Without it, hasql/inSpan spans emitted there have no parent because
+-- 'Context.ThreadLocal' is keyed by 'ThreadId'. The detach token returned by
+-- 'attachContext' is restored on exit so the entry doesn't linger on a pooled thread.
+carryCtx :: IOE :> es => Eff es (Eff es a -> Eff es a)
+carryCtx = do
+  ctx <- liftIO Context.getContext
+  pure $ bracket (liftIO $ Context.attachContext ctx) (liftIO . Context.detachContext) . const
+
+
+-- | 'concurrently', both under this thread's OTel context.
+concurrentlyWithCtx :: (Concurrent :> es, IOE :> es) => Eff es a -> Eff es b -> Eff es (a, b)
+concurrentlyWithCtx a b = do
+  carryA <- carryCtx
+  carryB <- carryCtx
+  concurrently (carryA a) (carryB b)
+
+
+-- | Effectful 'Ki.fork' under the forking thread's OTel context.
 forkWithCtx
   :: (IOE :> es, Ki.StructuredConcurrency :> es)
   => Ki.Scope -> Eff es a -> Eff es (Ki.Thread a)
-forkWithCtx scope action = do
-  ctx <- liftIO Context.getContext
-  Ki.fork scope
-    $ bracket
-      (liftIO $ Context.attachContext ctx)
-      (liftIO . Context.detachContext)
-      (const action)
+forkWithCtx scope action = carryCtx >>= Ki.fork scope . ($ action)
+
+
+-- | 'forkWithCtx' for each item, waiting for them all.
+forConcurrentlyWithCtx :: (IOE :> es, Ki.StructuredConcurrency :> es, Traversable t) => t a -> (a -> Eff es b) -> Eff es (t b)
+forConcurrentlyWithCtx items act = Ki.scoped \scope -> traverse (forkWithCtx scope . act) items >>= traverse (Ki.atomically . Ki.await)
 
 
 -- | Run @action@ as a check-in for the Monoscope cron monitor with @slug@: a @cron.checkin@ span
@@ -184,6 +202,16 @@ backgroundTaskTimeoutMicros = 30_000_000 -- 30s
 -- tracer is captured when the manager is built, so build it after the global provider is set.
 -- URLs carry credentials (webhook tokens, signed ids), so the URL attributes the
 -- instrumentation recorded are overwritten, in both semconv spellings, with 'redactUrl'ed copies.
+-- Every header is redacted from a failed request's 'show' (http-client hides only @Authorization@):
+-- a logged exception printed Postmark's @X-Postmark-Server-Token@ and would print a scrape target's own.
+--
+-- >>> import Control.Exception (try)
+-- >>> import Data.List (isInfixOf)
+-- >>> m <- newTracedManager HC.defaultManagerSettings
+-- >>> req <- HC.parseRequest "http://127.0.0.1:1/"
+-- >>> Left e <- try @HC.HttpException (HC.httpLbs req{HC.requestHeaders = [("X-Postmark-Server-Token", "s3cret")]} m)
+-- >>> ("s3cret" `isInfixOf` displayException e, "<REDACTED>" `isInfixOf` displayException e)
+-- (False,True)
 newTracedManager :: HC.ManagerSettings -> IO HC.Manager
 newTracedManager settings = do
   traced <- OHC.instrumentManagerSettings OHC.httpClientInstrumentationConfig settings
@@ -197,7 +225,7 @@ newTracedManager settings = do
               attrs :: [(Text, Text)]
               attrs = [("url.full", full), ("http.url", full), ("http.target", target), ("url.path", T.takeWhile (/= '?') target), ("url.query", T.dropWhile (/= '?') target)]
           whenJustM (Context.lookupSpan <$> Context.getContext) \sp -> traverse_ (uncurry (Trace.addAttribute sp)) attrs
-          pure r'
+          pure r'{HC.redactHeaders = S.fromList (fst <$> HC.requestHeaders r')}
       }
 
 

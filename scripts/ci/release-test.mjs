@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, test } from 'node:test';
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ let root, repo, env, sha;
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 const calls = () => existsSync(join(root, 'calls')) ? readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
 const builds = () => calls().filter(args => args[0] === 'buildx' && args[1] === 'build');
+const imageBuilds = () => builds().filter(args => !args.includes('compile-cache-out'));
 const registry = () => JSON.parse(readFileSync(env.REGISTRY, 'utf8'));
 const release = (args, success = true, overrides = {}) => {
   const result = spawnSync('bash', [script, ...args], { cwd: repo, env: { ...env, ...overrides }, encoding: 'utf8' });
@@ -90,10 +91,12 @@ else if (is('buildx', 'imagetools', 'inspect')) {
 } else if (is('buildx', 'build')) {
   fs.writeFileSync(process.env.CALLS + '-context.tar', fs.readFileSync(0));
   if (process.env.FAIL_BUILD) process.exit(2);
-  const digest = 'sha256:' + 'c'.repeat(64);
+  const cache = args.includes('compile-cache-out');
+  if (cache && process.env.FAIL_CACHE) process.exit(3);
+  const digest = 'sha256:' + (cache ? 'f' : 'c').repeat(64);
   args.forEach((arg, i) => { if (arg === '-t') state[args[i + 1]] = digest; });
   const labels = Object.fromEntries(args.flatMap((arg, i) => arg === '--label' ? [args[i + 1].split('=')] : []));
-  state.config = { os: 'linux', architecture: 'amd64', config: { Labels: labels } };
+  if (!cache) state.config = { os: 'linux', architecture: 'amd64', config: { Labels: labels } };
   fs.writeFileSync(path, JSON.stringify(state));
   if (args.includes('--metadata-file')) fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify({ 'containerimage.digest': digest }));
 } else if (is('buildx', 'imagetools', 'create')) {
@@ -119,10 +122,10 @@ const opt = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefin
 // A blob bundle carries the keyless signer and the blob's hash.
 if (command.endsWith('-blob')) {
   const hash = require('node:crypto').createHash('sha256').update(fs.readFileSync(args.at(-1))).digest('hex');
-  if (command === 'sign-blob') fs.writeFileSync(opt('--bundle'), JSON.stringify({ signer: process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.TEST_OIDC_IDENTITY, hash }));
+  if (command === 'sign-blob') fs.writeFileSync(opt('--bundle'), JSON.stringify({ signer: process.env.ACTIONS_ID_TOKEN_REQUEST_URL && process.env.TEST_OIDC_IDENTITY, sha: process.env.TEST_OIDC_SHA, hash }));
   else {
     const bundle = JSON.parse(fs.readFileSync(opt('--bundle'), 'utf8'));
-    if (opt('--certificate-oidc-issuer') !== 'https://token.actions.githubusercontent.com' || bundle.signer !== opt('--certificate-identity') || bundle.hash !== hash) process.exit(1);
+    if (opt('--certificate-oidc-issuer') !== 'https://token.actions.githubusercontent.com' || bundle.signer !== opt('--certificate-identity') || (opt('--certificate-github-workflow-sha') ?? bundle.sha) !== bundle.sha || bundle.hash !== hash) process.exit(1);
   }
   process.exit(0);
 }
@@ -218,36 +221,46 @@ test('the installer refuses a release its workflow did not sign for that tag', (
   mkdirSync(pkg);
   const arch = execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim().replace('aarch64', 'arm64').replace('amd64', 'x86_64');
   const tarball = `monoscope-darwin-${arch}.tar.gz`;
-  const releaseAssets = (binary, signer) => {
+  const releaseAssets = (binary, signer, commit = 'merged') => {
     writeFileSync(join(pkg, 'monoscope'), `#!/bin/sh\necho ${binary}\n`, { mode: 0o755 });
     execFileSync('tar', ['-czf', join(assets, tarball), '-C', pkg, 'monoscope']);
     writeFileSync(join(assets, 'checksums.txt'), `${execFileSync('shasum', ['-a', '256', tarball], { cwd: assets, encoding: 'utf8' })}`);
     if (signer) spawnSync('cosign', ['sign-blob', '--yes', '--bundle', join(assets, 'checksums.txt.sigstore.json'), join(assets, 'checksums.txt')], {
-      env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: signer } });
+      env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid', TEST_OIDC_IDENTITY: signer, TEST_OIDC_SHA: commit } });
   };
   writeFileSync(join(root, 'bin/curl'), `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2), out = args[args.indexOf('-o') + 1];
+if (args.at(-1).startsWith('https://api.github.com/')) {
+  if (!process.env.TEST_TAG_COMMIT) process.exit(22);
+  console.log(args.at(-1).endsWith('/commits/refs/tags/v1.2.3') ? process.env.TEST_TAG_COMMIT : '  "ahead_by": ' + (args.at(-1).endsWith('/compare/refs/heads/master...merged') ? 0 : 10) + ',');
+  process.exit(0);
+}
 const asset = require('node:path').join(process.env.TEST_ASSETS, args.at(-1).split('/').at(-1));
 if (!fs.existsSync(asset)) process.exit(22);
 fs.copyFileSync(asset, out);
 `, { mode: 0o755 });
-  const install = path => spawnSync('sh', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v1.2.3', '--force'], {
-    env: { ...env, PATH: path, MONOSCOPE_INSTALL_DIR: installed, TEST_ASSETS: assets }, encoding: 'utf8' });
+  const install = (path, commit = 'merged') => spawnSync('sh', [fileURLToPath(new URL('../install.sh', import.meta.url)), 'v1.2.3', '--force'], {
+    env: { ...env, PATH: path, MONOSCOPE_INSTALL_DIR: installed, TEST_ASSETS: assets, TEST_TAG_COMMIT: commit }, encoding: 'utf8' });
   const installedBinary = () => existsSync(join(installed, 'monoscope')) && execFileSync(join(installed, 'monoscope'), { encoding: 'utf8' }).trim();
   releaseAssets('signed', cliSigner('v1.2.3'));
   assert.equal(install(env.PATH).status, 0);
   assert.equal(installedBinary(), 'signed');
   // Replaced assets under the old signature, a signature from another tag or workflow, or none at all.
-  const refused = name => {
-    const result = install(env.PATH);
+  const refused = (name, commit, message = /[Ss]ignature/) => {
+    const result = install(env.PATH, commit);
     assert.notEqual(result.status, 0, name);
-    assert.match(result.stderr, /[Ss]ignature/, name);
+    assert.match(result.stderr, message, name);
     assert.equal(installedBinary(), 'signed', name);
   };
   for (const signer of [undefined, cliSigner('v9.9.9'), masterSigner]) {
     releaseAssets('planted', signer);
     refused(String(signer));
   }
+  // A commit that is not on master, a signature from another commit than the tag's, or no answer from GitHub.
+  releaseAssets('planted', cliSigner('v1.2.3'), 'unmerged');
+  refused('unmerged tag', 'unmerged', /on master/);
+  refused('moved tag', 'merged');
+  refused('no answer', '', /on master/);
   rmSync(join(assets, 'checksums.txt.sigstore.json'));
   refused('no signature');
   // Without cosign the installer still installs on the checksum, and says it could not check the signature.
@@ -284,17 +297,6 @@ test('source and toolchain changes both rebuild', () => {
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=ghcr.io/monoscope-tech/monoscope-deps@${deps}`));
 });
 
-test('only a build containing master writes back the shared compile cache', () => {
-  release(['build']);
-  git('commit', '--allow-empty', '-qm', 'newer master');
-  git('push', '-q', 'origin', 'HEAD:master');
-  git('checkout', '-q', '-b', 'stale', sha);
-  writeFileSync(join(repo, 'source'), 'stale branch');
-  git('commit', '-qam', 'stale');
-  release(['build']);
-  assert.deepEqual(builds().map(args => args.includes('CACHE_WRITE_BACK=true')), [true, false]);
-});
-
 // A newer master commit whose image is promoted to latest; the old sha is then stale.
 const newerLatest = () => {
   writeFileSync(join(repo, 'source'), 'newer');
@@ -321,63 +323,77 @@ test('latest moves to an older master commit while newer ones wait, never backwa
 
 // Regression: 2026-11-26 prod sat ~7h on 7ae8ef9df because every run handed off to a newer push
 // before the Mac finished its image, and the Mac never built those newer pushes' images in time.
-test('CI waits for its own image unless a newer master commit already has one', () => {
-  release(['build']);
-  const tree = git('rev-parse', 'HEAD^{tree}'), own = { [`${image}:tree-${tree}`]: digest };
-  const state = registry();
-  delete state[`${image}:${sha}`];
-  delete state[`${image}:tree-${tree}`];
-  writeFileSync(env.REGISTRY, JSON.stringify(state));
+test('CI builds no image for a commit whose newer master commit already has one', () => {
   writeFileSync(join(repo, 'source'), 'newer');
-  git('commit', '-qam', 'newer master, image not built');
+  git('commit', '-qam', 'newer master');
   git('push', '-q', 'origin', 'HEAD:master');
   const newerTree = git('rev-parse', 'HEAD^{tree}');
   git('checkout', '-q', '--detach', sha);
-  // The Mac finishes this commit's image during the first wait.
-  writeFileSync(join(root, 'bin/sleep'), `#!/usr/bin/env node
-const fs = require('node:fs');
-fs.writeFileSync(process.env.REGISTRY, JSON.stringify({ ...JSON.parse(fs.readFileSync(process.env.REGISTRY, 'utf8')), ...JSON.parse(process.env.TEST_SLEEP_IMAGE) }));
-`, { mode: 0o755 });
-  Object.assign(env, { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '5', TEST_SLEEP_IMAGE: JSON.stringify(own) });
-  const waited = release(['build']);
-  assert.match(waited.stderr, /waiting for/);
-  assert.doesNotMatch(waited.stderr, /superseded/);
-  assert.equal(registry()[`${image}:${sha}`], digest);
-  delete env.TEST_SLEEP_IMAGE;
-  const state2 = registry();
-  delete state2[`${image}:${sha}`];
-  delete state2[`${image}:tree-${tree}`];
-  writeFileSync(env.REGISTRY, JSON.stringify({ ...state2, [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
-  // Even where the runner may build, a commit that will never deploy gets no build.
-  assert.match(release(['build'], false, { IMAGE_BUILD_FALLBACK: 'true' }).stderr, /superseded/);
-  assert.equal(builds().length, 1);
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${image}:tree-${newerTree}`]: `sha256:${'d'.repeat(64)}` }));
+  assert.match(release(['build'], false, { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master' }).stderr, /superseded/);
+  assert.equal(builds().length, 0);
 });
 
-test('GitHub builds and keylessly signs the image once the Mac misses the wait', () => {
-  // Master moved on during the wait; a shallow checkout could not see the ancestry either way.
+// Builds restore the last build's objects, and cabal then skips GHC unless a file it tracks changed.
+test('every file spliced in at compile time is one cabal tracks', () => {
+  const at = path => fileURLToPath(new URL(`../../${path}`, import.meta.url)), tracked = read('monoscope.cabal');
+  const files = readdirSync(at('src'), { recursive: true }).filter(f => f.endsWith('.hs')).flatMap(f =>
+    [...read(`src/${f}`).matchAll(/(?:embedFile|embedDir) "([^"]+)"|"(static\/[^"]+\.svg)"/g)].map(m => m[1] ?? m[2]))
+    .flatMap(f => statSync(at(f)).isDirectory() ? readdirSync(at(f)).map(name => `${f}/${name}`) : [f]).filter(f => !/\.(hs|md)$/.test(f));
+  assert.ok(files.some(f => f.endsWith('.svg')) && files.some(f => f.includes('i18n')) && files.some(f => f.includes('dashboards')));
+  assert.deepEqual(files.filter(f => !tracked.includes(`\n    ${f}\n`)), []);
+});
+
+test('GitHub builds and keylessly signs the image, then reuses it', () => {
+  // Master moved on without an image; a shallow checkout could not see the ancestry either way.
   git('commit', '--allow-empty', '-qm', 'newer master');
   git('push', '-q', 'origin', 'HEAD:master');
   git('checkout', '-q', '--detach', sha);
-  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', IMAGE_WAIT_MINUTES: '0', IMAGE_BUILD_FALLBACK: 'true', TEST_PLATFORM: 'Linux',
+  const gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', TEST_PLATFORM: 'Linux',
     DOCKER_CONTEXT: 'default', MONOSCOPE_BUILDER: '', COSIGN_KEY: join(root, 'absent.key'), ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
-  // The workflow's first step only resolves, leaving the build (and its compile cache) to the next.
-  release(['await'], true, gh);
-  assert.equal(builds().length, 0);
-  assert.ok(!existsSync(env.GITHUB_OUTPUT));
   release(['build'], true, gh);
   const [build] = builds(), tree = git('rev-parse', 'HEAD^{tree}');
   assert.ok(!build.includes('--builder'));
   // signedBuild_importsRegistryWritableCache: any GH_TOKEN holder, PR code included, can write a registry cache.
   assert.ok(!build.some(arg => arg.startsWith('--cache-') || arg.startsWith('type=registry')), build.join(' '));
-  assert.ok(build.includes('CACHE_WRITE_BACK=true'));
   // signedBuild_restoresMasterScopeDistCache: any master-scope job can save a cache key the signed build restores.
-  // The same holds for the CLI binaries a release publishes.
-  for (const path of ['.github/workflows/production-image.yml', '.github/workflows/cli-release.yml']) assert.ok(!/actions\/cache|cache-dance/.test(read(path)), path);
+  // The same holds for the CLI binaries a release publishes and the signed toolchain both compile with.
+  for (const path of ['.github/workflows/production-image.yml', '.github/workflows/cli-release.yml', '.github/workflows/deps-image.yml']) assert.ok(!/actions\/cache|cache-dance|type=gha/.test(read(path)), path);
   assert.match(readFileSync(env.GITHUB_OUTPUT, 'utf8'), new RegExp(`digest=${digest}`));
   assert.deepEqual(registry().signatures[digest], [[`keyless:${masterSigner}`, `io.monoscope.source-tree=${tree}`, ...claims()]]);
   release(['verified', sha]);
   release(['build'], true, gh);
-  assert.equal(builds().length, 1);
+  assert.equal(imageBuilds().length, 1);
+});
+
+// The cache is compiled code the server links, and any GH_TOKEN holder can push its tag.
+test('image builds reuse the compile cache only when master\'s image workflow signed it', () => {
+  const cache = `${image}-compile-cache`, planted = `sha256:${'9'.repeat(64)}`, context = args => args.find(arg => arg.startsWith('compile-cache=')),
+    gh = { GITHUB_ACTIONS: 'true', GITHUB_REF: 'refs/heads/master', ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' };
+  const commit = text => { writeFileSync(join(repo, 'source'), text); git('commit', '-qam', text); git('push', '-q', 'origin', 'HEAD:master'); };
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), [`${cache}:latest`]: planted }));
+  release(['build'], true, gh);
+  assert.equal(context(imageBuilds()[0]), undefined);
+  assert.equal(registry()[`${cache}:latest`], `sha256:${'f'.repeat(64)}`);
+  commit('second');
+  release(['build'], true, { ...gh, FAIL_CACHE: '1' }); // an unpublished cache does not fail the image
+  assert.equal(context(imageBuilds()[1]), `compile-cache=docker-image://${cache}@sha256:${'f'.repeat(64)}`);
+  commit('third');
+  release(['build']);
+  assert.equal(builds().filter(args => args.includes('compile-cache-out')).length, 2, 'only GitHub publishes the cache');
+});
+
+test('a pull request\'s image check builds the server and worker stages and publishes nothing', () => {
+  release(['check'], true, { GITHUB_ACTIONS: 'true', TEST_PLATFORM: 'Linux', COSIGN_KEY: join(root, 'absent.key') });
+  const [build, ...rest] = builds(), option = name => build[build.indexOf(name) + 1];
+  assert.equal(rest.length, 0);
+  assert.equal(option('--target'), 'impact-worker');
+  assert.equal(option('--output'), 'type=cacheonly');
+  assert.ok(!build.includes('--push') && !build.includes('-t'), build.join(' '));
+  assert.ok(!calls().some(args => args.includes('create')), 'no tag moves');
+  release(['check'], false, { FAIL_BUILD: '1' });
+  const workflow = read('.github/workflows/image-check.yml');
+  assert.ok(!/secrets\.|: write/.test(workflow), 'pull request code gets no secret and no write access');
 });
 
 test('promotion accepts keyless signatures only from master\'s production-image workflow for the tree', () => {
@@ -485,7 +501,6 @@ for (const [name, overrides] of [
   ['remote Docker socket', { TEST_DOCKER_ENDPOINT: 'ssh://production.example' }],
   ['remote builder node', { TEST_BUILDER_ENDPOINT: 'ssh://production.example' }],
   ['extra remote node', { TEST_BUILDER_ENDPOINT: 'orbstack,ssh://production.example' }],
-  ['GitHub runner without build enabled', { GITHUB_ACTIONS: 'true' }],
   ['Linux host', { TEST_PLATFORM: 'Linux' }],
 ]) {
   test(`image generation rejects ${name} without falling back`, () => {
@@ -563,6 +578,43 @@ test('deps-image signs the index over its own builds, never what its tags name l
   writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: latest }));
   release(['build']);
   assert.ok(builds().at(-1).includes(`DEPS_IMAGE=${deps}@${latest}`));
+});
+
+// depsLatest_movesBeforeItsSignature: a0c81d4d6's deploy read :latest between its push and its signature.
+test('deps-image moves latest only once signed, and skips a push that changes no dependency', () => {
+  const deps = 'ghcr.io/monoscope-tech/monoscope-deps', digests = ['1', '2'].map(c => `sha256:${c.repeat(64)}`);
+  const commit = (path, text) => { mkdirSync(join(repo, path, '..'), { recursive: true }); writeFileSync(join(repo, path), text); git('add', '-A'); git('commit', '-qm', path); return git('rev-parse', 'HEAD'); };
+  const cabal = (modules, dep) => `name: x\nlibrary\n  exposed-modules:\n${modules.map(m => `      ${m}\n`).join('')}  build-depends:\n      ${dep}\n`;
+  commit('scripts/ci/dep-manifests.awk', read('scripts/ci/dep-manifests.awk'));
+  const head = commit('x.cabal', cabal(['A'], 'base'));
+  const gh = { GITHUB_ACTIONS: 'true', TEST_OIDC_IDENTITY: depsSigner };
+  release(['deps-manifest', head, ...digests], false, gh); // no OIDC token, so nothing is signed
+  assert.equal(registry()[`${deps}:latest`], undefined);
+  release(['deps-manifest', head, ...digests], true, { ...gh, ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.invalid' });
+  writeFileSync(env.REGISTRY, JSON.stringify({ ...registry(), deps: registry()[`${deps}:latest`] }));
+  release(['deps-current']);
+  commit('x.cabal', cabal(['A', 'B'], 'base'));
+  release(['deps-current']);
+  commit('x.cabal', cabal(['A', 'B'], 'text'));
+  release(['deps-current'], false);
+});
+
+// depsInputs_omitsChartRenderer: the deps image compiles chart-cli, which review guests copy, but its hash covered
+// only the entry file, so a rebuild that would have refreshed the renderer was skipped.
+test('the deps hash covers every file chart-cli bundles', () => {
+  const root = new URL('../../', import.meta.url), seen = new Set();
+  const visit = file => {
+    if (seen.has(file.href)) return;
+    seen.add(file.href);
+    if (!file.pathname.endsWith('.ts')) return;
+    for (const [, path] of readFileSync(file, 'utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g))
+      visit(new URL(/\.\w+$/.test(path) ? path : `${path}.ts`, file));
+  };
+  visit(new URL('web-components/src/chart-cli.ts', root));
+  const [, listed] = read('scripts/ci/release.sh').match(/^deps_inputs\(\) \{[^]*?git ls-files -s -- ([^]*?)\n    git/m);
+  const hashed = execFileSync('bash', ['-c', `git ls-files -- ${listed.replaceAll('\\\n', ' ')}`], { cwd: root, encoding: 'utf8' }).split('\n');
+  assert.ok(seen.size > 5);
+  assert.deepEqual([...seen].map(href => href.slice(root.href.length)).filter(file => !hashed.includes(file)), []);
 });
 
 // unsignedDepsLatestContainer_buildsCliReleaseAndCi: CI jobs, CLI releases and `make ci` ran monoscope-deps:latest,
@@ -700,7 +752,8 @@ test('cold Cabal cache preserves prebuilt dependencies and subsequent additions'
   const mounts = [...dockerfile.matchAll(/--mount=type=cache[^\s]*target=\/root\/\.cabal\/store[^\s]*/g)].map(([mount]) => `${mount},id=monoscope-seed-${root.split('/').at(-1)}`);
   assert.equal(mounts.length, 2);
   copyFileSync(new URL('../../.dockerignore', import.meta.url), join(repo, '.dockerignore'));
-  writeFileSync(join(repo, 'cabal.project'), 'packages: .');
+  // BuildKit can reuse the RUN layer across distinct cache mount IDs. Force both assertions to execute.
+  writeFileSync(join(repo, 'cabal.project'), `packages: .\n-- ${root.split('/').at(-1)}`);
   writeFileSync(join(repo, 'cabal.project.local'), 'unreviewed build flags');
   const fixture = `FROM debian:12-slim AS dependencies
 RUN mkdir -p /root/.cabal/store && printf 'prebuilt' > /root/.cabal/store/dependency
@@ -722,4 +775,41 @@ RUN ${mounts[1]} test "$(cat /root/.cabal/store/dependency)" = prebuilt && test 
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('a busy worker never restarts at the drain deadline', () => {
+  const follow = fileURLToPath(new URL('worker-follow.sh', import.meta.url));
+  for (const [name, body] of Object.entries({
+    systemctl: 'case "$1" in is-active) exit 1;; restart) echo restarted;; esac',
+    'systemd-run': 'while [[ $1 != bash && $1 != sh ]]; do shift; done; exec "$@"',
+    docker: 'case "$1" in top) echo sandbox.mjs;; inspect) echo "$PWD";; esac',
+    sleep: ':',
+    seq: 'echo 1',
+  })) writeFileSync(join(repo, name), `#!/bin/bash\n${body}\n`, {mode: 0o755});
+  const restart = () => spawnSync('bash', [follow, 'restart'], {cwd: repo, env: {PATH: `${repo}:${process.env.PATH}`}, encoding: 'utf8'});
+  const result = restart();
+  assert.doesNotMatch(result.stdout, /restarted/);
+  assert.match(result.stdout, /drain timed out/);
+  assert.equal(result.status, 1);
+  writeFileSync(join(repo, 'docker'), '#!/bin/bash\nif [[ $1 == inspect ]]; then echo "$PWD"; fi\n');
+  for (const lock of ['admission', 'active']) writeFileSync(join(repo, `monoscope-${lock}.lock`), '');
+  writeFileSync(join(repo, 'flock'), '#!/bin/bash\necho "lock $4 $3"\n', {mode: 0o755});
+  assert.match(restart().stdout, /lock 7 60\nlock 8 5520\nrestarted/);
+});
+
+// Thirteen merges restarted the worker on 2026-12-26, and their drains turned new reviews away for 6.5 of 10.5 hours.
+test('a new worker build waits out an hour, then for a quiet moment, and drains a busy worker only after two', () => {
+  const follow = fileURLToPath(new URL('worker-follow.sh', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'worker-due-'));
+  const due = (minutes, busy) => {
+    for (const [name, body] of Object.entries({
+      docker: `case "$3" in *StartedAt*) echo started;; *) echo ${dir};; esac`,
+      date: `[[ $1 == -d ]] && echo 0 || echo ${minutes * 60}`,
+      flock: `exit ${busy ? 1 : 0}`,
+    })) writeFileSync(join(dir, name), `#!/bin/bash\n${body}\n`, {mode: 0o755});
+    writeFileSync(join(dir, 'monoscope-active.lock'), '');
+    return spawnSync('bash', [follow, 'due'], {env: {PATH: `${dir}:${process.env.PATH}`}, encoding: 'utf8'}).status === 0;
+  };
+  assert.deepEqual([[59, false], [61, true], [61, false], [119, true], [121, true]].map(([m, b]) => due(m, b)), [false, false, true, false, true]);
+  rmSync(dir, {recursive: true});
 });

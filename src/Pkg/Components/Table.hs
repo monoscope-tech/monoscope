@@ -39,6 +39,7 @@ module Pkg.Components.Table (
   FilterOption (..),
   multiSelectFilter,
   facetActions,
+  withQuery,
   -- Sorting types and utilities
   SortOrder (..),
   SortField (..),
@@ -65,7 +66,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
 import Pages.BodyWrapper (PageCtx)
-import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), emptyState_, filterInputAttr_, keyboardActivateAttr_, mergedAttrs, pollSelfAttrs_, searchInput_, swapTarget_, timeRefreshListener_)
+import Pages.Components (EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), emptyState_, filterInputAttr_, keyboardActivateAttr_, mergedAttrs, morphTarget_, pollSelfAttrs_, searchInput_, swapTarget_, timeRefreshListener_)
 import Pkg.DeriveUtils (SortField (..), SortOrder (..))
 import Relude
 import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), deleteParam, faSprite_, fmtInt, loadingIndicator_, navTabAttrs, navTabStrip_, popoverPanel_, popoverTrigger_, prettyPrintCount, toUriStr, uiToggle_)
@@ -141,7 +142,11 @@ data Pagination = Pagination
   deriving stock (Eq, Show)
 
 
-data SearchMode = ClientSide | ServerSide Text
+data SearchMode
+  = ClientSide
+  | ServerSide Text
+  | -- | The url and the current search. Replaces the whole container, so counts, filters and pages follow the search.
+    ServerPage Text Text
 
 
 -- | Features default to no optional behavior.
@@ -168,6 +173,7 @@ data Features a = Features
   , treeConfig :: Maybe (TreeConfig a)
   , facets :: Maybe TableHeaderActions
   , resultSummary :: Maybe Text
+  , summaryInfo :: Maybe (Html ()) -- help beside the summary
   , exportName :: Maybe Text
   , customizeColumns :: Bool
   , grouping :: Maybe SelectControl
@@ -478,6 +484,9 @@ sortDropdown_ popId panelAttrs opts current fallbackLabel optAttrs = do
 renderTable :: Table a -> Html ()
 renderTable tbl =
   let isEmpty = V.null tbl.rows && isJust tbl.features.zeroState
+      searching = case tbl.features.search of
+        Just (ServerPage _ current) -> not $ T.null current
+        _ -> False
       tableMain = do
         sequence_ tbl.features.header
         forM_ tbl.features.tabs $ \tabs -> navTabStrip_ ViewTabs tabs.label "tabs-sm mx-3 w-fit" [(toHtml label, url, active) | (label, url, active) <- tabs.options]
@@ -501,7 +510,8 @@ renderTable tbl =
                 div_ [id_ "rowsContainer", class_ $ bool " divide-y" "" tbl.config.noDividers] renderRows
       -- Room for the floating bulk-action bar; only selectable tables raise it.
       tableContent = div_ ([class_ $ tbl.config.containerClasses <> bool "" " pb-24" (not isEmpty && isJust tbl.features.rowId), id_ $ tbl.config.elemID <> "_page"] <> [data_ "table-columns" tbl.config.elemID | tbl.features.customizeColumns]) do
-        unless isEmpty $ whenJust tbl.features.search $ renderSearch (fromMaybe "Search" tbl.features.searchPlaceholder)
+        -- A search that finds nothing keeps its box, or there would be no way to change it.
+        unless (isEmpty && not searching) $ whenJust tbl.features.search $ renderSearch (fromMaybe "Search" tbl.features.searchPlaceholder)
         case tbl.features.facets of
           Just facets -> div_ [class_ "flex items-start gap-4 max-lg:flex-col"] do
             sidebar_ $ facetsConfig facets
@@ -516,7 +526,7 @@ renderTable tbl =
         (Just url, _) -> pollSelfAttrs_ cid url "load"
         (Nothing, Just (evt, url)) -> pollSelfAttrs_ cid url $ evt <> " from:body"
         (Nothing, Nothing) -> []
-   in maybe paddedContent (\cid -> div_ ([class_ "w-full table-refresh", id_ cid] <> refreshAttrs cid) paddedContent) tbl.config.containerId
+   in maybe paddedContent (\cid -> div_ ([class_ "w-full", id_ cid] <> refreshAttrs cid) paddedContent) tbl.config.containerId
   where
     renderRows :: Html ()
     renderRows
@@ -625,11 +635,14 @@ renderTable tbl =
     renderSearch searchPlaceholder searchMode =
       searchInput_ "w-full h-9 bg-transparent border-strokeWeak shadow-none" searchPlaceholder case searchMode of
         ServerSide url -> [name_ "search", id_ "search_box", hxTrigger_ "keyup changed delay:500ms", hxGet_ url, hxTarget_ "#rowsContainer", hxSwap_ "innerHTML", hxIndicator_ "#searchIndicator"]
+        ServerPage url current -> [name_ "search", id_ $ tbl.config.elemID <> "_search", value_ current, hxTrigger_ "input changed delay:300ms, search", hxGet_ url, hxPushUrl_ "true", term "hx-sync" "this:replace"] <> foldMap morphTarget_ tbl.config.containerId
         ClientSide -> [filterInputAttr_ $ "#" <> tbl.config.elemID <> "_page .itemsListItem"]
 
     renderResultToolbar :: Html ()
     renderResultToolbar = div_ [class_ "flex min-h-9 flex-wrap items-center justify-between gap-2"] do
-      whenJust tbl.features.resultSummary $ \summary -> span_ [class_ "text-sm text-textWeak", role_ "status", Aria.live_ "polite"] $ toHtml summary
+      whenJust tbl.features.resultSummary $ \summary -> div_ [class_ "flex items-center gap-1.5"] do
+        span_ [class_ "text-sm text-textWeak", role_ "status", Aria.live_ "polite"] $ toHtml summary
+        sequence_ tbl.features.summaryInfo
       forM_ tbl.features.facets $ \facets -> div_ [class_ "flex flex-wrap gap-2"] $ renderFilterChips facets
       div_ [class_ "ml-auto flex flex-wrap items-center gap-2"] do
         forM_ tbl.features.grouping selectControl_
@@ -660,12 +673,14 @@ renderTable tbl =
             do
               span_ [class_ "block px-2 pb-1 text-xs font-semibold text-textStrong"] "Visible columns"
               forM_ tbl.columns $ \column -> label_ [class_ "flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 hover:bg-fillWeak"] do
+                let storageKey = "table-columns:" <> tbl.config.elemID <> ":" <> column.name
                 input_
                   [ type_ "checkbox"
                   , checked_
                   , class_ "checkbox checkbox-xs"
+                  , id_ storageKey -- a morph pairs unnamed checkboxes by position, moving a choice to another column
                   , data_ "column-toggle" column.name
-                  , data_ "column-storage" $ "table-columns:" <> tbl.config.elemID <> ":" <> column.name
+                  , data_ "column-storage" storageKey
                   , [__|init set saved to localStorage.getItem(@data-column-storage) if saved is not null set @data-forced to 'true' then set my.checked to saved is 'true' end
                     on syncColumn if not @data-forced
                       set cell to (closest <[data-table-columns]/>).querySelector('[data-column-key="' + @data-column-toggle + '"]')
@@ -686,12 +701,12 @@ renderTable tbl =
 -- so htmx-swapped pages stay markup-identical to page 1.
 renderBody :: [Attribute] -> Table a -> Html ()
 renderBody extra tbl
-  | not tbl.config.renderAsTable = div_ [class_ "stagger-fade"] $ V.mapM_ (renderListRow tbl) tbl.rows
+  | not tbl.config.renderAsTable = div_ $ V.mapM_ (renderListRow tbl) tbl.rows
   | Just groupOf <- tbl.features.rowGroup =
       if V.null tbl.rows then body pass else groupedRows groupOf
   | otherwise = body $ V.mapM_ (renderTableRow tbl) tbl.rows
   where
-    body = tbody_ (extra <> [class_ "stagger-fade"])
+    body = tbody_ extra
     columnCount = length tbl.columns + bool 0 1 (isJust tbl.features.rowId)
     groups groupOf = sortWith (fst . head) $ NE.groupAllWith (\(idx, row) -> maybeToRight idx $ groupOf row) $ zip [0 :: Int ..] (V.toList tbl.rows)
     groupedRows groupOf = iforM_ (groups groupOf) $ \idx ((_, row) :| siblings) ->
@@ -856,12 +871,12 @@ selectControl_ cfg = label_ [class_ "flex items-center gap-2 whitespace-nowrap t
 
 
 renderPaginationFooter :: Pagination -> Html ()
-renderPaginationFooter pg = div_ [class_ "flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3"] do
+renderPaginationFooter pg = div_ [class_ "flex items-center justify-between max-md:flex-wrap max-md:gap-2 px-4 py-3", [__|on click from <button[data-hx-get]/> in me set list to closest <[id$="_page"]/> then if list call list.scrollIntoView()|]] do
   div_ [class_ "flex items-center gap-4"] do
     span_ [class_ "text-sm text-textWeak tabular-nums"] $ toHtml $ fmtInt startItem <> "-" <> fmtInt endItem <> " of " <> fmtInt pg.totalCount
     div_ [class_ "flex gap-1"] do
-      navBtn "chevron-left" (pg.currentPage > 0) (mkUrl (pg.currentPage - 1) pg.perPage)
-      navBtn "chevron-right" (endItem < pg.totalCount) (mkUrl (pg.currentPage + 1) pg.perPage)
+      navBtn "Previous page" "chevron-left" (pg.currentPage > 0) (mkUrl (pg.currentPage - 1) pg.perPage)
+      navBtn "Next page" "chevron-right" (endItem < pg.totalCount) (mkUrl (pg.currentPage + 1) pg.perPage)
   div_ [class_ "max-md:hidden flex items-center gap-2"] do
     span_ [class_ "text-sm text-textWeak mr-2"] "Items per page"
     div_ [class_ "flex rounded-md border border-strokeWeak overflow-hidden"] $ forM_ [25, 50, 100] \pp ->
@@ -870,8 +885,8 @@ renderPaginationFooter pg = div_ [class_ "flex items-center justify-between max-
     startItem = pg.currentPage * pg.perPage + 1
     endItem = min ((pg.currentPage + 1) * pg.perPage) pg.totalCount
     mkUrl page perPage = withQuery pg.baseUrl $ "page=" <> show page <> "&per_page=" <> show perPage
-    pgAttrs = swapTarget_ pg.targetId
-    navBtn icon enabled url = button_ ([class_ $ "p-1.5 rounded border border-strokeWeak " <> if enabled then "hover:bg-fillWeak cursor-pointer" else "opacity-40 cursor-not-allowed", type_ "button"] <> if enabled then pgAttrs url else []) $ faSprite_ icon "regular" "w-4 h-4"
+    pgAttrs url = [hxGet_ url, hxPushUrl_ "true"] <> morphTarget_ pg.targetId
+    navBtn label icon enabled url = button_ ([Aria.label_ label, class_ $ "p-1.5 rounded border border-strokeWeak " <> if enabled then "hover:bg-fillWeak cursor-pointer" else "opacity-40 cursor-not-allowed", type_ "button"] <> if enabled then pgAttrs url else [disabled_ ""]) $ faSprite_ icon "regular" "w-4 h-4"
 
 
 -- Column Builders

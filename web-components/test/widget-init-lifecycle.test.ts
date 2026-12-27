@@ -60,3 +60,27 @@ test('navigation releases visible queued and offscreen deferred charts before re
     frames.splice(0).forEach(callback => callback(0));
   }
 });
+
+// Demo Overview, 2026-12-26: a chart that threw while starting left the queue marked as running, and
+// boosted navigation kept it so: every chart on every later page stayed blank until a reload.
+test('a chart that throws while starting does not stop the ones after it', async () => {
+  vi.stubGlobal('IntersectionObserver', class { observe() {} unobserve() {} disconnect() {} });
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const started: string[] = [];
+  vi.stubGlobal('echarts', { getInstanceByDom: () => undefined, init: (el: HTMLElement) => { started.push(el.id); throw new Error('bad option'); } });
+  await import('../src/widgets');
+  const add = async (id: string) => {
+    document.body.insertAdjacentHTML('beforeend', `<div class="host"><div id="${id}" data-chart-widget></div></div>`);
+    (document.body.lastElementChild as HTMLElement).dataset.chartConfig = JSON.stringify({ chartId: id, chartType: 'line', widgetType: 'timeseries', echartOpt: JSON.stringify({ tooltip: {}, dataset: { source: [['timestamp', 'v']] }, series: [] }) });
+    document.dispatchEvent(new CustomEvent('htmx:after:process'));
+    await new Promise((done) => setTimeout(done, 0));
+  };
+  await add('bad');
+  await add('next');
+  while (frames.length) try { frames.shift()!(0); } catch { /* the browser reports it and carries on */ }
+  await add('later-page');
+  while (frames.length) try { frames.shift()!(0); } catch { /* as above */ }
+  expect([...new Set(started)]).toEqual(['bad', 'next', 'later-page']);
+});

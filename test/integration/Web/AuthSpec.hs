@@ -16,13 +16,16 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Hasql.Interpolate qualified as HI
 import Ki qualified
+import Log qualified as LogBase
+import Log.Backend.LogList qualified as LogList
+import Log.Data (LogMessage (..))
 import Lucid qualified
 import Models.Apis.Issues qualified as Issues
 import Models.Projects.ApiKeyScope (ApiKeyScope (..), KeyUse (..))
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hCookie, status200, statusCode)
+import Network.HTTP.Types (Method, Query, RequestHeaders, hAuthorization, hCacheControl, hContentType, hCookie, status200, statusCode)
 import Network.HTTP.Types.Header (hVary)
 import Network.Socket (SockAddr (..), tupleToHostAddress)
 import Network.Wai qualified as Wai
@@ -37,6 +40,7 @@ import Pages.Onboarding qualified as Onboarding
 import Pages.Projects qualified as ProjectsP
 import Pages.Settings qualified as Settings
 import Pkg.AdConversions qualified as AdConversions
+import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (mkHasqlPool)
 import Pkg.TestUtils
 import Servant.API (Header, Headers, ResponseHeader (..), getHeaders, getResponse, lookupResponseHeader)
@@ -53,6 +57,7 @@ import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie, parseSetCookie, setCookieMaxAge, setCookieName, setCookieValue)
 import Web.FormUrlEncoded (urlDecodeAsForm)
 import Web.I18n qualified as I18n
+import Web.OAuth qualified as OAuth
 
 
 spec :: Spec
@@ -201,11 +206,6 @@ spec = around withTestResources do
         basic m site = fmap (leftToMaybe . first errHTTPCode) . Servant.runHandler $ unAuthHandler (Auth.authHandler tr.trLogger basicCtx) Wai.defaultRequest{Wai.requestMethod = m, Wai.requestHeaders = [(hAuthorization, "Basic dGVzdGVyOnMzY3JldA=="), ("Sec-Fetch-Site", site)]}
     traverse (uncurry basic) ([("POST", "cross-site"), ("GET", "cross-site"), ("POST", "same-origin")] :: [(ByteString, ByteString)]) `shouldReturn` [Just 403, Nothing, Nothing]
 
-    -- Logout only cleared the cookie: the session row, and so a copied cookie or CLI token, lived on.
-    let alive = dbOne @_ @Bool tr [sql| SELECT EXISTS (SELECT 1 FROM users.persistent_sessions WHERE id = ?::uuid) |] (Only $ decodeUtf8 @Text sid)
-    alive `shouldReturn` True
-    void $ toBaseServantResponse tr $ Auth.logoutH (Just $ "monoscope_session=" <> sid)
-    alive `shouldReturn` False
     -- cliLogout_bearerSession_isRevoked: the CLI holds no cookie, so its logout deleted only a local file.
     cliSid <- UUIDV4.nextRandom
     runQueryEffect tr $ Projects.insertSession (Projects.PersistentSessionId cliSid) (getResponse tr.trSessAndHeader).user.id (Projects.SessionData mempty)
@@ -216,6 +216,19 @@ spec = around withTestResources do
 
   -- apiKeyCache_liveEntry_expiresWithin30s: a revocation clears only the revoking process's cache, so every
   -- other process kept accepting the key for the full five-minute TTL.
+  it "apiKeyResolution_deactivatedProjectIsWarning" \tr -> do
+    pid <- createTestProject tr "inactive-api-key-log"
+    key <- createTestAPIKey tr pid "inactive"
+    dbExec tr [sql| UPDATE projects.projects SET deleted_at = now(), active = false WHERE id = ? |] (Only pid)
+    messages <- LogList.newLogList
+    let logged = tr{trATCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.logLevel = LogBase.LogTrace}}}
+    (_, resolved) <- LogList.withLogListLogger messages \logger ->
+      runTestBackgroundWithNotifications frozenTime logger logged.trATCtx (ProjectApiKeys.resolveApiKey UsedForApi key)
+    resolved `shouldBe` Nothing
+    entries <- LogList.getLogList messages
+    let domains = [m.lmDomain | m <- entries, m.lmMessage == "api key rejected: project is deactivated or deleted"]
+    unless (domains == [["warn"]]) $ expectationFailure "apiKeyResolution_deactivatedProjectIsWarning: expected warn domain"
+
   it "apiKeyCache_liveEntry_expiresWithin30s" \tr -> do
     key <- createTestAPIKey tr testPid "cache-ttl"
     Cache.delete tr.trATCtx.projectKeyCache key
@@ -312,6 +325,12 @@ spec = around withTestResources do
       `shouldReturn` [Nothing, Just 403, Just 403, Just 403]
     refused readK [("GET", "/api/v1/events"), ("POST", "/api/v1/events/query"), ("POST", "/api/v1/monitors"), ("GET", "/api/v1/api_keys")]
       `shouldReturn` [Nothing, Nothing, Just 403, Just 403]
+    -- The browser SDK key is on every page, /login included: only the ingest key may reach it.
+    fullK <- mint ProjectApiKeys.ScopeFull "full"
+    for_ [(ingestK, True), (readK, False), (fullK, False), ("not-a-key", False)] \(k, served) -> do
+      key <- runQueryEffect tr $ ProjectApiKeys.browserTelemetryKey k
+      let html = toStrict $ Lucid.renderText $ BodyWrapper.bodyWrapper (def :: BodyWrapper.BWConfig){BodyWrapper.config = (def :: Config.EnvConfig){Config.environment = Config.Prod, Config.enableBrowserMonitoring = True, Config.telemetryApiKey = key}} mempty
+      (T.isInfixOf k html, T.isInfixOf "new Monoscope(" html) `shouldBe` (served, served)
 
   -- apiKeyAuth_sessionDeletedMidRequest_isNotFullKey: a session bearer resolved as a full-key placeholder,
   -- and the role was read again; a session deleted between the reads made a viewer a full API key.
@@ -335,7 +354,7 @@ spec = around withTestResources do
     -- The demo's GitHub credential is the operator's installation: the guest neither lists, connects nor unlinks through it.
     traverse (httpStatus asGuest) [void $ CodeContext.repositoryConnectGetH demoPid Nothing, void $ GitSyncP.gitSyncSettingsDeleteH demoPid] `shouldReturn` [403, 403]
     -- demoGuest_cannotSpendOperatorLLMOrGitCredential: auto-instrument acts through that credential; signals judge on the operator's LLM key.
-    traverse (httpStatus asGuest) [void $ Onboarding.onboardingStartInstrumentPostH demoPid (Onboarding.StartInstrumentForm "acme/api" Nothing Nothing Nothing), void $ Onboarding.onboardingServiceRootsGetH demoPid (Just "acme/api"), void $ LLM.llmSignalPostH demoPid (LLM.SignalForm "Guest signal" "Anything"), void $ LLM.llmSignalRunPostH demoPid] `shouldReturn` [403, 403, 403, 403]
+    traverse (httpStatus asGuest) [void $ Onboarding.onboardingStartInstrumentPostH demoPid (Onboarding.StartInstrumentForm "acme/api" Nothing Nothing Nothing), void $ Onboarding.onboardingServiceRootsGetH demoPid (Just "acme/api"), void $ LLM.llmSignalPostH demoPid (LLM.SignalForm Decisions.KindJudge "Guest signal" "Anything"), void $ LLM.llmSignalRunPostH demoPid, void $ LLM.llmSignalDeleteH demoPid (UUIDId UUID.nil)] `shouldReturn` [403, 403, 403, 403, 403]
     -- Chat stays open to the guest: its turn is admitted and runs, read-only.
     call asGuest (AIThreads.startThreadPostHWithTools Nothing demoPid $ fromRightShow $ urlDecodeAsForm "query=What+failed%3F&mode=chat") >>= (`shouldSatisfy` isRight)
     runId <- dbOne tr [sql| SELECT id FROM apis.ai_routine_runs WHERE project_id = ? AND requested_by = ? |] (demoPid, (getResponse guest).user.id)
@@ -376,11 +395,40 @@ spec = around withTestResources do
         policy r = (statusCode r.simpleStatus, L.lookup hCacheControl r.simpleHeaders, L.lookup hVary r.simpleHeaders)
     policy <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/repositories/services/x.css") `shouldReturn` (200, Just "private, no-store", Just "Cookie, Authorization")
     (\(_, cache, _) -> cache /= Just "private, no-store") . policy <$> fetch "/public/favicon.ico" `shouldReturn` True
+    -- rootFavicon_served: Claude's connector UI and directories read the MCP host's /favicon.ico, which 404'd.
+    (\r -> (statusCode r.simpleStatus, L.lookup hContentType r.simpleHeaders)) <$> fetch "/favicon.ico" `shouldReturn` (200, Just "image/x-icon")
+    -- OpenAI's domain check wants the bare token, not JSON.
+    (.simpleBody) <$> fetch "/.well-known/openai-apps-challenge" `shouldReturn` "49mlVnPMYwKsEcxuOwtzl45y8PmjecCPXADugpJsgE0"
     -- pages_refuseCrossSiteFraming: no page set a framing policy, so another site could overlay a
     -- signed-in (or basic-auth) page and steer clicks. Public share and status pages stay embeddable.
     let framing r = (L.lookup "Content-Security-Policy" r.simpleHeaders, L.lookup "X-Frame-Options" r.simpleHeaders)
     framing <$> fetch ("/p/" <> encodeUtf8 testPid.toText <> "/settings") `shouldReturn` (Just "frame-ancestors 'self'", Just "SAMEORIGIN")
     framing <$> fetch "/status/no-such-page" `shouldReturn` (Nothing, Nothing)
+
+  -- 2026-12-09 pentest finding 5: the log explorer's rows GET wrote query history and the onboarding
+  -- step, and GET /logout signed out, so a link on any site could do both through the Lax cookie.
+  -- Writes from another site passed too unless Basic auth was on.
+  it "crossSiteRequests_cannotChangeState_getWritesNothing_logoutNeedsSameOriginPost" \tr -> do
+    let sid = UUID.toASCIIBytes (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+        send method path hs = statusCode . (.simpleStatus) <$> WT.runSession (WT.srequest (WT.SRequest (WT.setPath Wai.defaultRequest{Wai.requestMethod = method, Wai.requestHeaders = (hCookie, "monoscope_session=" <> sid) : ("Host", "app.test") : hs} path) "query=method%3D%3D%22csrf-probe%22")) (Server.mkServer tr.trLogger tr.trATCtx tr.trTracerProvider)
+        explorer = "/p/" <> encodeUtf8 testPid.toText <> "/log_explorer/"
+        recorded = dbQuery @_ @(Int, Bool) tr [sql| SELECT (SELECT count(*)::int FROM projects.query_library WHERE project_id = p.id AND query_type = 'history' AND query_text LIKE '%csrf-probe%'), 'explored_logs' = ANY(p.onboarding_steps_completed) FROM projects.projects p WHERE p.id = ? |] (Only testPid)
+        record hs = send "POST" (explorer <> "history") ((hContentType, "application/x-www-form-urlencoded") : hs)
+        alive = dbOne @_ @Bool tr [sql| SELECT EXISTS (SELECT 1 FROM users.persistent_sessions WHERE id = ?::uuid) |] (Only $ decodeUtf8 @Text sid)
+    dbExec tr [sql| UPDATE projects.projects SET onboarding_steps_completed = array_remove(onboarding_steps_completed, 'explored_logs') WHERE id = ? |] (Only testPid)
+    void $ send "GET" (explorer <> "data?query=method%3D%3D%22csrf-probe%22&since=1H") [("Sec-Fetch-Site", "cross-site")]
+    recorded `shouldReturn` [(0, False)]
+    -- Refused by Sec-Fetch-Site, or by Origin from a browser too old to send it.
+    traverse @[] record [[("Sec-Fetch-Site", "cross-site")], [("Origin", "https://evil.test")], [("Origin", "null")]] `shouldReturn` [403, 403, 403]
+    recorded `shouldReturn` [(0, False)]
+    -- What the log list posts once its rows arrive; a bearer is never attached ambiently.
+    traverse @[] record [[("Sec-Fetch-Site", "same-origin")], [("Origin", "https://app.test")], [("Sec-Fetch-Site", "cross-site"), (hAuthorization, "Bearer " <> sid)]] `shouldReturn` [204, 204, 204]
+    recorded `shouldReturn` [(1, True)]
+    -- Logout only cleared the cookie: the session row, and so a copied cookie or CLI token, lived on.
+    sequence [send "GET" "/logout" [], send "POST" "/logout" [("Sec-Fetch-Site", "cross-site")]] `shouldReturn` [200, 403]
+    alive `shouldReturn` True
+    send "POST" "/logout" [("Sec-Fetch-Site", "same-origin")] `shouldReturn` 303
+    alive `shouldReturn` False
 
   -- clickFillReadonlyPolicy_reachesUncataloguedUiMutations / humanReviewGateControls_lackHumanOnlyMarker:
   -- the dock's click and fill reached unconfirmed hx-post changes (monitor bulk delete, PagerDuty, the
@@ -423,6 +471,65 @@ spec = around withTestResources do
       toBaseServantResponse tr{trATCtx = ctx} (withHTTPResponses idp $ Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing)
         `shouldThrow` \(e :: SomeException) -> "auth0_callback_failure" `T.isInfixOf` show e
     sessions `shouldReturn` before
+
+  -- authCallback_basicAuthEnabled_refusesSession: on a basic-auth deployment the Auth0 callback still minted
+  -- a session, and any live cookie session got past the wall without credentials.
+  -- basicAuth_passwordRotated_oldSessionRefused: so a session minted under a leaked password (or the public
+  -- demo guest's) kept working after the operator rotated it.
+  it "basicAuth_currentCredentialsOnEveryRequest" \tr -> do
+    let basicCtx pw = tr.trATCtx{Config.config = tr.trATCtx.config{Config.basicAuthEnabled = True, Config.basicAuthUsername = "tester", Config.basicAuthPassword = pw, Config.auth0Domain = "https://auth0.test"}}
+        creds pw = (hAuthorization, "Basic " <> encodeUtf8 (B64T.extractBase64 $ B64.encodeBase64 ("tester:" <> pw)))
+        cookie sid = (hCookie, "monoscope_session=" <> UUID.toASCIIBytes sid)
+        basic pw hdrs = Servant.runHandler $ unAuthHandler (Auth.authHandler tr.trLogger (basicCtx pw)) Wai.defaultRequest{Wai.requestHeaders = hdrs}
+        user = (getResponse tr.trSessAndHeader).user
+        sessions = dbOne @_ @Int tr [sql| SELECT count(*)::int FROM users.persistent_sessions WHERE user_id = ? |] (Only user.id)
+        idp _ _ = pure $ Just $ AE.encode $ AE.object ["access_token" AE..= ("t" :: Text), "email" AE..= user.email, "email_verified" AE..= True]
+    other <- createTestProject tr "Behind basic auth"
+    before <- sessions
+    callback <- Servant.runHandler $ effToServantHandlerTest tr.trTestClock tr.trUUIDRef (basicCtx "p1") tr.trLogger tr.trTracerProvider $ withHTTPResponses idp $ Auth.authCallbackH (Just "code") (Just "st-1") Nothing (Just "monoscope_oauth_state=st-1") Nothing Nothing
+    errHTTPCode <$> leftToMaybe callback `shouldBe` Just 401
+    sessions `shouldReturn` before
+    Right minted <- basic "p1" [creds "p1"]
+    void $ runTestEffect tr.trPool tr.trATCtx.hasqlPool tr.trLogger tr.trTracerProvider $ Auth.sessionByID Nothing "r" False "light" I18n.En Nothing Nothing (Just "/p/00000000-0000-0000-0000-000000000000/") Auth.ChallengeRedirect
+    let old = (getResponse minted).sessionId.getPersistentSessionId
+        member = (getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
+    traverse (fmap (leftToMaybe . first errHTTPCode) . basic "p2") [[cookie old], [cookie old, creds "p1"], [cookie Auth.demoGuestSessionId.getPersistentSessionId], [cookie member]]
+      `shouldReturn` replicate 4 (Just 401)
+    isRight <$> basic "p2" [cookie old, creds "p2"] `shouldReturn` True
+    -- basicAuth_passwordRotated_bearerStillWorks: the API and MCP doors resolve a session token without the wall,
+    -- so a CLI login or an MCP grant minted under the old password outlived it.
+    Right current <- basic "p2" [cookie old, creds "p2"]
+    let sidOf = (.sessionId.getPersistentSessionId) . getResponse
+        api ctx sid = Servant.runHandler (unAuthHandler (Auth.apiKeyAuthHandler tr.trLogger ctx) (WT.setPath Wai.defaultRequest{Wai.requestHeaders = [(hAuthorization, "Bearer " <> UUID.toASCIIBytes sid), ("X-Project-Id", encodeUtf8 other.toText)]} "/api/v1/monitors")) <&> bimap errHTTPCode (.projectId)
+        refresh ctx = Servant.runHandler (effToServantHandlerTest tr.trTestClock tr.trUUIDRef ctx tr.trLogger tr.trTracerProvider $ OAuth.tokenH $ fromRightShow $ urlDecodeAsForm $ encodeUtf8 $ "grant_type=refresh_token&refresh_token=" <> refreshToken <> "&client_id=" <> UUID.toText client) <&> bimap errHTTPCode (const ())
+        (client, refreshToken) = (UUID.fromWords 1 2 3 4, "msr_" <> T.replicate 64 "a")
+    dbExec tr [sql| INSERT INTO projects.project_members (project_id, user_id, permission) SELECT ?, user_id, 'admin' FROM users.persistent_sessions WHERE id = ? |] (other, old)
+    dbExec tr [sql| INSERT INTO users.oauth_clients (client_id, client_name, redirect_uris) VALUES (?, 'c', '{}') |] (Only client)
+    dbExec tr [sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, redirect_uri, code_challenge, code_expires_at, refresh_hash) VALUES (gen_random_uuid(), ?, ?, ?, '', '', now(), sha256(?::bytea)) |] (client, old, other, refreshToken)
+    api (basicCtx "p1") old `shouldReturn` Right other
+    sidOf current `shouldNotBe` old
+    api (basicCtx "p2") old `shouldReturn` Left 401
+    api (basicCtx "p2") (sidOf current) `shouldReturn` Right other
+    refresh (basicCtx "p2") `shouldReturn` Left 400
+    refresh (basicCtx "p1") `shouldReturn` Right ()
+    -- Without basic auth there is no such credential to match.
+    api tr.trATCtx old `shouldReturn` Right other
+
+  -- legacyCtr_keyIdYieldsToken: a legacy token is one deployment-wide keystream XOR its key's id, and ids
+  -- are in URLs and markup, so one legacy token plus any listed id forged that key's bearer.
+  it "legacyCtr_keyIdYieldsToken_isRekeyed" \tr -> do
+    let secret = encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey
+        legacyFormat u = B64T.extractBase64 $ B64.encodeBase64 $ ProjectApiKeys.encryptAPIKey secret (encodeUtf8 $ UUID.toText u)
+    legacyId <- UUIDV4.nextRandom
+    let token = legacyFormat legacyId
+        listedId = dbOne @_ @UUID.UUID tr [sql| SELECT id FROM projects.project_api_keys WHERE key_prefix = ? |] (Only token)
+    dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (?, ?, 'legacy-ctr', ?) |] (legacyId, testPid, token)
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (1, 0, 0)
+    rekeyed <- listedId
+    legacyFormat rekeyed `shouldNotBe` token
+    (.projectId) <$> toBaseServantResponse tr (Auth.clientMetadataH (Just token)) `shouldReturn` testPid
+    runQueryEffect tr (ProjectApiKeys.retireLegacyCtr secret) `shouldReturn` (0, 0, 0)
+    listedId `shouldReturn` rekeyed
 
   it "ad attribution: a consenting landing becomes one signup conversion, tags wait for consent, a first ingest is reported once" \tr -> do
     let adCtx = tr.trATCtx{Config.config = tr.trATCtx.config{Config.auth0Domain = "https://auth0.test", Config.metaCapiAccessToken = Just "capi-token", Config.metaCapiPixelId = Just "123", Config.redditConversionsToken = Just "rdt-token", Config.redditPixelId = Just "t2_px"}}

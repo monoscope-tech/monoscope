@@ -1,9 +1,10 @@
-module Models.Projects.AgentUsage (Run (..), Scope (..), startAttempt, hasModelCalls, ownsAttempt, recordCall, recordUsage, recordAllocation, recordCheck, hasCheck, UsageCost (..), ResourceUsage (..), UsageTotals (..), ProjectUsage (..), usageTotals, customerUsage) where
+module Models.Projects.AgentUsage (Run (..), Scope (..), startAttempt, hasModelCalls, ownsAttempt, recordCall, recordUsage, recordAllocation, recordCheck, hasCheck, tokensSince, UsageCost (..), ResourceUsage (..), UsageTotals (..), ProjectUsage (..), usageTotals, customerUsage) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.CodeReview.Types qualified as Agent
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Scientific (Scientific)
+import Data.Time (UTCTime)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
@@ -44,14 +45,17 @@ startAttempt pid target provider modelSpec = do
   |]
 
 
-hasModelCalls :: DB es => ProjectId -> Run kind -> Eff es Bool
-hasModelCalls pid target = do
+-- A review row survives new asks and setup checks. Only this chain needs its checkpoint.
+hasModelCalls :: DB es => ProjectId -> Run kind -> Maybe (UUIDId "ai_routine_run") -> Eff es Bool
+hasModelCalls pid target root = do
   let (rid, fid) = targetIds target
   fromMaybe False
     <$> Hasql.interpOne
       [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.agent_model_calls c
       JOIN projects.pr_review_attempts a ON a.id = c.attempt_id
-      WHERE a.project_id = #{pid} AND a.run_id IS NOT DISTINCT FROM #{rid} AND a.fix_run_id IS NOT DISTINCT FROM #{fid}) |]
+      WHERE a.project_id = #{pid} AND a.run_id IS NOT DISTINCT FROM #{rid} AND a.fix_run_id IS NOT DISTINCT FROM #{fid}
+        AND a.started_at >= coalesce((SELECT started_at FROM apis.ai_routine_runs
+          WHERE id = #{root} AND project_id = #{pid}), '-infinity')) |]
 
 
 recordCall :: DB es => ProjectId -> Run kind -> Agent.ModelCall -> Eff es Bool
@@ -102,6 +106,14 @@ recordUsage pid target usage = do
   |]
 
 
+-- | Tokens a project's reviews and fixes used since @since@.
+tokensSince :: DB es => ProjectId -> UTCTime -> Eff es Int
+tokensSince pid since =
+  maybe 0 (fromIntegral @Int64)
+    <$> Hasql.interpScalar
+      [HI.sql| SELECT coalesce(sum((receipt->>'inputTokens')::bigint + (receipt->>'outputTokens')::bigint), 0)::bigint FROM projects.pr_review_usage WHERE project_id = #{pid} AND created_at > #{since} |]
+
+
 recordAllocation :: DB es => ProjectId -> Run kind -> Agent.AllocationReceipt -> Eff es Bool
 recordAllocation pid target receipt = do
   let (rid, fid) = targetIds target
@@ -138,7 +150,7 @@ recordCheck pid target receipt = do
       WHERE pr_review_checks.run_id IS NOT DISTINCT FROM EXCLUDED.run_id
         AND pr_review_checks.fix_run_id IS NOT DISTINCT FROM EXCLUDED.fix_run_id
         AND pr_review_checks.project_id = EXCLUDED.project_id
-        AND ('{"regression":null,"workspace":null}'::jsonb || pr_review_checks.receipt) = EXCLUDED.receipt
+        AND ('{"regression":null,"workspace":null,"runtime":null}'::jsonb || pr_review_checks.receipt) = EXCLUDED.receipt
     RETURNING TRUE
   |]
 
@@ -228,4 +240,4 @@ hasCheck pid target receipt = do
     <$> Hasql.interpOne
       [HI.sql| SELECT EXISTS (SELECT 1 FROM projects.pr_review_checks
     WHERE id = #{receipt.id} AND project_id = #{pid} AND run_id IS NOT DISTINCT FROM #{rid} AND fix_run_id IS NOT DISTINCT FROM #{fid}
-      AND ('{"regression":null,"workspace":null}'::jsonb || receipt) = #{Aeson receipt}) |]
+      AND ('{"regression":null,"workspace":null,"runtime":null}'::jsonb || receipt) = #{Aeson receipt}) |]

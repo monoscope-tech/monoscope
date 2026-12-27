@@ -24,7 +24,7 @@ import System.IO.Error (userError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Signals (Handler (Catch), installHandler, sigTERM)
 import System.Process.Typed (proc, readProcess_)
-import UnliftIO.Async (withAsync)
+import UnliftIO.Async (poll, wait, withAsync)
 import UnliftIO.Concurrent (myThreadId)
 import UnliftIO.Exception (bracket, mask, onException, throwIO, throwTo, tryAny)
 import UnliftIO.Timeout qualified as Timeout
@@ -68,7 +68,7 @@ data Suspended = Suspended {revision :: Revision, image :: ImageId, baseline :: 
 
 -- | Only a bounded, nonempty frozen artifact can enter admission preparation.
 admissionSetup :: TestArtifact -> Either Text Setup
-admissionSetup artifact = InspectAdmission <$> AgentWorkspace.mkTestArtifact artifact.script artifact.testPatch artifact.failureMessage
+admissionSetup artifact = InspectAdmission <$> AgentWorkspace.mkTestArtifact artifact.script artifact.testPatch artifact.failureMessage artifact.benchmark
 
 
 -- | Positive command seconds, rounded up to the guest supervisor's Word32 range.
@@ -122,7 +122,7 @@ data CacheReport = CacheReport {state :: CacheState, durationMs :: Word64}
 -- | A running agent VM: Pi's file and shell calls, root copies into the guest, and verifier settings for fresh VMs.
 -- @output@ runs a command in /workspace and returns its exit status, retained bytes and whether the limit truncated them;
 -- @root@ and @place@ change the workspace or /run as root and throw on failure.
-data Session = Session {suspend :: FilePath -> IO Suspended, cache :: CacheReport, prepared :: Maybe AgentWorkspace.Leased, skills :: FilePath, imageBuildId :: ImageId, baseline :: AgentWorkspace.Baseline, operate :: Operation -> IO (Either Text AE.Value), copyIn :: FilePath -> Text -> IO (), verifier :: FilePath -> RegressionOptions, headBaseline :: IO (Maybe AgentWorkspace.Baseline), output :: NonEmpty Text -> Word32 -> IO (LogExit, ByteString, Bool), root :: NonEmpty Text -> IO (), place :: Text -> ByteString -> IO ()}
+data Session = Session {suspend :: FilePath -> IO Suspended, cache :: CacheReport, prepared :: Maybe AgentWorkspace.Leased, skills :: FilePath, imageBuildId :: ImageId, baseline :: AgentWorkspace.Baseline, operate :: Operation -> IO (Either Text AE.Value), copyIn :: FilePath -> Text -> IO (), verifier :: FilePath -> RegressionOptions, headBaseline :: IO (Maybe AgentWorkspace.Baseline), standby :: AgentWorkspace.Standby, output :: NonEmpty Text -> Word32 -> IO (LogExit, ByteString, Bool), root :: NonEmpty Text -> IO (), place :: Text -> ByteString -> IO ()}
 
 
 -- | Owns the agent VM for the action's lifetime and records its allocation however it ends: @allocate@ after a
@@ -213,19 +213,19 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
       case start of
         ResumeSession saved -> do
           unless (saved.revision == revision && saved.image == image.buildId && saved.baseline == (AgentWorkspace.checkpointSummary <$> leased)) $ failure "Suspended guest inputs differ from the current workspace"
-          AgentWorkspace.restoreSnapshot rpc image.buildId sandbox saved.disk (temporary </> "resumed.qcow2")
+          AgentWorkspace.verifySnapshot saved.disk
+          void $ rpc $ Resume (sandbox, saved.disk.path)
           rpc (GetIdentity ()) >>= writeIORef vmIdentity . Just
           void $ run "/" $ "/bin/sh" :| ["-c", "tar -C /run -xf /var/lib/monoscope-agent/run.tar"]
         Fresh setup -> do
           case leased of
-            Just held -> rpc $ Resume (sandbox, held.resumePath)
+            Just held -> void $ rpc $ Resume (sandbox, held.resumePath)
             Nothing | any (isJust . (.dependencyArchive)) host.workspace -> failure "Configured dependency workspace has not been prepared for these pinned inputs"
             Nothing -> rpc $ Create sandbox
           rpc (GetIdentity ()) >>= writeIORef vmIdentity . Just
           -- Gondolin mounts are root-only, so the agent account reads guest-owned copies.
           traverse_ (run "/" . fromList) [["/bin/mkdir", "-p", "/workspace", "/skills", "/run/monoscope-review-output"], ["/bin/cp", "-R", "/run/monoscope-skills/.", "/skills"], ["/bin/chmod", "-R", "a+rX,go-w", "/skills"]]
           AgentWorkspace.checkoutGuest (run "/") (isJust leased) (revisionText revision)
-          void $ workspace ["/bin/chown", "-hR", "1000:1000", "/workspace"]
           account <- workspace $ toList $ agentCommand ["/usr/bin/id", "-u"]
           unless (T.strip account == "1000") $ failure "Guest image requires the review-agent account and setpriv"
           case setup of
@@ -254,13 +254,14 @@ withGuest seat host expected checkout revision start lease attempt allocate reta
       let verifierAt artifacts = RegressionOptions artifacts checkout host.image host.bridge (15 * 60) host.shape
       -- The head is built once per session while the agent reads the code; until it is ready, or if it fails,
       -- head checks resume from the base build as before.
-      headReady <- newIORef Nothing
-      let buildHead = for_ ((,) <$> host.workspace <*> leased) \(configured, held) ->
-            tryAny (Timeout.timeout (AgentWorkspace.buildSeconds * 1000000) $ AgentWorkspace.prepareHead (verifierAt temporary) configured.script imageBuildId held revision temporary)
-              >>= traverse_ (writeIORef headReady . Just)
-              . join
-              . rightToMaybe
-      withAsync buildHead \_ -> Right <$> action (Session suspend cache leased skills imageBuildId (AgentWorkspace.leasedBaseline leased) operate copyIn verifierAt (readIORef headReady) output (void . workspace . toList) upload)
+      let baseline = AgentWorkspace.leasedBaseline leased
+          buildHead = case (host.workspace, leased, lease) of
+            (Just configured, Just held, Just source) ->
+              join . rightToMaybe <$> tryAny (Timeout.timeout (AgentWorkspace.buildSeconds * 1000000) $ AgentWorkspace.prepareHead (verifierAt temporary) configured.script imageBuildId held revision source.cacheDir)
+            _ -> pure Nothing
+      withAsync buildHead \building -> AgentWorkspace.withStandby (verifierAt temporary) ((.request) <$> lease) imageBuildId baseline (wait building) revision \standby -> do
+        let current = poll building <&> \case Just (Right snapshot) -> snapshot; _ -> Nothing
+        Right <$> action (Session suspend cache leased skills imageBuildId baseline operate copyIn verifierAt current standby output (void . workspace . toList) upload)
   receipt <- measured
   case outcome of
     Left failed -> void (tryAny $ traverse_ allocate receipt) >> throwIO failed

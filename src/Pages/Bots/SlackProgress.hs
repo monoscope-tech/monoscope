@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Bots.SlackProgress (Snapshot (..), Task (..), TaskStatus (..), ReviewNotice (..), snapshot, endReview, payload, streamFrame, streamChunks, reviewDecision) where
 
 import Data.Aeson qualified as AE

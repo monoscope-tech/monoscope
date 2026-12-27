@@ -75,7 +75,8 @@ export function mirrorToTf(table: keyof typeof tfRequired, where: string) {
 
 /**
  * Signs the page in as a fresh admin of the demo project. The anonymous demo guest edits the
- * demo but may not manage teams, members or notification targets.
+ * demo but may not manage teams, members or notification targets, nor write state other
+ * visitors share (saved views, stars, saved queries, share links).
  */
 export async function asDemoAdmin(page: Page, baseURL: string): Promise<void> {
   const [uid, sid] = [randomUUID(), randomUUID()];

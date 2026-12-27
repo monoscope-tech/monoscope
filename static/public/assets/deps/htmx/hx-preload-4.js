@@ -7,6 +7,9 @@
 
         let preloadEvents = []
         let timeout = 5000;
+        // Monoscope patch: `mouseover delay:80ms` preloads once the pointer rests on a link, so
+        // sweeping across a menu does not render every page in it.
+        let dwell = 0;
         if (preloadSpec) {
             let specs = api.parseTriggerSpecs(preloadSpec);
             if (specs.length === 0) return;
@@ -14,6 +17,9 @@
                 preloadEvents.push(spec.name)
                 if (spec.timeout) {
                     timeout = htmx.parseInterval(spec.timeout)
+                }
+                if (spec.delay) {
+                    dwell = htmx.parseInterval(spec.delay)
                 }
             }
         } else {
@@ -66,10 +72,16 @@
                 delete elt._htmx.preload;
             }
         };
+        let listener = !dwell ? preloadListener : (evt) => {
+            clearTimeout(elt._htmx.preloadDwell);
+            elt._htmx.preloadDwell = setTimeout(() => {
+                if (elt.isConnected && elt.matches(':hover')) preloadListener(evt);
+            }, dwell);
+        };
         for (let eventName of preloadEvents) {
-            elt.addEventListener(eventName, preloadListener, { passive: true });
+            elt.addEventListener(eventName, listener, { passive: true });
         }
-        elt._htmx.preloadListener = preloadListener;
+        elt._htmx.preloadListener = listener;
         elt._htmx.preloadEvents = preloadEvents;
     }
 
@@ -84,6 +96,7 @@
 
         htmx_before_request: (elt, detail) => {
             let {ctx} = detail;
+            clearTimeout(elt._htmx?.preloadDwell);
             if (elt._htmx?.preload &&
                 elt._htmx.preload.action === ctx.request.action &&
                 Date.now() < elt._htmx.preload.expiresAt) {

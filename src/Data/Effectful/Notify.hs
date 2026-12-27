@@ -363,9 +363,9 @@ runNotifyProduction = interpret $ \_ -> \case
               let apiKey = encodeUtf8 cfg.postmarkToken
                   fromAddress = cfg.postmarkFromEmail
                   reqPayload = [aesonQQ|{ "From": #{fromAddress}, "Subject": #{subject}, "To": #{receiver}, "HtmlBody": #{htmlBody}, "MessageStream": "outbound" }|]
-                  opts = defaults & header "Content-Type" .~ ["application/json"] & header "Accept" .~ ["application/json"] & header "X-Postmark-Server-Token" .~ [apiKey]
+                  opts = defaults & header "Content-Type" .~ ["application/json"] & header "Accept" .~ ["application/json"] & header "X-Postmark-Server-Token" .~ [apiKey] & checkResponse ?~ (\_ _ -> pass)
               re <- postWith opts "https://api.postmarkapp.com/email" reqPayload
-              unless (statusIsSuccessful (re ^. responseStatus)) $ throwIO $ userError $ "Postmark returned " <> show (re ^. responseStatus)
+              unless (statusIsSuccessful (re ^. responseStatus)) $ throwIO $ userError $ "Postmark returned " <> show (statusCode (re ^. responseStatus)) <> ": " <> toString (T.take 500 $ decodeUtf8 @Text (re ^. responseBody))
             else do
               let from = Address Nothing cfg.smtpSender
                   to = Address Nothing receiver
@@ -429,9 +429,7 @@ runNotifyProduction = interpret $ \_ -> \case
   SendNotificationWithReply notification -> case notification of
     SlackNotification slackData -> sendSlack slackData
     DiscordNotification discordData -> sendDiscord discordData
-    EmailNotification _ -> pure Nothing
-    WhatsAppNotification _ -> pure Nothing
-    PagerdutyNotification _ -> pure Nothing
+    EmailNotification _; WhatsAppNotification _; PagerdutyNotification _ -> pure Nothing
   DeliverSlack operation sd -> sendSlackRequest operation sd
   GetNotifications -> pure [] -- Production doesn't store notifications
   where
@@ -478,8 +476,7 @@ runNotifyProduction = interpret $ \_ -> \case
             post $ replaceImages (const True) prepared
           _ -> pure initial
         case result of
-          SlackSent _ -> pass
-          SlackAccepted -> pass
+          SlackSent _; SlackAccepted -> pass
           SlackRateLimited seconds -> Log.logAttention "Slack delivery rate limited" (context, seconds)
           SlackRejected reason -> Log.logAttention "Slack rejected the message" (context, reason)
           SlackAmbiguous -> Log.logAttention "Slack delivery outcome is unknown; reconciliation required" context
@@ -528,9 +525,7 @@ runNotifyTest ref = interpret \_ -> \case
     pure $ case notification of
       SlackNotification _ -> Just $ "test-slack-ts-" <> show idx
       DiscordNotification _ -> Just $ "test-discord-id-" <> show idx
-      EmailNotification _ -> Nothing
-      WhatsAppNotification _ -> Nothing
-      PagerdutyNotification _ -> Nothing
+      EmailNotification _; WhatsAppNotification _; PagerdutyNotification _ -> Nothing
   DeliverSlack operation sd -> do
     let captured = case (operation, sd.payload) of
           (SlackUpdate ts, AE.Object obj) -> (sd :: SlackData){payload = AE.Object $ AEK.insert "ts" (AE.String ts) obj}

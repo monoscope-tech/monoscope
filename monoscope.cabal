@@ -320,6 +320,7 @@ extra-source-files:
     static/migrations/0310_proof_setup_tried.sql
     static/migrations/0311_drop_safety_net_reprocess_jobs.sql
     static/migrations/0312_review_dismissal.sql
+    static/migrations/0313_0_drop_telemetry_hypertables_singly.sql
     static/migrations/0313_drop_postgres_telemetry_tables.sql
     static/migrations/0314_sustained_monitor_state.sql
     static/migrations/0315_monitor_generation_identity.sql
@@ -338,6 +339,47 @@ extra-source-files:
     static/migrations/0330_pubsub_quiet_binding_whatsapp_links.sql
     static/migrations/0331_cohorts.sql
     static/migrations/0333_ai_caps_and_review_trust.sql
+    static/migrations/0334_recheck_learned_proof_setups.sql
+    static/migrations/0335_proof_recipe_last_known_good.sql
+    static/migrations/0336_mcp_oauth.sql
+    static/migrations/0337_otel_monitor_code_agent_health.sql
+    static/migrations/0338_otel_monitor_apis_schema_usage.sql
+    static/migrations/0339_pr_review_sha256.sql
+    static/migrations/0340_mcp_oauth_relay.sql
+    static/migrations/0341_project_activation.sql
+    static/migrations/0342_activation_deliveries.sql
+    static/migrations/0343_pr_review_changed_paths.sql
+    static/migrations/0344_repository_wide_fix_access.sql
+    static/migrations/0345_issue_fix_publications.sql
+    static/migrations/0346_proof_check.sql
+    static/migrations/0347_maintain_fixes.sql
+    static/migrations/0348_review_drafts_by_default.sql
+    static/migrations/0349_pr_review_merges.sql
+    static/migrations/0350_onboarding_activation_milestones.sql
+    static/migrations/0351_deployment_proofs.sql
+    static/migrations/0352_first_fix_deployment.sql
+    static/migrations/0353_generated_pr_outcomes.sql
+    static/migrations/0354_preserve_review_after_setup.sql
+    static/migrations/0355_restore_published_review_links.sql
+    static/migrations/0356_issue_fix_matches.sql
+    static/migrations/0357_agent_coverage.sql
+    static/migrations/0358_first_quiet_window.sql
+    static/migrations/0359_generated_pr_access.sql
+    static/migrations/0360_everyone_team_first_member.sql
+    static/migrations/0361_issue_trackers.sql
+    static/migrations/0362_deployments.sql
+    static/migrations/0363_llm_datasets_and_prompts.sql
+    static/migrations/0364_ticket_updates.sql
+    static/migrations/0365_llm_judges.sql
+    static/migrations/0366_close_tickets_on_resolve.sql
+    static/migrations/0367_monitor_refire_digest.sql
+    static/migrations/0368_monitor_mailed_alerting.sql
+    static/migrations/0369_ai_usage_signal_trial_source.sql
+    static/migrations/0371_token_webhook_secrets.sql
+    static/migrations/0372_error_severity_by_impact.sql
+    static/migrations/0373_rate_existing_errors.sql
+    static/migrations/0375_mcp_oauth_refresh_rotation.sql
+    static/migrations/0376_session_basic_credential.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem
@@ -380,7 +422,12 @@ extra-source-files:
     static/public/dashboards/rum.yaml
     static/public/dashboards/timefusion.yaml
     static/public/dashboards/uptime.yaml
+    static/i18n/en.yaml
+    static/i18n/es.yaml
+    static/public/assets/svgs/fa-sprites/regular.svg
+    static/public/assets/svgs/fa-sprites/solid.svg
     static/model_prices.json
+    src/Pkg/ActivationEmails.json
     src/Data/Effectful/CodeReview/proof.sh
 
 source-repository head
@@ -388,9 +435,9 @@ source-repository head
   location: https://github.com/monoscope-tech/monoscope
 
 flag devtest
-  description: Build the test-dev GHCi target. Off in CI (-f-devtest).
+  description: Build the test-dev GHCi target for make live-test-dev.
   manual: True
-  default: True
+  default: False
 
 library
   exposed-modules:
@@ -424,6 +471,7 @@ library
       Models.Apis.IssueEnhancement
       Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
+      Models.Apis.LLMLibrary
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
       Models.Apis.MonitorDefinitions
@@ -453,6 +501,7 @@ library
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
+      Models.Telemetry.LLMTypes
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
@@ -477,6 +526,8 @@ library
       Pages.Infrastructure
       Pages.Issues
       Pages.LLM
+      Pages.LLMEvals
+      Pages.LLMLibrary
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -499,6 +550,7 @@ library
       Pkg.Components.Table
       Pkg.Components.TimePicker
       Pkg.Components.Widget
+      Pkg.Decisions
       Pkg.DeriveUtils
       Pkg.Drain
       Pkg.EmailTemplates
@@ -506,6 +558,7 @@ library
       Pkg.ExtractionWorker
       Pkg.GenAI
       Pkg.Git
+      Pkg.HostedActivation
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail
@@ -521,6 +574,7 @@ library
       Pkg.Queue
       Pkg.SchemaLearning
       Pkg.Slack
+      Pkg.Tickets
       Pkg.UsageTelemetry
       Pkg.ViteAsset
       ProcessMessage
@@ -538,6 +592,7 @@ library
       Web.I18n
       Web.Links
       Web.MCP
+      Web.OAuth
       Web.Routes
   hs-source-dirs:
       src
@@ -551,6 +606,7 @@ library
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -563,7 +619,7 @@ library
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fplugin AutoInstrument
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -fplugin AutoInstrument
   ghc-prof-options: -O1
   build-depends:
       Diff ==1.0.*
@@ -747,6 +803,7 @@ executable monoscope-server
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -759,7 +816,7 @@ executable monoscope-server
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -fplugin AutoInstrument -rtsopts "-with-rtsopts=-N8 -M14G -A32m -I5 -Iw60 -Fd2"
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -threaded -fplugin AutoInstrument -rtsopts "-with-rtsopts=-N8 -M14G -A32m -I5 -Iw60 -Fd2"
   build-depends:
       hs-opentelemetry-instrumentation-auto
     , monoscope
@@ -784,6 +841,7 @@ test-suite doctests
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -796,14 +854,13 @@ test-suite doctests
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fno-write-ide-info -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -fno-write-ide-info -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
   build-depends:
       async
     , base
     , directory
     , doctest >=0.20
     , filepath
-    , hs-opentelemetry-instrumentation-auto
     , monoscope
     , monoscope-cli
     , monoscope-proto
@@ -842,6 +899,7 @@ test-suite integration-tests
       Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
+      Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
       Pkg.TestUtils
       ReplaySpec
@@ -865,6 +923,7 @@ test-suite integration-tests
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -877,7 +936,7 @@ test-suite integration-tests
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m -T" -O0
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m -T" -O0
   build-tool-depends:
       hspec-discover:hspec-discover
   build-depends:
@@ -900,7 +959,6 @@ test-suite integration-tests
     , dotenv
     , effectful
     , effectful-core
-    , effectful-postgresql
     , envy
     , extra
     , filelock
@@ -915,8 +973,8 @@ test-suite integration-tests
     , hs-opentelemetry-api
     , hs-opentelemetry-exporter-in-memory
     , hs-opentelemetry-exporter-otlp
-    , hs-opentelemetry-instrumentation-auto
     , hs-opentelemetry-instrumentation-hasql
+    , hs-opentelemetry-instrumentation-wai
     , hs-opentelemetry-propagator-w3c
     , hs-opentelemetry-sdk
     , hspec
@@ -948,8 +1006,6 @@ test-suite integration-tests
     , openai
     , openapi3
     , optparse-applicative
-    , pg-entity
-    , pg-transact
     , postgresql-migration
     , postgresql-simple
     , process
@@ -959,7 +1015,6 @@ test-suite integration-tests
     , resource-pool
     , safe-exceptions
     , servant
-    , servant-htmx
     , servant-queryparam-core
     , servant-server
     , silently
@@ -1020,6 +1075,7 @@ test-suite test-dev
       Models.Apis.IssueEnhancement
       Models.Apis.IssueEnhancement.Types
       Models.Apis.Issues
+      Models.Apis.LLMLibrary
       Models.Apis.LogPatterns
       Models.Apis.LogQueries
       Models.Apis.MonitorDefinitions
@@ -1049,6 +1105,7 @@ test-suite test-dev
       Models.Telemetry.Containers
       Models.Telemetry.ContainerTypes
       Models.Telemetry.DeterministicId
+      Models.Telemetry.LLMTypes
       Models.Telemetry.ServiceGraph
       Models.Telemetry.Telemetry
       Opentelemetry.OtlpServer
@@ -1073,6 +1130,8 @@ test-suite test-dev
       Pages.Infrastructure
       Pages.Issues
       Pages.LLM
+      Pages.LLMEvals
+      Pages.LLMLibrary
       Pages.LogExplorer.LiveTail
       Pages.LogExplorer.Log
       Pages.LogExplorer.LogItem
@@ -1095,6 +1154,7 @@ test-suite test-dev
       Pkg.Components.Table
       Pkg.Components.TimePicker
       Pkg.Components.Widget
+      Pkg.Decisions
       Pkg.DeriveUtils
       Pkg.Drain
       Pkg.EmailTemplates
@@ -1102,6 +1162,7 @@ test-suite test-dev
       Pkg.ExtractionWorker
       Pkg.GenAI
       Pkg.Git
+      Pkg.HostedActivation
       Pkg.ImpactReview
       Pkg.IngestBudget
       Pkg.LiveTail
@@ -1117,6 +1178,7 @@ test-suite test-dev
       Pkg.Queue
       Pkg.SchemaLearning
       Pkg.Slack
+      Pkg.Tickets
       Pkg.UsageTelemetry
       Pkg.ViteAsset
       ProcessMessage
@@ -1134,6 +1196,7 @@ test-suite test-dev
       Web.I18n
       Web.Links
       Web.MCP
+      Web.OAuth
       Web.Routes
       BackgroundJobsSpec
       BillingSpec
@@ -1161,6 +1224,7 @@ test-suite test-dev
       Pages.ProductAnalyticsSpec
       Pages.Projects.ProjectsSpec
       Pages.UptimeSpec
+      Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
       Pkg.TestUtils
       ReplaySpec
@@ -1185,6 +1249,7 @@ test-suite test-dev
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -1197,7 +1262,7 @@ test-suite test-dev
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -fno-write-ide-info -rtsopts "-with-rtsopts=-N -A64m -T" -O0
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -fno-write-ide-info -rtsopts "-with-rtsopts=-N -A64m -T" -O0
   build-tool-depends:
       hspec-discover:hspec-discover
   build-depends:
@@ -1393,6 +1458,7 @@ test-suite unit-tests
       Models.DashboardTemplatesSpec
       Models.Telemetry.DeterministicIdSpec
       Pages.BodyWrapperSpec
+      Pages.MonitorsSpec
       Pages.OnboardingSpec
       Pkg.DrainSpec
       Pkg.IngestBudgetSpec
@@ -1416,6 +1482,7 @@ test-suite unit-tests
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -1428,7 +1495,7 @@ test-suite unit-tests
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -threaded -rtsopts "-with-rtsopts=-N -A64m" -O0
   build-tool-depends:
       hspec-discover:hspec-discover
   build-depends:
@@ -1439,19 +1506,14 @@ test-suite unit-tests
     , containers
     , data-default
     , directory
-    , effectful-core
     , extra
     , generic-lens
     , hasql
     , hasql-pool
-    , hs-opentelemetry-instrumentation-auto
     , hspec
-    , http-api-data
     , http-types
     , langchain-hs
     , lens
-    , log-base
-    , log-effectful
     , lucid
     , monoscope
     , monoscope-shared
@@ -1483,6 +1545,7 @@ benchmark utils-bench
       MultilineStrings
       MultiWayIf
       NoImplicitPrelude
+      OrPatterns
       OverloadedLabels
       OverloadedLists
       OverloadedRecordDot
@@ -1495,12 +1558,13 @@ benchmark utils-bench
       TypeFamilies
       UndecidableInstances
       ViewPatterns
-  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-unused-imports -Wno-error=incomplete-record-selectors -Wno-ambiguous-fields -threaded -rtsopts -with-rtsopts=-N
+  ghc-options: -fwrite-ide-info -threaded -Weverything -Werror -fno-defer-typed-holes -Wno-error=deprecations -Wno-error=unused-packages -Wno-error=implicit-lift -Wno-error=missing-poly-kind-signatures -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-missing-safe-haskell-mode -Wno-partial-fields -Wno-prepositive-qualified-module -Wno-missing-export-lists -Wno-orphans -Wno-missing-deriving-strategies -Wno-missing-role-annotations -Wno-unused-matches -Wno-missing-kind-signatures -Wno-type-defaults -Wno-unused-top-binds -Wno-pattern-namespace-specifier -Wno-ambiguous-fields -threaded -rtsopts -with-rtsopts=-N
+  build-tool-depends:
+      hspec-discover:hspec-discover
   build-depends:
       base
     , bytestring
     , directory
-    , hs-opentelemetry-instrumentation-auto
     , hspec
     , monoscope
     , relude >=1.2.0.0

@@ -42,6 +42,7 @@ module CLI.Commands (
   StatusOpts (..),
   -- Telemetry generation
   runTelemetryGen,
+  cliExporterConfig,
   TelemetryGenOpts (..),
   -- Send event
   runSendEvent,
@@ -54,7 +55,7 @@ import Relude
 
 import CLI.Chart qualified as Chart
 import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
-import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, withAPIResult)
+import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, urlEncode, withAPIResult)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView (EventRow (..), LogFormat (..), eventRows, parseLogFormat, renderEventLine, renderLogfmt, renderWaterfall)
 import CLI.Resource qualified as CLIResource
@@ -84,7 +85,6 @@ import Effectful.Environment (Environment)
 import Effectful.Environment qualified as Env
 import Effectful.FileSystem (FileSystem)
 import Network.HTTP.Client qualified as HTTP
-import Network.HTTP.Types qualified as HT
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context.ThreadLocal qualified as OtelCtx
 import OpenTelemetry.Exporter.InMemory.Span (inMemoryListExporter)
@@ -239,8 +239,7 @@ runConfigSet opts mode = case parseConfigKey opts.key of
     setConfigValue ck opts.value
     let displayed = case ck of
           CKApiKey -> "********"
-          CKApiUrl -> opts.value
-          CKProject -> opts.value
+          CKApiUrl; CKProject -> opts.value
     renderWith mode (AE.toJSON (one (opts.key, displayed) :: Map Text Text)) (putTextLn $ opts.key <> " = " <> displayed)
   Nothing -> dieWith $ "Unknown key: " <> opts.key <> "; valid keys: " <> T.intercalate ", " (map configKeyText allConfigKeys)
 
@@ -1276,16 +1275,6 @@ uiPath pid target argM sinceM =
       ps -> "?" <> T.intercalate "&" [k <> "=" <> urlEncode v | (k, v) <- ps]
 
 
--- | Percent-encode everything outside the unreserved set. Deliberately
--- conservative — these strings end up in a URL handed to a browser, and KQL is
--- full of quotes, spaces and comparison operators.
---
--- >>> urlEncode "trace_id==\"a b\""
--- "trace_id%3D%3D%22a%20b%22"
-urlEncode :: Text -> Text
-urlEncode = decodeUtf8 . HT.urlEncode True . encodeUtf8
-
-
 data OpenOpts = OpenOpts
   { target :: Text
   , arg :: Maybe Text
@@ -1470,17 +1459,25 @@ tryOpenBrowser u = whenJust (toString <$> openableUrl u) \url ->
 
 -- | Point the OTel SDK at the configured endpoint/service/resources and run @act@
 -- with a tracer and a synchronous @send@ that exits nonzero unless the span was exported.
+-- | The exporter sends both header lists, so ours carries the env's and the general one is cleared.
+-- They go only where the user pointed: an OTEL endpoint, or an api_url no repository's
+-- @.monoscope.yaml@ chose ('resolveConfig' keeps the user's credentials from it the same way).
+cliExporterConfig :: CLIConfig -> Text -> OTLP.OTLPExporterConfig -> OTLP.OTLPExporterConfig
+cliExporterConfig cfg key conf =
+  conf
+    { OTLP.otlpEndpoint = conf.otlpEndpoint <|> Just (toString $ T.dropWhileEnd (== '/') cfg.apiUrl)
+    , OTLP.otlpHeaders = Nothing
+    , OTLP.otlpTracesHeaders = Just $ ("x-api-key", encodeUtf8 key) : filter ((/= "x-api-key") . fst) (fold $ guard userChosen *> (conf.otlpTracesHeaders <|> conf.otlpHeaders))
+    }
+  where
+    userChosen = isNothing cfg.untrustedBy || isJust (conf.otlpTracesEndpoint <|> conf.otlpEndpoint)
+
+
 withCliTracer :: (IOE :> es, Ingestion :> es) => CLIConfig -> Text -> [(Text, Text)] -> (Tracer -> (Trace.Span -> IO ()) -> IO a) -> Eff es a
 withCliTracer cfg service resources act = do
   key <- ingestionKey cfg >>= validateOrDie
   liftIO $ do
-    conf <- OTLP.loadExporterEnvironmentVariables
-    exporter <-
-      OTLP.otlpExporter
-        conf
-          { OTLP.otlpEndpoint = conf.otlpEndpoint <|> Just (toString $ T.dropWhileEnd (== '/') cfg.apiUrl)
-          , OTLP.otlpTracesHeaders = Just $ ("x-api-key", encodeUtf8 key) : filter ((/= "x-api-key") . fst) (fold $ conf.otlpTracesHeaders <|> conf.otlpHeaders)
-          }
+    exporter <- OTLP.otlpExporter . cliExporterConfig cfg key =<< OTLP.loadExporterEnvironmentVariables
     builtIn <- Trace.detectBuiltInResources
     envAttributes <- ResourceDetect.detectResourceAttributes
     (processor, spanBuffer) <- inMemoryListExporter

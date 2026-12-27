@@ -8,7 +8,7 @@ The `monoscope` CLI provides terminal access to your observability platform — 
 curl https://monoscopehq.com/install.sh | sh
 ```
 
-Detects your platform (Linux/macOS, x86_64/arm64), downloads the latest release, verifies the SHA256 checksum, and installs `monoscope` to `~/.local/bin`. If `cosign` is installed, it also verifies that the checksums were signed by this repository's release workflow for that tag; releases are published only from commits on master.
+Detects your platform (Linux/macOS, x86_64/arm64), downloads the latest release, verifies the SHA256 checksum, and installs `monoscope` to `~/.local/bin`. If `cosign` is installed, it also verifies that the checksums were signed by this repository's release workflow for that tag, and asks GitHub's API whether the signed commit is on master; without `cosign` neither is checked.
 
 **No prerequisites.** The CLI is one binary. It does not need `libpq`, `librdkafka`, `protobuf` or Homebrew — it links only libraries every Linux distro and macOS already ship (libc, zlib, ncurses). This is enforced on every release build by `scripts/check-cli-linkage.sh`, not just intended.
 
@@ -599,6 +599,19 @@ monoscope issues bulk acknowledge --ids id1,id2 --for 1440
 | Archived | Not actionable. Stays hidden until you unarchive it. | Never |
 
 Acknowledging is the only way to silence an issue: there is no separate mute.
+
+---
+
+## Pull request reviews
+
+Ask Monoscope to review a GitHub pull request now, whatever the repository's review trigger is. The result is posted on the pull request.
+
+```bash
+monoscope reviews request https://github.com/acme/checkout/pull/42
+monoscope reviews request acme/checkout#42
+```
+
+The repository must be connected to the project, and your role or API key must allow writes. Only open pull requests can be reviewed. The command prints `queued`, or `already_queued` when a review of that commit is waiting or running, and exits without waiting for the result. Asking again after a review finishes reviews the same commit again.
 
 ---
 

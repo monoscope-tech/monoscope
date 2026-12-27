@@ -22,7 +22,10 @@ if (args[0] === 'api') {
   else if (path.includes('/compare/')) emit({ status: mode === 'moved' ? 'diverged' : 'ahead' });
   else if (path.includes('/pulls?')) emit([state.pr ? [state.pr] : []]);
   else if (method === 'POST' && path.endsWith('/labels')) { state.labels = JSON.parse(readFileSync(value('--input'))).labels; save(); emit([]); }
-  else if (method === 'POST') {
+  else if (method === 'PATCH' && path.endsWith('/pulls/7')) {
+    state.pr.body = JSON.parse(readFileSync(value('--input'))).body;
+    state.writes.push('update'); save(); emit(state.pr);
+  } else if (method === 'POST') {
     const body = JSON.parse(readFileSync(value('--input')));
     assert.ok(body.draft === true && body.head === state.branch && body.base === 'main');
     state.pr = { number: 7, html_url: 'https://github.com/impact-org/checkout/pull/7', title: body.title, body: body.body, draft: true, state: 'open', merged: false,

@@ -191,7 +191,7 @@ minsToInterval = \case
 
 alertUpsertPostH :: Projects.ProjectId -> AlertUpsertForm -> ATAuthCtx (RespHeaders Alert)
 alertUpsertPostH pid form = do
-  (sess, project) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   everyoneM <- ManageMembers.getEveryoneTeam pid
   let alertId = form.alertId >>= UUID.fromText
       emailAll = null form.teams || maybe False (\team -> team.id `elem` form.teams) everyoneM
@@ -207,7 +207,7 @@ alertUpsertPostH pid form = do
   case monitorFromInput pid now queryMonitorId existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
     Left err -> addToast "error" "Monitor query is invalid" (Just err) Nothing >> addRespHeaders (AlertNoContent "")
     Right queryMonitor ->
-      Monitors.monitorLimitBreach (Projects.planLimits project.paymentPlan) (isNothing existingMonitor) queryMonitor >>= \case
+      Monitors.monitorLimitBreach existingMonitor queryMonitor >>= \case
         Just breach -> addToast "error" "Monitor not saved" (Just $ Monitors.monitorLimitMessage breach) Nothing >> addRespHeaders (AlertNoContent "")
         Nothing -> do
           _ <- Monitors.queryMonitorUpsert queryMonitor
@@ -221,8 +221,8 @@ alertUpsertPostH pid form = do
 
 alertSingleToggleActiveH :: Projects.ProjectId -> Monitors.QueryMonitorId -> ATAuthCtx (RespHeaders Alert)
 alertSingleToggleActiveH pid monitorId = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
-  void $ Monitors.monitorToggleActiveById pid monitorId
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  Monitors.monitorToggleActiveById (Projects.ByUser sess.user.id) pid monitorId
   redirectCS $ (urls.monitors pid).listGet Nothing Nothing
   addRespHeaders $ AlertNoContent ""
 
@@ -270,7 +270,7 @@ instance ToHtml Alert where
 
 alertTeamDeleteH :: Projects.ProjectId -> Monitors.QueryMonitorId -> ManageMembers.TeamId -> ATAuthCtx (RespHeaders Alert)
 alertTeamDeleteH pid monitorId teamId = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   _ <- Monitors.monitorRemoveTeam pid monitorId teamId
   addSuccessToast "Team removed from monitor successfully" Nothing
   addRespHeaders $ AlertNoContent ""
@@ -283,6 +283,9 @@ monitorScheduleSection_ :: Text -> Int -> Int -> ScheduleCondition -> Html ()
 monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow conditionType = do
   let timeOpts :: [(Int, Text)]
       timeOpts = [(1, "minute"), (2, "2 minutes"), (5, "5 minutes"), (10, "10 minutes"), (15, "15 minutes"), (30, "30 minutes"), (60, "hour"), (360, "6 hours"), (720, "12 hours"), (1440, "day")]
+      -- A schedule set through the API (e.g. 180m) must stay selectable: with no matching option the
+      -- browser picks the first, and saving the editor silently shrank such a monitor to one minute.
+      optsWith current = sortWith fst $ timeOpts <> [(current, show current <> " minutes") | current > 0, current `notElem` map fst timeOpts]
       isFree = Projects.isFreeTier paymentPlan
       minFreq
         | isFree = 60
@@ -295,15 +298,15 @@ monitorScheduleSection_ paymentPlan defaultFrequency defaultTimeWindow condition
   panel_ (Collapsible True) def{icon = Just "clock"} "Monitor Schedule" do
     when isFree $ p_ [class_ "text-xs text-textWeak mt-1"] "Free plan: hourly minimum frequency. Upgrade for faster checks."
     div_ [class_ "flex flex-col gap-3 py-2 sm:flex-row"] do
-      formSelectField_ FieldSm "Execute the query" "frequency" False $ forM_ timeOpts mkFreqOpt
-      formSelectFieldWith_ FieldSm def{extraAttrs = [chartUpdateAttr]} "Include rows from" "timeWindow" False $ forM_ timeOpts mkTimeOpt
+      formSelectField_ FieldSm "Execute the query" "frequency" False $ forM_ (optsWith defaultFrequency) mkFreqOpt
+      formSelectFieldWith_ FieldSm def{extraAttrs = [chartUpdateAttr]} "Include rows from" "timeWindow" False $ forM_ (optsWith defaultTimeWindow) mkTimeOpt
       case conditionType of
         FixedThreshold -> div_ [class_ "fieldset flex-1 min-w-0"] do
           span_ [class_ "label text-xs text-textStrong"] "Alert when"
           p_ [class_ "text-sm text-textStrong py-2"] "A chart threshold is crossed"
         SelectCondition choice ->
           let isThresholdType = maybe True (== "threshold_exceeded") choice
-           in formSelectFieldWith_ FieldSm def{extraAttrs = [term "hx-on:change" "document.getElementById('thresholds').open = this.value == 'threshold_exceeded'"]} "Alert when" "conditionType" False do
+           in formSelectFieldWith_ FieldSm def{extraAttrs = [term "hx-on:change" "const t = this.form.elements.alertThreshold; document.getElementById('thresholds').open = t.required = this.value == 'threshold_exceeded'; t.value ||= t.required ? '' : 1"]} "Alert when" "conditionType" False do
                 option_ ([value_ "threshold_exceeded"] <> [selected_ "" | isThresholdType]) "chart threshold is crossed"
                 option_ ([value_ "has_matches"] <> [selected_ "" | not isThresholdType]) "the query has any results"
 
@@ -321,12 +324,12 @@ recoveryThresholdFields_ unitM alertRecoveryM warningRecoveryM = do
   formField_ FieldSm def{inputType = "number", dot = Just "bg-fillWarning-strong", suffix = unitM, placeholder = "Same as trigger", value = showVal warningRecoveryM, extraAttrs = [step_ "any"]} "Warning recovery" "warningRecoveryThreshold" False Nothing
 
 
-thresholdsSection_ :: Maybe Text -> Maybe Text -> Maybe Double -> Maybe Double -> Bool -> Maybe Double -> Maybe Double -> Html ()
-thresholdsSection_ unitM chartTargetIdM alertThresholdM warningThresholdM triggerLessThan alertRecoveryM warningRecoveryM = do
+thresholdsSection_ :: Bool -> Maybe Text -> Maybe Text -> Maybe Double -> Maybe Double -> Bool -> Maybe Double -> Maybe Double -> Html ()
+thresholdsSection_ isOpen unitM chartTargetIdM alertThresholdM warningThresholdM triggerLessThan alertRecoveryM warningRecoveryM = do
   let chartId = fromMaybe "visualization-widget" chartTargetIdM
       chartUpdateAttr = term "hx-on:input" [text|document.getElementById('${chartId}')?.applyThresholds?.({alert: parseFloat(alertThreshold.value), warning: parseFloat(warningThreshold.value)})|]
       showVal = maybe "" show
-  panel_ (Collapsible True) def{icon = Just "chart-line", sectionId = Just "thresholds"} "Thresholds" do
+  panel_ (Collapsible isOpen) def{icon = Just "chart-line", sectionId = Just "thresholds"} "Thresholds" do
     formField_ FieldSm def{value = fromMaybe "" unitM, placeholder = "e.g. s, bytes, requests/s"} "Measurement unit" "unit" False Nothing
     div_ [class_ "flex flex-row gap-2 py-2"] do
       formField_ FieldSm def{inputType = "number", dot = Just "bg-fillError-strong", suffix = unitM, value = showVal alertThresholdM, extraAttrs = [chartUpdateAttr]} "Alert threshold" "alertThreshold" True Nothing
@@ -400,21 +403,17 @@ teamAlertsGetH pid teamId = do
 
 alertBulkActionH :: Projects.ProjectId -> MonitorBulkAction -> TBulkActionForm -> ATAuthCtx (RespHeaders (PageCtx (Table UnifiedMonitorItem)))
 alertBulkActionH pid action form = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   let monitorIds = Monitors.QueryMonitorId <$> form.itemId
   unless (null monitorIds) do
-    void $ Monitors.monitorsBulkUpdate pid action Nothing monitorIds
+    void $ Projects.auditedBulk (Projects.ByUser sess.user.id) pid (Monitors.monitorAuditEvent action) form.itemId $ Monitors.monitorsBulkUpdate pid action Nothing monitorIds
     addTriggerEvent "monitorsListChanged" AE.Null
   unifiedMonitorsGetH pid (Just $ monitorTabParam tabAfter) Nothing
   where
     -- Spelled out so a new action has to state which tab the user lands on.
     tabAfter = case action of
       BADeactivate -> TabInactive
-      BAReactivate -> TabActive
-      BAMute -> TabActive
-      BAUnmute -> TabActive
-      BAResolve -> TabActive
-      BADelete -> TabActive
+      BAReactivate; BAMute; BAUnmute; BAResolve; BADelete -> TabActive
 
 
 unifiedMonitorsGetH
@@ -587,20 +586,11 @@ instance Outcome MonitorActed where
     BAReactivate -> "Monitor reactivated"
 
 
--- | One bulk action on a single monitor, audited with the monitor's title as it was.
+-- | One bulk action on a single monitor.
 monitorActionH :: MonitorBulkAction -> Maybe Int -> Projects.ProjectId -> Monitors.QueryMonitorId -> ATAuthCtx (RespHeaders (Done MonitorActed))
 monitorActionH action durationM pid monitorId = do
-  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
-  titleM <- fmap (.alertConfig.title) <$> Monitors.queryMonitorByProjectId pid monitorId
-  void $ Monitors.monitorsBulkUpdate pid action durationM [monitorId]
-  let event = case action of
-        BADelete -> Projects.AEMonitorDeleted
-        BAMute -> Projects.AEMonitorMuted
-        BAResolve -> Projects.AEMonitorResolved
-        BADeactivate -> Projects.AEMonitorDeactivated
-        BAReactivate -> Projects.AEMonitorReactivated
-        BAUnmute -> Projects.AEMonitorUnmuted
-  Projects.logAudit pid event sess (Projects.AuditTarget Projects.ATMonitor monitorId.toText <$> titleM) (AE.object . one . ("duration_mins" AE..=) <$> durationM)
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  Monitors.monitorAct (Projects.ByUser sess.user.id) pid action durationM monitorId
   done $ MonitorActed pid action durationM
 
 
@@ -679,7 +669,7 @@ unifiedMonitorOverviewH pid monitorId = do
       (channels, discordChannels) <-
         concurrently
           (maybe (pure []) (\sd -> maybe [] (fromMaybe [] . (.channels)) <$> Slack.getSlackChannels sd.botToken sd.teamId) slackDataM)
-          (maybe (pure []) (Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId)) discordDataM)
+          (maybe (pure []) (fmap (fromMaybe []) . Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId)) discordDataM)
       let mr = urls.monitors pid
           isInactive = isJust alert.deactivatedAt
           deactLabel = bool "Deactivate" "Activate" isInactive

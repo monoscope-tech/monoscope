@@ -1,6 +1,6 @@
 module MonitoringSpec (spec) where
 
-import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
+import BackgroundJobs (checkTriggeredQueryMonitors, evaluateQueryMonitorValue, fairLanes, fairRun, lanesOf, notifyErrorSubscriptions, processProjectErrors, runSlackIncidentDeliveries)
 import BackgroundJobs qualified as Jobs
 import Codec.Compression.GZip qualified as GZip
 import Control.Exception (ErrorCall (..), bracket_)
@@ -18,15 +18,17 @@ import Data.Effectful.Notify qualified as Notify
 import Data.HashMap.Strict qualified as HashMap
 import Data.List (partition)
 import Data.Map.Strict qualified as Map
+import Data.Pool (withResource)
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi (uuid)
+import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
-import Database.PostgreSQL.Simple.Types (Query (..))
+import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -63,11 +65,12 @@ import Pkg.Components.Widget qualified as Widget
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
-import System.Tracing qualified as Tracing
 import ProcessMessage (processMessages)
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import System.Config qualified as Config
+import System.Timeout (timeout)
+import System.Tracing qualified as Tracing
 import System.Types (ATBackgroundCtx)
 import UnliftIO.Async (concurrently)
 import UnliftIO.Exception (throwIO, tryAny)
@@ -197,7 +200,7 @@ spec = describe "Monitoring" do
       evalMonitorValueAt (addUTCTime 60 t0) tr anyResults.id 1
       (.currentStatus) <$> fetchMonitor tr anyResults.id `shouldReturn` Monitors.MSAlerting
       -- Reopening it in the editor used to select "threshold" and a 5-minute window, which a save then wrote back.
-      editor <- renderT <$> call tr (Log.alertFormH testPid (Just $ UUID.toText anyId))
+      editor <- renderT <$> call tr (Log.alertFormH testPid (Just $ UUID.toText anyId) Nothing)
       editor `shouldContainAll` ["value=\"has_matches\" selected", "value=\"720m\" selected"]
       -- A grouped "below" monitor read its highest group, so the lowest one never alerted.
       upsert alertForm{Alerts.alertId = Just (UUID.toText belowId), Alerts.direction = Issues.Below, Alerts.alertThreshold = 2, Alerts.query = "name == \"edsl-a\" or name == \"edsl-b\" | summarize count() by name", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}
@@ -213,6 +216,13 @@ spec = describe "Monitoring" do
       upsert alertForm{Alerts.alertId = Just (UUID.toText templated), Alerts.alertThreshold = 1, Alerts.query = "name == \"edsl-a\" and (\"{{var-app}}\" == \"\" or resource.service.name == \"{{var-app}}\")", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}
       void $ captureNotifs tr checkTriggeredQueryMonitors
       ((.currentValue) &&& (.currentStatus)) <$> fetchMonitor tr (Monitors.QueryMonitorId templated) `shouldReturn` (3, Monitors.MSAlerting)
+      -- A monitor counted its own alert events (body "<title>: alerting", level ERROR), so one whose
+      -- query matched its title grew by one per check and never recovered (prod "Proof worker canaries failed").
+      let selfFed = UUID.fromWords 0 0 7 4
+      upsert alertForm{Alerts.alertId = Just (UUID.toText selfFed), Alerts.title = "edsl-self canaries failed", Alerts.alertThreshold = 1, Alerts.query = "\"edsl-self\"", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h"}
+      ingestTrace tr apiKey "edsl-self" now
+      for_ [now, addUTCTime 90 now] \at -> runTestBg at tr checkTriggeredQueryMonitors
+      ((.currentValue) &&& (.currentStatus)) <$> fetchMonitor tr (Monitors.QueryMonitorId selfFed) `shouldReturn` (1, Monitors.MSAlerting)
 
     -- Monitor queries and bulk actions were keyed on monitor id alone, so a user on one
     -- project could mute/deactivate/resolve/delete or toggle another tenant's monitors.
@@ -249,7 +259,7 @@ spec = describe "Monitoring" do
       wid <- maybe (fail "the saved widget has no id") pure saved.id
       void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert def{Monitors.id = mid, Monitors.projectId = testPid, Monitors.logQuery = "status_code == 200", Monitors.alertThreshold = 1, Monitors.checkIntervalMins = 5, Monitors.timeWindowMins = 5}
       let widgetAlert = Dashboards.WidgetAlertForm{widgetId = wid, query = "name == \"x\"", vizType = Just "timeseries", unit = Nothing, alertThreshold = Just "1", warningThreshold = Nothing, direction = Issues.Above, alertRecoveryThreshold = Nothing, warningRecoveryThreshold = Nothing, frequency = Just "5m", timeWindow = Just "1h", severity = Nothing, subject = Nothing, message = Nothing, notifyAfterCheck = Nothing, notifyAfter = Nothing, stopAfterCheck = Nothing, stopAfter = Nothing, teams = [], widgetJson = Nothing, tabSlug = Nothing}
-          rename = Dashboards.dashboardRenamePatchH testPid did Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing}
+          rename = Dashboards.dashboardRenamePatchH testPid did Dashboards.DashboardRenameForm{Dashboards.title = "Renamed", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
           writes =
             [ void $ Dashboards.dashboardsPostH testPid (dashForm "Viewer's own")
             , void $ Dashboards.dashboardWidgetPutH testPid did (Just wid) Nothing saved
@@ -341,8 +351,12 @@ spec = describe "Monitoring" do
       setupDiscordData tr testPid "G_MONITOR_SIM"
       putWidget savedWidget{Widget.title = Just "Checkout failures", Widget.alertThreshold = Just 1, Widget.unit = Just "events"}
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Widget Monitor Lifecycle"
-      void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing}
+      void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
       monitorId <- widgetMonitor testPid >>= maybe (fail "the widget monitor was not saved") (\m -> m.id <$ (m.alertConfig.title `shouldBe` "Checkout failures · Renamed Dashboard"))
+      -- monitorOverview_discordRateLimit_stillRenders: a 429 on Discord's channel list escaped and 500'd the page (2026-12-17).
+      setupDiscordData tr testPid "G_RATE_LIMITED"
+      renderT <$> call tr (Alerts.unifiedMonitorOverviewH testPid monitorId.toText) >>= (`shouldSatisfy` T.isInfixOf "Checkout failures")
+      setupDiscordData tr testPid "G_MONITOR_SIM"
       -- An explorer edit of a widget monitor keeps the derived title, not the form's stale hidden one.
       void $ testServant tr $ Alerts.alertUpsertPostH testPid alertForm{Alerts.unit = Just "events", Alerts.alertId = Just monitorId.toText, Alerts.recipientEmails = [], Alerts.recipientEmailAll = Nothing, Alerts.title = "Stale hidden title", Alerts.severity = "Error", Alerts.subject = "Checkout errors", Alerts.message = "A checkout request failed", Alerts.query = "name == \"checkout\"", Alerts.since = "1h", Alerts.from = "", Alerts.to = "", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h", Alerts.source = Just "widget", Alerts.vizType = Just "timeseries", Alerts.widgetId = Just widgetId, Alerts.dashboardId = Just dashboardId.toText, Alerts.environment = Nothing, Alerts.service = Nothing}
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Renamed Dashboard"
@@ -381,10 +395,10 @@ spec = describe "Monitoring" do
       mapM_ (linksTo widgetUrl) recovered
       -- Project-level channel toggles gate delivery.
       void $ call tr $ ProjectPages.updateNotificationsChannel testPid $ ProjectPages.NotifListForm ["email", "discord", "pagerduty"] [] ["alerts@example.com"] [] Nothing
-      -- Past the flap window, so the re-alert fans out like a fresh one.
+      -- Past the flap window, so the re-alert fans out like a fresh one; email, already mailed today, gets it in the digest.
       advanceMinutes tr 60
       putWidget savedWidget{Widget.alertThreshold = Just 1, Widget.unit = Just "events"}
-      check `shouldReturn` ["discord:C_MONITOR", "email:alerts@example.com", "pagerduty:widget-monitor-test:PDTrigger"]
+      check `shouldReturn` ["discord:C_MONITOR", "pagerduty:widget-monitor-test:PDTrigger"]
       void $ call tr $ ProjectPages.updateNotificationsChannel testPid $ ProjectPages.NotifListForm ["email", "slack", "discord", "phone", "pagerduty"] ["+15550001111"] ["alerts@example.com"] [] Nothing
 
       -- A copied widget gets its own monitor with fresh state, titled and linked for its dashboard.
@@ -465,6 +479,25 @@ spec = describe "Monitoring" do
       runTestBgNoReset tr (Monitors.getEvaluations (UUIDId $ UUID.fromWords 0 0 0 999) readings from to) `shouldReturn` []
       runTestBgNoReset tr $ Monitors.pruneEvaluations t0
       runTestBgNoReset tr (Monitors.getEvaluations testPid readings from to) `shouldReturn` [(t0, 18)]
+
+    it "scheduler robustness: a slow project's monitors wait on each other, not on the rest" \_ -> do
+      let run budget = runState (fairRun budget fst (\(p, n) -> modify (<> [n]) $> bool 10 100 (p == 'a')) [('a', 1), ('a', 2), ('a', 3), ('b', 4), ('b', 5)]) ([] :: [Int])
+      run 1000 `shouldBe` ([], [1, 4, 5, 2, 3])
+      -- Out of time, each project has still had a turn and the rest are handed back.
+      run 120 `shouldBe` ([('a', 2), ('a', 3)], [1, 4, 5])
+      run 0 `shouldBe` ([('b', 5), ('a', 2), ('a', 3)], [1, 4])
+
+    it "scheduler robustness: a monitor runs without waiting for another project's slow one" \tr -> do
+      lanesOf 4 fst [('a', 1), ('b', 2), ('c', 3), ('a', 4), ('d', 5), ('e', 6 :: Int)] `shouldBe` [[('a', 1), ('a', 4), ('e', 6)], [('b', 2)], [('c', 3)], [('d', 5)]]
+      quickDone <- newEmptyMVar
+      sawQuick <- newIORef Nothing
+      let visit = \case
+            ('s', 1 :: Int) -> liftIO $ timeout 5_000_000 (readMVar quickDone) >>= writeIORef sawQuick
+            ('q', _) -> putMVar quickDone ()
+            _ -> pass
+      -- Out of budget, so the slow project's second monitor is handed back.
+      runTestBg t0 tr (fairLanes 0 fst visit [('s', 1), ('q', 1), ('s', 2)]) `shouldReturn` [('s', 2)]
+      readIORef sawQuick `shouldReturn` Just ()
 
     it "scheduler robustness: intervals respected, broken and never-evaluated monitors neither loop nor blind the rest, missing telemetry invents nothing, metrics evaluate" \tr -> do
       let skip = Monitors.QueryMonitorId [uuid|44444444-4444-4444-4444-444444444444|]
@@ -597,6 +630,27 @@ spec = describe "Monitoring" do
       ownRun $ throwIO $ ErrorCall "heartbeat failed"
       eventually heartbeatStatus (== Just (Just Monitors.CSError)) `shouldReturn` Just (Just Monitors.CSError)
 
+    -- cronEvaluation_busyProject_seesTheNewestCheckin: check-ins were read oldest-first under a 5000-row cap,
+    -- so once a project emitted more than that in a day (past3's error-decay) the newest run was cut off and
+    -- "Daily job scheduling" alerted missed every night from 2026-12-07 until ~07:40. Noise on both sides of
+    -- the run: neither oldest- nor newest-first alone survives it, only filtering to the monitor's slug.
+    it "cron monitors see the newest check-in on a project with more than 5000 a day" \tr -> do
+      pid <- createTestProject tr "busy-cron"
+      apiKey <- createTestAPIKey tr pid "cron-key"
+      void $ call tr (Uptime.cronMonitorPostH pid (Uptime.CronForm "daily-job" "Daily job" 86400 3600))
+      ids <- replicateM 10002 UUIDV4.nextRandom
+      let checkinAt = addUTCTime (-120) frozenTime
+          noiseAt n = addUTCTime (if n <= 5001 then fromIntegral n / 2 - 3600 else fromIntegral (n - 5001) / 100) checkinAt
+          noise = [(i, pid, noiseAt n, noiseAt n, noiseAt n, "cron.checkin" :: Text, "{\"monitor\":{\"slug\":\"error-decay\"}}" :: Text, PGArray ([] :: [Text])) | (n, i) <- zip [1 :: Int ..] ids]
+      withResource tr.trATCtx.timefusionPgPool \conn ->
+        void $ PGS.executeMany conn [sql|INSERT INTO otel_logs_and_spans (id, project_id, timestamp, start_time, date, name, attributes, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?)|] noise
+      ingestSessionEvent tr apiKey "cron.checkin" [("monitor.slug", "daily-job"), ("monitor.status", "ok")] Nothing checkinAt
+      let dailyCheckin = do
+            [daily] <- filter ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+            runTestBg frozenTime tr (Jobs.evaluateCronMonitor frozenTime daily{Monitors.lastCheckinAt = Just (addUTCTime (-7200) checkinAt)})
+            fmap (.lastCheckinAt) . find ((== "daily-job") . (.slug)) <$> runQueryEffect tr (Monitors.cronMonitorsByProject pid)
+      eventually dailyCheckin (== Just (Just checkinAt)) `shouldReturn` Just (Just checkinAt)
+
     it "sustainedThreshold_unchangedApplyAndGenerationMigrationPreserveQualification" \tr -> do
       -- Classify schema additions in queryMonitorUpsertSql before updating this partition.
       let runtimeColumns = ["created_at", "updated_at", "last_evaluated", "warning_last_triggered", "alert_last_triggered", "current_status", "current_value", "muted_until", "notification_count", "sustained_state", "evaluation_generation"] :: [Text]
@@ -628,7 +682,7 @@ spec = describe "Monitoring" do
       let resets :: [Monitors.QueryMonitorId -> IO ()]
           resets =
             [ \mid -> fetchMonitor tr mid >>= \m -> void $ runTestBgNoReset tr $ Monitors.queryMonitorUpsert m{Monitors.alertThreshold = 101}
-            , \mid -> replicateM_ 2 $ void $ runTestBgNoReset tr $ Monitors.monitorToggleActiveById testPid mid
+            , \mid -> replicateM_ 2 $ void $ runTestBgNoReset tr $ Monitors.monitorToggleActiveById (Projects.ByApi "test") testPid mid
             , \mid -> runTestBgNoReset tr (Monitors.monitorsBulkUpdate testPid Monitors.BAResolve Nothing [mid]) `shouldReturn` 1
             ]
       otherPid <- createTestProject tr "sustained-other-project"
@@ -749,7 +803,26 @@ spec = describe "Monitoring" do
       -- Re-alerting within the hour of a recovery is a flap: neither it nor its recovery emails anyone.
       evalMonitorValueWithNotifs (addUTCTime 120 t0) tr free 150 `shouldReturn` []
       evalMonitorValueWithNotifs (addUTCTime 180 t0) tr free 50 `shouldReturn` []
-      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3800 t0) tr free 150 >>= (`shouldMatchList` [ownerEmail, "nonowner@example.com"])
+      -- monitorRefires_mailedEveryTime: one monitor firing three times in a day sent each recipient six mails (2026-12-26).
+      -- Its first firing in 24 hours is mailed; a later one is listed in the digest, even with error alerts off.
+      dbExec tr [sql|UPDATE projects.projects SET error_alerts = FALSE WHERE id = ?|] (Only testPid)
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3800 t0) tr free 150 `shouldReturn` []
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3860 t0) tr free 50 `shouldReturn` []
+      title <- (.alertConfig.title) <$> fetchMonitor tr free
+      (digest, ()) <- captureNotifs tr $ Jobs.runNotificationDigest (addUTCTime 3900 t0)
+      [(email.receiver, T.count ("Fired again: " <> title) email.htmlBody) | EmailNotification email <- digest] `shouldMatchList` [(ownerEmail, 1), ("nonowner@example.com", 1)]
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (25 * 3600) t0) tr free 150 >>= (`shouldMatchList` [ownerEmail, "nonowner@example.com"])
+      -- A monitor with its own team is mailed each time: the digest goes to the project's recipients, not the team's.
+      Just ops <- runQueryEffect tr $ ProjectMembers.createTeam testPid Nothing ProjectMembers.TeamDetails{name = "Refire", description = "", handle = "refire-team", members = [], notifyEmails = ["ops@example.com"], slackChannels = [], discordChannels = [], phoneNumbers = [], pagerdutyServices = [], disabledChannels = []}
+      dbExec tr [sql|UPDATE monitors.query_monitors SET teams = ARRAY[?]::uuid[] WHERE id = ?|] (ops, free)
+      void $ evalMonitorValueWithNotifs (addUTCTime (25 * 3600 + 60) t0) tr free 50
+      emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (27 * 3600) t0) tr free 150 `shouldReturn` ["ops@example.com"]
+      -- worseRefire_waitedForDigest: a warning in the morning held back that afternoon's alert. A repeat worse than what was mailed
+      -- is mailed, and so is its recovery; after that a repeat waits again.
+      let worse = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 905
+          mailsAt minutes value = length . emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (minutes * 60) t0) tr worse value
+      insertPipelineMonitor tr worse 100 (Just 50) Nothing
+      zipWithM mailsAt [0, 1, 120, 121, 240, 241, 360, 361] [75, 10, 75, 10, 150, 10, 150, 10] `shouldReturn` [2, 2, 0, 0, 2, 2, 0, 0]
 
       -- The email embeds a bounded snapshot of actual readings with a gap, not a rewritten scalar query.
       let earlier = addUTCTime (-300) t0
@@ -1204,7 +1277,7 @@ spec = describe "Monitoring" do
         -- Never inserted: the outbox rejects an alert for an issue it cannot find.
         unsaved <- runTestBgNoReset tr $ Issues.createQueryAlertIssue testPid "unsaved" "Never saved" "" 60 84 Issues.Above
         let messages = Mail.uptimeMessages (Issues.UptimeData "1" "Shop" "https://shop.example.com" 200 (Just 503) "status 503" 10 frozenTime) "https://example.com/issues/1"
-        (notifs, sent) <- captureNotifs tr $ Jobs.sendAlertToChannels mempty (Mail.MonitorsAlert "Shop is down" "https://example.com" Nothing) messages unsaved project "https://example.com" "Shop is down" (Lucid.toHtml ("Shop is down" :: Text))
+        (notifs, sent) <- captureNotifs tr $ Jobs.sendAlertToChannels mempty (Mail.MonitorsAlert "Shop is down" "https://example.com" Nothing) messages unsaved project "https://example.com" $ Just ("Shop is down", Lucid.toHtml ("Shop is down" :: Text))
         (sent, null [() | EmailNotification _ <- notifs], slack notifs) `shouldBe` (False, False, [])
 
       it "delivers channel-specific roots, replies, and updates through the notification worker" \tr -> do
@@ -1404,10 +1477,8 @@ spec = describe "Monitoring" do
             (method, expectedTs, expectedCursor) <- case delivery.operation of
               I.PostReply _ -> pure ("conversations.replies", "1788900000.000002", Just "next")
               I.UpdateRoot _ -> pure ("conversations.history", "1788900000.000001", Nothing)
-              I.PostRoot -> fail "Expected a lifecycle delivery"
-              I.PostStandalone -> fail "Expected a lifecycle delivery"
-              I.PostAnalysis{} -> fail "Expected an incident fact delivery"
-              I.PostActivity{} -> fail "Expected an incident fact delivery"
+              I.PostRoot; I.PostStandalone -> fail "Expected a lifecycle delivery"
+              I.PostAnalysis{}; I.PostActivity{} -> fail "Expected an incident fact delivery"
             Just metadata <- pure $ AE.toJSON (I.correlateSlackDelivery delivery delivery.payload) ^? key "metadata"
             let message = AE.object ["ts" AE..= (expectedTs :: Text), "thread_ts" AE..= I.slackTimestampText parent, "app_id" AE..= ("A_TEST" :: Text), "bot_id" AE..= ("B_TEST" :: Text), "metadata" AE..= metadata]
                 wrong = message & key "metadata" . key "event_payload" . key "delivery_id" . _String .~ "00000000-0000-0000-0000-000000000000"
@@ -1421,10 +1492,8 @@ spec = describe "Monitoring" do
                   case delivery.operation of
                     I.PostReply _ -> opts ^. Wreq.param "ts" `shouldBe` [I.slackTimestampText parent]
                     I.UpdateRoot _ -> map (\p -> opts ^. Wreq.param p) ["oldest", "latest", "inclusive"] `shouldBe` [[I.slackTimestampText parent], [I.slackTimestampText parent], ["true"]]
-                    I.PostRoot -> fail "Unexpected root search"
-                    I.PostStandalone -> fail "Unexpected root search"
-                    I.PostAnalysis{} -> fail "Expected an incident fact delivery"
-                    I.PostActivity{} -> fail "Expected an incident fact delivery"
+                    I.PostRoot; I.PostStandalone -> fail "Unexpected root search"
+                    I.PostAnalysis{}; I.PostActivity{} -> fail "Expected an incident fact delivery"
             advanceMinutes tr 3
             work `shouldReturn` [endpointUrl]
             found <- timestamp expectedTs
@@ -1454,6 +1523,7 @@ spec = describe "Monitoring" do
                   pure $ Right $ Chat.Message Chat.Assistant (if recovered then "Recorded closing summary." else "Recorded alert analysis.") Chat.defaultMessageData
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             drain = do
               queued <- liftIO $ dbQuery tr [sql|SELECT payload FROM background_jobs WHERE payload ->> 'tag' = 'InvestigateIncident' ORDER BY id|] ()
               for_ queued \(PGS.Only (Aeson job)) -> Jobs.processBackgroundJobWithTools (Just Routes.mcpProjectTools) tr.trATCtx job
@@ -1530,6 +1600,7 @@ spec = describe "Monitoring" do
                             }
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             execute = runTestBgNoReset tr $ model $ Jobs.processBackgroundJobWithTools (Just backend) tr.trATCtx $ Jobs.InvestigateIncident testPid event root
         when interrupted do
           tryAny execute >>= (`shouldSatisfy` isLeft)
@@ -1572,6 +1643,7 @@ spec = describe "Monitoring" do
                       else Chat.Message Chat.Assistant "" Chat.defaultMessageData{Chat.toolCalls = Just [Chat.ToolCall "review-remediation" "function" $ Chat.ToolFunction "create_dashboard" $ one ("body", AE.object ["title" AE..= ("Reviewed incident remediation" :: Text)])]}
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
             work = captureNotifs tr $ model $ Jobs.processBackgroundJobWithTools (Just backend) tr.trATCtx job >> runSlackIncidentDeliveries
             reports notifications = [sd | Notify.SlackNotification sd <- notifications, maybe False (T.isPrefixOf "AI incident analysis") (sd.payload ^? key "text" . _String)]
         dbExec tr [sql|DELETE FROM background_jobs WHERE payload = ?|] (PGS.Only $ Aeson $ AE.toJSON job)
@@ -1627,6 +1699,7 @@ spec = describe "Monitoring" do
                   pure $ Right $ Chat.Message Chat.Assistant "This result must stay in the run history." Chat.defaultMessageData
               ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
               ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+              ELLM.Decide{} -> pure $ Left "Unexpected decision call"
         when (interruption == PauseBeforeIncidentRun) $ runTestBgNoReset tr $ Issues.pauseRoutine testPid installation
         outcome <- runTestBgNoReset tr $ model $ tryAny $ Jobs.processBackgroundJob tr.trATCtx $ Jobs.InvestigateIncident testPid event root
         outcome `shouldSatisfy` isRight
@@ -1685,6 +1758,7 @@ spec = describe "Monitoring" do
             ELLM.CallAgenticChat{} -> fmap ELLM.unmetered <$> (modifyIORef' calls (+ 1) $> Right (Chat.Message Chat.Assistant report Chat.defaultMessageData))
             ELLM.CallLLM{} -> pure $ Left "Unexpected non-agent call"
             ELLM.EmbedDocuments{} -> pure $ Left "Unexpected embedding call"
+            ELLM.Decide{} -> pure $ Left "Unexpected decision call"
           work = run $ model $ Jobs.processBackgroundJob resources.trATCtx $ Jobs.InvestigateIncident testPid event root
           ddl statement = dbExec tr statement ()
       bracket_

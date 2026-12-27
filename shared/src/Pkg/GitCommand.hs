@@ -1,12 +1,17 @@
-module Pkg.GitCommand (Access (..), command) where
+module Pkg.GitCommand (Access (..), command, objectFormat) where
 
 import Data.Base64.Types (extractBase64)
+import Data.Text qualified as T
 import Relude
 import System.Process.Typed (ProcessConfig, nullStream, proc, setEnv, setStderr, setWorkingDir)
 import "base64" Data.ByteString.Base64 qualified as Base64
 
 
 data Access = Local | GitHub (Maybe Text)
+
+
+objectFormat :: Text -> String
+objectFormat revision = if T.length revision == 64 then "--object-format=sha256" else "--object-format=sha1"
 
 
 command :: [(String, String)] -> Access -> FilePath -> [String] -> ProcessConfig () () ()

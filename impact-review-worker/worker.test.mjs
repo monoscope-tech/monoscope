@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,8 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
+import { wake } from './standby.mjs';
+import { documentCache, readOnly } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -101,7 +104,7 @@ import { basename } from 'node:path';
 const args = process.argv.slice(2);
 appendFileSync(process.env.ENGINE_LOG, JSON.stringify([basename(process.argv[1]), ...args]) + '\\n');
 if (args[0] === 'image') console.log('sha256:fixture');
-if (args[0] === 'build') writeFileSync(args[args.indexOf('--iidfile') + 1], 'sha256:built');
+if (args.includes('build')) writeFileSync(args[args.indexOf('--iidfile') + 1], 'sha256:built');
 `);
         await chmod(path, 0o755);
       }
@@ -117,6 +120,11 @@ registerHooks({ resolve(specifier, context, next) {
 } });`);
       const env = { ...process.env, PATH: root, ENGINE_LOG: join(root, 'engine.jsonl'), ASSET_CONFIG: join(root, 'assets.json'), IMPACT_REVIEW_DEPS_IMAGE: 'deps' };
       delete env.IMPACT_REVIEW_CONTAINER_ENGINE;
+      delete env.MONOSCOPE_BUILDER;
+      if (profile === 'browser') {
+        env.MONOSCOPE_BUILDER = 'monoscope-local-amd64';
+        env.IMPACT_REVIEW_DEPS_IMAGE = 'deps@sha256:' + 'a'.repeat(64);
+      }
       if (preferred) env.IMPACT_REVIEW_CONTAINER_ENGINE = preferred;
       const build = () => exec(process.execPath, ['--import', hook, fileURLToPath(new URL('./build-guest.mjs', import.meta.url)), profile, join(root, 'output')], { env, timeout: 30000 });
       if (!selected) {
@@ -126,7 +134,12 @@ registerHooks({ resolve(specifier, context, next) {
       await build();
       const commands = (await readFile(env.ENGINE_LOG, 'utf8')).trim().split('\n').map(JSON.parse);
       assert.ok(commands.every(([engine]) => engine === selected));
-      assert.deepEqual(commands.map(([, command]) => command), profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
+      const steps = commands.map(([, command]) => command);
+      if (profile === 'browser') {
+        assert.deepEqual(steps, ['--version', 'buildx', 'run']);
+        assert.deepEqual(commands[1].slice(2, 8), ['build', '--builder', env.MONOSCOPE_BUILDER, '--platform', 'linux/amd64', '--load']);
+        assert.equal(commands[2].at(-1), '/opt/proof-kit/seed.sh');
+      } else assert.deepEqual(steps, profile === 'minimal' ? ['--version', 'build'] : ['--version', 'image', 'tag', 'build']);
       const config = JSON.parse(await readFile(env.ASSET_CONFIG, 'utf8'));
       assert.deepEqual(config.oci, { image: 'sha256:built', pullPolicy: 'never', runtime: selected });
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -224,8 +237,32 @@ test('sandbox bridge loads its real SDK imports and answers without creating a V
 });
 
 
+test('standby waits for QEMU to listen on its socket and honors cancellation', async () => {
+  const dir = await mkdtemp('/tmp/standby-');
+  try {
+    const path = join(dir, 'binding'), server = createServer();
+    await new Promise(resolve => server.listen(path, resolve));
+    try { await rename(path, join(dir, 'qmp')); }
+    finally { await new Promise(resolve => server.close(resolve)); }
+    await assert.rejects(wake(dir, null, AbortSignal.timeout(100)), { name: 'AbortError' });
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('sandbox refuses standby operations out of order and never arms a disabled host', async () => {
+  for (const tag of ['Wake', 'Park', 'Preboot']) {
+    const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], {
+      timeout: 10000, env: { ...process.env, PROOF_CACHE_DRIVES: '0' }
+    });
+    bridge.child.stdin.end(['Preboot', tag].map(tag => JSON.stringify({ tag, contents: [] }) + '\n').join(''));
+    const replies = (await bridge).stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(replies[0].Right, false);
+    assert.equal(typeof replies[1].Left, 'string');
+  }
+});
+
+
 test('resolving a guest preserves earlier resolutions and unregistered cached images', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'impact-image-store-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'impact-image-store-')));
   const env = { ...process.env, GONDOLIN_IMAGE_STORE: join(root, 'images'), GONDOLIN_SESSIONS_DIR: join(root, 'sessions') };
   const objectsDir = join(root, 'images', 'objects');
   try {
@@ -261,6 +298,18 @@ test('resolving a guest preserves earlier resolutions and unregistered cached im
     assert.equal(r1.buildId, old);
     assert.equal(r2.buildId, current);
     assert.deepEqual((await readdir(objectsDir)).sort(), [inflightTmp, tagged, current, old].sort());
+
+    try { await exec('qemu-img', ['--version']); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const { VmCheckpoint } = await import('@earendil-works/gondolin');
+    const disk = join(root, 'baseline.qcow2');
+    for (const backing of [join(r2.assetDir, 'rootfs.ext4'), '/etc/hosts']) {
+      await exec('qemu-img', ['create', '-u', '-f', 'qcow2', '-F', 'raw', '-b', backing, disk, '1M']);
+      VmCheckpoint.writeTrailer(disk, { version: 1, guestAssetBuildId: current });
+      const bridge = exec(process.execPath, [fileURLToPath(new URL('./sandbox.mjs', import.meta.url))], { timeout: 10000, env });
+      bridge.child.stdin.end([{ tag: 'Resolve', contents: current }, { tag: 'InspectCheckpoint', contents: disk }].map(x => JSON.stringify(x) + '\n').join(''));
+      const result = JSON.parse((await bridge).stdout.trim().split('\n')[1]);
+      assert.equal(result.Right?.guestAssetBuildId, backing === '/etc/hosts' ? undefined : current);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -389,4 +438,247 @@ for (const capture of [undefined, 'SPAN_ONLY']) test(`Pi traces follow the OTel 
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('config documents survive a failing upstream: retried, then the last good copy; nothing else is touched', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [], fetched = [];
+  const hook = documentCache(dir, (request) => new URL(request.url).hostname === 'www.stackage.org', { limit: 16, retries: [0, 0],
+    fetcher: async (url, init) => { fetched.push([url, init.redirect]); return upstream.shift() ?? new Response('', { status: 502 }); } });
+  const get = (url, method = 'GET') => new Request(url, { method });
+  const config = 'https://www.stackage.org/nightly/cabal.config';
+  upstream.push(new Response('', { status: 503 }), new Response('constraints: a', { headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip' } }));
+  const retried = await hook(get(config));
+  assert.deepEqual([retried.status, retried.headers.get('content-encoding'), await retried.text()], [200, null, 'constraints: a']);
+  assert.deepEqual(fetched.map(([, redirect]) => redirect), ['manual', 'manual']);
+  const stale = await hook(get(config));
+  assert.deepEqual([stale.status, stale.headers.get('content-type'), await stale.text()], [200, 'text/plain', 'constraints: a']);
+  upstream.push(new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/cabal.config' } }));
+  const redirect = await hook(get('https://www.stackage.org/lts/cabal.config'));
+  assert.deepEqual([redirect.status, redirect.headers.get('location')], [302, 'https://elsewhere.example/cabal.config']);
+  fetched.length = 0;
+  for (const request of [get('https://www.stackage.org/ghc.tar.xz'), get('https://evil.example/x.json'), get(config, 'HEAD')]) assert.equal(await hook(request), undefined);
+  assert.equal(await hook(get('https://www.stackage.org/never.json')), undefined);
+  assert.equal(fetched.length, 3);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('only anonymous, publicly cacheable config documents are kept or answered from the last good copy', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [];
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hook = documentCache(dir, () => true, { retries: [], fetcher: async () => upstream.shift() ?? new Response('', { status: 502 }) });
+  const url = 'https://registry.npmjs.org/pkg/config.json', get = (headers) => new Request(url, { headers });
+  for (const name of ['authorization', 'cookie', 'proxy-authorization', 'private-token', 'x-api-key']) {
+    upstream.push(new Response('private'));
+    assert.equal(await hook(get({ [name]: 'x' })), undefined, name);
+    assert.equal(upstream.splice(0).length, 1, `${name}: the proxy streams it`);
+  }
+  for (const control of ['private, max-age=60', 'No-Store']) {
+    upstream.push(new Response('private', { headers: { 'cache-control': control } }));
+    assert.equal(await (await hook(get())).text(), 'private');
+    assert.equal(await hook(get()), undefined, control);
+  }
+  upstream.push(new Response('public', { headers: { 'cache-control': 'public, max-age=300', vary: 'Authorization' } }));
+  await hook(get());
+  assert.equal(await (await hook(get())).text(), 'public');
+  assert.equal(await hook(get({ authorization: 'x' })), undefined);
+});
+
+test('a document over the limit is left to the proxy after reading no more than the limit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let pulled = 0, cancelled = false, fetches = 0;
+  const body = new ReadableStream({ pull: (c) => { if (++pulled > 100) c.close(); else c.enqueue(new Uint8Array(8)); }, cancel: () => { cancelled = true; } });
+  const hook = documentCache(dir, () => true, { limit: 16, retries: [0], fetcher: async () => { fetches++; return new Response(body); } });
+  assert.equal(await hook(new Request('https://conda.anaconda.org/repodata.json')), undefined);
+  assert.ok(pulled <= 4, `${pulled} chunks read`);
+  assert.deepEqual([cancelled, fetches], [true, 1]);
+});
+
+test('the document cache drops its oldest entries beyond a total size, files of an earlier format included', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const block = 4096, body = 'x'.repeat(block - 100);
+  const legacy = join(dir, 'legacy');
+  await writeFile(legacy, body);
+  await utimes(legacy, 1, 1);
+  let online = true;
+  const hook = documentCache(dir, () => true, { total: 3 * block, retries: [], fetcher: async () => online ? new Response(body) : new Response('', { status: 502 }) });
+  const get = (n) => hook(new Request(`https://www.stackage.org/a.json?${n}`));
+  for (const n of [1, 2, 3, 4]) {
+    await get(n);
+    const names = await readdir(dir);
+    for (const name of names) if (name !== 'legacy') await utimes(join(dir, name), ...Array(2).fill((await stat(join(dir, name))).mtimeMs / 1000 - 10));
+  }
+  assert.ok(!existsSync(legacy));
+  assert.equal((await readdir(dir)).length, 3);
+  online = false;
+  assert.deepEqual(await Promise.all([1, 2, 3, 4].map(async (n) => (await (await get(n))?.text())?.length)), [undefined, body.length, body.length, body.length]);
+});
+
+test('guests read only the ghcup metadata from raw.githubusercontent.com, on any port', () => {
+  const allowed = (url, method = 'GET') => readOnly(new Request(url, { method }));
+  for (const port of ['', ':8443']) {
+    assert.ok(allowed(`https://raw.githubusercontent.com${port}/haskell/ghcup-metadata/master/ghcup-0.0.9.yaml`));
+    assert.ok(!allowed(`https://raw.githubusercontent.com${port}/someone/else/main/file`));
+  }
+  assert.ok(allowed('https://github.com/a/b.git/git-upload-pack', 'POST'));
+  assert.ok(!allowed('https://github.com/a/b.git/git-receive-pack', 'POST'));
+});
+
+const prepare = root => exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {
+  cwd: root, env: { HOME: root, PATH: `${root}:/usr/bin:/bin` },
+});
+
+test('a fresh checkout restores only unchanged source times and portable ignored output', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'portable-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const script = join(root, 'prepare.sh'), target = join(root, 'proof-build/target');
+  await writeFile(script, await readFile(new URL('./prepare.sh', import.meta.url)));
+  await mkdir(join(root, 'proof-cache'));
+  await mkdir(target, {recursive: true});
+  for (const rev of [1, 2]) {
+    const cwd = join(root, String(rev));
+    await exec('git', ['init', '-q', cwd]);
+    const file = join(cwd, 'unchanged.rs'), changed = join(cwd, 'src/lib.rs');
+    await mkdir(join(cwd, 'src'));
+    await writeFile(join(cwd, '.gitignore'), '/target/\n');
+    await writeFile(join(cwd, 'Cargo.toml'), '[package]\nname="example"\nversion="1.0.0"\n');
+    await writeFile(file, 'pub fn test() {}\n');
+    await writeFile(changed, `pub const REV: i32 = ${rev};\n`);
+    for (const path of [file, changed]) await utimes(path, rev, rev);
+    await exec('git', ['add', '.'], { cwd });
+    const prepareHere = (...args) => exec('bash', [script, ...args], { cwd, env: { HOME: root, PATH: '/usr/bin:/bin' } });
+    await prepareHere('--head');
+    if (rev === 2) {
+      await writeFile(join(root, 'proof-cache/failed'), '');
+      await prepareHere();
+      await assert.rejects(prepareHere('--head'), { code: 75 });
+    }
+    assert.equal((await stat(file)).mtimeMs, 1000);
+    assert.equal((await stat(changed)).mtimeMs, 1000 * rev);
+    assert.equal(await readlink(join(cwd, 'target')), target);
+    assert.equal((await exec('git', ['ls-files', '--others', '--exclude-standard', 'target'], {cwd})).stdout, '');
+  }
+});
+
+test('prepare warms nested services with their own manifests and skips vendored projects', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const name of ['uv', 'cargo', 'go', 'npm', 'bundle', 'mvn']) {
+    await writeFile(join(root, name), '#!/bin/sh\necho "${PWD##*/} $@" >> "$HOME/calls"\n', { mode: 0o755 });
+  }
+  for (const [service, files] of Object.entries({
+    'apps/web': ['package.json', 'package-lock.json'], 'services/api': ['uv.lock', 'pyproject.toml'],
+    'apps/billing': ['Gemfile', 'Gemfile.lock'], 'services/orders': ['pom.xml'],
+    'services/jobs': ['go.mod'], 'tools/client': ['Cargo.toml', 'Cargo.lock'], 'vendor/dependency': ['go.mod'],
+  })) {
+    await mkdir(join(root, service), { recursive: true });
+    for (const file of files) await writeFile(join(root, service, file), '{}');
+  }
+  await writeFile(join(root, 'services/orders/mvnw'), '#!/bin/sh\necho "wrapper $@" >> "$HOME/calls"\n', { mode: 0o755 });
+  // A service the manifests name is installed into the checkpoint; one they do not is not.
+  await writeFile(join(root, 'docker-compose.yml'), 'services:\n  db:\n    image: postgres:16\n  analytics:\n    image: ghcr.io/monoscope-tech/timefusion:latest\n');
+  await writeFile(join(root, 'proof-service'), '#!/bin/sh\necho "$@" >> "$HOME/installed"\n', { mode: 0o755 });
+  await prepare(root);
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n').sort(), [
+    'api sync --locked --all-extras', 'billing install', 'client test --no-run --locked', "jobs test -run ^$ ./...",
+    'web ci --no-audit --no-fund', 'wrapper -q -B test-compile',
+  ]);
+  const postgres = existsSync('/opt/proof-kit/seed.sh') ? 'warm' : 'bin';
+  assert.equal(await readFile(join(root, 'installed'), 'utf8'), `${postgres} postgres\nbin timefusion\n`);
+});
+
+test('prepare warms nextest metadata and tests with the locked runner when configured', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.config'));
+  for (const file of ['Cargo.toml', 'Cargo.lock', '.config/nextest.toml']) await writeFile(join(root, file), '');
+  const cargo = join(root, 'cargo');
+  await writeFile(cargo, '#!/bin/sh\necho "$@" >> "$HOME/calls"\n', { mode: 0o755 });
+  await symlink(cargo, join(root, 'cargo-nextest'));
+  await prepare(root);
+  await rm(join(root, 'cargo-nextest'));
+  await prepare(root);
+  assert.equal(await readFile(join(root, 'calls'), 'utf8'), 'nextest run --no-run --locked\ntest --no-run --locked\n');
+});
+
+test('prepare reuses an unchanged npm install but rebuilds the app and invalidates a changed lock', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await symlink(process.execPath, join(root, 'node'));
+  await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { build: 'vite build' } }));
+  const lock = join(root, 'package-lock.json');
+  await writeFile(lock, '{"lockfileVersion":3,"packages":{}}');
+  await writeFile(join(root, 'npm'), `#!/bin/sh
+case "$1" in
+  ci) mkdir -p node_modules; cp package-lock.json node_modules/.package-lock.json; [ ! -f fail ] || { echo failed >> calls; exit 1; } ;;
+  run) [ "$npm_config_prefer_offline" = true ] || { echo refetch >> calls; exit 1; } ;;
+  *) exit 0 ;;
+esac
+echo "$1" >> calls
+`, { mode: 0o755 });
+  await prepare(root);
+  await prepare(root);
+  await writeFile(lock, '{"lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.0"}}}');
+  await writeFile(join(root, 'fail'), '');
+  await prepare(root);
+  await rm(join(root, 'fail'));
+  await prepare(root);
+  await writeFile(join(root, 'package.json'), JSON.stringify({ scripts: { prepare: 'generate' } }));
+  await prepare(root);
+  await prepare(root);
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['ci', 'run', 'run', 'failed', 'run', 'ci', 'run', 'ci', 'ci']);
+});
+
+test('prepare reuses a complete Cabal plan only after a successful update for the same fixed index', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'prepare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await exec('git', ['init', '-q'], { cwd: root });
+  await writeFile(join(root, '.gitignore'), 'cabal.project.local\n');
+  await writeFile(join(root, 'cabal.project'), 'packages: .\n');
+  await writeFile(join(root, 'cabal'), `#!/bin/sh
+case "$*" in
+  *--dry-run*) [ ! -f missing ] || { test -s missing && cat missing; } ;;
+  *) echo "$@" >> calls; [ "$1" != update ] || [ ! -f offline ] ;;
+esac
+`, { mode: 0o755 });
+  await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'cabal.project.local'), 'jobs: 1\n');
+  await prepare(root);
+  assert.equal(await readFile(join(root, 'cabal.project.local'), 'utf8'), 'jobs: 1\n');
+  await writeFile(join(root, 'missing'), '');
+  await prepare(root);
+  await writeFile(join(root, 'missing'), ' - wai (requires download & build)');
+  await prepare(root);
+  await rm(join(root, 'missing'));
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: 2026-12-19T00:00:00Z\n');
+  await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: hackage.haskell.org 2026-12-20T00:00:00Z\n');
+  await writeFile(join(root, 'offline'), '');
+  await prepare(root);
+  await rm(join(root, 'offline'));
+  await prepare(root);
+  await prepare(root);
+  await writeFile(join(root, 'missing'), ' - text (requires download & build)');
+  await prepare(root);
+  await rm(join(root, 'missing'));
+  await writeFile(join(root, 'cabal.project.freeze'), 'index-state: HEAD\n');
+  await prepare(root);
+  await prepare(root);
+  const build = 'build all --enable-tests --ghc-options=-O0';
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['build all', 'build all', build, 'update', build, 'update', build, 'update', build, build,
+      'update', build, 'update', build, build, 'update', build, 'update', build, 'update', build]);
+  await rm(join(root, 'cabal.project.freeze'));
+  await rm(join(root, 'calls'));
+  for (const snapshot of ['nightly-2026-06-01', 'lts-24.1', 'nightly']) {
+    await writeFile(join(root, 'cabal.project'), `import: https://www.stackage.org/${snapshot}/cabal.config\n`);
+    await prepare(root);
+    await prepare(root);
+  }
+  assert.deepEqual((await readFile(join(root, 'calls'), 'utf8')).trim().split('\n'),
+    ['update', build, build, 'update', build, build, 'update', build, 'update', build]);
 });

@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 -- | The source behind one stack frame.
 --
 -- Its own module rather than a function in "Pages.LogExplorer.LogItem", because the model it
@@ -7,8 +5,9 @@
 -- which reaches @Pkg.Components.Widget@, which imports @LogItem@ — a cycle. The renderer in
 -- "Pages.Components" only ever builds the URL, so nothing on the rendering side has to know
 -- this module exists.
-module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
+module Pages.CodeContext (wikiGetH, memoryGetH, memoryPostH, MemoryForm (..), WikiGet (..), repositoryAnalyzePostH, repositoryResumePostH, repositoryFolderPostH, repositoryConflictPostH, repositoryDetachPostH, FolderForm (..), ConflictForm (..), repositoryTokenGetH, repositoryTokenPostH, RepositoryTokenGet (..), RepositoryTokenForm (..), codeContextH, FrameSource (..), repositoriesGetH, RepositoriesGet (..), serviceRepositoriesGetH, repositoryGetH, repositoryDeleteH, RepositoryRemoval (..), repositorySourceGetH, RepositorySourceGet, repositorySourcePostH, repositorySourceDeleteH, repositoryReviewsPostH, ReviewChange (..), repositorySourceEnabledPostH, SourceContextForm (..), repositoryConnectGetH, repositoryConnectPostH, RepositoryConnectGet (..), RepositoryConnectForm (..), RepositoryGet (..), ReviewReadiness (..), RepositoryTab (..), codeMappingsEditorGetH, installationGapsGetH, InstallationGaps (..), codeMappingsPostH, codeMappingsDeleteH, CodeMappingForm (..), MappingsPanel, MappingRejection (..), impactReviewSettingsPostH, impactReviewRetryH, impactReviewRatingH, ReviewRating (..), issueFixesGetH, issueFixGetH, issueFixEvidenceH, issueFixMediaH, issueFixPackageH, rangedMedia) where
 
+import BackgroundJobs (enqueueAIRoutine)
 import BackgroundJobs.Types qualified as Jobs
 import Commonmark qualified as Markdown
 import Commonmark.Extensions (HasWikilinks (..), TitlePosition (..), gfmExtensions, wikilinksSpec)
@@ -24,7 +23,7 @@ import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
 import Data.Effectful.Wreq qualified as W
 import Data.Foldable1 qualified as F1
-import Data.List (lookup)
+import Data.List (lookup, partition)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Pool (withResource)
@@ -36,6 +35,7 @@ import Data.Yaml qualified as Yaml
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff, IOE, (:>))
 import Effectful.Error.Static (Error, throwError)
+import Effectful.Exception (trySync)
 import Effectful.Reader.Static qualified
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
@@ -44,6 +44,7 @@ import Lucid.Aria qualified as Aria
 import Lucid.Htmx (hxConfirm_, hxDelete_, hxGet_, hxInclude_, hxIndicator_, hxPost_, hxPushUrl_, hxSelect_, hxSwap_, hxTarget_, hxTrigger_)
 import Lucid.Hyperscript (__)
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.AgentUsage qualified as Usage
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.GitSync qualified as GitSync
@@ -57,8 +58,8 @@ import Network.HTTP.Types qualified as H
 import Network.HTTP.Types.Header qualified as Header
 import Network.Wai qualified as Wai
 import Numeric (showFFloat)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx)
-import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, settingsH2_, submitBtn_)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), bodyWrapper, mkPageCtx, stepUrl)
+import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), FieldCfg (..), FieldSize (..), PanelCfg (..), PanelStyle (..), callout_, colorChip_, dialogTrigger_, disclosure_, emptyState_, externalLink_, filterInputAttr_, formCheckbox_, formField_, formSelectFieldWith_, formSelectField_, infoTip_, installationSettingsLink_, localTimeFmt_, morphPostAttrs_, morphTarget_, nativeDialog_, options_, panel_, searchInput_, submitBtn_)
 import Pkg.Components.Table qualified as Table
 import Pkg.DeriveUtils (UUIDId (..))
 import Pkg.Git qualified as Git
@@ -89,10 +90,11 @@ issueFixGetH pid fid = do
   (result, explanation) <- issueFixForViewer pid fid session
   (_, _, bw) <- mkPageCtx pid
   totals <- Usage.usageTotals Usage.Fixes pid
+  publication <- listToMaybe <$> IssueFixes.publications pid session.user.id [fid]
   void $ issueFixForViewer pid fid session
   pure $ addHeader @"Cache-Control" ("private, no-store" :: Text) $ bodyWrapper bw{pageTitle = "Issue fix"} $ div_ [class_ "h-full overflow-y-auto"] $ section_ [class_ "mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-8"] do
     a_ [href_ (urls.repositoriesGet pid (Just Fixes) Nothing), class_ "text-sm text-textBrand hover:underline"] "All issue fixes"
-    issueFixEvidence_ pid fid result explanation
+    issueFixEvidence_ pid fid publication result explanation
     section_ [class_ "space-y-2 text-sm text-textWeak"] do
       h2_ [class_ "font-medium text-textStrong"] "Recorded usage"
       for_ (find ((== Just fid) . (.runId)) totals) \total -> do
@@ -105,15 +107,80 @@ issueFixEvidenceH pid fid = do
   session <- Projects.getSession
   when (Projects.isDemoGuest session.user) $ throwError err404
   media <- IssueFixes.mediaFor pid fid session.user.id
-  pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid) media
+  publication <- listToMaybe <$> IssueFixes.publications pid session.user.id [fid]
+  pure $ maybe (p_ [role_ "status", class_ "text-sm text-textWeak"] "No explanation is available for this fix.") (uncurry $ issueFixEvidence_ pid fid publication) media
 
 
-issueFixEvidence_ :: Projects.ProjectId -> IssueFixes.FixId -> Agent.FixResult -> Agent.Explanation -> Html ()
-issueFixEvidence_ pid fid result explanation =
+publicationStatus_ :: Maybe IssueFixes.Published -> Html ()
+publicationStatus_ published = p_ [class_ "flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-textWeak"] $ case published of
+  Nothing -> "No confirmed pull request"
+  Just pr -> do
+    let slug = pr.owner <> "/" <> pr.repo
+    a_ [class_ "text-textBrand hover:underline", href_ ("https://github.com/" <> slug <> "/pull/" <> show pr.number)] $ toHtml $ slug <> " #" <> show pr.number
+    for_ pr.changedHead \actual -> span_ $ toHtml $ "Head changed to " <> T.take 10 actual <> " after verification"
+    case pr.outcome of
+      Nothing -> "Published"
+      Just IssueFixes.DraftPR -> "Draft"
+      Just IssueFixes.ReadyPR -> "Open for review"
+      Just IssueFixes.ClosedPR -> "Closed without merging"
+      Just (IssueFixes.MergedPR sha deployment) -> do
+        span_ $ toHtml $ "Merged as " <> T.take 10 (IssueFixes.revisionText sha)
+        case deployment of
+          IssueFixes.AwaitingDeployment -> "Awaiting production evidence"
+          IssueFixes.DeploymentUnavailable -> "Deployment status unavailable"
+          IssueFixes.AwaitingSignal gap -> toHtml $ "Deployment unconfirmed. " <> signal gap
+          IssueFixes.Deployed revision at recovery -> do
+            for_ pr.firstDeployedAt \firstAt -> when (firstAt < at) $ span_ do
+              "First seen in production "
+              localTimeFmt_ "MMM d, HH:mm" firstAt
+            span_ do
+              "Production "
+              toHtml $ T.take 10 (IssueFixes.revisionText revision) <> " · "
+              localTimeFmt_ "MMM d, HH:mm" at
+            span_ $ toHtml @Text $ case recovery of
+              IssueFixes.SampleUnavailable -> "Production telemetry unavailable"
+              IssueFixes.Unversioned n hits -> show n <> " traces for affected operations and " <> show hits <> " matching events without a revision"
+              IssueFixes.NoSample -> "No comparable traffic observed"
+              IssueFixes.Insufficient gap -> signal gap
+              IssueFixes.UnconfirmedResponses total n -> show n <> " of " <> show total <> " outbound traces included a request without a confirmed success"
+              IssueFixes.Watching 1 -> "Monitoring one trace for affected operations"
+              IssueFixes.Watching n -> "Monitoring " <> show n <> " traces for affected operations"
+              IssueFixes.Quiet n -> "No recurrence across " <> show n <> " traces for affected operations"
+              IssueFixes.Recurred 1 -> "One matching event after deployment"
+              IssueFixes.Recurred n -> show n <> " matching events after deployment"
+              IssueFixes.Measured before after ->
+                let number n = toText $ showFFloat (Just 2) n ""
+                    sample w =
+                      number w.p95Ms
+                        <> " ms, "
+                        <> number w.callsPerTrace
+                        <> " spans per trace across "
+                        <> show w.traces
+                        <> " traces"
+                        <> foldMap (\n -> " (" <> show n <> " matched the original signal)") w.affectedTraces
+                    change = number $ 100 * (after.p95Ms / before.p95Ms - 1)
+                 in "Production p95 total span time per trace changed by " <> change <> "% · Base " <> sample before <> " · Deployed " <> sample after
+    for_ pr.firstQuiet \(IssueFixes.QuietWindow observedAt revision traces) -> case pr.outcome of
+      Just (IssueFixes.MergedPR _ (IssueFixes.Deployed current _ IssueFixes.Quiet{})) | current == revision -> pass
+      _ -> span_ do
+        toHtml $ "Earlier check found no recurrence across " <> show traces <> " traces on " <> T.take 10 (IssueFixes.revisionText revision) <> " · "
+        localTimeFmt_ "MMM d, HH:mm" observedAt
+    for_ pr.checkedAt \at -> span_ [class_ "text-xs tabular-nums"] do
+      if pr.checkFailed then "Refresh failed " else "Checked "
+      localTimeFmt_ "MMM d, HH:mm" at
+  where
+    signal IssueFixes.NoProductionActivity = "No events labelled as production for this service in the latest sample. Check deployment.environment.name."
+    signal IssueFixes.NoGitRevision = "Production traffic lacks a usable revision. Send the full Git SHA in service.version or vcs.ref.head.revision."
+
+
+issueFixEvidence_ :: Projects.ProjectId -> IssueFixes.FixId -> Maybe IssueFixes.Published -> Agent.FixResult -> Agent.Explanation -> Html ()
+issueFixEvidence_ pid fid publication result explanation =
   let media = urls.issueFixMedia pid fid
    in section_ [Aria.label_ "Verified fix evidence", class_ "space-y-6"] do
         header_ [class_ "space-y-2"] do
           h2_ [class_ "text-xl font-semibold text-textStrong break-words"] $ toHtml result.summary
+          publicationStatus_ publication
+          for_ explanation.benchmark $ p_ [class_ "text-sm"] . toHtml . Artifacts.benchmarkSummary
           p_ [class_ "text-sm text-textWeak"] do
             toHtml @Text "Verified candidate "
             code_ $ toHtml $ T.take 12 $ IssueFixes.revisionText result.head
@@ -128,7 +195,7 @@ issueFixEvidence_ pid fid result explanation =
           figcaption_ [class_ "text-sm text-textWeak"] $ a_ [href_ (media Artifacts.Captions), class_ "text-textBrand hover:underline"] "Read the video captions"
         section_ [class_ "space-y-2"] do
           h3_ [class_ "text-base font-semibold text-textStrong"] "Pull request package"
-          p_ [class_ "text-sm text-textWeak"] "A short description, video, diagram, captions, and verification metadata. Prepared for review; not published."
+          p_ [class_ "text-sm text-textWeak"] "A short description, video, diagram, captions, and verification metadata."
           a_ [href_ (urls.issueFixPackage pid fid), term "download" "publication.tar", class_ "btn btn-sm btn-outline"] "Download PR package"
 
 
@@ -526,7 +593,7 @@ repositoriesGetH :: Projects.ProjectId -> Maybe RepositoryTab -> Maybe Text -> A
 repositoriesGetH pid tabM sampleM = case fromMaybe Overview tabM of
   Overview -> repositoriesPageH pid $ OverviewPage sampleM Nothing
   PullRequests -> repositoriesPageH pid ReviewsPage
-  Fixes -> repositoriesPageH pid FixesPage
+  Fixes -> issueFixesGetH pid Nothing
   Usage -> repositoriesPageH pid UsagePage
   Wiki -> fmap (\(PageCtx conf wiki) -> PageCtx conf $ RepositoryWiki wiki) <$> memoryGetH pid Nothing
 
@@ -546,7 +613,11 @@ serviceRepositoriesGetH :: Projects.ProjectId -> Text -> ATAuthCtx (RespHeaders 
 serviceRepositoriesGetH pid service = repositoriesPageH pid (OverviewPage Nothing $ Just service)
 
 
-data RepositoryView = OverviewPage (Maybe Text) (Maybe Text) | ReviewsPage | FixesPage | UsagePage
+issueFixesGetH :: Projects.ProjectId -> Maybe Word32 -> ATAuthCtx (RespHeaders (PageCtx RepositoriesGet))
+issueFixesGetH pid = repositoriesPageH pid . FixesPage . fromMaybe 0
+
+
+data RepositoryView = OverviewPage (Maybe Text) (Maybe Text) | ReviewsPage | FixesPage Word32 | UsagePage
 
 
 repositoriesPageH :: Projects.ProjectId -> RepositoryView -> ATAuthCtx (RespHeaders (PageCtx RepositoriesGet))
@@ -556,7 +627,7 @@ repositoriesPageH pid selection = do
   let (tab, serviceM) = case selection of
         OverviewPage _ service -> (Overview, service)
         ReviewsPage -> (PullRequests, Nothing)
-        FixesPage -> (Fixes, Nothing)
+        FixesPage _ -> (Fixes, Nothing)
         UsagePage -> (Usage, Nothing)
       canReadWiki = not $ Projects.isDemoGuest session.user
   content <- case selection of
@@ -570,6 +641,7 @@ repositoriesPageH pid selection = do
       let applicable = filter (\m -> maybe True (\service -> isNothing m.service || m.service == Just service) serviceM) mappings
           visible = filter (\repository -> isNothing serviceM || any (mappingInRepository credentials repository) applicable) repositories
       pure do
+        unless (null $ GitSync.appInstallations credentials) $ div_ [hxGet_ (urls.codeMappingsInstallations pid), hxTrigger_ "load", hxSwap_ "outerHTML"] mempty
         let linked = [((c.host, c.apiBase, m.owner, m.repo), m) | m <- applicable, c <- credentials, c.id == m.credentialId]
             repositoryKey repository = (repository.host, repository.apiBase, repository.owner, repository.repo)
             servicesFor repository = sort . ordNub $ mapMaybe (\(key, m) -> guard (key == repositoryKey repository) *> m.service) linked
@@ -702,13 +774,15 @@ repositoriesPageH pid selection = do
           for_ (find ((== Just run.id) . (.runId)) usage) \total -> do
             p_ [class_ "mt-2 text-sm text-textWeak"] $ toHtml $ usageText total.usage
             p_ [class_ "text-sm text-textWeak"] $ toHtml $ resourceText total.resources
-          let executions = [receipt | execution <- checks, execution.runId == run.id, let Aeson receipt = execution.receipt]
+          let executions = [(receipt, replay) | ImpactReviews.RecordedCheck rid (Aeson receipt) replay <- checks, rid == run.id]
           unless (null executions) $ div_ [class_ "mt-3 space-y-2 text-sm"] do
             p_ [class_ "font-medium text-textStrong"] "Local regression checks"
             p_ [class_ "text-xs text-textWeak"] "Recorded execution results do not establish that a check covers the reported bug. Compute cost is unpriced."
-            for_ (NE.groupAllWith (.checkId) executions) \comparison@(representative :| _) -> div_ [class_ "space-y-1"] do
-              p_ [class_ "text-xs text-textWeak"] $ toHtml @Text $ "Check " <> T.take 8 representative.checkId.toText
-              ul_ [class_ "space-y-1 text-textWeak"] $ for_ comparison \receipt -> do
+            for_ (NE.groupAllWith ((.checkId) . fst) executions) \comparison@((representative, deployment) :| _) -> div_ [class_ "space-y-1"] do
+              p_ [class_ "text-xs text-textWeak"] $ toHtml @Text case deployment of
+                Nothing -> "Check " <> T.take 8 representative.checkId.toText
+                Just replay -> "Deployed revision observed in " <> countNoun (fromIntegral replay.traces) "production trace" <> " · " <> replay.claim
+              ul_ [class_ "space-y-1 text-textWeak"] $ for_ comparison \(receipt, release) -> do
                 let status = case receipt.status of
                       Agent.Passed -> "passed"
                       Agent.Failed -> "assertion failed"
@@ -720,7 +794,10 @@ repositoriesPageH pid selection = do
                       Agent.Cancelled -> "cancelled"
                       Agent.CleanupFailed -> "cleanup failed"
                 li_ [class_ "flex flex-wrap items-baseline gap-2"] do
-                  toHtml @Text $ (case receipt.side of Agent.Base -> "Base"; Agent.Head -> "Head") <> ": " <> status
+                  toHtml @Text case release of
+                    Just replay | replay.fault /= Agent.PullRequest -> "Sandbox replay inconclusive"
+                    Just _ -> "Sandbox replay " <> status
+                    Nothing -> (case receipt.side of Agent.Base -> "Base"; Agent.Head -> "Head") <> ": " <> status
                   code_ [class_ "text-xs"] $ toHtml $ T.take 8 receipt.revision
                   span_ [class_ "tabular-nums"] $ toHtml @Text $ show receipt.durationMs <> " ms · " <> show receipt.cpus <> " vCPUs · " <> show receipt.memoryMiB <> " MiB"
           whenJust run.error $ p_ [class_ "text-sm text-textError break-words"] . toHtml
@@ -729,8 +806,7 @@ repositoriesPageH pid selection = do
               ImpactReviews.Queued -> "This review is queued."
               ImpactReviews.Reviewing -> "This review is in progress."
               ImpactReviews.Superseded -> "A newer revision replaced this review."
-              ImpactReviews.Completed -> "No review result is available."
-              ImpactReviews.Incomplete -> "No review result is available."
+              ImpactReviews.Completed; ImpactReviews.Incomplete -> "No review result is available."
             Just value -> case AE.fromJSON value of
               AE.Error _ -> p_ [class_ "text-sm text-textWeak"] "The saved review could not be displayed. Rerun the review."
               AE.Success result -> do
@@ -744,13 +820,19 @@ repositoriesPageH pid selection = do
           div_ [class_ "flex flex-wrap justify-end gap-2 border-t border-strokeWeak pt-4"] do
             form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Close"
             when (canEdit && run.revision == run.latestRevision && run.state /= ImpactReviews.Reviewing) $ button_ ([type_ "button", class_ "btn btn-sm btn-primary", hxPost_ (urls.impactReviewRetry pid run.id), [__|on click call (closest <dialog/>).close()|]] <> morphTarget_ "repository-content") "Rerun review"
-    FixesPage -> do
-      runs <- if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id
+    FixesPage page -> do
+      (runs, rest) <- splitAt 20 <$> if Projects.isDemoGuest session.user then pure [] else IssueFixes.latestMediaForUser pid session.user.id page
+      published <- IssueFixes.publications pid session.user.id $ map fst runs
       pure $ section_ [class_ "space-y-4"] do
         h2_ [class_ "text-base font-semibold text-textStrong"] "Issue fixes"
         p_ [class_ "text-sm text-textWeak"] "Completed fixes and their verification evidence. Available to project administrators."
-        when (null runs) $ emptyState_ def{icon = Just "code", action = ESLink ((urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) "Open issues"} "No verified fixes yet" "A fix lands here once Monoscope has checked it against production. Start one with Plan a fix on an issue."
-        ul_ [class_ "divide-y divide-strokeWeak"] $ for_ runs \run -> li_ [class_ "py-3"] $ a_ [href_ (urls.issueFixGet pid run.runId), class_ "text-sm text-textBrand hover:underline"] $ toHtml run.summary
+        when (page == 0 && null runs) $ emptyState_ def{icon = Just "code", action = ESLink ((urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] []) "Open issues"} "No verified fixes yet" "Verified candidates appear here with their pull requests and any production evidence. Start one with Plan a fix on an issue."
+        ul_ [class_ "divide-y divide-strokeWeak"] $ for_ runs \(fid, summary) -> li_ [class_ "py-3"] do
+          a_ [href_ (urls.issueFixGet pid fid), class_ "text-sm text-textBrand hover:underline"] $ toHtml summary
+          publicationStatus_ $ find ((== fid) . (.id)) published
+        let link i = a_ $ class_ "btn btn-sm btn-ghost" : repositoryNavAttrs (urls.issueFixesGet pid $ Just i)
+        when (page > 0) $ link (page - 1) "Newer fixes"
+        unless (null rest) $ link (page + 1) "Older fixes"
     UsagePage -> usage_ <$> ImpactReviews.customerUsage session.user.id
   addRespHeaders $ PageCtx (repositoryBWConfig bw pid tab serviceM canEdit canReadWiki) $ RepositoryContent serviceM content
   where
@@ -822,28 +904,36 @@ triggerLabel = \case
 
 
 -- | One repository's review settings as form fields; a repository without saved settings shows the defaults.
-reviewSettingsFields_ :: Monad m => Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
-reviewSettingsFields_ owner repo settings environment = do
+reviewSettingsFields_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe ImpactReviews.ReviewSettings -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+reviewSettingsFields_ pid owner repo settings environment = do
   input_ [type_ "hidden", name_ "owner", value_ owner]
   input_ [type_ "hidden", name_ "repo", value_ repo]
-  let trigger = maybe ImpactReviews.ReadyPullRequests (.trigger) settings
+  let fieldId name = Just $ owner <> "-" <> repo <> "-" <> name
+      trigger = maybe ImpactReviews.defaultReviewTrigger (.trigger) settings
       evidence = bool "false" "true" $ any (.includeEvidence) settings
+      check = fromMaybe ImpactReviews.CheckOff $ settings >>= (.proofCheck)
   formSelectField_ FieldSm "Review pull requests" "trigger" False $ options_ (Just $ toUrlPiece trigger) [(toUrlPiece t, triggerLabel t) | t <- universe]
-  formSelectFieldWith_ FieldSm def{hint = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
-  formField_ FieldSm def{placeholder = "my-ci-app[bot]", value = foldMap (unwords . toList . (.trustedBots)) settings, inputId = Just (owner <> "-" <> repo <> "-trusted-bots"), hint = Just "GitHub Apps whose pull request comments a review treats as reviewers' asks, like members' comments. List only Apps that never repost other people's text. Comments from other bots are ignored."} "Trusted bots" "trustedBots" False Nothing
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "proofCheck", info = Just "The GitHub App needs permission to write checks. To block merging, require Monoscope Proof in your GitHub branch rules."} "GitHub proof check" "proofCheck" False
+    $ options_ (Just $ toUrlPiece check) [(toUrlPiece ImpactReviews.CheckOff, "Off"), (toUrlPiece ImpactReviews.CheckReport, "Fail on contradicted claims"), (toUrlPiece ImpactReviews.CheckRequired, "Require every claim to be proven")]
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "recheckProofs", info = Just "Finds the deployed revision from production traces, then reruns saved checks in isolated VMs without credentials. At most one check per project each hour."} "Recheck proofs after deployment" "recheckProofs" False
+    $ options_ (Just $ bool "false" "true" $ (settings >>= (.recheckProofs)) == Just True) [("false", "Off"), ("true", "Replay passing checks")]
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "maintainFixes", info = Just "Reverifies a draft against a newer base or repairs its failed CI. Needs autonomous autofix, and a branch nobody else has changed."} "Update generated drafts" "maintainFixes" False
+    $ options_ (Just $ bool "false" "true" $ (settings >>= (.maintainFixes)) == Just True) [("false", "Only on request"), ("true", "Allow one automatic revision")]
+  formSelectFieldWith_ FieldSm def{inputId = fieldId "includeEvidence", info = Just "Private repositories get aggregates and links until you choose; public ones always get links only."} "Production evidence in GitHub" "includeEvidence" False $ options_ (Just evidence) [("false", "Links only"), ("true", "Aggregates and links")]
+  formField_ FieldSm def{placeholder = "my-ci-app[bot]", extraAttrs = [pattern_ "[\\s,]*([\\w\\-]+\\[[Bb][Oo][Tt]\\]([\\s,]+|$))*", title_ botNameHint], value = foldMap (unwords . toList . (.trustedBots)) settings, inputId = fieldId "trusted-bots", info = Just "Reviews act on comments from these GitHub Apps as they do on members' comments, and ignore other bots. List only Apps that never repost other people's text."} "Trusted bots" "trustedBots" False Nothing
   let saved = any (.credentials) environment
-  formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = Just (owner <> "-" <> repo <> "-credentials"), hint = Just $ if saved then "Saved and encrypted. Enter KEY=value lines to replace them." else "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
+  div_ [class_ "basis-full sm:col-span-2"] $ formField_ FieldSm def{inputType = "textarea", placeholder = "STRIPE_SECRET_KEY=sk_test_…", inputId = fieldId "credentials", hint = if saved then Just "Saved and encrypted. Enter KEY=value lines to replace them." else Nothing, info = Just "Optional test-mode keys, one KEY=value per line. Proofs get them as environment variables; without them, proofs use Monoscope's provider stubs."} "Test credentials for proofs" "credentials" False Nothing
   when saved $ formCheckbox_ FieldSm "Remove saved test credentials" "removeCredentials" [value_ "true"]
-  environmentStatus_ environment
+  environmentStatus_ pid owner repo environment
 
 
 -- | How far a repository's proof environment has got, so a reader sees why its proofs do or do not run.
 -- Monoscope learns it from setup runs; nothing here needs configuring.
-environmentStatus_ :: Monad m => Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
-environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
-  span_ [class_ "font-medium text-textStrong"] "Proof environment"
+environmentStatus_ :: Monad m => Projects.ProjectId -> Text -> Text -> Maybe ImpactReviews.ProofEnvironment -> HtmlT m ()
+environmentStatus_ pid owner repo environment = div_ [class_ "flex basis-full flex-wrap items-center gap-2 text-xs text-textWeak sm:col-span-2"] do
+  span_ [class_ "inline-flex items-center gap-1 font-medium text-textStrong"] $ "Proof environment" >> infoTip_ (owner <> "-" <> repo <> "-environment-info") "Proof environment" "Monoscope sets this up and repairs it on its own after reviews and merges."
   uncurry (`colorChip_` "flask") $ case (.stage) =<< environment of
-    Nothing -> (NeutralBadge, "Not learned yet; the next review sets it up")
+    Nothing -> (NeutralBadge, "Set up by the next review")
     Just 0 -> (ErrorBadge, "Setup failing")
     Just 1 -> (WarningBadge, "Builds, but no app answers")
     Just 2 -> (WarningBadge, "App answers, no logins yet")
@@ -853,10 +943,11 @@ environmentStatus_ environment = div_ [class_ "flex basis-full flex-wrap items-c
     for_ env.setupSeconds \seconds -> span_ $ toHtml @Text $ show seconds <> " s to start"
     for_ env.revision \revision -> span_ [class_ "font-mono"] $ toHtml $ "at " <> T.take 7 revision
     when env.large $ span_ "12 GiB checks"
+    -- Reviews keep the guide in the wiki; a repository that wants it versioned copies it to .monoscope/PROOF.md.
+    a_ [class_ "link", href_ $ urls.projectWikiGet pid ["proof-guides", env.owner, env.repo] Nothing Nothing Nothing False, title_ "What reviews learned about proving this repository's changes. Copy it to .monoscope/PROOF.md to keep it in the repository."] "Proof guide"
     for_ env.failure \failure -> details_ [class_ "basis-full"] do
       summary_ [class_ "cursor-pointer text-textError"] "Last setup error"
       pre_ [class_ "mt-1 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-fillWeaker p-2"] $ toHtml $ T.takeEnd 2000 failure
-  span_ [class_ "basis-full"] "Monoscope sets this up and repairs it on its own after reviews and merges."
 
 
 -- | Asks-only reviews are quiet until someone comments, so they read as neutral, not active.
@@ -1062,112 +1153,156 @@ instance Outcome RepositoryRemoval where
     (RemovalBlockedBySync; PullRequestNotClosed _) -> Nothing
 
 
+-- | Posts one change and morphs the repository page around it.
+repositoryForm_ :: Monad m => Text -> [Attribute] -> HtmlT m () -> HtmlT m ()
+repositoryForm_ url attrs = form_ $ [method_ "post", action_ url, hxPost_ url] <> morphTarget_ "repository-detail" <> attrs
+
+
+-- | Files that need a decision come first; once any do, the settled ones collapse below them.
+syncedResources_ :: Bool -> RepositoryGet -> Html ()
+syncedResources_ canEdit page = panel_ Raised def{icon = Just "dashboard"} "Synced resources" do
+  if null conflicts
+    then list settled
+    else div_ [class_ "space-y-3"] do
+      callout_ WarningBadge (Just $ counted (length conflicts) "conflict") "Choose which version of each file to keep."
+      list conflicts
+      unless (null settled) $ disclosure_ [class_ "space-y-1"] "text-sm text-textBrand" (toHtml $ counted (length settled) "other file") $ list settled
+  where
+    pid = page.repository.projectId
+    rid = page.repository.id
+    row, detach, forPath :: RepositorySync.Resource -> Html ()
+    (conflicts, settled) = partition (.conflicted) page.resources
+    list = ul_ [class_ "divide-y divide-strokeWeak"] . foldMap row
+    forPath resource = span_ [class_ "sr-only"] $ toHtml $ " " <> resource.filePath
+    detach resource =
+      repositoryForm_ (urls.repositoryDetachPost pid rid resource.id) [hxConfirm_ "Stop syncing this file? It stays in Monoscope and in the repository."]
+        $ button_ [type_ "submit", class_ "btn btn-sm btn-ghost"]
+        $ "Detach"
+        >> forPath resource
+    resolve resource useGit label consequence =
+      repositoryForm_ (urls.repositoryConflictPost pid rid resource.id) [hxConfirm_ consequence] do
+        input_ [type_ "hidden", name_ "useGit", value_ useGit]
+        button_ [type_ "submit", class_ "btn btn-sm btn-outline"] $ label >> forPath resource
+    row resource = li_ [class_ "space-y-2 p-3"] do
+      let active = join $ lookup resource.id page.conflictVersions
+          noun = if resource.kind == RepositorySync.Dashboard then "dashboard" else "monitor"
+      div_ [class_ "flex flex-wrap items-center justify-between gap-x-6 gap-y-2"] do
+        div_ [class_ "min-w-0 space-y-1"] do
+          code_ [class_ "block text-xs text-textStrong break-all"] $ toHtml resource.filePath
+          when resource.conflicted $ for_ ([t | (t, True) <- [("Deleted in Monoscope", isNothing active), ("Deleted in Git", isNothing resource.remoteDefinition)]] :: [Text]) $ p_ [class_ "text-xs text-textWarning"] . toHtml
+          when (isJust resource.detachedAt) $ p_ [class_ "text-xs text-textWeak"] "Detached: kept in Monoscope, not synced"
+        when canEdit $ div_ [class_ "flex flex-wrap items-center gap-2"] do
+          when resource.conflicted do
+            resolve resource "false" "Keep Monoscope version"
+              $ if isJust active then "Keep the Monoscope version of this " <> noun <> "? Monoscope proposes it to Git, replacing the merged version." else "Keep this " <> noun <> " deleted? Monoscope proposes deleting its file from Git."
+            resolve resource "true" "Use Git version" $ case (active, resource.remoteDefinition) of
+              (_, Nothing) -> "Delete this " <> noun <> " from Monoscope? Its file was deleted in Git."
+              (Nothing, Just _) -> "Restore this " <> noun <> " in Monoscope from the Git version?"
+              (Just _, Just _) -> "Replace this " <> noun <> " with the Git version? Changes made in Monoscope are lost."
+          when (isNothing resource.detachedAt) $ detach resource
+      when resource.conflicted
+        $ disclosure_ [class_ "min-w-0 open:space-y-3"] "text-sm text-textBrand" ("Compare versions" >> forPath resource)
+        $ div_ [class_ "grid min-w-0 gap-4 md:grid-cols-2"]
+        $ for_ ([("Active in Monoscope", Yaml.encode . AE.toJSON <$> active), ("Merged Git version", Yaml.encode <$> resource.remoteDefinition)] :: [(Text, Maybe ByteString)]) \(label, version) -> div_ [class_ "min-w-0 space-y-2"] do
+          h4_ [class_ "text-sm font-medium text-textStrong"] $ toHtml label
+          pre_ [class_ "max-h-80 overflow-auto rounded-lg bg-fillWeak p-3 text-xs text-textWeak"] $ toHtml @Text $ maybe "Deleted" decodeUtf8 version
+    counted :: Int -> Text -> Text
+    counted n noun = show n <> " " <> noun <> (if n == 1 then "" else "s")
+
+
 instance ToHtml RepositoryGet where
   toHtml page = section_ [id_ "repository-detail", class_ "@container/repository w-full min-w-0 space-y-5 p-4 sm:p-6"] do
     let repository = page.repository
         pid = repository.projectId
         rid = repository.id
         canEdit = maybe False (>= ProjectMembers.PEdit) page.permission
-        post url attrs = form_ ([method_ "post", action_ url, hxPost_ url] <> morphTarget_ "repository-detail" <> attrs)
         syncLink = a_ [href_ (urls.repositoryDashboardGet pid rid), class_ "btn btn-sm btn-outline"] $ if canEdit then "Configure sync" else "View sync"
-    header_ [class_ "flex flex-wrap items-center gap-x-6 gap-y-3"] do
-      div_ [class_ "min-w-0 space-y-2 break-words"] do
-        settingsH2_ $ repository.owner <> "/" <> repository.repo
-        p_ [class_ "text-sm text-textWeak break-all"] $ toHtml $ fromMaybe (Git.hostLabel repository.host) repository.apiBase
-      when canEdit $ post (urls.repositoryAnalyzePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-outline gap-2"] do
+    header_ [class_ "flex flex-wrap items-center justify-between gap-x-6 gap-y-3"] do
+      div_ [class_ "min-w-0 space-y-1"] do
+        p_ [class_ "text-sm text-textStrong break-all"] $ toHtml $ fromMaybe (Git.hostLabel repository.host) repository.apiBase
+      when canEdit $ repositoryForm_ (urls.repositoryAnalyzePost pid rid) [] $ button_ [type_ "submit", term "data-tippy-content" "Links matching services and turns on dashboard sync. Runs daily; run it now after new services start reporting.", class_ "btn btn-sm btn-outline gap-2"] do
         faSprite_ "arrows-rotate" "regular" "h-3.5 w-3.5"
         "Analyze repository"
-      when canEdit $ p_ [class_ "w-full max-w-[65ch] text-xs text-textWeak"] "Analysis runs when the repository is connected and daily after that: it links the services in your telemetry that match this repository and turns on dashboard sync. Run it now after new services start reporting; existing settings are kept."
     whenJust (page.analysis >>= (.error)) $ \err -> p_ [role_ "status", class_ "text-sm text-textError"] $ toHtml $ "Setup needs attention: " <> err
     whenJust (page.analysis >>= (.suggestions)) $ \suggestions -> when (null page.mappings) $ div_ [class_ "rounded-xl border border-strokeWeak p-4 space-y-2"] do
       p_ [class_ "text-sm font-medium text-textStrong"] "Service mapping needs input"
       p_ [class_ "text-sm text-textWeak break-words"] $ toHtml $ if null suggestions.services then "No service names have been observed yet. Link a service when its telemetry arrives." else "Observed services: " <> T.intercalate ", " (take 12 suggestions.services)
-    div_ [class_ "grid min-w-0 items-start gap-5 @min-[64rem]/repository:grid-cols-2"] do
+    div_ [class_ "grid min-w-0 items-start gap-5 @min-[64rem]/repository:grid-cols-2 @min-[64rem]/repository:grid-rows-[auto_1fr]"] do
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-1 @min-[64rem]/repository:row-start-1", Aria.label_ "Services and source context"]
         $ panel_ Raised def{icon = Just "code-branch"} "Services and source context"
         $ div_ [class_ "space-y-4"] do
           bool (colorChip_ NeutralBadge "circle-info" "Disabled") (colorChip_ SuccessBadge "circle-check" "Enabled") repository.sourceEnabled
           if null page.mappings
-            then p_ [class_ "text-sm text-textWeak"] "No source paths are linked. Link a service to read the failing code directly from its stack trace."
+            then p_ [class_ "text-sm text-textWeak"] "Link a service to see failing code in its stack traces."
             else div_ [class_ "divide-y divide-strokeWeak rounded-lg bg-fillWeak"] $ forM_ page.mappings \mapping -> div_ [class_ "flex flex-wrap items-start justify-between gap-3 p-3"] do
               div_ [class_ "min-w-0 space-y-1"] do
                 p_ [class_ "text-sm font-medium text-textStrong break-words"] $ toHtml $ fromMaybe "All services" mapping.service
                 p_ [class_ "text-xs text-textWeak break-all"] $ toHtml $ scopeLabel mapping
               code_ [class_ "rounded bg-bgBase px-2 py-1 text-xs text-textWeak break-all"] $ toHtml mapping.ref
           div_ [class_ "flex flex-wrap items-center gap-2"] do
-            a_ [href_ (urls.repositorySourceGet pid rid Nothing Nothing), class_ "btn btn-sm btn-outline"] $ if canEdit then "Configure source context" else "View source context"
-            when canEdit $ post (urls.repositorySourceEnabledPost pid rid) [] do
+            a_ [href_ (urls.repositorySourceGet pid rid Nothing Nothing), class_ "btn btn-sm btn-outline"] $ (if canEdit then "Configure" else "View") >> span_ [class_ "sr-only"] " source context"
+            when canEdit $ repositoryForm_ (urls.repositorySourceEnabledPost pid rid) [] do
               input_ [type_ "hidden", name_ "enabled", value_ (if repository.sourceEnabled then "false" else "true")]
-              button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] $ if repository.sourceEnabled then "Disable source context" else "Enable source context"
+              button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] $ (if repository.sourceEnabled then "Disable" else "Enable") >> span_ [class_ "sr-only"] " source context"
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-2 @min-[64rem]/repository:row-start-1 @min-[64rem]/repository:row-span-2", Aria.label_ "Production impact reviews"]
         $ panel_ Raised def{icon = Just "code-pull-request"} "Production impact reviews"
         $ div_ [class_ "space-y-4"] do
-          let setupRequired = (,True) . callout_ WarningBadge (Just "Setup required")
+          let routineUrl = urls.aiRoutinesGet pid <> "#routine-production-impact-review"
+              setupRequired = (,True) . callout_ WarningBadge (Just "Setup required")
               (readiness, blocked) = case page.reviewReadiness of
                 ReviewReady settings -> (,False) do
-                  colorChip_ (triggerBadge settings.trigger) "circle-check" $ triggerLabel settings.trigger
-                  p_ [class_ "text-sm text-textWeak"] $ toHtml askHint
-                ReviewNeedsWorker -> setupRequired "No review worker has checked in for three minutes, so pull requests wait in the queue. Ask your Monoscope administrator to start one (docs/agent-operations.md)."
-                ReviewNeedsRoutine -> setupRequired "Activate or resume the Production impact review routine. Repository settings choose which pull requests it reviews."
-                ReviewNeedsService -> setupRequired "Link a named service so reviews can find the production telemetry for this repository."
-                ReviewNeedsApp -> setupRequired "Link source context through the GitHub App to receive automatic pull request reviews. A token connection can still provide source context and configuration sync."
-                ReviewNeedsServer -> setupRequired "An administrator must configure the GitHub App and webhook before automatic reviews can run."
-                ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic pull request reviews currently support GitHub.com. Source context and configuration sync remain available for this host.", True)
+                  div_ [class_ "flex items-center gap-1"] $ colorChip_ (triggerBadge settings.trigger) "circle-check" (triggerLabel settings.trigger) >> infoTip_ "ask-review-info" "asking for a review" (toHtml askHint)
+                ReviewNeedsWorker -> setupRequired "No review worker has checked in for three minutes, so reviews are waiting. Ask your administrator to start one (docs/agent-operations.md)."
+                ReviewNeedsRoutine -> setupRequired do
+                  p_ "Reviews start once the review routine is active."
+                  a_ [href_ routineUrl, class_ "btn btn-sm btn-outline mt-2"] "Set up review routine"
+                ReviewNeedsService -> setupRequired "Link a named service so reviews can find its production telemetry."
+                ReviewNeedsApp -> setupRequired "Connect this repository through the GitHub App to get automatic reviews."
+                ReviewNeedsServer -> setupRequired "An administrator must configure the GitHub App and webhook first."
+                ReviewUnsupportedHost -> (callout_ NeutralBadge (Just "Unavailable") "Automatic reviews support GitHub.com only.", True)
           readiness
-          when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ post (urls.repositoryReviewsPost pid rid) [class_ "grid items-end gap-3 sm:grid-cols-2"] do
-            reviewSettingsFields_ repository.owner repository.repo page.reviewSettings page.proofEnvironment
+          when (canEdit && repository.host == Git.GitHub && isNothing repository.apiBase) $ repositoryForm_ (urls.repositoryReviewsPost pid rid) [class_ "grid items-start gap-3 sm:grid-cols-2"] do
+            reviewSettingsFields_ pid repository.owner repository.repo page.reviewSettings page.proofEnvironment
             button_ [type_ "submit", class_ $ "btn btn-sm mb-1 justify-self-start sm:col-span-2 " <> bool "btn-primary" "btn-outline" blocked] "Save review settings"
-            when blocked $ p_ [class_ "text-xs text-textWeak sm:col-span-2"] "Saved settings take effect once setup is complete."
           div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-2"] do
             a_ [href_ (urls.repositoriesGet pid (Just PullRequests) Nothing), class_ "btn btn-sm btn-outline"] "Review history"
-            a_ [href_ (urls.aiRoutinesGet pid <> "#routine-production-impact-review"), class_ "text-sm text-textBrand hover:underline"] "Manage review routine and runs"
+            unless blocked $ a_ [href_ routineUrl, class_ "inline-flex min-h-6 items-center text-sm text-textBrand hover:underline"] "Review routine"
       section_ [class_ "min-w-0 @min-[64rem]/repository:col-start-1 @min-[64rem]/repository:row-start-2", Aria.label_ "Dashboards and monitors"]
         $ panel_ Raised def{icon = Just "dashboard"} "Dashboards and monitors"
         $ div_ [class_ "space-y-4"] do
           case page.dashboardSync of
             Nothing -> div_ [class_ "space-y-3"] do
-              p_ [class_ "text-sm text-textWeak"] "Keep dashboards and monitors as files in this repository. Monoscope proposes changes as pull requests, and merged changes apply automatically."
+              p_ [class_ "text-sm text-textWeak"] "Keep dashboards and monitors as files, changed through pull requests."
               syncLink
             Just sync -> do
               whenJust sync.lastError \err -> div_ [role_ "status"] $ callout_ ErrorBadge (Just $ case err.operation of GitSync.ImportDashboards -> "Import from the repository failed"; GitSync.ExportDashboard _ -> "Export to the repository failed"; GitSync.ExportDashboards -> "Export to the repository failed") $ span_ [class_ "break-words"] $ toHtml err.message
-              p_ [class_ "text-sm text-textWeak break-all"] $ toHtml $ sync.branch <> " · " <> GitSync.getDashboardsPath sync
-              colorChip_ NeutralBadge "code-branch" $ if not sync.syncEnabled then "Disabled" else if sync.exportPaused then "Export paused" else if any (.conflicted) page.resources then "Conflicts need input" else if isJust sync.lastExportHash then "Changes proposed" else if isJust sync.lastRevision then "Synced" else "Preparing folder"
-              whenJust sync.pullRequestNumber $ \number -> a_ [href_ ("https://github.com/" <> sync.owner <> "/" <> sync.repo <> "/pull/" <> show number), target_ "_blank", rel_ "noopener noreferrer", class_ "text-sm text-textBrand hover:underline"] $ toHtml $ "Configuration PR #" <> show @Text number
-              p_ [class_ "text-sm text-textWeak"] "Monoscope edits are active immediately. Git changes apply after merge into the target branch. Dashboards and monitor definitions share this folder."
+              div_ [class_ "flex items-center gap-1 text-sm text-textWeak"] do
+                span_ [class_ "break-all"] $ toHtml $ sync.branch <> " · " <> GitSync.getDashboardsPath sync
+                infoTip_ "sync-info" "configuration sync" "Edits in Monoscope apply immediately. Git changes apply once merged into this branch."
+              div_ [class_ "flex flex-wrap items-center gap-2"] do
+                let (tone, icon, label)
+                      | not sync.syncEnabled = (NeutralBadge, "circle-info", "Disabled")
+                      | sync.exportPaused = (WarningBadge, "circle-pause", "Export paused")
+                      | any (.conflicted) page.resources = (WarningBadge, "triangle-exclamation", "Conflicts")
+                      | isJust sync.lastExportHash = (BrandBadge, "code-pull-request", "Changes proposed")
+                      | isJust sync.lastRevision = (SuccessBadge, "circle-check", "Synced")
+                      | otherwise = (NeutralBadge, "circle-info", "Preparing folder")
+                colorChip_ tone icon label
+                whenJust sync.pullRequestNumber $ \number -> a_ [href_ ("https://github.com/" <> sync.owner <> "/" <> sync.repo <> "/pull/" <> show number), target_ "_blank", rel_ "noopener noreferrer", class_ "inline-flex min-h-6 items-center text-sm text-textBrand hover:underline"] $ toHtml $ "PR #" <> show @Text number
               syncLink
-              when (canEdit && sync.exportPaused) $ post (urls.repositoryResumePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Resume export"
+              when (canEdit && sync.exportPaused) $ repositoryForm_ (urls.repositoryResumePost pid rid) [] $ button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Resume export"
               when canEdit $ toHtml $ disclosure_ [class_ "space-y-3"] "text-sm text-textBrand" "Move existing resources into this folder" do
                 for_ ([RepositorySync.Dashboard, RepositorySync.Query, RepositorySync.Uptime, RepositorySync.Cron] :: [RepositorySync.ResourceKind]) \kind -> do
                   let candidates = filter ((== kind) . (.kind)) page.folderCandidates
-                  unless (null candidates) $ post (urls.repositoryFolderPost pid rid) [class_ "flex flex-wrap items-end gap-2"] do
+                  unless (null candidates) $ repositoryForm_ (urls.repositoryFolderPost pid rid) [class_ "flex flex-wrap items-end gap-2"] do
                     input_ [type_ "hidden", name_ "kind", value_ $ T.toLower $ show kind]
                     formSelectField_ FieldSm (show kind) "localId" True $ for_ candidates \candidate -> option_ [value_ $ show candidate.localId] $ toHtml candidate.title
                     button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] "Move into folder"
-    unless (null page.resources)
-      $ panel_ Raised def{icon = Just "dashboard"} "Synced resources"
-      $ ul_ [class_ "divide-y divide-strokeWeak"]
-      $ forM_ page.resources \resource -> li_ [class_ "flex flex-wrap items-center justify-between gap-3 p-3"] do
-        code_ [class_ "text-xs text-textStrong break-all"] $ toHtml resource.filePath
-        if isJust resource.detachedAt
-          then span_ [class_ "text-sm text-textWeak"] "Detached: kept in Monoscope, not synced"
-          else when canEdit $ post (urls.repositoryDetachPost pid rid resource.id) [hxConfirm_ "Stop syncing this file? It stays in Monoscope and in the repository."] $ button_ [type_ "submit", class_ "btn btn-sm btn-ghost"] "Detach"
-        when resource.conflicted do
-          span_ [class_ "text-sm text-textWarning"] "Both versions changed"
-          toHtml
-            $ disclosure_ [class_ "w-full min-w-0 space-y-3"] "text-sm text-textBrand" "Compare versions"
-            $ div_ [class_ "grid min-w-0 gap-4 md:grid-cols-2"]
-            $ for_ ([("Active in Monoscope", Yaml.encode . AE.toJSON <$> join (lookup resource.id page.conflictVersions)), ("Merged Git version", Yaml.encode <$> resource.remoteDefinition)] :: [(Text, Maybe ByteString)]) \(label, version) -> div_ [class_ "min-w-0 space-y-2"] do
-              h3_ [class_ "text-sm font-medium text-textStrong"] $ toHtml label
-              pre_ [class_ "max-h-80 overflow-auto rounded-lg bg-fillWeak p-3 text-xs text-textWeak"] $ toHtml @Text $ maybe "Deleted" decodeUtf8 version
-          when canEdit $ post (urls.repositoryConflictPost pid rid resource.id) [class_ "flex gap-2"] do
-            button_ [type_ "submit", name_ "useGit", value_ "false", class_ "btn btn-sm btn-ghost"] "Keep Monoscope"
-            button_ [type_ "submit", name_ "useGit", value_ "true", class_ "btn btn-sm btn-ghost"] "Use Git"
-    when canEdit $ panel_ Raised def{icon = Just "link-slash"} "Remove connection" $ do
-      div_ [class_ "space-y-3"] do
-        p_ [class_ "max-w-[65ch] text-sm leading-relaxed text-textWeak"] "Stop using this repository for source context, pull request reviews, and configuration sync. Dashboards and monitors stay local and review history is retained. Shared repository accounts remain connected."
-        dialogTrigger_ "remove-repository-dialog" [class_ "btn btn-sm btn-outline text-textError hover:bg-fillError-weak"] "Remove repository"
+    unless (null page.resources) $ toHtml $ syncedResources_ canEdit page
+    when canEdit do
+      dialogTrigger_ "remove-repository-dialog" [class_ "btn btn-sm btn-ghost text-textError hover:bg-fillError-weak"] "Remove repository"
       nativeDialog_ "remove-repository-dialog" ("Remove " <> repository.owner <> "/" <> repository.repo <> "?") "space-y-4 p-6" do
-        p_ [class_ "text-sm text-textWeak"] "Source context, automatic reviews, and configuration sync will stop for this repository. Dashboards, monitors, and review history are retained. You can connect the repository again later."
+        p_ [class_ "text-sm text-textWeak"] "Source context, reviews and sync stop. Dashboards, monitors and review history are kept, and you can reconnect later."
         div_ [id_ "remove-repository-feedback"] ""
         div_ [class_ "flex flex-wrap justify-end gap-2"] do
           form_ [method_ "dialog"] $ button_ [class_ "btn btn-sm btn-ghost", autofocus_] "Cancel"
@@ -1243,27 +1378,35 @@ repositoryReviewsPostH pid rid form = do
   requireReviewWrite pid
   repository <- GitSync.getRepository pid rid >>= maybe (throwError err404) pure
   unless (repository.host == Git.GitHub && isNothing repository.apiBase) $ throwError err403
-  saveReviewSettings pid repository.owner repository.repo form
-  done . SettingsSaved . getResponse =<< repositoryGetH pid rid
+  saved <- saveReviewSettings pid repository.owner repository.repo form
+  done . saved . getResponse =<< repositoryGetH pid rid
+
+
+botNameHint :: Text
+botNameHint = "Use the full app name, such as my-ci-app[bot]"
 
 
 -- | Saves a repository's review settings, and replaces or removes its test credentials when the form asks.
-saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx ()
-saveReviewSettings pid owner repo form = do
-  ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, includeEvidence = form.includeEvidence, trustedBots = V.fromList $ ordNub $ filter ("[bot]" `T.isSuffixOf`) $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots}
-  key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
-  let replacement
-        | form.removeCredentials == Just True = Just Nothing
-        | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
-  for_ replacement \credentials ->
-    whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
-      $ addErrorToast "Test credentials were not saved"
-      . Just
-      . ImpactReviews.credentialsErrorText
+-- A trusted bot without its @[bot]@ suffix refuses the whole form.
+saveReviewSettings :: Projects.ProjectId -> Text -> Text -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (a -> ReviewChange a)
+saveReviewSettings pid owner repo form = maybe (SettingsSaved <$ save) (pure . BotsRefused) $ nonEmpty notBots
+  where
+    (bots, notBots) = partition ("[bot]" `T.isSuffixOf`) $ ordNub $ words $ T.toLower $ T.replace "," " " $ fold form.trustedBots
+    save = do
+      ImpactReviews.updateSettings pid ImpactReviews.ReviewSettings{owner = T.toLower owner, repo = T.toLower repo, trigger = form.trigger, proofCheck = form.proofCheck, maintainFixes = form.maintainFixes, recheckProofs = form.recheckProofs, includeEvidence = form.includeEvidence, trustedBots = V.fromList bots}
+      key <- encodeUtf8 . (.config.apiKeyEncryptionSecretKey) <$> Effectful.Reader.Static.ask @AuthContext
+      let replacement
+            | form.removeCredentials == Just True = Just Nothing
+            | otherwise = Just <$> mfilter (not . T.null . T.strip) form.credentials
+      for_ replacement \credentials ->
+        whenLeftM_ (either (pure . Left) (ImpactReviews.setTestCredentials key pid owner repo) (traverse ImpactReviews.parseTestCredentials credentials))
+          $ addErrorToast "Test credentials were not saved"
+          . Just
+          . ImpactReviews.credentialsErrorText
 
 
 -- | The view re-rendered after a review change.
-data ReviewChange a = SettingsSaved a | RerunQueued a | Rated a
+data ReviewChange a = SettingsSaved a | BotsRefused (NonEmpty Text) a | RerunQueued a | Rated a
   deriving stock (Foldable, Show)
 
 
@@ -1271,6 +1414,7 @@ instance ToHtml a => Outcome (ReviewChange a) where
   outcomeBody = foldMap toHtml
   outcomeToast = \case
     SettingsSaved _ -> Just "Review settings saved"
+    BotsRefused names _ -> Just $ Toast ErrorToast "Review settings were not saved" (Just $ botNameHint <> ". Check: " <> T.intercalate ", " (toList names)) Nothing
     RerunQueued _ -> Nothing
     Rated _ -> Just "Thanks, your answer is recorded"
 
@@ -1368,13 +1512,13 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
         if canEdit
           then form_ ([class_ "flex flex-wrap items-end gap-3 rounded-lg border border-strokeWeak p-3", hxPost_ (maybe (urls.impactReviewSettingsPost pid) (urls.repositoryReviewsPost pid . (.id)) repositoryM), hxTarget_ "#code-mappings-content"] <> scopedSwap) $ do
             span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml (settings.owner <> "/" <> settings.repo)
-            reviewSettingsFields_ settings.owner settings.repo (Just settings) (environmentOf settings)
+            reviewSettingsFields_ pid settings.owner settings.repo (Just settings) (environmentOf settings)
             button_ [type_ "submit", class_ "btn btn-sm btn-primary"] "Save review settings"
           else div_ [class_ "space-y-1 rounded-lg border border-strokeWeak p-3"] do
             p_ [class_ "text-sm font-medium text-textStrong break-all"] $ toHtml $ settings.owner <> "/" <> settings.repo
             colorChip_ NeutralBadge "code-branch" $ triggerLabel settings.trigger
             p_ [class_ "text-xs text-textWeak"] $ if settings.includeEvidence then "Production evidence: aggregates and links" else "Production evidence: links only"
-            environmentStatus_ (environmentOf settings)
+            environmentStatus_ pid settings.owner settings.repo (environmentOf settings)
   where
     sample = fromMaybe "" sampleM
     editorUrl = maybe (urls.codeMappingsEditor pid Nothing Nothing) (\r -> urls.repositorySourceGet pid r.id Nothing Nothing) repositoryM
@@ -1460,7 +1604,7 @@ codeMappingsContent pid sampleM credentialM repositoryM = do
           div_ [class_ "flex items-center gap-2"] do
             button_ [class_ "btn btn-sm btn-primary", type_ "submit"] $ if isJust repositoryM then "Link service" else "Link repository"
             htmxIndicator_ "code-mapping-indicator" LdXS
-          p_ [class_ "text-2xs text-textWeak"] "Spans that report their commit sha are read at that revision; the branch above is the fallback for those that don't."
+          p_ [class_ "text-2xs text-textWeak"] "Fix pull requests target the branch above, so choose the one you deploy from. Source code is read from it too, unless a span reports its commit. To change the branch later, link the same service again."
 
 
 -- | Cache successful provider listings; an unavailable account is distinct from an empty one.
@@ -1497,6 +1641,8 @@ newtype RepositoryConnectForm = RepositoryConnectForm
 
 data RepositoryConnectGet = RepositoryConnectGet
   { projectId :: Projects.ProjectId
+  , hasData :: Bool
+  , onboarding :: Bool
   , accounts :: [GitSync.GitHubCredential]
   , credential :: Maybe GitSync.GitHubCredential
   , repositories :: Either Text [Git.GitRepo]
@@ -1514,12 +1660,13 @@ repositoryConnectGetH pid cid = do
 
 repositoryConnectPage :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> ATAuthCtx (PageCtx RepositoryConnectGet)
 repositoryConnectPage projectId cid = do
-  (_, _, bw) <- mkPageCtx projectId
+  (_, project, bw) <- mkPageCtx projectId
   accounts <- codeContextCredentials projectId
   selectedAccount <- codeContextCredential projectId cid
   repositories <- maybe (pure $ Right []) (credentialRepos Nothing) selectedAccount
   let credential = find (\account -> Just account.id == ((.id) <$> selectedAccount)) accounts
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, accounts, credential, repositories, selected = [], connectionError = Nothing}
+  hasData <- if Projects.isOnboarding project.paymentPlan then Activation.reachedMilestone projectId Activation.AppTraffic else pure False
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", menuItem = Just "Repositories"} RepositoryConnectGet{projectId, hasData, onboarding = Projects.isOnboarding project.paymentPlan, accounts, credential, repositories, selected = [], connectionError = Nothing}
 
 
 repositoryConnectPostH :: Projects.ProjectId -> Maybe GitSync.GitHubCredentialId -> RepositoryConnectForm -> ATAuthCtx (RespHeaders (PageCtx RepositoryConnectGet))
@@ -1542,17 +1689,39 @@ repositoryConnectPostH pid cid form = do
   case result of
     Left err -> addRespHeaders page{content = page.content{selected, connectionError = guard (isRight page.content.repositories) $> err}}
     Right () -> do
-      addSuccessToast "Repositories connected" (Just "We’re analyzing their services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoriesGet pid Nothing Nothing
+      let linkedApp = isJust (page.content.credential >>= (.installationId))
+          nextStep = if linkedApp && page.content.hasData then Projects.Alerts else Projects.AutoInstrument
+      finishRepositoryConnection page nextStep (urls.repositoriesGet pid Nothing Nothing)
       addRespHeaders page
+
+
+finishRepositoryConnection :: PageCtx a -> Projects.OnboardingStep -> Text -> ATAuthCtx ()
+finishRepositoryConnection page nextStep destination = do
+  let onboarding = mfilter (Projects.isOnboarding . (.paymentPlan)) page.conf.currProject
+  routineResult <- trySync $ for_ onboarding \project -> do
+    ctx <- Effectful.Reader.Static.ask @AuthContext
+    whenJustM (Issues.provisionRoutineTemplate project Issues.autoImproveTemplate) \routine -> enqueueAIRoutine ctx routine.id routine.scheduledAt
+  case routineResult of
+    Left err -> do
+      Log.logAttention "Auto Improve setup failed" ((.id) <$> onboarding, displayException err)
+      addErrorToast "Repository access saved, but Auto Improve needs attention" (Just "Check your project routines.")
+    Right () -> addSuccessToast "Repository access saved" (Just "We’re checking for services and configuration files.")
+  redirectCS $ maybe destination (\project -> stepUrl project.id nextStep) onboarding
+
+
+repositorySetupNote_ :: Monad m => Projects.ProjectId -> HtmlT m ()
+repositorySetupNote_ pid = do
+  p_ [class_ "text-sm text-textWeak"] "Connecting also enables Auto Improve. Each Monday it checks production data for a code improvement and reports its findings without changing your code."
+  a_ [href_ $ stepUrl pid Projects.AutoInstrument, class_ "text-sm text-textBrand hover:underline"] "Back to project setup"
 
 
 instance ToHtml RepositoryConnectGet where
   toHtml page = repoSubPage_ "Connect repositories" "Choose repositories to add. Monoscope analyzes their services and enables source context, PR reviews, and dashboard and monitor sync where setup is clear. This can post reviews and open configuration PRs. You can disable each capability at any time." do
+    when page.onboarding $ repositorySetupNote_ page.projectId
     let connectionUrl = urls.repositoryConnectGet page.projectId ((.id) <$> page.credential)
     div_ [id_ "repository-connect-content", class_ "space-y-5 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
-      unless (null page.accounts) $ form_
-        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ "true", hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
+      unless (null page.accounts || page.onboarding && length page.accounts == 1 && isJust page.credential) $ form_
+        ([action_ (urls.repositoryConnectGet page.projectId Nothing), method_ "get", hxGet_ (urls.repositoryConnectGet page.projectId Nothing), hxTrigger_ "change", hxPushUrl_ (if page.onboarding then "false" else "true"), hxIndicator_ "#repository-account-indicator", class_ "space-y-2"] <> morphTarget_ "repository-connect-content")
         do
           formSelectField_ FieldSm "Repository account" "credentialId" True do
             option_ ([value_ "", disabled_ "disabled"] <> [selected_ "selected" | isNothing page.credential]) "Choose an account"
@@ -1567,20 +1736,50 @@ instance ToHtml RepositoryConnectGet where
               p_ [class_ "text-sm text-textError"] "Could not load repositories. Retry, or ask an administrator to check this connection."
               a_ ([id_ "repository-connect-retry", href_ connectionUrl, hxGet_ connectionUrl, class_ "btn btn-sm btn-ghost"] <> morphTarget_ "repository-connect-content") "Retry"
             Right [] -> p_ [role_ "status", class_ "text-sm text-textWeak"] "No repositories are available to this account. Grant repository access or connect another account."
-            Right repositories -> morphPostForm_ connectionUrl "repository-connect-content" "repository-connect-indicator" do
-              when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".repository-choice"]
-              div_ [class_ "max-h-96 overflow-y-auto c-scroll rounded-xl border border-strokeWeak divide-y divide-strokeWeak"] $ forM_ repositories \repository ->
-                label_ [class_ "repository-choice flex min-h-11 cursor-pointer items-center gap-3 p-3 hover:bg-fillWeak has-[:checked]:bg-fillBrand-weak", term "data-filter" (T.toLower repository.fullName)] do
-                  input_ ([type_ "checkbox", name_ "repoFullName", value_ repository.fullName, class_ "checkbox checkbox-sm shrink-0"] <> [checked_ | repository.fullName `elem` page.selected])
-                  span_ [class_ "min-w-0 flex-1 text-sm text-textStrong break-all"] $ toHtml repository.fullName
-                  when repository.private $ span_ [class_ "text-xs text-textWeak shrink-0"] "Private"
-              submitBtn_ "repository-connect-indicator" "Connect selected repositories"
-          whenJust account.installationId $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
-      div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
-        a_ [href_ (urls.githubAppInstall page.projectId (Just "code")), class_ "btn btn-sm btn-outline gap-2"] do
-          faSprite_ "github" "regular" "h-4 w-4"
-          if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
-        a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
+            Right repositories -> do
+              let connectOnly = morphPostForm_ connectionUrl "repository-connect-content" "repository-connect-indicator" do
+                    when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".repository-choice"]
+                    div_ [class_ "max-h-96 overflow-y-auto c-scroll rounded-xl border border-strokeWeak divide-y divide-strokeWeak"] $ forM_ repositories \repository ->
+                      label_ [class_ "repository-choice flex min-h-11 cursor-pointer items-center gap-3 p-3 hover:bg-fillWeak has-[:checked]:bg-fillBrand-weak", term "data-filter" (T.toLower repository.fullName)] do
+                        input_ ([type_ "checkbox", name_ "repoFullName", value_ repository.fullName, class_ "checkbox checkbox-sm shrink-0"] <> [checked_ | repository.fullName `elem` page.selected])
+                        span_ [class_ "min-w-0 flex-1 text-sm text-textStrong break-all"] $ toHtml repository.fullName
+                        when repository.private $ span_ [class_ "text-xs text-textWeak shrink-0"] "Private"
+                    submitBtn_ "repository-connect-indicator" "Connect selected repositories"
+              if page.onboarding && isJust account.installationId
+                then do
+                  morphPostForm_ connectionUrl "repository-connect-content" "setup-indicator" do
+                    when page.hasData $ p_ [id_ "repository-data-received", class_ "text-sm text-textSuccess"] "Data received. Select a repository to continue to alerts."
+                    when (length repositories > 8) $ searchInput_ "w-full" "Filter repositories" [filterInputAttr_ ".setup-choice"]
+                    div_ [class_ "max-h-96 overflow-y-auto c-scroll space-y-2"] $ forM_ repositories \repository ->
+                      button_ [type_ "submit", name_ "repoFullName", value_ repository.fullName, class_ "setup-choice w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg border border-strokeWeak hover:bg-fillWeak hover:border-strokeBrand-strong focus-visible:outline-2 focus-visible:outline-strokeBrand-strong text-left text-sm cursor-pointer", term "data-filter" (T.toLower repository.fullName)] do
+                        span_ [class_ "flex items-center gap-2 min-w-0 font-medium text-textStrong"] do
+                          faSprite_ "code-branch" "regular" "size-4 shrink-0 text-iconNeutral"
+                          span_ [class_ "break-all"] $ toHtml repository.fullName
+                          when repository.private $ span_ [title_ "Private repository"] do
+                            faSprite_ "lock" "regular" "size-3.5 text-iconNeutral"
+                            span_ [class_ "sr-only"] "Private"
+                        span_ [class_ "btn btn-primary btn-sm min-h-10 gap-2 max-sm:w-full"] do
+                          "Select repository"
+                          faSprite_ "arrow-right" "regular" "size-3.5"
+                    htmxIndicator_ "setup-indicator" LdXS
+                  p_ [class_ "text-sm text-textWeak"] "Selecting a repository links it to this project without changing your code."
+                  details_ [class_ "space-y-3"] do
+                    summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Connect multiple repositories"
+                    connectOnly
+                else connectOnly
+      let accountOptions :: Monad m => HtmlT m () -> HtmlT m ()
+          accountOptions content
+            | page.onboarding && isJust page.credential = details_ [class_ "space-y-3"] do
+                summary_ [class_ "text-sm text-textBrand cursor-pointer"] "Can’t find your repository?"
+                content
+            | otherwise = content
+      accountOptions do
+        whenJust (page.credential >>= (.installationId)) $ p_ [class_ "text-sm"] . installationSettingsLink_ . GitSync.installationSettingsUrl
+        div_ [class_ "flex flex-wrap items-center gap-3 border-t border-strokeWeak pt-4"] do
+          a_ [href_ (urls.githubAppInstall page.projectId (Just $ if page.onboarding then "onboarding" else "code") Nothing), class_ "btn btn-sm btn-outline gap-2"] do
+            faSprite_ "github" "regular" "h-4 w-4"
+            if any ((== Git.GitHub) . (.host)) page.accounts then "Connect another GitHub account" else "Connect GitHub"
+          unless page.onboarding $ a_ [href_ (urls.repositoryTokenGet page.projectId), class_ "btn btn-sm btn-outline"] "Connect GitLab, Bitbucket, Gitea or a token"
   toHtmlRaw = toHtml
 
 
@@ -1597,6 +1796,7 @@ data RepositoryTokenForm = RepositoryTokenForm
 
 data RepositoryTokenGet = RepositoryTokenGet
   { projectId :: Projects.ProjectId
+  , onboarding :: Bool
   , host :: Git.GitHost
   , apiBase :: Maybe Text
   , repoFullName :: Text
@@ -1608,8 +1808,8 @@ data RepositoryTokenGet = RepositoryTokenGet
 repositoryTokenPage :: Projects.ProjectId -> ATAuthCtx (PageCtx RepositoryTokenGet)
 repositoryTokenPage pid = do
   requireReviewWrite pid
-  (_, _, bw) <- mkPageCtx pid
-  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid Git.GitHub Nothing "" Nothing
+  (_, project, bw) <- mkPageCtx pid
+  pure $ PageCtx bw{prePageTitle = Just "Repositories", pageTitle = "Connect repositories", pageTitleUrl = Just $ urls.repositoryConnectGet pid Nothing, pageTitleSuffix = Just "Token", menuItem = Just "Repositories"} $ RepositoryTokenGet pid (Projects.isOnboarding project.paymentPlan) Git.GitHub Nothing "" Nothing
 
 
 repositoryTokenGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (PageCtx RepositoryTokenGet))
@@ -1650,13 +1850,13 @@ repositoryTokenPostH pid form = do
   case result of
     Left err -> addRespHeaders safePage{content = (safePage.content :: RepositoryTokenGet){connectionError = Just err}}
     Right repository -> do
-      addSuccessToast "Repository connected" (Just "We’re analyzing its services and configuration. Reliable matches are enabled automatically.")
-      redirectCS $ urls.repositoryGet pid repository.id
+      finishRepositoryConnection page Projects.AutoInstrument (urls.repositoryGet pid repository.id)
       addRespHeaders safePage
 
 
 instance ToHtml RepositoryTokenGet where
   toHtml page = repoSubPage_ "Connect with a token" "Monoscope analyzes this repository and configures source context and configuration sync where supported. Automatic PR reviews require the GitHub App. You can disable each capability later." do
+    when page.onboarding $ repositorySetupNote_ page.projectId
     div_ [id_ "repository-token-content", class_ "space-y-4 rounded-xl border border-strokeWeak bg-bgBase p-4 sm:p-5"] do
       whenJust page.connectionError $ p_ [role_ "alert", class_ "text-sm text-textError break-words"] . toHtml
       morphPostForm_ (urls.repositoryTokenPost page.projectId) "repository-token-content" "repository-token-indicator" do
@@ -1727,8 +1927,7 @@ instance Refusal MappingRejection where
   refusalMessage = \case
     NoAccount -> "Choose a repository account"
     NoRepository -> "Pick a repository"
-    RepositoryUnreadable{} -> "Could not work out the mapping"
-    NoFileMatches{} -> "Could not work out the mapping"
+    RepositoryUnreadable{}; NoFileMatches{} -> "Could not work out the mapping"
   refusalDetail = \case
     NoAccount -> Just "Select an account connected to this project, or connect another account."
     NoRepository -> Nothing
@@ -1802,8 +2001,8 @@ scopeLabel cm = from <> " → " <> to
 impactReviewSettingsPostH :: Projects.ProjectId -> ImpactReviews.ReviewSettingsForm -> ATAuthCtx (RespHeaders (Done (ReviewChange MappingsPanel)))
 impactReviewSettingsPostH pid form = do
   requireReviewWrite pid
-  saveReviewSettings pid form.owner form.repo form
-  done . SettingsSaved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
+  saved <- saveReviewSettings pid form.owner form.repo form
+  done . saved . MappingsPanel =<< codeMappingsContent pid Nothing Nothing Nothing
 
 
 impactReviewRetryH :: Projects.ProjectId -> ImpactReviews.ReviewId -> ATAuthCtx (RespHeaders (Done (ReviewChange (PageCtx RepositoriesGet))))
@@ -1831,6 +2030,30 @@ impactReviewRatingH pid rid rating = do
   void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid
   unlessM (ImpactReviews.rateRun pid rid rating) $ throwError err404
   done $ Rated $ ReviewRating pid rid (Just rating)
+
+
+-- | GitHub App installations that cannot deliver review comments or let Monoscope answer them: each one's settings link and what it lacks.
+newtype InstallationGaps = InstallationGaps [(Text, NonEmpty Text)]
+
+
+instance ToHtml InstallationGaps where
+  toHtmlRaw = toHtml
+  toHtml (InstallationGaps gaps) = unless (null gaps) $ div_ [class_ "mb-4 space-y-2"] $ for_ gaps \(url, missing) ->
+    callout_ WarningBadge (Just "Accept Monoscope's GitHub permissions") do
+      p_ $ toHtml $ "This installation lacks " <> T.intercalate ", " (toList missing) <> ", so Monoscope misses review comments and cannot answer @monoscope in them."
+      externalLink_ [href_ url, target_ "_blank", rel_ "noopener"] "Review the installation on GitHub"
+
+
+installationGapsGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders InstallationGaps)
+installationGapsGetH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PView pid
+  cfg <- (.config) <$> Effectful.Reader.Static.ask @AuthContext
+  credentials <- GitSync.getGitHubCredentials pid
+  gaps <- forM (GitSync.appInstallations credentials) \i ->
+    GitSync.getInstallation cfg.githubAppId cfg.githubAppPrivateKey i >>= \case
+      Left err -> Nothing <$ Log.logWarn "GitHub App installation could not be read" (i, err)
+      Right installation -> pure $ viaNonEmpty (GitSync.installationSettingsUrl i,) (GitSync.installationGaps installation)
+  addRespHeaders $ InstallationGaps $ catMaybes gaps
 
 
 requireReviewWrite :: Projects.ProjectId -> ATAuthCtx ()

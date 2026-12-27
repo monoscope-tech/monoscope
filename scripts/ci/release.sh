@@ -19,13 +19,13 @@ need_cosign() {
   command -v cosign >/dev/null || die "cosign is not installed; images are signed and verified with it (docs/local-ci.md)"
   [ -f "$PUBKEY" ] || die "$PUBKEY is missing; commit the builder's cosign public key before promoting images (docs/local-ci.md)"
 }
-verify() { # image digest [tree] [workflow] — any builder signature when tree is omitted
+verify() { # image digest [tree] [workflow] [annotation] — any builder signature when tree is omitted
   need_cosign
-  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null 2>&1 ||
+  cosign verify --key "$PUBKEY" ${3:+-a "io.monoscope.source-tree=$3"} ${5:+-a "$5"} "$1@$2" >/dev/null 2>&1 ||
     cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity "https://github.com/monoscope-tech/monoscope/.github/workflows/${4:-production-image}.yml@refs/heads/master" \
       --certificate-github-workflow-repository monoscope-tech/monoscope --certificate-github-workflow-ref refs/heads/master \
-      ${3:+-a "io.monoscope.source-tree=$3"} "$1@$2" >/dev/null ||
+      ${3:+-a "io.monoscope.source-tree=$3"} ${5:+-a "$5"} "$1@$2" >/dev/null ||
     { echo "release: $1@$2 carries no builder signature${3:+ for tree $3}" >&2; return 1; }
 }
 # What a --metadata-file says was pushed: buildx build writes the digest, imagetools create the descriptor.
@@ -44,14 +44,33 @@ deps_image() {
   fi
   digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image && echo "$DEPS@$digest"
 }
+# Everything at HEAD that decides what Dockerfile.deps installs. deps-image.yml builds without a layer cache,
+# so only this comparison spares an hour's rebuild.
+deps_inputs() {
+  local f
+  { echo monoscope-deps-v1
+    git ls-files -s -- Dockerfile.deps scripts/ci/dep-manifests.awk 'cabal.project*' proto/Setup.hs proto/opentelemetry \
+      package.json package-lock.json web-components/package.json web-components/package-lock.json \
+      e2e/package.json e2e/package-lock.json LICENSE static/public/assets/deps/world-110m.json \
+      'web-components/src/chart-*.ts' web-components/src/{analytics,colorMapping,geomap,stat-value}.ts
+    git ls-files -- '*.cabal' | while read -r f; do echo "$f"; awk -f scripts/ci/dep-manifests.awk "$f"; done; } | sha256
+}
+# Whether master's deps-image run already built :latest from these inputs.
+deps_current() {
+  local digest
+  digest=$(registry_digest "$DEPS:latest") && verify "$DEPS" "$digest" "" deps-image "io.monoscope.deps-inputs=$(deps_inputs)"
+}
 # deps-image.yml's index over the digests its own arch builds pushed; their tags stay writable until this signs.
 deps_manifest() { # sha amd64-digest arm64-digest
-  local metadata
+  local metadata digest
   [[ "$2 $3" =~ ^sha256:[a-f0-9]{64}\ sha256:[a-f0-9]{64}$ ]] || die "deps-manifest needs both arch build digests"
   metadata=$(mktemp -t monoscope-deps.XXXXXX)
   trap 'rm -f "$metadata"' EXIT
-  docker buildx imagetools create --metadata-file "$metadata" -t "$DEPS:latest" -t "$DEPS:$1" "$DEPS@$2" "$DEPS@$3"
-  sign "$DEPS" "$(pushed_digest "$metadata")" "$(git rev-parse "$1^{tree}")"
+  docker buildx imagetools create --metadata-file "$metadata" -t "$DEPS:$1" "$DEPS@$2" "$DEPS@$3"
+  digest=$(pushed_digest "$metadata")
+  sign "$DEPS" "$digest" "$(git rev-parse "$1^{tree}")" -a "io.monoscope.deps-inputs=$(deps_inputs)"
+  # Only once signed: a build that read :latest before its signature failed a0c81d4d6's deploy.
+  docker buildx imagetools create --prefer-index=false -t "$DEPS:latest" "$DEPS@$digest"
   rm -f "$metadata"
   trap - EXIT
 }
@@ -80,25 +99,20 @@ newer_trees() {
   git fetch -q "$REMOTE" master 2>/dev/null && git merge-base --is-ancestor "$1" FETCH_HEAD || return 1
   git log --format=%T "$1..FETCH_HEAD"
 }
-# The Mac usually builds the image first (one build at a time, skipping the heads that land meanwhile).
-# Poll the registry for up to IMAGE_WAIT_MINUTES (return 1 on timeout), and hand off only once a newer
-# master commit has an image (return 2), since its run then deploys. Handing off to any newer push
-# starved production: the commit being built was superseded before its image landed, every time.
-await_image() { # sha tree
-  local deadline=$((SECONDS + ${IMAGE_WAIT_MINUTES:-0} * 60)) digest trees t
-  while :; do
-    digest=$(registry_digest "$IMAGE:$1" 2>/dev/null || registry_digest "$IMAGE:tree-$2" 2>/dev/null) && { echo "$digest"; return; }
-    [ "$SECONDS" -lt "$deadline" ] || return 1
-    if [ "${GITHUB_REF:-}" = refs/heads/master ] && trees=$(newer_trees "$1"); then
-      for t in $trees; do
-        registry_digest "$IMAGE:tree-$t" >/dev/null 2>&1 || continue
-        echo "release: $1 is superseded by a newer master commit with an image; its run deploys" >&2
-        return 2
-      done
-    fi
-    echo "release: waiting for $IMAGE:$1 to be built on the Mac" >&2
-    sleep 60
-  done
+# The image this tree already has, if any. Returns 1 when it must be built, or 2 when a newer master
+# commit has an image, since that commit's run deploys. Never hand off to a newer push without one:
+# the commit being built was then superseded before its image landed, every time.
+find_image() { # sha tree
+  local trees t
+  registry_digest "$IMAGE:$1" 2>/dev/null || registry_digest "$IMAGE:tree-$2" 2>/dev/null && return
+  if [ "${GITHUB_REF:-}" = refs/heads/master ] && trees=$(newer_trees "$1"); then
+    for t in $trees; do
+      registry_digest "$IMAGE:tree-$t" >/dev/null 2>&1 || continue
+      echo "release: $1 is superseded by a newer master commit with an image; its run deploys" >&2
+      return 2
+    done
+  fi
+  return 1
 }
 
 # Production only moves forward along master: $1 must be on it, and :latest (promoted by every
@@ -116,7 +130,7 @@ current_master() {
 
 require_local_context() {
   local endpoint
-  [ -z "${GITHUB_ACTIONS:-}" ] || die "production image is missing; generate it locally on the Mac before updating the pull request"
+  [ -z "${GITHUB_ACTIONS:-}" ] || die "this image is built on the Mac"
   [ "$(uname -s)" = Darwin ] || die "production image generation requires the Mac's local OrbStack builder"
   [ "${DOCKER_CONTEXT:-}" = orbstack ] || die "set DOCKER_CONTEXT=orbstack for local image generation"
   [ "${MONOSCOPE_BUILDER:-}" = monoscope-local-amd64 ] || die "set MONOSCOPE_BUILDER=monoscope-local-amd64; remote builders and fallback builds are prohibited"
@@ -132,18 +146,12 @@ require_local_builder() {
 }
 
 result() { output digest "$digest"; output fingerprint "$fingerprint"; printf '%s@%s\n' "$IMAGE" "$digest"; }
-# CI's lookup of the Mac's image, retagged for the commit, into the caller's digest. Leaves digest
-# empty, rather than failing, only when the runner may build the image instead.
+# CI's lookup of an existing image, retagged for the commit, into the caller's digest; empty when there is none.
 resolve() { # sha tree
-  local waited=0 fingerprint
-  digest=$(await_image "$1" "$2") || waited=$?
-  [ "$waited" != 2 ] || die "not building $1: a newer master commit's image deploys instead"
-  if [ "$waited" != 0 ]; then
-    [ "${IMAGE_BUILD_FALLBACK:-}" = true ] ||
-      die "production image is missing; generate it locally on the Mac (make deploy-image, or leave make image-follow running)"
-    digest=
-    return
-  fi
+  local found=0 fingerprint
+  digest=$(find_image "$1" "$2") || found=$?
+  [ "$found" != 2 ] || die "not building $1: a newer master commit's image deploys instead"
+  [ "$found" = 0 ] || { digest=; return 0; }
   fingerprint=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image}}' | node -e '
     let input = "";
     process.stdin.on("data", chunk => input += chunk);
@@ -161,8 +169,24 @@ resolve() { # sha tree
   result
 }
 
+# This build's dist-newstyle for the next one. A cache is executable input, and any GH_TOKEN holder can write
+# the tag, so builds take only a digest that master's image workflow (or the Mac's key) signed.
+COMPILE_CACHE=$IMAGE-compile-cache
+compile_cache() { # that digest, or nothing: compile everything
+  local digest
+  if digest=$(registry_digest "$COMPILE_CACHE:latest" 2>/dev/null) && verify "$COMPILE_CACHE" "$digest"; then echo "$COMPILE_CACHE@$digest"
+  else echo "release: no signed compile cache; compiling everything" >&2; fi
+}
+publish_compile_cache() { # the image build's own flags; its layers are reused, so this only exports
+  local cache
+  git archive "$sha" | docker buildx build "$@" --target compile-cache-out \
+    --output "type=image,name=$COMPILE_CACHE:$sha,push=true,compression=zstd" - &&
+    cache=$(pushed_digest "$metadata") && sign "$COMPILE_CACHE" "$cache" "$tree" &&
+    docker buildx imagetools create --prefer-index=false -t "$COMPILE_CACHE:latest" "$COMPILE_CACHE@$cache"
+}
+
 build() {
-  local sha tree deps runtime fingerprint digest='' metadata
+  local sha tree deps runtime fingerprint digest='' metadata cache
   sha=$(git rev-parse "${1:-HEAD}^{commit}")
   [ "$sha" = "$(git rev-parse HEAD)" ] || die "requested revision does not match checkout"
   [ -z "$(git status --porcelain)" ] || die "working tree is dirty"
@@ -183,35 +207,39 @@ build() {
     # No build imports a registry layer cache: any GH_TOKEN holder, PR code included, can write one.
     set --
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
-      echo "release: no image for $sha after the wait; building on the runner" >&2
+      echo "release: no image for $sha; building on the runner" >&2
     else
       require_local_builder
       set -- --builder "$MONOSCOPE_BUILDER"
     fi
     metadata=$(mktemp -t monoscope-image.XXXXXX)
     trap 'rm -f "$metadata"' EXIT
-    # Only a build containing master may overwrite the shared compile cache; a stale base
-    # regresses it, and the next build then recompiles everything the base lacked.
-    # CI builds only master commits, and its shallow checkout cannot show their ancestry.
-    writeback=false
-    if [ "${GITHUB_REF:-}" = refs/heads/master ] ||
-      git merge-base --is-ancestor "$(git ls-remote "$REMOTE" refs/heads/master | cut -f1)" "$sha" 2>/dev/null; then writeback=true; fi
-    git archive "$sha" | docker buildx build "$@" --platform linux/amd64 -f Dockerfile \
-      --build-arg "DEPS_IMAGE=$deps" --build-arg "RUNTIME_IMAGE=$runtime" \
+    cache=$(compile_cache)
+    set -- "$@" ${cache:+--build-context "compile-cache=docker-image://$cache"} --platform linux/amd64 -f Dockerfile --build-arg "DEPS_IMAGE=$deps" --metadata-file "$metadata" --provenance=false
+    git archive "$sha" | docker buildx build "$@" --build-arg "RUNTIME_IMAGE=$runtime" \
       --build-arg "GIT_HASH=$sha" --build-arg "GIT_COMMIT_DATE=$(git show -s --format=%cI HEAD)" \
-      --build-arg "CACHE_WRITE_BACK=$writeback" \
       --label "org.opencontainers.image.revision=$sha" \
       --label "org.opencontainers.image.source=https://github.com/monoscope-tech/monoscope" \
       --label "io.monoscope.builder=${GITHUB_ACTOR:-$(git config user.name)}" \
       --label "io.monoscope.source-tree=$tree" --label "io.monoscope.build-inputs=$fingerprint" \
-      --metadata-file "$metadata" --provenance=false --push \
-      -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
+      --push -t "$IMAGE:inputs-$fingerprint" -t "$IMAGE:$sha" -t "$IMAGE:tree-$tree" -
     digest=$(pushed_digest "$metadata")
+    sign "$IMAGE" "$digest" "$tree"
+    # Losing the cache only costs the next build time, so it never fails this one.
+    [ -z "${GITHUB_ACTIONS:-}" ] || publish_compile_cache "$@" || echo "::warning::the compile cache was not published" >&2
     rm -f "$metadata"
     trap - EXIT
-    sign "$IMAGE" "$digest" "$tree"
   fi
   result
+}
+
+# Builds every stage a deploy ships (the worker image contains the server) and publishes nothing.
+check() {
+  local deps cache
+  deps=$(deps_image)
+  cache=$(compile_cache)
+  git archive HEAD | docker buildx build ${cache:+--build-context "compile-cache=docker-image://$cache"} --platform linux/amd64 -f Dockerfile \
+    --build-arg "DEPS_IMAGE=$deps" --target impact-worker --output type=cacheonly -
 }
 
 # What the proof worker runs: the server's code and the worker's own layers. The frontend, static
@@ -259,9 +287,10 @@ worker() {
 
 case "${1:-}" in
   build) shift; build "$@" ;;
-  await) digest=''; resolve "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" ;;
+  check) check ;;
   worker) worker "$2" ;;
   deps-image) deps=$(deps_image); output image "$deps"; echo "$deps" ;;
+  deps-current) deps_current ;;
   deps-manifest) deps_manifest "$2" "${3:-}" "${4:-}" ;;
   worker-inputs) worker_inputs "$(git rev-parse "$2^{commit}")" "${3:-deps}" "${4:-runtime}" ;;
   local-context) require_local_context ;;
@@ -274,5 +303,5 @@ case "${1:-}" in
     digest=$(verified_digest "$2" "$3")
     docker buildx imagetools create --prefer-index=false -t "$IMAGE:latest" "$IMAGE@$digest"
     ;;
-  *) die "usage: release.sh build [sha] | await | worker sha | deps-image | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
+  *) die "usage: release.sh build [sha] | check | worker sha | deps-image | deps-current | deps-manifest sha amd64-digest arm64-digest | local-context | local-builder | current-master sha | on-master sha | verified sha [digest] | latest sha digest" ;;
 esac

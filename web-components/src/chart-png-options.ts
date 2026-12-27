@@ -9,6 +9,8 @@ export function preparePngOptions(finalOptions: any, width: number, height: numb
   finalOptions.textStyle = { ...finalOptions.textStyle, fontFamily: 'sans-serif' };
   finalOptions.tooltip = { show: false };
   finalOptions.toolbox = { show: false };
+  // A PNG is one frame: a progressive series would reach it with only its first chunk drawn.
+  [finalOptions.series ?? []].flat().forEach((series: any) => { series.progressive = 0; });
 
   if (mode === 'table') {
     const padding = 24, rowHeight = 32, cellHeight = 24, minColumnWidth = 120;

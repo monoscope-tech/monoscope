@@ -9,6 +9,7 @@
 // (onclick="filterByField(...)"), so they MUST be
 // published on window — a module's top-level declarations are not globals.
 
+import { visit } from './page-navigation';
 
         const onReady = (fn: () => void) => document.readyState === 'loading'
   ? document.addEventListener('DOMContentLoaded', fn)
@@ -186,7 +187,7 @@ onReady(function(){
         url.searchParams.set('viz_type', 'patterns');
         url.searchParams.set('pattern_target', fieldPath);
         url.searchParams.delete('aggregate_skip');
-        window.location.href = url.toString();
+        visit(url);
     }
 
 Object.assign(window, { filterByField, viewFieldPatterns });

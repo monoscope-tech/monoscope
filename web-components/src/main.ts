@@ -6,6 +6,7 @@
 // itself on the hx-ext marker attribute the call sites already carry.
 import { copyParams, getDashboardConstants, parseSince, SCOPE_PARAMS, SINCE_UNITS, TIME_PARAMS } from './time-range-utils';
 import { asShown, logFailure } from './fetch-failures';
+import { visit } from './page-navigation';
 
 const htmx4 = (window as any).htmx;
 
@@ -111,7 +112,7 @@ window.setQueryParamAndReload = (key: string, value: string) => {
   if (value) url.searchParams.set(key, value);
   else url.searchParams.delete(key);
   for (const stale of INVALIDATED_BY[key] ?? []) url.searchParams.delete(stale);
-  window.location.href = url.toString();
+  visit(url);
 };
 
 window.downloadJson = function (event: any) {
@@ -407,7 +408,9 @@ function preservePageContext(target: EventTarget | null) {
     copyParams(source, next.searchParams);
   }
   copyParams(source, next.searchParams, SCOPE_PARAMS);
-  link.href = next.toString();
+  // Written only on a change, and as a path: an absolute href no longer matches the server's in a morph.
+  const href = next.pathname + next.search + next.hash;
+  if (next.href !== link.href) link.setAttribute('href', href);
 }
 
 for (const type of ['pointerover', 'focusin', 'pointerdown'] as const) {
@@ -551,8 +554,9 @@ function initTagifyElement(el: HTMLElement) {
 
     // Lazy dashboard variables: options aren't server-rendered (scoped/dependent
     // vars skip the render-time scan). Resolve a selected raw value immediately;
-    // otherwise defer the query until the dropdown opens. Coalesce the first request,
-    // retain a populated result, and let an empty or failed result retry on open.
+    // otherwise defer the query until the reader reaches for the picker. Tagify never says
+    // `dropdown:show` for an empty list, so focus has to ask, and open it once it is filled.
+    // Coalesce the first request, retain a populated result, and let an empty or failed one retry.
     if (
       el.classList.contains('dash-variable-input') &&
       !options.whitelist?.length &&
@@ -562,12 +566,16 @@ function initTagifyElement(el: HTMLElement) {
       const fetchOptions = () => {
         if (fetched) return;
         fetched = true;
-        (window as any).reloadVarWhitelist(el).finally(() => {
+        tagify.loading(true);
+        reloadVarWhitelist(el).finally(() => {
+          tagify.loading(false);
           if (!tagify.settings.whitelist?.length) fetched = false;
+          else if (tagify.state.hasFocus) tagify.dropdown.show();
         });
       };
       if (hasInitialValue) fetchOptions();
-      tagify.on('dropdown:show', fetchOptions);
+      tagify.on('focus', fetchOptions);
+      el.closest('fieldset')?.addEventListener('pointerenter', fetchOptions);
     }
 
     // Dashboard variable: sync tagify changes to URL params and fire update-query

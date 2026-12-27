@@ -10,6 +10,7 @@ import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteString.Builder (Builder, toLazyByteString)
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Effectful.LLM qualified as ELLM
 import Data.HashMap.Strict qualified as HM
 import Data.Map.Strict qualified as Map
 import Data.Pool (defaultPoolConfig, destroyAllResources, newPool, setNumStripes, withResource)
@@ -22,9 +23,11 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PG
+import Effectful.Dispatch.Dynamic (interpose, send)
 import GHC.Clock (getMonotonicTimeNSec)
 import Hasql.Interpolate qualified as HI
 import Ki qualified
+import Langchain.LLM.Core qualified as Chat
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.SchemaCatalog qualified as SC
 import Models.Apis.ShareEvents qualified as ShareEvents
@@ -41,6 +44,7 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.LogExplorer.QueryLibrary qualified as QueryLibrary
 import Pages.Share qualified as Share
 import Pages.Telemetry qualified as TelemetryPage
+import Pkg.AI qualified as AI
 import Pkg.Components.LogQueryBox qualified as LogQueryBox
 import Pkg.Components.Widget (VizType (..))
 import Pkg.DeriveUtils (AesonText (..))
@@ -59,7 +63,7 @@ import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.QueryParam.Record (RecordParam)
 import Servant.Types.SourceT (SourceT (..), StepT (..))
-import System.Config (AuthContext (..))
+import System.Config (AuthContext (..), EnvConfig (..))
 import System.Server qualified as Server
 import Text.Read (read)
 import Utils (toXXHash)
@@ -246,7 +250,7 @@ spec = do
     (first length <$> LT.takeRelayBuffer overflow) `shouldReturn` (fromIntegral LT.relayBufferDepth, 5)
 
   around withTestResources do
-    it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the rows request only" \tr -> do
+    it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the log list's POST only" \tr -> do
       pid <- createTestProject tr "explorer-rows"
       key <- createTestAPIKey tr pid "explorer-rows-key"
       let fetch = explorerRows tr pid
@@ -255,13 +259,13 @@ spec = do
             bimap (show @Text) (length . fst) <$> runTestBackground frozenTime tr.trATCtx (processMessages msgs HM.empty)
           msgAt f s = f testRequestMsgs (stampAt s)
           recorded = (,) <$> dbOne @_ @Int tr [sql| SELECT count(*)::int FROM projects.query_library WHERE project_id = ? AND query_type = 'history' |] (Only pid) <*> dbOne @_ @Bool tr [sql| SELECT 'explored_logs' = ANY(onboarding_steps_completed) FROM projects.projects WHERE id = ? |] (Only pid)
-      -- The body preloads links on hover, so the page shell GET runs for pages nobody opened:
-      -- only the rows request records history and onboarding, once per query, not per page.
+      -- Neither GET records history or onboarding (any site can make a browser send one); the log
+      -- list posts the query once its rows arrive, and a repeat is one history row.
       let q = Just "status_code == \"500\""
       _ <- explorerPage tr pid q Nothing Nothing
+      _ <- fetch def{Log.query = q}
       recorded `shouldReturn` (0, False)
-      replicateM_ 2 $ fetch def{Log.query = q}
-      _ <- fetch def{Log.query = q, Log.cursor = Just frozenTime}
+      replicateM_ 2 $ runAuthHandler tr (Log.logExplorerHistoryPostH pid (QueryLibrary.SaveQueryForm q Nothing Nothing))
       recorded `shouldReturn` (1, True)
       blank <- fetch def
       (V.length blank.logsData, blank.count, blank.cols) `shouldBe` (0, 0, defaultCols)
@@ -303,6 +307,8 @@ spec = do
       map (\r -> (null r.traces, r.viz, V.length r.logsData == r.queryResultCount)) aggs `shouldBe` [(True, Just VizTopList, True), (True, Just VizTimeseries, True), (True, Just VizTimeseries, True)]
       page.viz `shouldBe` Nothing
       ((.error) <$> fetch (span' (-60) 60){Log.query = Just "summarize count() by kind | where count_ > 1"}) `shouldReturn` Nothing
+      -- having_aliasInsideLiteral_staysText: the alias was replaced by its expression inside a quoted value too.
+      ((.error) <$> fetch (span' (-60) 60){Log.query = Just "summarize n = countif(name == \"a\") by kind | where n >= 0 or kind == \"n\""}) `shouldReturn` Nothing
       ((.error) <$> fetch def{Log.query = Just "summarize count() by kind | where nosuchalias > 1"}) >>= (`shouldSatisfy` maybe False (T.isInfixOf "Unknown field"))
 
       apiKey <- createTestAPIKey tr pid "metric-summary-key"
@@ -472,7 +478,7 @@ spec = do
       -- A query the log list can't draw opens on the chart that can, drawn with the page.
       agg <- explorerPage tr testPid (Just "name == \"GET\" | summarize count() by name") Nothing Nothing
       (any (T.isInfixOf " checked") (tagsWith ["id=\"viz-top_list\""] agg), "&quot;type&quot;:&quot;top_list&quot;" `T.isInfixOf` agg) `shouldBe` (True, True)
-      alertForm <- renderT <$> call tr (Log.alertFormH testPid Nothing)
+      alertForm <- renderT <$> call tr (Log.alertFormH testPid Nothing Nothing)
       -- The detail container replaces an in-flight request (htmx's default queue dropped the new
       -- click and froze the loader); the viz container takes its type from the checked tab and
       -- draws a chart tab with the page; the trace overlay is no scroll container; the editor's
@@ -486,6 +492,9 @@ spec = do
         <> elementsWith ["Loading trace…", "Retry loading trace"] traced
         <> tagsWith ["name=\"environment\"", "name=\"service\""] alertForm
         <> elementsWith [">Create monitor</h3>"] alertForm
+      -- Opened from an eval, the form only needs saving: named, and firing on any result.
+      titled <- renderT <$> call tr (Log.alertFormH testPid Nothing (Just "Slow checkout"))
+      (tagsWith ["name=\"title\"", "value=\"Slow checkout\""] titled, tagsWith ["name=\"alertThreshold\"", "value=\"1"] titled) `shouldSatisfy` \(a, b) -> not (null a) && not (null b)
 
     it "detail panel: telemetry-store reads, lazy tabs, identity pills, SDK bodies anchored on the request" \tr -> do
       apiKey <- createTestAPIKey tr testPid "detail-key"
@@ -588,6 +597,17 @@ spec = do
               _ -> -1 :: Int
       eventually (expand "abcd1234") (== 1) `shouldReturn` 1
       mapM expand ["00000000", spanName] `shouldReturn` [0, 0]
+
+    it "nlSearch_namedFacetValue_leadsTheModelsDataContext" \tr -> do
+      seedSummary tr testPid
+      prompts <- newIORef []
+      -- The request names POST, which the facet lists after GET; the decision moves it to the front.
+      let namesPost = pure . answering (bool 0.1 0.9 . T.isInfixOf "attributes.http.request.method") (== "POST")
+          model = interpose @ELLM.LLM \_ -> \case
+            ELLM.CallAgenticChat history _ _ -> modifyIORef prompts (foldMap Chat.content history :) $> Right (ELLM.unmetered $ Chat.Message Chat.Assistant "{\"query\":\"attributes.http.request.method == \\\"POST\\\"\"}" Chat.defaultMessageData)
+            request -> send @ELLM.LLM $ coerce request
+      void $ runTestBg frozenTime tr $ deciding namesPost $ model $ AI.runNlSearch testPid tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"} Nothing "show POST requests"
+      readIORef prompts >>= (`shouldSatisfy` any ("attributes.http.request.method: \\\"POST\\\", \\\"GET\\\"" `T.isInfixOf`))
 
     it "facets: seeded summaries, real-span flushes, narrowed reads, bulk refresh, API wire shape" \tr -> do
       let unknown = mkPid 9999
@@ -851,7 +871,7 @@ spec = do
       (eventId, eventTime) <- first (fromMaybe UUID.nil . UUID.fromText) <<$>> telemetryDbQuery @_ @(Text, UTCTime) tr [sql|SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'shared-checkout' ORDER BY timestamp DESC LIMIT 1|] (Only testPid) >>= maybe (fail "the shared event was not ingested") pure . listToMaybe
       missing <- nextRandom
       let shares = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.share_events WHERE project_id = ?|] (Only testPid)
-          apiCreate eid = toBaseServantResponse tr $ ApiH.apiShareLinkCreate testPid ApiH.ShareLinkCreate{ApiH.eventId = eid, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Just ShareEvents.ShareLog}
+          apiCreate eid = toBaseServantResponse tr $ ApiH.apiShareLinkCreate (Projects.ByApi "test") testPid ApiH.ShareLinkCreate{ApiH.eventId = eid, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Just ShareEvents.ShareLog}
           view = fmap renderT . toBaseServantResponse tr . Share.shareLinkGetH
       initial <- shares
       void $ E.try @SomeException $ testServant tr $ Share.shareLinkPostH testPid missing eventTime (Just ShareEvents.ShareRequest)

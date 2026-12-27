@@ -26,11 +26,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       fingerprints: ${{ steps.checks.outputs.fingerprints }}
-      skip_build: ${{ steps.checks.outputs.skip_build }}
-      skip_doctests: ${{ steps.checks.outputs.skip_doctests }}
-      skip_unit_tests: ${{ steps.checks.outputs.skip_unit_tests }}
-      skip_cli_tests: ${{ steps.checks.outputs.skip_cli_tests }}
-      skip_integration_tests: ${{ steps.checks.outputs.skip_integration_tests }}
       skip_e2e: ${{ steps.checks.outputs.skip_e2e }}
       skip_haskell: ${{ steps.haskell.outputs.skip_all }}
     steps:
@@ -94,19 +89,17 @@ jobs:
     # 30 was under budget and the job was silently truncating: on 2026-08-11 the
     # integration suite got 19 seconds before the wall, and the run before that
     # lost the doctests. Whichever step the wall lands on is a function of cache
-    # luck, not of what changed. Measured floor with a warm cache: ~1.5m containers
-    # + 5.5m hpack + 16m build + 6m doctests, i.e. 30m before the integration
-    # suite starts. Now that `deploy` gates on this job, truncation blocks the
+    # luck, not of what changed. Now that `deploy` gates on this job, truncation blocks the
     # deploy rather than silently waving it through.
     timeout-minutes: 60
-    container:
+    container: &hs-container
       image: ${{ needs.deps.outputs.image }}
       credentials:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GH_TOKEN }}
       env:
         CABAL_DIR: /root/.cabal
-    services:
+    services: &hs-services
       postgres:
         image: timescale/timescaledb-ha:pg16-all
         env:
@@ -170,7 +163,7 @@ jobs:
           TIMEFUSION_FOYER_DISABLED: 'true'
           TIMEFUSION_BUFFER_MAX_MEMORY_MB: '512'
           OTEL_TRACES_EXPORTER: none
-    env:
+    env: &hs-env
       # Every step below runs through scripts/ci/ci.sh, which reads these both to
       # decide the environment's capabilities and to point the suite at the services.
       USE_EXTERNAL_DB: 'true'
@@ -185,24 +178,27 @@ jobs:
       CI_SHARDS: '4'
       CI_FINGERPRINTS: .ci/fingerprints.tsv
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
 
       - name: Cache dist-newstyle
         uses: actions/cache@v6
         with:
           path: dist-newstyle
-          key: ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-container-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
-            ${{ runner.os }}-container-cabal-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
 
-      - name: Download frontend artifacts
+      - &download-frontend
+        name: Download frontend artifacts
         uses: actions/download-artifact@v8
         with:
           name: frontend-assets
           path: static/public/assets
 
-      - name: Setup static directories
+      - &setup-static
+        name: Setup static directories
         run: |
           mkdir -p static/public/assets/css
           mkdir -p static/public/assets/web-components/dist/js
@@ -210,52 +206,22 @@ jobs:
 
       # Attest the fingerprints the gate looked up: recomputing after the steps below
       # rewrite the tree would attest a fingerprint no gate will ever ask for.
-      - name: Pin fingerprints from gate
+      - &pin-fingerprints
+        name: Pin fingerprints from gate
         env:
           FINGERPRINTS: ${{ needs.gate.outputs.fingerprints }}
         run: mkdir -p .ci && printf '%s\n' "$FINGERPRINTS" > .ci/fingerprints.tsv
 
-      - name: Install hpack
-        run: cabal install --install-method=copy --overwrite-policy=always hpack-0.39.5
+      # As in pullrequest.yml: after build, doctests and the integration shards overlap on the binaries it
+      # produced, and anything the gate found attested is skipped. TimeFusion is up long before they connect.
+      - name: Build and test
+        env:
+          CI_ATTEST_OUT: .ci/attest.tsv
+        run: scripts/ci/ci.sh run build doctests unit-tests cli-tests integration-tests
 
-      # Delete first: hpack refuses to overwrite a .cabal whose header names a newer
-      # hpack than its own, and developers may commit a file from a newer release. The
-      # generated file is not a fingerprint input, so the version only has to resolve in
-      # the runner's cabal index (0.39.6 does not, as of 2026-09-30).
-      - name: Regenerate cabal file
-        run: rm -f monoscope.cabal && hpack
-
-      - name: Build
-        if: needs.gate.outputs.skip_build != 'true'
-        run: scripts/ci/ci.sh run build
-
-      - name: Run doctests
-        if: needs.gate.outputs.skip_doctests != 'true'
-        run: scripts/ci/ci.sh run doctests
-
-      - name: Run unit-tests
-        if: needs.gate.outputs.skip_unit_tests != 'true'
-        run: scripts/ci/ci.sh run unit-tests
-
-      # The CLI package builds without libpq, so its tests are cheap and can't be
-      # skipped for want of a database.
-      - name: Run cli-tests
-        if: needs.gate.outputs.skip_cli_tests != 'true'
-        run: scripts/ci/ci.sh run cli-tests
-
-      # No explicit wait: the TF service container starts at "Initialize
-      # containers" (before the multi-minute build) and boots in ~1s, so it's long
-      # ready by the time integration tests connect. The hasql TF pool also
-      # retries, and TF's early-bind responder holds :5432 from the start.
-      - name: Run integration-tests
-        if: needs.gate.outputs.skip_integration_tests != 'true'
-        run: scripts/ci/ci.sh run integration-tests
-
-      # Same job as integration-tests: it is the one with ghc, node and postgres all
-      # present, which is what the e2e check declares it requires.
-      - name: Run e2e
-        if: needs.gate.outputs.skip_e2e != 'true'
-        run: scripts/ci/ci.sh run e2e
+      - name: Publish what passed
+        if: ${{ !cancelled() }}
+        run: scripts/ci/ci.sh publish .ci/attest.tsv
 
       # The step above prints the failures; this keeps the surrounding output
       # (setup, per-example progress, the app's own logs) for anything the summary
@@ -267,6 +233,33 @@ jobs:
           name: integration-shard-logs
           path: build-shard-*.log
           retention-days: 14
+
+  # Beside build-and-test, not after it: the server is built twice, but a deploy waits for the longer job
+  # rather than both. It only restores the compile cache; build-and-test saves it.
+  e2e:
+    name: E2E
+    needs: [gate, frontend, deps]
+    if: needs.gate.outputs.skip_e2e != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: *hs-container
+    services: *hs-services
+    env: *hs-env
+    steps:
+      - *checkout
+      - name: Restore dist-newstyle
+        uses: actions/cache/restore@v6
+        with:
+          path: dist-newstyle
+          key: ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}-
+            ${{ runner.os }}-cabal-${{ hashFiles('Dockerfile.haskell') }}-
+      - *download-frontend
+      - *setup-static
+      - *pin-fingerprints
+      - name: Run e2e
+        run: scripts/ci/ci.sh run e2e
 
   # Building and pushing the image is harmless whatever the tests say — nothing
   # runs it until `deploy` says so — so it stays parallel with the test job and
@@ -282,26 +275,25 @@ jobs:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
     with:
       revision: ${{ github.sha }}
-      # The Mac's head start; a cold runner build (~60 min) must still fit the job's 180-minute timeout.
-      wait_minutes: 45
-      build: true
 
   # The gate. `if` is what enforces it, and it is deliberately spelled out rather
-  # than left to `needs`: build-and-test is now allowed to be SKIPPED, but only
-  # when the gate job says every Haskell check was already proven for this exact
+  # than left to `needs`: build-and-test and e2e are allowed to be SKIPPED, but only
+  # when the gate job says their checks were already proven for this exact
   # tree. Any other skip — a failure, a cancellation, a timeout, a gate job that
   # itself failed and so has an empty output — leaves this condition false and the
   # image sits in the registry unused. Do NOT relax this to a bare `always()`;
   # that is exactly what let untested builds reach prod for months.
   deploy:
     name: Deploy to CapRover
-    needs: [gate, build-image, build-and-test, release-tests]
+    needs: [gate, build-image, build-and-test, e2e, release-tests]
     if: >-
       always()
       && needs.build-image.result == 'success'
       && needs.release-tests.result == 'success'
       && (needs.build-and-test.result == 'success'
           || (needs.build-and-test.result == 'skipped' && needs.gate.outputs.skip_haskell == 'true'))
+      && (needs.e2e.result == 'success'
+          || (needs.e2e.result == 'skipped' && needs.gate.outputs.skip_e2e == 'true'))
     runs-on: ubuntu-24.04
     concurrency:
       group: monoscope-production-deploy
@@ -330,6 +322,7 @@ jobs:
         run: |
           {
             echo "build-and-test: ${{ needs.build-and-test.result }} (all Haskell checks pre-proven: ${{ needs.gate.outputs.skip_haskell }})"
+            echo "e2e: ${{ needs.e2e.result }} (pre-proven: ${{ needs.gate.outputs.skip_e2e }})"
             # Never fatal: this is a note about the deploy, not a condition of it.
             # A provenance lookup that cannot reach the remote must not be the
             # reason a green, gated build fails to reach production.

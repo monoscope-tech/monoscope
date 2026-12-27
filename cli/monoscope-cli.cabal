@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               monoscope-cli
-version:            0.6.31
+version:            0.6.33
 license:            AGPL-3.0-only
 license-file:       ../LICENSE
 author:             Monoscope
@@ -26,7 +26,6 @@ common warnings
     -Wno-all-missed-specialisations
     -Wno-ambiguous-fields
     -Wno-error=deprecations
-    -Wno-error=incomplete-record-selectors
     -Wno-error=unused-packages
     -Wno-implicit-prelude
     -Wno-missed-specialisations
@@ -59,6 +58,7 @@ common warnings
     MultilineStrings
     MultiWayIf
     NoImplicitPrelude
+    OrPatterns
     OverloadedLabels
     OverloadedRecordDot
     OverloadedStrings
@@ -99,7 +99,6 @@ library
     , directory
     , effectful
     , effectful-core
-    , extra
     , filepath
     , granite                       >=0.7 && <0.8
     , hs-opentelemetry-api
@@ -148,10 +147,10 @@ test-suite cli-tests
   ghc-options:    -threaded -O0
   build-depends:
     , aeson
-    , aeson-qq
     , base
     , brick
     , bytestring
+    , hs-opentelemetry-exporter-otlp
     , hspec
     , monoscope-cli
     , relude  >=1.2.0.0

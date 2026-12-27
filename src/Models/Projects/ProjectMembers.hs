@@ -49,7 +49,6 @@ module Models.Projects.ProjectMembers (
   channelTargets,
   isChannelEnabled,
   whenChannelEnabled,
-  isEveryoneChannelEnabled,
   teamHasAnyEnabledChannel,
   resolveTeamEmails,
 ) where
@@ -217,16 +216,14 @@ activeMembership =
     AND (lower(project.payment_plan) <> 'free' OR member.user_id = |]
     <> Projects.freeTierOwner "project.id"
     <> ")"
+    <> Projects.guestOnlyOnDemo "project.id" "member.user_id"
 
 
 -- | A membership's effective role. The shared demo guest is anyone on the internet: it edits the
--- public demo sandbox and reads as view anywhere else it was invited, never admin.
+-- public demo sandbox, never admin, and 'activeMembership' drops its memberships anywhere else.
 -- Requires the @member@ and @account@ aliases of 'activeMembership'.
 memberPermission :: HI.Sql
-memberPermission =
-  [HI.sql|CASE WHEN account.email = #{Projects.demoGuestEmail}
-    THEN (CASE WHEN member.project_id = #{Projects.demoProjectId} THEN #{PEdit} ELSE #{PView} END)
-    ELSE member.permission END|]
+memberPermission = [HI.sql|CASE WHEN account.email = #{Projects.demoGuestEmail} THEN #{PEdit} ELSE member.permission END|]
 
 
 memberPermissionsSql :: HI.Sql -> HI.Sql
@@ -653,13 +650,6 @@ isChannelEnabled ch t = not $ V.elem (display ch) t.disabled_channels
 
 whenChannelEnabled :: Applicative f => NotificationChannel -> Team -> f () -> f ()
 whenChannelEnabled ch team = when (isChannelEnabled ch team && not (V.null $ channelTargets ch team))
-
-
--- | Fetch @everyone and ask whether a channel type is enabled there. Defaults to False
--- when the team doesn't exist — the caller is about to dispatch, and silently dispatching
--- with no team would route nowhere.
-isEveryoneChannelEnabled :: DB es => NotificationChannel -> Projects.ProjectId -> Eff es Bool
-isEveryoneChannelEnabled ch pid = maybe False (isChannelEnabled ch) <$> getEveryoneTeam pid
 
 
 -- | True iff at least one channel has a populated, enabled target list.

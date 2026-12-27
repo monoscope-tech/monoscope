@@ -18,8 +18,10 @@ import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import GHC.Conc (getAllocationCounter, setAllocationCounter)
+import Log (LogLevel (LogAttention))
+import Log.Data (LogMessage (..))
 import Models.Projects.Projects qualified as Projects
-import Network.HTTP.Types (status200)
+import Network.HTTP.Types (status200, status403, status503)
 import Ki qualified
 import Network.Minio qualified as Minio
 import Network.Socket qualified as NS
@@ -30,7 +32,6 @@ import Pages.Replay (RawJson (..), ReplayManifest (..), ReplayPayload (..), Repl
 import Pkg.Metrics (wireTypeErrorsRef)
 import Pkg.Minio qualified as Storage
 import Pkg.TestUtils
-import System.Config (AuthContext (..))
 import System.Mem (performGC)
 import System.Timeout (timeout)
 
@@ -257,6 +258,55 @@ spec = around withTestResources do
       upload <- timeout 90_000_000 $ Storage.runMinio manager conn $ Minio.putObject bucket "rrweb/stalled.json" (CC.sourceLazy body) (Just $ BL.length body) Minio.defaultPutObjectOptions
       isLeft <$> upload `shouldBe` Just True
       readIORef seen >>= (`shouldContain` ["PUT"])
+
+  it "replayStorage_transientFailureIsWarning_butPermanentFailureIsAttention" \tr -> do
+    pid <- createTestProject tr "replay-storage-severity"
+    responseCode <- newIORef status503
+    let serve _ respond = readIORef responseCode >>= \code -> respond (Wai.responseLBS code [] "")
+        payload sid = BL.toStrict $ AE.encode $ AE.object ["events" AE..= AE.Array (V.singleton $ AE.object ["type" AE..= (3 :: Int), "timestamp" AE..= (1 :: Int)]), "sessionId" AE..= sid, "projectId" AE..= pid, "timestamp" AE..= frozenTime]
+        runCase sid = do
+          (outcome, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ processReplayEvents [("ack", payload sid)] HM.empty
+          pure (outcome, filter ((== "Failed to save replay events to MinIO") . (.lmMessage)) logs)
+        isAttention (LogMessage _ _ _ LogAttention _ _) = True
+        isAttention _ = False
+        noAcks = \case Right ([], []) -> True; _ -> False
+    Warp.testWithApplication (pure serve) \port -> do
+      _ <- runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket = "replays", endpointUrl = "http://127.0.0.1:" <> show port}
+      transientSid <- nextRandom
+      (transientOutcome, transientLogs) <- runCase transientSid
+      transientOutcome `shouldSatisfy` noAcks
+      unless (not (null transientLogs) && all (elem "warn" . (.lmDomain)) transientLogs) $ expectationFailure "transient replay storage failure was not logged as warning"
+      writeIORef responseCode status403
+      permanentSid <- nextRandom
+      (permanentOutcome, permanentLogs) <- runCase permanentSid
+      -- replayStorage_refusedByTheProjectsBucket_holdsThePartition: nothing ends such a retry but the project.
+      permanentOutcome `shouldSatisfy` \case Right ([], [("ack", _, _)]) -> True; _ -> False
+      unless (not (null permanentLogs) && all isAttention permanentLogs) $ expectationFailure "permanent replay storage failure lost attention severity"
+
+  it "one project's failing bucket costs its batch one upload, and leaves the other projects' replays saved" \tr -> do
+    [failing, healthy] <- traverse @[] (createTestProject tr) ["replay-failing-bucket", "replay-healthy-bucket"]
+    responseCode <- newIORef status403
+    puts <- newIORef (0 :: Int)
+    let serve req respond
+          | "healthy" `elem` Wai.pathInfo req = respond (Wai.responseLBS status200 [("ETag", "\"e\"")] "")
+          | otherwise = modifyIORef' puts (+ 1) >> readIORef responseCode >>= \code -> respond (Wai.responseLBS code [] "")
+        message ackId pid = nextRandom <&> \sid -> (ackId, BL.toStrict $ AE.encode $ AE.object ["events" AE..= AE.Array (V.singleton $ AE.object ["type" AE..= (3 :: Int), "timestamp" AE..= (1 :: Int)]), "sessionId" AE..= sid, "projectId" AE..= pid, "timestamp" AE..= frozenTime])
+        run = do
+          batch <- sequence [message "failing-1" failing, message "failing-2" failing, message "healthy" healthy]
+          outcome <- runTestBg frozenTime tr $ processReplayEvents batch HM.empty
+          (either (const Nothing) (Just . second (map \(a, _, _) -> a)) outcome,) <$> atomicModifyIORef' puts (0,)
+    Warp.testWithApplication (pure serve) \port -> do
+      for_ (zip [failing, healthy] ["failing", "healthy" :: Text]) \(pid, bucket) ->
+        runQueryEffect tr $ Projects.updateProjectS3Bucket pid $ Just Projects.ProjectS3Bucket{accessKey = "k", secretKey = "s", region = "us-east-1", bucket, endpointUrl = "http://127.0.0.1:" <> show port}
+      run `shouldReturn` (Just (["healthy"], ["failing-1", "failing-2"]), 1)
+      -- An outage may end, so those replays are held for another delivery; one upload is three attempts.
+      writeIORef responseCode status503
+      run `shouldReturn` (Just (["healthy"], []), 3)
+      -- replayPoison_inAHeldBatch_isDeadLetteredOnEveryPass: a held message brings its whole batch back.
+      held <- message "failing" failing
+      let poisonOf batch = either (const Nothing) (Just . map (\(a, _, _) -> a) . snd) <$> runTestBg frozenTime tr (processReplayEvents batch HM.empty)
+      poisonOf [("undecodable", "{"), held] `shouldReturn` Just []
+      poisonOf [("undecodable", "{")] `shouldReturn` Just ["undecodable"]
 
   it "legacyReplayKeys_otherProject_isNotServed: flat keys need the route project's own session row" \tr -> requireMinio tr pendingWith do
     owner <- projectOf tr testPid

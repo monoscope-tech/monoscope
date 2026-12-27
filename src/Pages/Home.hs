@@ -23,16 +23,20 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.Activation qualified as Activation
 import Models.Projects.DashboardTemplates (askTemplates, loadDashboardFromVM, templateList, templateTab)
 import Models.Projects.Dashboards qualified as Dashboards
+import Models.Projects.GitSync qualified as GitSync
+import Models.Projects.OnboardingInstrument qualified as OI
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException)
 import Pages.AIThreads (promptField_, threadUrl)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), apiCatalogUrl, mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), apiCatalogUrl, mkPageCtx, stepUrl)
 import Pages.Components (BadgeColor (..), agoText, copyButton_, logExplorerUrl, toneCls)
 import Pages.Dashboards (dashboardUrl)
 import Pages.Issues (issueDetailUrl, issuePreview_, issuesListUrl, renderIssueTitle_, severityTone)
+import Pages.Onboarding (setupNotice_)
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (SortOrder (..), UUIDId (..))
 import Pkg.Slack qualified as Slack
@@ -45,11 +49,21 @@ import System.Types qualified
 import Text.Slugify (slugify)
 import UnliftIO.Exception (catch)
 import Utils (countNoun, faSprite_, fmtInt, formatWithCommas, navTabAttrs, popoverPanel_, popoverTrigger_)
+import Web.Auth (mcpPath)
 import Web.Links (CookieProtectedRoutes (..), MonitorsRoutes' (..), ProjectsRoutes' (..), TelemetryRoutes' (..), urls)
 
 
 newtype HomeGet = HomePage (PageCtx HomeData)
   deriving (ToHtml) via (PageCtx HomeData)
+
+
+data SetupAction
+  = ChooseRepositories GitSync.GitHubCredentialId
+  | CheckSetup OI.PendingSetup
+  | ConnectApplication
+  | ConnectGitHub
+  | SendData
+  | ExploreTraffic
 
 
 data HomeData = HomeData
@@ -71,6 +85,7 @@ data HomeData = HomeData
   , monitorCount :: Int
   , activeIncidents :: Int
   , members :: [ProjectMembers.ProjectMemberVM]
+  , setup :: Maybe SetupAction
   , slack :: Maybe SlackConnectCard
   -- ^ Absent on servers with no Slack bot (self-hosted), where no channel can exist.
   }
@@ -84,7 +99,11 @@ instance ToHtml HomeData where
 homeGetH :: Projects.ProjectId -> ATAuthCtx (RespHeaders HomeGet)
 homeGetH pid = do
   (sess, project, bw) <- mkPageCtx pid
-  when (Projects.isOnboarding project.paymentPlan) $ throwError err302{errHeaders = [("Location", encodeUtf8 $ urls.projects.onboading pid Nothing)]}
+  -- Only an admin can settle the plan that ends onboarding, so once setup is done nobody else is sent back to it.
+  when (Projects.isOnboarding project.paymentPlan) do
+    admin <- any (>= ProjectMembers.PAdmin) <$> ProjectMembers.getSessionPermission pid sess.user.id
+    when (admin || show Projects.Alerts `notElem` project.onboardingStepsCompleted)
+      $ throwError err302{errHeaders = [("Location", encodeUtf8 $ urls.projects.onboading pid Nothing)]}
   now <- Time.currentTime
   let dayAgo = addUTCTime (-86400) now
       inbox = Issues.inboxFilters{Issues.hideLowSeverity = True}
@@ -98,6 +117,23 @@ homeGetH pid = do
   monitors <- filter (isNothing . (.deactivatedAt)) <$> Monitors.queryMonitorsAll pid
   activeIncidents <- length <$> Incidents.listEpisodes pid (Just Incidents.EpisodeActive) 50
   members <- ProjectMembers.selectActiveProjectMembers pid
+  setup <-
+    if any (\m -> m.userId == sess.user.id && m.permission >= ProjectMembers.PEdit) members && not (Projects.isDemoGuest sess.user)
+      then do
+        connection <- GitSync.githubConnection pid
+        let fresh = project.createdAt >= addUTCTime (-(7 * 86400)) now
+        case connection of
+          GitSync.Installed cid -> pure $ Just $ ChooseRepositories cid
+          GitSync.NoInstallation | not fresh -> pure Nothing
+          _ -> do
+            traffic <- Activation.reachedMilestone pid Activation.AppTraffic
+            case (connection, traffic) of
+              (GitSync.Linked, False) -> do
+                pending <- OI.pendingSetup pid
+                pure $ (CheckSetup <$> pending) <|> (guard fresh $> SendData)
+              (GitSync.Linked, True) -> pure $ guard fresh $> ExploreTraffic
+              _ -> pure $ Just $ if traffic then ConnectGitHub else ConnectApplication
+      else pure Nothing
   recents <- Projects.recentViews sess.user.id pid
   appCtx <- ask @AuthContext
   let slackConfigured = not $ T.null appCtx.config.slackConnectBotToken
@@ -116,7 +152,7 @@ homeGetH pid = do
   addRespHeaders
     $ HomePage
     $ PageCtx bw{pageTitle = "Home", menuItem = Just "Home"}
-    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
+    $ HomeData{pid, firstName = sess.user.firstName, now, newIssues, newIssueCount, openIssueCount, resolved, highlights, routines, recents, starredDashboards = dashboards, glance, starred, firing = filter ((/= Monitors.MSNormal) . (.currentStatus)) monitors, monitorCount = length monitors, activeIncidents, members, setup, slack = SlackConnectCard pid email slackConnect Nothing <$ guard slackConfigured, hostUrl = appCtx.config.hostUrl}
   where
     -- Charts that render on their own: a widget needing its dashboard's variables or constants would only show an error here.
     homeWidget vm w = do
@@ -156,6 +192,18 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       connectAgent_
     askBox_
     statusBar_
+  forM_ d.setup \action -> do
+    let prompt :: Text -> Text -> Text -> Html ()
+        prompt message label url = div_ [class_ "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-strokeWeak p-4"] do
+          p_ [class_ "text-sm"] $ toHtml message
+          a_ [href_ url, class_ "btn btn-sm btn-primary"] $ toHtml label
+    case action of
+      ChooseRepositories cid -> prompt "GitHub is installed. Choose which repositories Monoscope can review." "Choose repositories for PR reviews" (urls.repositoryConnectGet d.pid (Just cid))
+      CheckSetup run -> setupNotice_ (Just d.pid) run
+      ConnectApplication -> prompt "Connect a repository and send your first request with your coding agent." "Connect your application" (stepUrl d.pid Projects.AutoInstrument)
+      ConnectGitHub -> prompt "Your app is sending data. Connect its repository for pull request reviews." "Connect GitHub" (urls.githubAppInstall d.pid (Just "code") Nothing)
+      SendData -> prompt "Your repository is connected. Run your app locally to see your first request." "Start sending data" (stepUrl d.pid Projects.Instrument)
+      ExploreTraffic -> prompt "Your repository is connected and Monoscope has received application data." "Explore live requests" (logExplorerUrl d.pid)
   whenJust (mfilter (not . (.invited)) d.slack) slackConnectCard_
   alerts_
   let flagged kind = filter ((== kind) . (.kind)) d.highlights
@@ -164,7 +212,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
   div_ [class_ "grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-10"] do
     column_ "Today's issues" (d.newIssueCount + length (flagged Issues.HKIssue)) (Just ("All issues", issuesListUrl d.pid))
       $ if null issueCards
-        then quiet_ "circle-check" "Nothing new broke in the last 24 hours."
+        then case d.setup of
+          (Just ConnectApplication; Just SendData; Just CheckSetup{}) -> quiet_ "code" "Waiting for your first app event."
+          _ -> quiet_ "circle-check" "Nothing new broke in the last 24 hours."
         else sequence_ (take 5 issueCards)
     column_ "Today's improvements" (length d.resolved + length (flagged Issues.HKImprovement)) Nothing
       $ if null improvementCards
@@ -188,8 +238,12 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
     stackLinks =
       [ ("explore", "Logs & traces", logExplorerUrl d.pid)
       , ("web", "Real user monitoring", urls.rumRedirect d.pid [] [])
-      , ("sparkles", "LLM & agents", (urls.traces d.pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
+      , ("sparkles", "LLM & agents", (urls.traces d.pid).llmGetH Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
       , ("list-check", "Monitors", (urls.monitors d.pid).listGet Nothing Nothing)
+      , ("heart-pulse", "Uptime", (urls.monitors d.pid).uptimeGet)
+      , ("satellite-dish", "Status pages", (urls.monitors d.pid).statusPagesGet)
+      , ("code-branch", "Repositories", urls.repositoriesGet d.pid Nothing Nothing)
+      , ("plug", "Integrations", urls.projects.integrationGet d.pid)
       , ("swap", "API catalog", apiCatalogUrl d.pid Nothing)
       ]
 
@@ -199,7 +253,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       div_ [class_ "inline-flex items-center rounded-full surface-raised text-sm font-medium text-textStrong shadow-[0_0_0_1px_var(--color-strokeWeak)] hover:shadow-[0_0_0_1px_var(--color-strokeStrong)] transition-shadow"] do
         button_ ([type_ "button", class_ "inline-flex items-center gap-2.5 rounded-s-full ps-3.5 pe-2 py-2 active:scale-[0.96] transition-transform duration-100 cursor-pointer"] <> popoverTrigger_ "connect-agent-pop") do
           span_ [class_ "flex items-center gap-1.5 text-iconNeutral", Aria.hidden_ "true"] $ forM_ ["brand-claude", "brand-openai", "brand-cursor"] \icon -> faSprite_ icon "solid" "w-4 h-4"
-          "Connect your agent"
+          "Connect your agent with MCP"
         button_
           [ type_ "button"
           , Aria.label_ "Copy the agent setup prompt"
@@ -209,7 +263,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           $ span_ [class_ "copy-icon"]
           $ faSprite_ "copy" "regular" "w-4 h-4"
         span_ [id_ "agent-copy-status", role_ "status", class_ "sr-only"] ""
-      div_ ([class_ "dropdown dropdown-end z-50 mt-2 w-[min(30rem,calc(100vw-2rem))] rounded-2xl border border-strokeWeak bg-bgRaised p-5 shadow-lg flex flex-col gap-4", role_ "dialog", Aria.label_ "Connect your agent"] <> popoverPanel_ "connect-agent-pop") do
+      div_ ([class_ "dropdown dropdown-end z-50 mt-2 w-[min(30rem,calc(100vw-2rem))] rounded-2xl border border-strokeWeak bg-bgRaised p-5 shadow-lg flex flex-col gap-4", role_ "dialog", Aria.label_ "Connect your agent with MCP"] <> popoverPanel_ "connect-agent-pop") do
         div_ [class_ "flex flex-col gap-1"] do
           p_ [class_ "text-base font-semibold text-textStrong"] "Connect your coding agent"
           p_ [class_ "text-sm text-textWeak"] "Copy one prompt into Claude Code, Codex or Cursor. It does these three steps."
@@ -217,9 +271,9 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           setupStep_ "1" "Add Monoscope's skills" $ cmd_ "npx skills add monoscope-tech/skills"
           setupStep_ "2" "Install the CLI and log in" $ cmd_ "curl -fsSL https://monoscopehq.com/install.sh | sh"
           setupStep_ "3" "Connect the MCP server" do
-            cmd_ $ host <> "/api/v1/mcp"
+            cmd_ serverUrl
             p_ [class_ "text-xs text-textWeak"] do
-              "With an API key as a Bearer token. "
+              "Sign in with Monoscope. For clients without OAuth, use a Bearer token. "
               a_ ([href_ $ urls.apiGet d.pid, class_ "text-textBrand hover:underline"] <> navTabAttrs) "Create a key"
         pre_ [id_ "agent-prompt", hidden_ ""] $ toHtml prompt
         div_ [class_ "flex items-center justify-between gap-3 border-t border-strokeWeak pt-4"] do
@@ -227,6 +281,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
           copyButton_ "btn btn-sm btn-primary gap-1.5" "w-3.5 h-3.5" "#agent-prompt.textContent" []
       where
         host = T.dropWhileEnd (== '/') d.hostUrl
+        serverUrl = host <> mcpPath
         setupStep_ :: Text -> Text -> Html () -> Html ()
         setupStep_ n label body = li_ [class_ "flex gap-3"] do
           span_ [class_ "flex size-5 shrink-0 items-center justify-center rounded-full bg-fillWeak text-[11px] font-semibold tabular-nums text-textWeak"] $ toHtml n
@@ -240,7 +295,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
             [ "Connect to my Monoscope project " <> d.pid.toText <> ":"
             , "1. Add the skills: npx skills add monoscope-tech/skills"
             , "2. Install the CLI and log in: curl -fsSL https://monoscopehq.com/install.sh | sh && monoscope auth login && monoscope config set project " <> d.pid.toText
-            , "3. Add the MCP server " <> host <> "/api/v1/mcp (HTTP) with \"Authorization: Bearer <API key>\". Ask me for the key (" <> host <> urls.apiGet d.pid <> ") and never commit it."
+            , "3. Add the remote HTTP MCP server " <> serverUrl <> " and let me sign in with Monoscope using OAuth."
             , "Then list today's open issues to confirm."
             ]
 
@@ -252,7 +307,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
         then div_ [class_ "flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl surface-raised px-4 py-3 text-sm shadow-[0_0_0_1px_var(--color-strokeWeak)]"] do
           span_ [class_ "inline-flex items-center gap-2 font-medium text-textStrong"]
             $ if d.monitorCount == 0
-              then faSprite_ "bell-slash" "regular" "w-4 h-4 text-iconNeutral" >> "Nothing is being watched yet."
+              then faSprite_ "bell-slash" "regular" "w-4 h-4 text-iconNeutral" >> "No custom monitors yet."
               else faSprite_ "circle-check" "regular" "w-4 h-4 text-iconSuccess" >> "All clear. No monitors are firing."
           when (d.monitorCount > 0) $ span_ [class_ "text-textWeak"] $ toHtml $ countNoun d.monitorCount "monitor" <> " watching" <> bool "" (" · " <> countNoun d.activeIncidents "active incident") (d.activeIncidents > 0)
           when (d.monitorCount == 0) $ a_ ([href_ $ (urls.monitors d.pid).listGet Nothing Nothing, class_ "ms-auto text-textBrand hover:underline"] <> navTabAttrs) "Create a monitor"
@@ -294,7 +349,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       stat_ (issuesListUrl d.pid) d.openIssueCount "Open issues" ""
       stat_ (issuesListUrl d.pid) d.newIssueCount "New today" (bool "" "text-textError" (d.newIssueCount > 0))
       stat_ (issuesListUrl d.pid) (length d.resolved) "Resolved today" (bool "" "text-textSuccess" (not $ null d.resolved))
-      stat_ (urls.aiRoutinesGet d.pid) (length d.highlights) "Flagged by AI" ""
+      stat_ (urls.aiRoutinesGet d.pid) (length $ filter (isJust . (.conversationId)) d.highlights) "Flagged by AI" ""
       case length d.routines of
         0 -> a_ ([href_ $ urls.aiRoutinesGet d.pid, class_ "col-span-2 sm:col-span-1 flex flex-col justify-center gap-0.5 surface-raised px-4 py-3 hover:bg-fillWeak transition-colors"] <> navTabAttrs) do
           span_ [class_ "inline-flex items-center gap-1.5 text-sm font-medium text-textStrong"] $ faSprite_ "sparkles" "regular" "w-3.5 h-3.5 text-iconBrand" >> "Set up a routine"
@@ -312,7 +367,7 @@ home_ d = div_ [class_ "w-full h-full overflow-y-auto c-scroll"] $ div_ [class_ 
       cardMeta_ (Just $ fromMaybe NeutralBadge $ severityTone i.base.severity) label ("#" <> show i.base.seqNum) do
         span_ [class_ "font-medium text-textStrong"] $ toHtml label
         span_ [class_ "ml-auto shrink-0"] $ toHtml $ agoText d.now $ zonedTimeToUTC i.base.createdAt
-      p_ [class_ "text-[15px] leading-snug font-medium text-textStrong line-clamp-2 break-words"] $ renderIssueTitle_ i
+      p_ [class_ "text-[15px] leading-snug font-medium text-textStrong line-clamp-2 break-words"] $ renderIssueTitle_ i.base
       issuePreview_ Nothing i
       let buckets = toList i.activityBuckets
           peak = foldr max 1 buckets
@@ -426,7 +481,7 @@ highlightCard_ pid now h = homeCard_ div_ [id_ $ "highlight-" <> h.id.toText] do
         Issues.HKIssue -> (ErrorBadge, "Flagged issue")
         Issues.HKImprovement -> (SuccessBadge, "Improvement")
         Issues.HKInsight -> (NeutralBadge, "Insight")
-  cardMeta_ (Just tone) label "AI" do
+  cardMeta_ (Just tone) label (maybe "Auto" (const "AI") h.conversationId) do
     highlightSource_ pid h
     span_ [class_ "ml-auto shrink-0 pe-6"] $ toHtml $ agoText now h.updatedAt
   highlightTitle_ "text-[15px] leading-snug" h
@@ -442,7 +497,7 @@ highlightTitle_ size h = maybe title (\l -> a_ [href_ l, class_ "hover:underline
 
 highlightSource_ :: Projects.ProjectId -> Issues.HomeHighlight -> Html ()
 highlightSource_ pid h = span_ [class_ "inline-flex min-w-0 items-center gap-1"] do
-  faSprite_ "sparkles" "regular" "w-3 h-3 shrink-0"
+  faSprite_ (maybe "chart-line" (const "sparkles") h.conversationId) "regular" "w-3 h-3 shrink-0"
   maybe (span_ [class_ "truncate"] $ toHtml h.source) (\c -> a_ [href_ $ threadUrl pid c, class_ "truncate hover:text-textBrand"] $ toHtml h.source) h.conversationId
 
 

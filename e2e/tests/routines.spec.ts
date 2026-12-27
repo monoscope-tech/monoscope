@@ -9,6 +9,7 @@ const openSettings = async (page: Page) => {
 };
 
 test('verified fix evidence stays in the conversation run inspector', async ({ page, baseURL }, testInfo) => {
+  test.slow(); // eight full page loads with screenshots outgrow the default budget on a loaded machine
   const [uid, sid, pid, conversation, run, fix, issue, credential, mapping, attempt, candidate, check, image] = Array.from({ length: 13 }, () => randomUUID());
   const result = { projectId: pid, runId: fix, issueId: issue, attemptId: attempt, candidateId: candidate, base: 'a'.repeat(40), head: 'b'.repeat(40), patchSha256: 'a'.repeat(64), bundleSha256: 'b'.repeat(64), rootCause: 'The runtime dropped the original retry token.', checkId: check, regressionSha256: 'c'.repeat(64), summary: 'Preserve retry tokens' };
   const explanation = { version: 1, source: 'a'.repeat(64), rendererSha256: 'b'.repeat(64), projectId: pid, runId: fix, issueId: issue, candidateId: candidate, head: result.head, checkId: check, regressionSha256: result.regressionSha256, durationMs: 36000, width: 1280, height: 720, renderMs: 1, mediaBytes: 7, videoBytes: 1, resourceCostStatus: 'unpriced', tools: { ffmpeg: 'fixture', graphviz: 'fixture' }, files: Object.fromEntries(['explanation.mp4', 'diagram.svg', 'captions.vtt', 'before.png', 'cause.png', 'change.png', 'after.png'].map(name => [name, 'a'.repeat(64)])) };

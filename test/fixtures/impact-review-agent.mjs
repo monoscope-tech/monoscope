@@ -13,13 +13,14 @@ const request = JSON.parse((await input.next()).value);
 assert.equal(request.projectId, process.argv[3]);
 assert.match(request.runId, /^[a-f0-9-]{36}$/);
 assert.equal(request.repository, 'https://github.com/impact-org/checkout.git');
-assert.equal(request.base, 'd'.repeat(40));
-assert.equal(request.head, 'a'.repeat(40));
+const mergedSetup = process.argv.includes('--expect-setup-mode');
+assert.equal(request.base, (mergedSetup ? 'e' : 'd').repeat(40));
+assert.equal(request.head, (mergedSetup ? 'e' : 'a').repeat(40));
 assert.equal(request.gitToken, '', 'Git credentials stay in the Haskell checkout interpreter');
 assert.equal(request.provider, 'fixture');
 assert.equal(request.model, 'gpt-5.6-luna');
 assert.equal(request.thinkingLevel, 'high');
-assert.ok(request.prompt.includes('checkout.hs'));
+assert.equal(request.prompt.includes('checkout.hs'), !mergedSetup);
 assert.ok(!request.prompt.includes('long-review-log-body'));
 assert.ok(!request.prompt.includes('fixture-token'));
 for (const contents of [
@@ -37,12 +38,13 @@ for (const contents of [execution, execution, { ...execution, id: randomUUID(), 
   process.stdout.write(JSON.stringify({ tag: 'Check', contents }) + '\n');
   assert.deepEqual(JSON.parse((await input.next()).value), { Right: [] });
 }
-if (process.argv.includes('--record-call')) {
-  process.stdout.write(JSON.stringify({ tag: 'Call', contents: { id: randomUUID(), attemptId, provider: 'fixture', model: request.model } }) + '\n');
-  assert.deepEqual(JSON.parse((await input.next()).value), { Right: [] });
-}
 const usage = { id: randomUUID(), attemptId, provider: 'fixture', model: request.model, responseId: 'fixture-response', inputTokens: 12, outputTokens: 5, cacheReadTokens: 13, cacheWriteTokens: 17, costNanousd: 1234000, pricing: { input: 1, output: 2 }, succeeded: true };
 for (const contents of [usage, usage, process.argv.includes('--conflicting-usage') ? { ...usage, costNanousd: 9999999 } : { ...usage, id: randomUUID(), responseId: null, costNanousd: null, succeeded: false }]) {
+  if (process.argv.includes('--record-call')) {
+    contents.callId ??= randomUUID();
+    process.stdout.write(JSON.stringify({ tag: 'Call', contents: { id: contents.callId, attemptId, provider: 'fixture', model: request.model } }) + '\n');
+    assert.deepEqual(JSON.parse((await input.next()).value), { Right: [] });
+  }
   process.stdout.write(JSON.stringify({ tag: 'Usage', contents }) + '\n');
   assert.deepEqual(JSON.parse((await input.next()).value), { Right: [] });
 }
@@ -67,7 +69,7 @@ assert.deepEqual(JSON.parse((await input.next()).value).Right, observations[0], 
 assert.ok(observations[0].queryResult.dataset.flat().includes(100));
 assert.equal(observations[0].queryResult.limitReached, false);
 assert.equal(observations[2].queryResult.dataset.length, 1);
-assert.equal(observations[2].queryResult.limitReached, true);
+assert.equal(observations[2].queryResult.limitReached, true, 'three one-second groups, one taken: ' + JSON.stringify(observations));
 process.stdout.write(JSON.stringify({ tag: 'Query', contents: { service: 'test-service', query: 'body contains "another-in-scope-event" | project body = body | take 1' } }) + '\n');
 const logReply = JSON.parse((await input.next()).value);
 const logs = logReply.Right;
@@ -116,12 +118,27 @@ if (process.argv.includes('--skip-submission')) {
   process.stdout.write(JSON.stringify({ tag: 'Result', contents: draft }) + '\n');
   process.exit(0);
 }
+if (request.prompt.includes('@monoscope prove it:')) {
+  process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
+  assert.match(JSON.parse((await input.next()).value).Left, /Proof was requested/);
+  draft.claims = [{ missingData: false, title: 'Checkout retries', status: 'unverified', summary: 'The test toolchain is unavailable.', proofKeys: [] }];
+} else if (!draft.claims?.length && !draft.noProofNeeded && !request.prompt.includes('This is a setup-only run')) {
+  // An automatic review answers with neither a recording nor a reason.
+  process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
+  assert.match(JSON.parse((await input.next()).value).Left, /noProofNeeded/);
+  draft.noProofNeeded = 'The diff shows the whole retry change.';
+}
 for (const contents of [
   { ...draft, findings: draft.findings.map((finding) => ({ ...finding, location: { path: 'unrelated.hs', line: 1, side: 'head' } })) },
   { ...draft, findings: draft.findings.map((finding) => ({ ...finding, evidenceKeys: ['invented'] })) },
 ]) {
   process.stdout.write(JSON.stringify({ tag: 'Validate', contents }) + '\n');
   assert.equal(typeof JSON.parse((await input.next()).value).Left, 'string');
+}
+if (mergedSetup) {
+  process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
+  assert.match(JSON.parse((await input.next()).value).Left, /does not reference a changed line/);
+  draft.findings = [];
 }
 process.stdout.write(JSON.stringify({ tag: 'Validate', contents: draft }) + '\n');
 assert.deepEqual(JSON.parse((await input.next()).value), { Right: [] });

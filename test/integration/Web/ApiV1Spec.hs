@@ -4,16 +4,18 @@ import Control.Lens (cosmos, ix, (^.), (^..), (^?), _Just)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Aeson.KeyMap qualified as AEKM
-import Data.Aeson.Lens (key, _Array, _Number, _Object, _String)
+import Data.Aeson.Lens (key, nth, _Array, _Bool, _Integer, _Number, _Object, _String)
 import Data.Aeson.Types qualified as AET
+import Data.ByteString.Lazy qualified as LBS
+import Data.Char (isAlphaNum)
 import Data.Effectful.Hasql qualified as Hasql
-import Data.Effectful.Wreq (HTTP, runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
+import Data.Effectful.Wreq (HTTP (..), runHTTPGolden, runHTTPRecord, runHTTPRecordWith, runHTTPWreq, withGoldenCache)
 import Data.List qualified as List
 import Data.Map qualified as Map
 import Data.OpenApi (OpenApi, info, title, version)
 import Data.Set qualified as S
 import Data.Text qualified as T
-import Data.Time (addUTCTime)
+import Data.Time (UTCTime, addUTCTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 qualified as UUIDV4
 import Data.Vector qualified as V
@@ -34,11 +36,14 @@ import Network.HTTP.Types qualified as H
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp qualified as Warp
 import Network.Wai.Test qualified as WT
+import Network.Wreq qualified as Wreq
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.Charts.Charts qualified as Charts
 import Pages.Charts.Types (MetricsData (..))
 import Pages.Dashboards qualified as DashPage
 import Pages.LogExplorer.Log qualified as Log
+import Pages.Monitors qualified as MonitorsPage
+import Pages.Projects (TBulkActionForm (..))
 import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
@@ -48,19 +53,26 @@ import Pkg.MonitorConfig (MonitorCondition (unit), MonitorConfig (condition, env
 import Pkg.Parser.Expr qualified as ParserExpr
 import Pkg.TestUtils
 import Pkg.UsageTelemetry qualified as UsageTelemetry
-import Servant (NoContent (..))
+import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
+import Servant (NoContent (..), ResponseHeader (..), getResponse, lookupResponseHeader)
 import Servant qualified
 import Servant.Server.Generic (genericServeTWithContext)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
 import System.Environment (setEnv, unsetEnv)
-import System.IO.Error (userError)
+import System.IO.Error (IOError, userError)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), effToServantHandlerTestHTTP)
+import System.Server qualified as Server
+import System.Types (ATBaseCtx, ApiPrincipal (..), Done (..), Refusal (..), effToServantHandlerTestHTTP)
 import UnliftIO.Exception (bracket_)
+import UnliftIO.Exception qualified as UnliftIO
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
 import Web.Auth (resolveApiPrincipal)
+import Web.Auth qualified as Auth
+import Web.FormUrlEncoded qualified as Form
 import Web.MCP qualified as MCP
+import Web.OAuth qualified as OAuth
 import Web.Operations qualified as Operations (Cli (..), Operation (..), listingOf, operations, pathParams)
 import Web.Routes (apiV1OpenApiSpec, apiV1Server)
 import Web.Routes qualified as Routes
@@ -93,6 +105,11 @@ demo = ("X-Project-Id", "00000000-0000-0000-0000-000000000000")
 json = (H.hContentType, "application/json")
 
 
+-- | The audit actor of a full-access key on the test project.
+keyActor :: Projects.AuditActor
+keyActor = ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey testPid ScopeFull)
+
+
 bearer :: Text -> H.Header
 bearer k = ("Authorization", encodeUtf8 $ "Bearer " <> k)
 
@@ -107,6 +124,17 @@ toolCall name args = rpc "tools/call" ["name" AE..= name, "arguments" AE..= AE.o
 
 team :: Text -> Text -> ApiT.TeamInput
 team name handle = ApiT.TeamInput name handle Nothing Nothing Nothing Nothing Nothing Nothing Nothing
+
+
+-- | A tool host that refuses nothing, for calls made as an admin.
+open :: Servant.Application -> MCP.ToolHost
+open = MCP.ToolHost (const Nothing)
+
+
+-- | One JSON-RPC exchange as a client sending no MCP headers, i.e. in the legacy session era.
+handleJsonRpc :: Map Text (MCP.Tool MCP.Dispatch) -> MCP.ToolHost -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
+handleJsonRpc reg host pid =
+  fmap (\case MCP.Ok v -> v; MCP.Accepted -> AE.Null; MCP.BadRequest v -> v; MCP.Forbidden v -> v; MCP.NotFound v -> v) . MCP.serve reg host pid . MCP.Envelope Nothing Nothing Nothing Nothing . toStrict . AE.encode
 
 
 liveSchemaFields :: Maybe AE.Value -> Either String [Text]
@@ -136,6 +164,9 @@ spec = describe "API v1" do
     [p | p <- words "/events /metrics /metrics/catalog /schema /monitors /monitors/{monitor_id} /monitors/{monitor_id}/mute /monitors/{monitor_id}/unmute /monitors/{monitor_id}/resolve /monitors/{monitor_id}/toggle_active /monitors/{monitor_id}/yaml /monitors/apply /monitors/bulk /dashboards /dashboards/{dashboard_id} /dashboards/apply /dashboards/{dashboard_id}/duplicate /dashboards/{dashboard_id}/star /dashboards/{dashboard_id}/yaml /dashboards/{dashboard_id}/widgets /dashboards/{dashboard_id}/widgets/{widget_id} /dashboards/{dashboard_id}/widgets/order /dashboards/bulk /api_keys /api_keys/{key_id} /api_keys/{key_id}/activate /api_keys/{key_id}/deactivate /events/query /share /me /project /issues /issues/{issue_id} /issues/{issue_id}/ack /issues/{issue_id}/unack /issues/{issue_id}/archive /issues/{issue_id}/unarchive /issues/bulk /incidents /incidents/{incident_id} /endpoints /endpoints/{endpoint_id} /log_patterns /log_patterns/{pattern_id} /log_patterns/{pattern_id}/ack /log_patterns/bulk /teams /teams/{team_id} /teams/bulk /members /members/{user_id}", isNothing (specJson ^? key "paths" . key (AEK.fromText p))]
       `shouldBe` []
     [s | s <- words "LogResult TraceTreeEntry MetricsData Schema QueryMonitor", isNothing (at ("components.schemas." <> s))] `shouldBe` []
+    -- componentNames_areValidSchemaKeys: openapi3 named BulkAction (UUIDId "issue") as BulkAction_(UUIDId_"issue");
+    -- OpenAI rejects a $defs key like that, failing the whole MCP tool list for ChatGPT and the Responses API.
+    [n | Just o <- [at "components.schemas" ^? _Just . _Object], n <- AEK.toText <$> AEKM.keys o, T.any (\c -> not (isAlphaNum c || c `elem` ("._-" :: String))) n] `shouldBe` []
     -- Refusals are declared per route (Refuses), 400 and 401 once for the whole API, all with the ApiProblem body.
     let refusal p m c = at ("paths." <> p <> "." <> m <> ".responses." <> c <> ".content.application/json.schema.$ref") ^? _Just . _String
     [refusal p m c | (p, m, c) <- [("/monitors/{monitor_id}", "get", "404"), ("/teams", "post", "400"), ("/schema", "get", "401")]] `shouldBe` replicate 3 (Just "#/components/schemas/ApiProblemBody")
@@ -174,6 +205,17 @@ spec = describe "API v1" do
       stored <- runQueryEffect tr $ Hasql.withHasqlTimefusion $ Hasql.interpOneJson @AE.Value [HI.sql| SELECT attributes FROM otel_logs_and_spans WHERE project_id = #{pid.toText} AND name = 'monoscope.usage_report' |]
       let attrs = fromMaybe AE.Null stored
       (attrs ^? key "monoscope" . key "usage_report", "203.0.113.7" `T.isInfixOf` decodeUtf8 (AE.encode attrs)) `shouldBe` (Just (AE.toJSON report), False)
+    -- mcpToolReads_endInsideTheToolTimeout (2026-12: agents' MCP calls timed out while the CLI, waiting longer, got
+    -- answers): a tool's TimeFusion reads carry a deadline TimeFusion enforces, and the pooled connection is back at its
+    -- default afterwards, also after a read that failed.
+    it "mcpToolReads_endInsideTheToolTimeout" \tr -> do
+      let shown :: Hasql.Hasql :> es => Eff es (Maybe Text)
+          shown = fmap HI.getOneColumn <$> Hasql.interpOne @(HI.OneColumn Text) [HI.sql| SHOW statement_timeout |]
+      runQueryEffect tr (MCP.boundToolReads $ Hasql.withHasqlTimefusion shown) `shouldReturn` Just "25000ms"
+      failed <- UnliftIO.tryAny $ runQueryEffect tr $ MCP.boundToolReads $ Hasql.withHasqlTimefusion $ Hasql.interpOne @(HI.OneColumn Int) [HI.sql| SELECT no_such_column FROM otel_logs_and_spans |]
+      isLeft failed `shouldBe` True
+      replicateM 4 (runQueryEffect tr $ Hasql.withHasqlTimefusion shown) `shouldReturn` replicate 4 (Just "90000ms")
+
     it "HTTP auth: API keys gate /api/v1 and MCP, the demo project is open, secrets are never echoed or cached" \tr -> do
       apiKey <- createTestAPIKey tr testPid "ingestion-key-auth"
       map (fmap (.projectId)) <$> runQueryEffect tr (traverse (`resolveApiPrincipal` Nothing) ([apiKey, "invalid-key", ""] :: [Text])) `shouldReturn` [Just testPid, Nothing, Nothing]
@@ -238,6 +280,19 @@ spec = describe "API v1" do
       let sid = UUID.toText (Servant.getResponse tr.trSessAndHeader).sessionId.getPersistentSessionId
           createKeyAs role = setRole tr testPid role >> request app H.methodPost "/api/v1/mcp" [json, bearer sid, ("X-Project-Id", encodeUtf8 testPid.toText)] (AE.encode $ toolCall "create_api_key" ["body" AE..= AE.object ["title" AE..= ("mcp-" <> show role :: Text)]]) <&> \r -> AE.decode @AE.Value (WT.simpleBody r) ^? _Just . key "result" . key "isError"
       traverse createKeyAs [PM.PEdit, PM.PAdmin] `shouldReturn` [Just (AE.Bool True), Just (AE.Bool False)]
+      -- mcpComposite_skippedRefusal: composite tools ran outside the REST app's role check, so an
+      -- anonymous demo caller got paid LLM completions from analyze_issue that REST would refuse.
+      -- The arguments fail inside each tool, so a permitted call shows it ran without an LLM.
+      let composites hs = forM [toolCall "find_error_patterns" [], toolCall "search_events_nl" ["input" AE..= ("" :: Text)], toolCall "analyze_issue" ["issue_id" AE..= UUID.nil]] \body ->
+            request app H.methodPost "/api/v1/mcp" (json : hs) (AE.encode body) <&> \r -> case AE.decode @AE.Value (WT.simpleBody r) ^? _Just . key "result" of
+              Just res | res ^? key "isError" == Just (AE.Bool False) -> "ok"
+              res -> fromMaybe "no result" $ res ^? _Just . key "content" . _Array . traverse . key "text" . _String
+          asRole role = setRole tr testPid role >> composites [bearer sid, ("X-Project-Id", encodeUtf8 testPid.toText)]
+          demoMsg = "The demo project is read-only without credentials"
+          roleMsg = "Your role on this project does not allow this"
+      composites [demo] `shouldReturn` ["ok", demoMsg, demoMsg]
+      traverse (composites . one . bearer) [readKey, apiKey] `shouldReturn` [["ok", roleMsg, roleMsg], ["ok", "input must be non-empty", "Issue not found"]]
+      traverse asRole [PM.PView, PM.PEdit, PM.PAdmin] `shouldReturn` [["ok", roleMsg, roleMsg], ["ok", "input must be non-empty", "Issue not found"], ["ok", "input must be non-empty", "Issue not found"]]
       -- principalRefusalReadsConsumedPathInfo: the editor guard read Servant's routed pathInfo, which is
       -- empty at the auth check, so a direct REST editor could mint keys and PATCH itself to admin.
       let uid = (Servant.getResponse tr.trSessAndHeader).persistentSession.user.getUser.id
@@ -299,7 +354,7 @@ spec = describe "API v1" do
           runB = toBaseServantResponse tr
           stored mid = runQueryEffect tr (Monitors.queryMonitorById mid) >>= maybe (fail "monitor not stored") pure
           input t q = (def :: ApiT.MonitorInput){ApiT.title = t, ApiT.query = q, ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
-      created <- runB $ ApiH.apiMonitorCreate testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
+      created <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "t1" "status_code == 200 | summarize count()" :: ApiT.MonitorInput){ApiT.unit = Just " s ", ApiT.environment = Just "production", ApiT.service = Just "checkout"}
       (created.alertConfig.title, created.logQuery, created.environment, created.service) `shouldBe` ("t1", "status_code == 200 | summarize count()", Just "production", Just "checkout")
       -- Scope lives outside the customer's KQL, in the compiled SQL alert evaluation runs.
       (.logQueryAsSql) <$> stored created.id >>= (`shouldContainAll` ["resource___deployment___environment___name = 'production'", "resource___service___name = 'checkout'", "200"])
@@ -308,9 +363,9 @@ spec = describe "API v1" do
         map (.id) all' `shouldBe` [created.id]
       got <- runB $ ApiH.apiMonitorGet testPid created.id
       (got.id, got.alertConfig.unit) `shouldBe` (created.id, Just "s")
-      (.alertConfig.title) <$> runB (ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.title = Just "t2"}) `shouldReturn` "t2"
+      (.alertConfig.title) <$> runB (ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.title = Just "t2"}) `shouldReturn` "t2"
       (.alertConfig.unit) <$> runB (ApiH.apiMonitorGet testPid created.id) `shouldReturn` Just "s"
-      void $ runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.unit = Just "ms"}
+      void $ runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.unit = Just "ms"}
       exported <- runB $ ApiH.apiMonitorYaml testPid created.id
       (exported.condition.unit, exported.environment, exported.service) `shouldBe` (Just "ms", Just "production", Just "checkout")
       apiKey <- createTestAPIKey tr testPid "nested-monitor-config"
@@ -326,41 +381,42 @@ spec = describe "API v1" do
       for_ invalidDocuments \invalid -> status <$> applyDocument invalid `shouldReturn` 400
       status <$> applyDocument document `shouldReturn` 200
       -- PATCH used to keep the OLD compiled SQL, so the monitor kept alerting on its previous query.
-      void $ runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == 500"}
+      void $ runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == 500"}
       recompiled <- stored created.id
       recompiled.logQuery `shouldBe` "status_code == 500"
       recompiled.logQueryAsSql `shouldSatisfy` T.isInfixOf "500"
       -- A query that doesn't compile is refused rather than stored beside the previous SQL.
-      (runB (ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == (("}) >>= evaluateWHNF_) `shouldThrow` anyException
+      (runB (ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.query = Just "status_code == (("}) >>= evaluateWHNF_) `shouldThrow` anyException
       (.logQuery) <$> stored created.id `shouldReturn` "status_code == 500"
-      notify <- runB $ ApiH.apiMonitorPatch testPid created.id (def :: ApiT.MonitorPatch){ApiT.emails = Just ["a@b.com"], ApiT.emailAll = Just True, ApiT.slackChannels = Just ["#alerts"], ApiT.severity = Just "critical"}
+      notify <- runB $ ApiH.apiMonitorPatch keyActor testPid created.id (def :: ApiT.MonitorPatch){ApiT.emails = Just ["a@b.com"], ApiT.emailAll = Just True, ApiT.slackChannels = Just ["#alerts"], ApiT.severity = Just "critical"}
       (length notify.alertConfig.emails, notify.alertConfig.emailAll, toList notify.alertConfig.slackChannels, notify.alertConfig.severity) `shouldBe` (1, True, ["#alerts"], "critical")
-      (.mutedUntil) <$> runB (ApiH.apiMonitorMute testPid created.id (Just 60)) >>= (`shouldSatisfy` isJust)
-      (.mutedUntil) <$> runB (ApiH.apiMonitorUnmute testPid created.id) `shouldReturn` Nothing
+      (.mutedUntil) <$> runB (ApiH.apiMonitorMute keyActor testPid created.id (Just 60)) >>= (`shouldSatisfy` isJust)
+      (.mutedUntil) <$> runB (ApiH.apiMonitorUnmute keyActor testPid created.id) `shouldReturn` Nothing
       -- deactivated_at was DB-inert on upsert: assert against a re-read, never the handler's return.
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
       paused <- stored created.id
       paused.deactivatedAt `shouldSatisfy` isJust
       -- An edit that omits `active` keeps the monitor paused, and keeps when it paused.
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()")
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()")
       (.deactivatedAt) <$> stored created.id `shouldReturn` paused.deactivatedAt
-      void $ runB $ ApiH.apiMonitorUpdate testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just True}
+      void $ runB $ ApiH.apiMonitorUpdate keyActor testPid created.id (input "toggle" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just True}
       (.deactivatedAt) <$> stored created.id `shouldReturn` Nothing
-      inactive <- runB $ ApiH.apiMonitorCreate testPid (input "inactive-on-create" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
+      inactive <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "inactive-on-create" "summarize count()" :: ApiT.MonitorInput){ApiT.active = Just False}
       inactive.deactivatedAt `shouldSatisfy` isJust
       (.deactivatedAt) <$> stored inactive.id >>= (`shouldSatisfy` isJust)
-      spare <- runB $ ApiH.apiMonitorCreate testPid (input "bulk-b" "summarize count()")
-      deleted <- runB $ ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [inactive.id.unwrap, spare.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      spare <- runB $ ApiH.apiMonitorCreate keyActor testPid (input "bulk-b" "summarize count()")
+      deleted <- runB $ ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [inactive.id.unwrap, spare.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       (length deleted.succeeded, deleted.failed) `shouldBe` (2, [])
       bogus <- replicateM 2 UUIDV4.nextRandom
-      missing <- runB $ ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = bogus, ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      missing <- runB $ ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = bogus, ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       -- SDK wire shape: each failure is {id, error}, not a tuple.
       missing.succeeded `shouldBe` []
       map (\f -> (f.id, f.error)) missing.failed `shouldMatchList` map (,"not applied") bogus
-      runB (ApiH.apiMonitorBulk testPid ApiT.BulkAction{ApiT.action = "nuke", ApiT.ids = [], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldThrow` anyException
+      runB (ApiH.apiMonitorBulk keyActor testPid ApiT.BulkAction{ApiT.action = "nuke", ApiT.ids = [], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldThrow` anyException
       runB (ApiH.apiMonitorGet testPid (Monitors.QueryMonitorId UUID.nil)) `shouldThrow` anyException
-      NoContent <- runB $ ApiH.apiMonitorDelete testPid created.id
-      pass
+      NoContent <- runB $ ApiH.apiMonitorDelete keyActor testPid created.id
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event = 'monitor_deleted' ORDER BY id|] (Only testPid)
+        `shouldReturn` [("monitor_deleted", Nothing), ("monitor_deleted", Just "toggle")]
 
     -- monitors_queryMonitorLoop_unboundedCountIntervalWindow: one project's monitors (any count, due
     -- every tick, any window) held up every other project's evaluation in the one fleet-wide loop.
@@ -372,19 +428,38 @@ spec = describe "API v1" do
           input i w = (def :: ApiT.MonitorInput){ApiT.title = "m", ApiT.query = "summarize count()", ApiT.alertThreshold = 5, ApiT.checkIntervalMins = i, ApiT.timeWindowMins = w}
           count pid = dbOne @_ @Int tr [sql|SELECT count(*)::int FROM monitors.query_monitors WHERE project_id = ?|] (Only pid)
           clone pid n mid = dbExec tr [sql|INSERT INTO monitors.query_monitors SELECT (jsonb_populate_record(NULL::monitors.query_monitors, to_jsonb(m) || jsonb_build_object('id', gen_random_uuid(), 'project_id', ?::uuid))).* FROM monitors.query_monitors m, generate_series(1, ?) WHERE m.id = ?|] (pid, n :: Int, mid)
-      for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate free i) `shouldThrow` anyException
+      for_ @[] [input 0 15, input 1 15, input 60 50000] \i -> runB (ApiH.apiMonitorCreate keyActor free i) `shouldThrow` anyException
       count free `shouldReturn` 0
-      hourly <- runB $ ApiH.apiMonitorCreate free (input 60 15)
+      hourly <- runB $ ApiH.apiMonitorCreate keyActor free (input 60 15)
       clone free (Projects.planLimits "Free").queryMonitors hourly.id
-      runB (ApiH.apiMonitorCreate free (input 60 15)) `shouldThrow` anyException
+      runB (ApiH.apiMonitorCreate keyActor free (input 60 15)) `shouldThrow` anyException
       -- Past the cap, existing monitors still save.
-      void $ runB $ ApiH.apiMonitorUpdate free hourly.id (input 120 15)
+      void $ runB $ ApiH.apiMonitorUpdate keyActor free hourly.id (input 120 15)
+      -- monitorLimits_holdOnEveryWritePath: the widget alert form and a widget copy saved past the plan.
+      let widgetAlert schedule = fmap (bimap refusalMessage (const ())) $ call tr $ DashPage.widgetAlertUpsertH free "w" Nothing $ fromRightShow $ Form.urlDecodeAsForm $ "widgetId=w&query=summarize%20count()&alertThreshold=1&direction=above" <> schedule
+      kept <- count free
+      widgetAlert "&frequency=60m&timeWindow=15m" `shouldReturn` Left "This plan allows 20 monitors per project"
+      board <- runB $ ApiH.apiDashboardApply keyActor free ApiT.DashboardYAMLDoc{ApiT.filePath = "limits.yaml", ApiT.title = Just "Limits", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def{Dashboards.widgets = [def{Widget.id = Just "w1", Widget.wType = Widget.WTTimeseries, Widget.title = Just "Calls", Widget.query = Just "summarize count()"}]}}
+      dbExec tr [sql|UPDATE monitors.query_monitors SET widget_id = 'w1', dashboard_id = ? WHERE id = ?|] (board.summary.id, hourly.id)
+      let copyWidget = bimap refusalMessage (const ()) <$> call tr (DashPage.dashboardDuplicateWidgetPostH free board.summary.id "w1" Nothing)
+      copyWidget `shouldReturn` Left "The alert on this widget can't be copied. This plan allows 20 monitors per project"
+      count free `shouldReturn` kept
+      dbExec tr [sql|DELETE FROM monitors.query_monitors WHERE project_id = ? AND id <> ?|] (free, hourly.id)
+      copyWidget `shouldReturn` Right ()
+      widgetAlert "&frequency=5m&timeWindow=15m" `shouldReturn` Left "This plan checks a monitor at most every 60 minutes"
+      widgetAlert "&frequency=60m&timeWindow=50000m" `shouldReturn` Left "A monitor's time window is at most 43200 minutes"
+      widgetAlert "&frequency=60m&timeWindow=15m" `shouldReturn` Right ()
+      -- A schedule saved before the limit still takes other edits, but not another one past it.
+      dbExec tr [sql|UPDATE monitors.query_monitors SET time_window_mins = 50000 WHERE id = ?|] (Only hourly.id)
+      void $ runB $ ApiH.apiMonitorUpdate keyActor free hourly.id (input 60 50000)
+      runB (ApiH.apiMonitorUpdate keyActor free hourly.id (input 60 50001)) `shouldThrow` anyException
+      runB (ApiH.apiMonitorUpdate keyActor free hourly.id (input 5 50000)) `shouldThrow` anyException
       -- 40 due monitors in one project don't push another project's one due monitor behind them.
       busy <- createTestProject tr "monitors-busy"
       quiet <- createTestProject tr "monitors-quiet"
-      noisy <- runB $ ApiH.apiMonitorCreate busy (input 1 15)
+      noisy <- runB $ ApiH.apiMonitorCreate keyActor busy (input 1 15)
       clone busy 40 noisy.id
-      lone <- runB $ ApiH.apiMonitorCreate quiet (input 1 15)
+      lone <- runB $ ApiH.apiMonitorCreate keyActor quiet (input 1 15)
       now <- getTestTime tr.trTestClock
       -- A row written below its plan's minimum (before the limit, or by another writer) waits it out.
       dbExec tr [sql|UPDATE monitors.query_monitors SET check_interval_mins = 1, last_evaluated = ? WHERE id = ?|] (addUTCTime (-600) now, hourly.id)
@@ -397,25 +472,88 @@ spec = describe "API v1" do
           runB = toBaseServantResponse tr
           input t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Just ["a"], ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
           doc p t = ApiT.DashboardYAMLDoc{ApiT.filePath = p, ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
-      created <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid (input "d1")
+      created <- runB $ ApiH.apiDashboardCreate keyActor testPid (input "d1")
       everyone <- runB $ PM.getEveryoneTeam testPid
       (created.summary.title, created.summary.teams) `shouldBe` ("d1", V.fromList (map (.id) $ maybeToList everyone))
       V.length created.summary.teams `shouldBe` 1
       (.summary.id) <$> runB (ApiH.apiDashboardGet testPid created.summary.id) `shouldReturn` created.summary.id
       (.summary.starred) <$> runB (ApiH.apiDashboardStar testPid created.summary.id) `shouldReturn` True
       NoContent <- runB $ ApiH.apiDashboardUnstar testPid created.summary.id
-      applied <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "dashes/foo.yaml" "foo")
-      (.summary.id) <$> runB (ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "dashes/foo.yaml" "foo")) `shouldReturn` applied.summary.id
+      applied <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "dashes/foo.yaml" "foo")
+      (.summary.id) <$> runB (ApiH.apiDashboardApply keyActor testPid (doc "dashes/foo.yaml" "foo")) `shouldReturn` applied.summary.id
       Just sync <- runQueryEffect tr $ GitSync.insertGitHubSync (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "team" "dashboards" "main" (GitSync.AppInstallation 42) Nothing ""
-      remote <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "overview.yaml" "Repository overview")
+      remote <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "overview.yaml" "Repository overview")
       void <$> runQueryEffect tr (GitSync.assignDashboardRepository testPid remote.summary.id sync.id) `shouldReturn` Right ()
-      localDash <- runB $ ApiH.apiDashboardApply ApiT.ApiKeyPrincipal testPid (doc "overview.yaml" "Local overview")
+      localDash <- runB $ ApiH.apiDashboardApply keyActor testPid (doc "overview.yaml" "Local overview")
       localDash.summary.id `shouldNotBe` remote.summary.id
       fmap (.title) <$> runQueryEffect tr (Dashboards.getDashboardByProjectId testPid remote.summary.id) `shouldReturn` Just "Repository overview"
-      bulk <- runB $ ApiH.apiDashboardBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [applied.summary.id.unwrap, localDash.summary.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
+      bulk <- runB $ ApiH.apiDashboardBulk keyActor testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [applied.summary.id.unwrap, localDash.summary.id.unwrap], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}
       length bulk.succeeded `shouldBe` 2
-      NoContent <- runB $ ApiH.apiDashboardDelete testPid created.summary.id
-      pass
+      NoContent <- runB $ ApiH.apiDashboardDelete keyActor testPid created.summary.id
+      dbQuery @_ @(Text, Maybe Text) tr [sql|SELECT event, target_title FROM projects.audit_log WHERE project_id = ? AND event = 'dashboard_deleted' ORDER BY id|] (Only testPid)
+        `shouldReturn` [("dashboard_deleted", Nothing), ("dashboard_deleted", Just "d1")]
+
+    -- apiWrites_missingFromTheActivityLog: a monitor muted or saved, a dashboard created or renamed and a share
+    -- link made through /api/v1 or MCP left no entry, and neither did a bulk change made in the browser.
+    it "monitor, dashboard and share link writes appear in the activity log, from the API and from bulk actions" \tr -> do
+      pid <- createTestProject tr "api-activity"
+      apiKey <- createTestAPIKey tr pid "api-activity"
+      ingestTrace tr apiKey "shared-event" frozenTime
+      [(eventId, eventTime)] <- first (fromMaybe UUID.nil . UUID.fromText) <<$>> telemetryDbQuery @_ @(Text, UTCTime) tr [sql|SELECT id::text, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'shared-event' LIMIT 1|] (Only pid)
+      let api = apiV1Server (Authenticated pid)
+          runB :: ATBaseCtx a -> IO a
+          runB = toBaseServantResponse tr
+          input = (def :: ApiT.MonitorInput){ApiT.title = "m1", ApiT.query = "summarize count()", ApiT.alertThreshold = 5, ApiT.checkIntervalMins = 60, ApiT.timeWindowMins = 15}
+          dash t = ApiT.DashboardInput{ApiT.title = t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+          doc t = ApiT.DashboardYAMLDoc{ApiT.filePath = "dashes/a.yaml", ApiT.title = Just t, ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.schema = def}
+          entries :: Projects.ProjectId -> Text -> IO [(Text, Text, Text, Text)]
+          entries p kind = dbQuery tr [sql|SELECT event, COALESCE(target_id, ''), COALESCE(target_title, ''), COALESCE(metadata::text, '') FROM projects.audit_log WHERE project_id = ? AND actor_kind = ? ORDER BY id|] (p, kind)
+      m <- runB $ api.monitorCreate input
+      void $ runB $ api.monitorApply input
+      void $ runB $ api.monitorPatch m.id (def :: ApiT.MonitorPatch){ApiT.title = Just "m2"}
+      void $ runB $ api.monitorMute m.id (Just 60)
+      void $ runB $ api.monitorUnmute m.id
+      void $ runB $ api.monitorResolve m.id
+      void $ runB $ api.monitorToggleActive m.id
+      void $ runB $ api.monitorToggleActive m.id
+      d <- runB $ api.dashboardCreate (dash "d1")
+      -- Saving under the same title is not a rename.
+      for_ @[] ["d1", "d2"] $ void . runB . api.dashboardUpdate d.summary.id . dash
+      copy <- runB $ api.dashboardDuplicate d.summary.id
+      applied <- runB $ api.dashboardApply (doc "a1")
+      void $ runB $ api.dashboardApply (doc "a2")
+      link <- runB $ api.shareLinkCreate ApiH.ShareLinkCreate{ApiH.eventId = eventId, ApiH.eventCreatedAt = eventTime, ApiH.eventType = Nothing}
+      -- A refused write leaves nothing.
+      runB (api.monitorCreate (input :: ApiT.MonitorInput){ApiT.timeWindowMins = 0}) `shouldThrow` anyException
+      let mid = m.id.toText
+          did = d.summary.id.toText
+      entries pid "api"
+        `shouldReturn` [ ("monitor_saved", mid, "m1", "{\"created\": true}")
+                       , ("monitor_saved", mid, "m1", "{\"created\": false}")
+                       , ("monitor_saved", mid, "m2", "{\"created\": false}")
+                       , ("monitor_muted", mid, "m2", "{\"duration_mins\": 60}")
+                       , ("monitor_unmuted", mid, "m2", "")
+                       , ("monitor_resolved", mid, "m2", "")
+                       , ("monitor_deactivated", mid, "m2", "")
+                       , ("monitor_reactivated", mid, "m2", "")
+                       , ("dashboard_created", did, "d1", "")
+                       , ("dashboard_renamed", did, "d2", "{\"from\": \"d1\"}")
+                       , ("dashboard_created", copy.summary.id.toText, "d2 (Copy)", "")
+                       , ("dashboard_created", applied.summary.id.toText, "a1", "")
+                       , ("dashboard_renamed", applied.summary.id.toText, "a2", "{\"from\": \"a1\"}")
+                       , ("share_link_created", UUID.toText link.id, UUID.toText eventId, "")
+                       ]
+      browserMonitor <- runB $ (apiV1Server (Authenticated testPid)).monitorCreate input
+      browserDash <- runB $ (apiV1Server (Authenticated testPid)).dashboardCreate (dash "browser")
+      void $ testServant tr $ MonitorsPage.alertSingleToggleActiveH testPid browserMonitor.id
+      void $ testServant tr $ MonitorsPage.alertBulkActionH testPid Monitors.BADelete $ TBulkActionForm [browserMonitor.id.unwrap]
+      void $ testServant tr $ DashPage.dashboardBulkActionPostH testPid DashPage.BADelete $ DashPage.DashboardBulkActionForm [browserDash.summary.id] []
+      let ids i = "{\"ids\": [\"" <> i <> "\"]}"
+      entries testPid "user"
+        `shouldReturn` [ ("monitor_deactivated", browserMonitor.id.toText, "m1", "")
+                       , ("monitor_deleted", "", "", ids (browserMonitor.id.toText))
+                       , ("dashboard_deleted", "", "", ids browserDash.summary.id.toText)
+                       ]
 
     it "teams, members, API keys, project and /me round-trip" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -434,23 +572,31 @@ spec = describe "API v1" do
       t2 <- runB $ ApiH.apiTeamCreate testPid (team "t-b" "t-b")
       (length . (.succeeded)) <$> runB (ApiH.apiTeamsBulk testPid ApiT.BulkAction{ApiT.action = "delete", ApiT.ids = [t1.summary.id, t2.summary.id], ApiT.durationMinutes = Nothing, ApiT.reason = Nothing}) `shouldReturn` 2
 
-      added <- runB $ ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Just "member@example.com", ApiT.userId = Nothing, ApiT.permission = Just PM.PView}
+      added <- runB $ ApiH.apiMemberAdd keyActor testPid ApiT.MemberAdd{ApiT.email = Just "member@example.com", ApiT.userId = Nothing, ApiT.permission = Just PM.PView}
       (added.email, added.permission) `shouldBe` ("member@example.com", PM.PView)
-      (.permission) <$> runB (ApiH.apiMemberPatch testPid added.userId (ApiT.MemberPatch PM.PAdmin)) `shouldReturn` PM.PAdmin
-      NoContent <- runB $ ApiH.apiMemberRemove testPid added.userId
-      (runB (ApiH.apiMemberAdd testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
+      (.permission) <$> runB (ApiH.apiMemberPatch keyActor testPid added.userId (ApiT.MemberPatch PM.PAdmin)) `shouldReturn` PM.PAdmin
+      NoContent <- runB $ ApiH.apiMemberRemove keyActor testPid added.userId
+      (runB (ApiH.apiMemberAdd keyActor testPid ApiT.MemberAdd{ApiT.email = Nothing, ApiT.userId = Nothing, ApiT.permission = Nothing}) >>= evaluateWHNF_) `shouldThrow` anyException
 
-      key' <- runB $ ApiH.apiKeyCreate testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
+      key' <- runB $ ApiH.apiKeyCreate keyActor testPid ApiT.ApiKeyCreate{ApiT.title = "k1", ApiT.scope = Nothing}
       (key'.summary.title, T.null key'.key) `shouldBe` ("k1", False)
       runB (ApiH.apiKeysList testPid) >>= (`shouldSatisfy` elem key'.summary.id . fmap (.id))
       (.id) <$> runB (ApiH.apiKeyGet testPid key'.summary.id) `shouldReturn` key'.summary.id
-      (.active) <$> runB (ApiH.apiKeyDeactivate testPid key'.summary.id) `shouldReturn` False
+      (.active) <$> runB (ApiH.apiKeyDeactivate keyActor testPid key'.summary.id) `shouldReturn` False
+      -- apiKeyActivate_deactivatedKey_isNotFound: activation looked the key up among ACTIVE keys only, so it
+      -- 404'd on every key it could reactivate (2026-12-12, a revoked self-telemetry key had to be restored in SQL).
+      (.active) <$> runB (ApiH.apiKeyActivate keyActor testPid key'.summary.id) `shouldReturn` True
 
       me <- runB $ ApiH.apiMe testPid
       (me.projectId, me.project.id) `shouldBe` (testPid, testPid)
       let emptyPatch = Projects.ProjectPatch Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-      (.summary.title) <$> runB (ApiH.apiProjectPatch testPid emptyPatch{Projects.title = Just "Plan B Patched"}) `shouldReturn` "Plan B Patched"
+      (.summary.title) <$> runB (ApiH.apiProjectPatch keyActor testPid emptyPatch{Projects.title = Just "Plan B Patched"}) `shouldReturn` "Plan B Patched"
       (.summary.title) <$> runB (ApiH.apiProjectGet testPid) `shouldReturn` "Plan B Patched"
+      -- apiv1Writes_skipAuditLog: /api/v1 and MCP writes to members, keys, the project, monitors and dashboards
+      -- left no audit entry, so a leaked key or an unexpected admin showed nothing on the audit page.
+      map (\e -> (e.event, e.actorKind, e.actor))
+        <$> runQueryEffect tr (Projects.projectActivity testPid [] (Just Projects.ASAudit) Nothing Nothing 100)
+        `shouldReturn` map (,Projects.AKApi,Just "API key (full)") ["project_updated", "api_key_activated", "api_key_revoked", "api_key_created", "member_removed", "member_permission_changed", "member_added"]
 
     it "tenant scoping: another project's resources are 404 by id and absent from listings" \tr -> do
       let runB :: ATBaseCtx a -> IO a
@@ -458,10 +604,10 @@ spec = describe "API v1" do
           denied :: IO () -> IO ()
           denied = (`shouldThrow` anyException)
       otherPid <- createTestProject tr "Other API project"
-      monitor <- runB $ ApiH.apiMonitorCreate otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
-      dash <- runB $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+      monitor <- runB $ ApiH.apiMonitorCreate keyActor otherPid (def :: ApiT.MonitorInput){ApiT.title = "foreign", ApiT.query = "summarize count()", ApiT.alertThreshold = 1, ApiT.checkIntervalMins = 5, ApiT.timeWindowMins = 15}
+      dash <- runB $ ApiH.apiDashboardCreate keyActor otherPid ApiT.DashboardInput{ApiT.title = "foreign", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       foreignTeam <- runB $ ApiH.apiTeamCreate otherPid (team "foreign" "foreign")
-      foreignKey <- runB $ ApiH.apiKeyCreate otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
+      foreignKey <- runB $ ApiH.apiKeyCreate (ApiH.apiAuditActor ApiT.ApiKeyPrincipal (APIKey otherPid ScopeFull)) otherPid ApiT.ApiKeyCreate{ApiT.title = "foreign", ApiT.scope = Nothing}
       [ownId, foreignId] <- replicateM 2 (UUIDId <$> UUIDV4.nextRandom)
       sourceId <- UUIDV4.nextRandom
       runB
@@ -513,6 +659,10 @@ spec = describe "API v1" do
       ingestLog tr apiKey marker (addUTCTime (-30) frozenTime)
       let bodyIs q = V.length . (.logsData) <$> runB (ApiH.apiEventsQuery Log.queryEvents testPid (body :: ApiT.EventsQuery){ApiT.query = Just q})
       (,) <$> bodyIs ("body == \"" <> marker <> "\"") <*> bodyIs ("body in (\"" <> marker <> "\", \"other\")") `shouldReturn` (1, 1)
+      -- A query the store refused answered "! AnnotatedException !", the first line of the
+      -- annotated exception's display, so API and MCP callers never learned why.
+      runB (ApiH.apiEventsQuery Log.queryEvents testPid (body :: ApiT.EventsQuery){ApiT.query = Just "duration > \"abc\""}) `shouldThrow` \(e :: IOError) ->
+        let shown = show @Text e in not ("AnnotatedException" `T.isInfixOf` shown) && "abc" `T.isInfixOf` shown
 
       issues <- runB $ ApiH.apiIssuesList testPid Nothing Nothing Nothing Nothing Nothing
       (issues.perPage > 0, issues.totalCount >= 0) `shouldBe` (True, True)
@@ -525,10 +675,305 @@ spec = describe "API v1" do
       ep <- maybe (fail "probe endpoint not listed") pure (viaNonEmpty head endpoints.items)
       (.summary.hash) <$> runB (ApiH.apiEndpointGet testPid ep.id) `shouldReturn` "api-v1-probe"
 
+    it "provider metrics return both counts over REST and MCP" \tr -> do
+      pid <- createTestProject tr "Provider metrics fixture"
+      apiKey <- createTestAPIKey tr pid "provider-metrics"
+      let query = "kind == \"client\" and attributes.server.address in (\"provider.example\")" :: Text
+          summarize = " | summarize calls=count(), errors=countif(status_code==\"ERROR\") by bin_auto(timestamp)"
+          binned = query <> summarize
+          scalar = query <> " | summarize count()"
+          params = [("from", "2024-12-31T23:58:00Z"), ("to", "2025-01-01T00:00:00Z")] :: [(Text, Text)]
+          rest q extra = do
+            response <- getPath tr ("/api/v1/metrics" <> H.renderQuery True [(encodeUtf8 k, Just $ encodeUtf8 v) | (k, v) <- ("query", q) : extra <> params]) [bearer apiKey]
+            status response `shouldBe` 200
+            either fail pure $ AE.eitherDecode @MetricsData (WT.simpleBody response)
+          chart :: Text -> MetricsData -> (Text, Maybe Text, [Text], [[Maybe Double]])
+          chart label md = (label, md.error, V.toList md.headers, V.toList $ V.map (V.toList . V.drop 1) md.dataset)
+          check label md =
+            chart label md `shouldBe` (label, Nothing, ["timestamp", "calls", "errors"], [[Just 2, Just 1], [Just 1, Just 0]])
+          host = "provider.example" :: Text
+          client = PT.Span'SPAN_KIND_CLIENT
+          server = PT.Span'SPAN_KIND_SERVER
+          ok = PT.Status'STATUS_CODE_OK
+          err = PT.Status'STATUS_CODE_ERROR
+      for_ @[] [(90, host, client, ok), (90, host, client, err), (30, host, client, ok), (30, "other.example", client, err), (30, host, server, err)] \(before, provider, kind, code) -> do
+        traceIdText <- UUID.toText <$> UUIDV4.nextRandom
+        spanIdText <- UUID.toText <$> UUIDV4.nextRandom
+        ingestSpanReq tr $ withSpanKind kind $ withSpanStatus code $ mkSpanRequest traceIdText spanIdText Nothing "provider request" [] Nothing [mkAttr "server.address" provider] (mkResource apiKey []) (addUTCTime (negate before) frozenTime)
+      check "REST binned" =<< rest binned []
+      check "REST float and integer" =<< rest (query <> " | summarize calls=count(), errors=toint(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
+      grouped <- rest ("kind == \"client\" and attributes.server.address in (\"provider.example\", \"other.example\")" <> summarize <> ", attributes.server.address") []
+      chart "REST grouped" grouped
+        `shouldBe` ("REST grouped", Nothing, ["timestamp", "other.example / calls", "other.example / errors", "provider.example / calls", "provider.example / errors"], [[Nothing, Nothing, Just 2, Just 1], [Just 1, Just 1, Just 1, Just 0]])
+      absentGroup <- rest (binned <> ", attributes.server.port | take 1") []
+      chart "REST missing group and take" absentGroup
+        `shouldBe` ("REST missing group and take", Nothing, ["timestamp", "null / calls", "null / errors"], [[Just 1, Just 0]])
+      derived <- rest (binned <> " | extend ok=calls - errors, error_pct=100.0 * errors / calls") []
+      chart "REST derived measures" derived `shouldBe` ("REST derived measures", Nothing, ["timestamp", "error_pct", "ok"], [[Just 50, Just 1], [Just 0, Just 1]])
+      invalid <- rest (query <> " | summarize calls=count(), label=tostring(countif(status_code==\"ERROR\")) by bin_auto(timestamp)") []
+      invalid.error `shouldBe` Just "Time-series measures must be numeric. Remove the text measure or use an unbinned table query."
+      metric <- rest scalar [("data_type", "json")]
+      ("REST scalar JSON" :: Text, metric.error, metric.dataJSON) `shouldBe` ("REST scalar JSON", Nothing, V.singleton $ V.singleton $ AE.Number 3)
+      response <- request (topAppWithHTTP (runHTTPGolden "./test/golden/") tr) H.methodPost "/api/v1/mcp" [json, bearer apiKey] $ AE.encode $ toolCall "query_metrics" (("query" AE..= binned) : [AEK.fromText k AE..= v | (k, v) <- params])
+      status response `shouldBe` 200
+      envelope <- either fail pure $ AE.eitherDecode @AE.Value (WT.simpleBody response)
+      envelope ^? key "result" . key "isError" `shouldBe` Just (AE.Bool False)
+      case envelope ^? key "result" . key "structuredContent" of
+        Just result -> either fail (check "MCP binned") $ AET.parseEither AE.parseJSON result
+        Nothing -> expectationFailure "MCP did not return a structured metrics result"
+
+    it "MCP transport: both protocol eras, header validation, statuses, tool metadata, discovery documents" \tr -> do
+      apiKey <- createTestAPIKey tr testPid "mcp-transport"
+      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
+          host = tr.trATCtx.config.hostUrl
+          send hs body = request app H.methodPost "/api/v1/mcp" (json : bearer apiKey : hs) body <&> \r -> (status r, WT.simpleBody r, fromMaybe AE.Null $ AE.decode @AE.Value (WT.simpleBody r))
+          req m ps = AE.encode $ AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (7 :: Int), "method" AE..= (m :: Text), "params" AE..= AE.object ps]
+          metaAt ver = "_meta" AE..= AE.object ["io.modelcontextprotocol/protocolVersion" AE..= (ver :: Text), "io.modelcontextprotocol/clientCapabilities" AE..= AE.object []]
+          meta = metaAt "2026-07-28"
+          v = ("MCP-Protocol-Version", "2026-07-28")
+          mh m = ("Mcp-Method", m)
+          cases :: [(String, H.RequestHeaders, LByteString, Int, Maybe Integer)]
+          cases =
+            [ ("modern discover", [v, mh "server/discover"], req "server/discover" [meta], 200, Nothing)
+            , ("legacy initialize", [], req "initialize" ["protocolVersion" AE..= ("2025-06-18" :: Text)], 200, Nothing)
+            , ("legacy ping", [], req "ping" [], 200, Nothing)
+            , ("malformed JSON", [v, mh "server/discover"], "{\"jsonrpc\":", 400, Just (-32700))
+            , ("not JSON-RPC", [], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":24}", 400, Just (-32600))
+            , ("foreign Origin", [("Origin", "https://evil.test")], req "tools/list" [], 403, Just (-32600))
+            , ("local Origin", [("Origin", "http://localhost:6274")], req "tools/list" [], 200, Nothing)
+            , ("no Mcp-Method", [v], req "tools/list" [meta], 400, Just (-32020))
+            , ("Mcp-Method mismatch", [v, mh "prompts/list"], req "tools/list" [meta], 400, Just (-32020))
+            , ("version header mismatch", [("MCP-Protocol-Version", "2025-11-25"), mh "server/discover"], req "server/discover" [meta], 400, Just (-32020))
+            , ("Mcp-Name mismatch", [v, mh "tools/call", ("Mcp-Name", "get_project")], req "tools/call" [meta, "name" AE..= ("get_schema" :: Text)], 400, Just (-32020))
+            , ("no clientCapabilities", [v, mh "tools/list"], req "tools/list" ["_meta" AE..= AE.object ["io.modelcontextprotocol/protocolVersion" AE..= ("2026-07-28" :: Text)]], 400, Just (-32602))
+            , ("unsupported version", [("MCP-Protocol-Version", "2099-01-01"), mh "tools/list"], req "tools/list" [metaAt "2099-01-01"], 400, Just (-32022))
+            , ("modern ping is removed", [v, mh "ping"], req "ping" [meta], 404, Just (-32601))
+            , ("invalid cursor", [], req "tools/list" ["cursor" AE..= ("x" :: Text)], 200, Just (-32602))
+            ]
+      results <- forM cases \(l, hs, body, _, _) -> (l,) <$> send hs body
+      [(l, s, r ^? key "error" . key "code" . _Integer) | (l, (s, _, r)) <- results] `shouldBe` [(l, s, c) | (l, _, _, s, c) <- cases]
+      let result label = maybe AE.Null (\(_, _, r) -> r) $ List.lookup label results
+      result "legacy initialize" ^? key "result" . key "protocolVersion" `shouldBe` Just "2025-06-18"
+      result "modern discover" ^.. key "result" . cosmos . key "resultType" `shouldBe` ["complete"]
+      result "unsupported version" ^? key "error" . key "data" . key "requested" `shouldBe` Just "2099-01-01"
+      (notified, notifiedBody, _) <- send [] "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+      (notified, notifiedBody) `shouldBe` (202, "")
+      -- Every advertised tool is listing-ready: a title, all four behavior hints, and documented inputs.
+      (_, _, listed) <- send [v, mh "tools/list"] (req "tools/list" [meta])
+      let tools = listed ^.. key "result" . key "tools" . _Array . traverse
+          gaps t =
+            [k | k <- ["title", "description"], isNothing (t ^? key k . _String)]
+              <> [h | h <- ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"], isNothing (t ^? key "annotations" . key h . _Bool)]
+              -- At any depth, body definitions included: reviewers score undocumented nested fields as missing inputs.
+              <> [p | schema <- ["inputSchema", "outputSchema"], (p, s) <- concatMap AEKM.toList (t ^.. key schema . cosmos . key "properties" . _Object), isNothing (s ^? key "description" . _String)]
+              <> ["outputSchema not an object" | Just root <- [t ^? key "outputSchema"], root ^? key "type" /= Just "object"]
+              -- Claude's directory review flags an untyped body and a tool without annotations.title.
+              <> ["body has no type" | Just body <- [t ^? key "inputSchema" . key "properties" . key "body"], isNothing (body ^? key "type")]
+              <> ["no annotations.title" | isNothing (t ^? key "annotations" . key "title" . _String)]
+              <> [AEK.fromText f | f <- t ^.. key "inputSchema" . cosmos . key "format" . _String, f `elem` ["int64", "double", "yyyy-mm-ddThh:MM:ssZ"]]
+      filter (not . null . snd) [(t ^. key "name" . _String, gaps t) | t <- tools] `shouldBe` []
+      -- Every tool documents its result, and no integer argument advertises the Int64 range in place
+      -- of its documented one.
+      [t ^. key "name" . _String | t <- tools, isNothing (t ^? key "outputSchema")] `shouldBe` []
+      [t ^. key "name" . _String | t <- tools, n <- t ^.. key "inputSchema" . cosmos . (key "minimum" <> key "maximum") . _Number, abs n >= 2147483647] `shouldBe` []
+      (length tools > 70, "submit_rrweb_event" `elem` (tools ^.. traverse . key "name" . _String)) `shouldBe` (True, False)
+      -- Timestamps keep a format clients understand; a dashboard's widgets are typed, not opaque.
+      let tool n = fromMaybe AE.Null $ find (\t -> t ^? key "name" . _String == Just n) tools
+      tool "list_audit_events" ^? key "inputSchema" . key "properties" . key "before" . key "format" . _String `shouldBe` Just "date-time"
+      -- Composite tools get the same schema treatment as OpenAPI ones.
+      tool "find_error_patterns" ^? key "inputSchema" . key "properties" . key "limit" . key "default" . _Integer `shouldBe` Just 20
+      tool "get_dashboard_data" ^? key "outputSchema" . cosmos . key "RenderedWidget" . key "properties" . key "rows" . key "description" . _String `shouldSatisfy` maybe False ("epoch seconds" `T.isInfixOf`)
+      [name | t <- tools, let name = t ^. key "name" . _String, t ^? key "annotations" . key "destructiveHint" == Just (AE.Bool True), null (T.splitOn "_" name `List.intersect` ["delete", "remove"])]
+        `shouldBe` ["apply_dashboard", "apply_monitor", "bulk_dashboards", "bulk_monitors", "bulk_teams", "deactivate_api_key", "patch_dashboard", "patch_member", "patch_monitor", "patch_project", "patch_team", "reorder_dashboard_widgets", "update_dashboard", "update_monitor", "update_team", "upsert_dashboard_widget"]
+      -- OpenAI's tool review flags writes that reach outside Monoscope unless openWorldHint says so.
+      [t ^. key "name" . _String | t <- tools, t ^? key "annotations" . key "openWorldHint" == Just (AE.Bool True)]
+        `shouldBe` ["apply_monitor", "create_monitor", "create_share_link", "patch_monitor", "request_review", "update_monitor"]
+      -- Discovery: any GET but a client's event-stream probe gets setup steps (directory crawlers send no
+      -- text/html: setupPage_crawlerWithoutAccept_got405); the card and catalog point at the endpoint.
+      forM_ @[] [[("Accept", "text/html")], [], [("Accept", "*/*")]] \accept -> do
+        setup <- request app H.methodGet "/api/v1/mcp" accept ""
+        (status setup, Auth.mcpResource host Nothing `T.isInfixOf` decodeUtf8 (WT.simpleBody setup)) `shouldBe` (200, True)
+      status <$> request app H.methodGet "/api/v1/mcp" [("Accept", "text/event-stream"), bearer apiKey] "" `shouldReturn` 405
+      card <- AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet "/api/v1/mcp/server-card" [] ""
+      (card ^? _Just . key "name" . _String, card ^? _Just . key "remotes" . nth 0 . key "url" . _String) `shouldBe` (Just "com.monoscopehq/mcp", Just (Auth.mcpResource host Nothing))
+      catalog <- AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet "/.well-known/ai-catalog.json" [] ""
+      catalog ^? _Just . key "entries" . nth 0 . key "url" . _String `shouldBe` Just (Auth.mcpResource host Nothing <> "/server-card")
+
+    it "MCP OAuth: discovery, registration, consent, PKCE exchange, audience, refresh rotation, revocation" \tr -> do
+      let app = topAppWithHTTP (runHTTPGolden "./test/golden/") tr
+          host = tr.trATCtx.config.hostUrl
+          issuer = T.dropWhileEnd (== '/') host
+          getJson p = AE.decode @AE.Value . WT.simpleBody <$> request app H.methodGet p [] ""
+          mcpList hs = status <$> request app H.methodPost "/api/v1/mcp" (json : hs) (AE.encode $ rpc "tools/list" [])
+          formPost p fields = request app H.methodPost p [(H.hContentType, "application/x-www-form-urlencoded")] (toLazy $ H.renderSimpleQuery False fields) <&> \r -> (status r, fromMaybe AE.Null $ AE.decode @AE.Value (WT.simpleBody r))
+      -- The 401 names the resource metadata, which names this host as the issuer whose metadata promises PKCE and iss.
+      unauth <- request app H.methodPost "/api/v1/mcp" [json] (AE.encode $ rpc "tools/list" [])
+      List.lookup "WWW-Authenticate" (WT.simpleHeaders unauth) `shouldBe` Just (encodeUtf8 $ "Bearer resource_metadata=\"" <> Auth.mcpResourceMetadata host Nothing <> "\", scope=\"mcp\"")
+      prm <- getJson "/.well-known/oauth-protected-resource/api/v1/mcp"
+      (prm ^? _Just . key "resource" . _String, prm ^.. _Just . key "authorization_servers" . _Array . traverse . _String) `shouldBe` (Just (Auth.mcpResource host Nothing), [issuer])
+      asm <- getJson "/.well-known/oauth-authorization-server"
+      (asm ^? _Just . key "issuer" . _String, asm ^.. _Just . key "code_challenge_methods_supported" . _Array . traverse . _String, asm ^? _Just . key "authorization_response_iss_parameter_supported") `shouldBe` (Just issuer, ["S256"], Just (AE.Bool True))
+      -- Dynamic registration refuses redirects a browser could be bounced through.
+      let register uris = request app H.methodPost "/oauth/register" [json] (AE.encode $ AE.object ["client_name" AE..= ("Claude" :: Text), "redirect_uris" AE..= (uris :: [Text])])
+      for_ @[] ["http://evil.test/cb", "HTTP://evil.test/cb", "JavaScript:alert(1)"] \uri -> status <$> register [uri] `shouldReturn` 400
+      registered <- register ["https://claude.ai/api/mcp/auth_callback"]
+      status registered `shouldBe` 201
+      cid <- maybe (fail "no client_id") pure $ AE.decode @AE.Value (WT.simpleBody registered) ^? _Just . key "client_id" . _String
+      let callback = "https://claude.ai/api/mcp/auth_callback"
+          verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+          challenge = Just "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+          authReq = authReqOf cid
+          authReqOf client redirect pkce = OAuth.AuthorizeRequest (Just "code") (Just client) (Just redirect) (Just "st8") pkce (Just "S256") (Just "mcp") (Just $ Auth.mcpResource host Nothing)
+          consentPage redirect = authorizePage $ authReq redirect challenge
+          authorizePage req = renderT . getResponse <$> runAuthHandler tr (OAuth.authorizeH req)
+          decide pkce d =
+            runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback pkce) <> Form.toForm ([("project_id", testPid.toText), ("decision", d)] :: [(Text, Text)])) <&> \h -> case lookupResponseHeader @"Location" h of
+              Header l -> l
+              _ -> ""
+          param k url = join $ List.lookup k $ H.parseQueryText $ encodeUtf8 $ T.drop 1 $ T.dropWhile (/= '?') url
+      consentPage callback >>= (`shouldContainAll` ["Claude", "https://claude.ai.", "name=\"project_id\"", testPid.toText, "Use self-hosted", "name=\"instance_url\""])
+      -- An unregistered redirect is an error page, never a redirect: no open redirect.
+      consentPage "https://evil.test/cb" >>= (`shouldContainAll` ["does not match"])
+      -- consentDestination_namesTheScheme: an app's own scheme read like a website's host.
+      app' <- register ["cursor://anysphere.cursor-mcp/oauth/callback"]
+      appCid <- maybe (fail "no client_id") pure $ AE.decode @AE.Value (WT.simpleBody app') ^? _Just . key "client_id" . _String
+      authorizePage (authReqOf appCid "cursor://anysphere.cursor-mcp/oauth/callback" challenge) >>= (`shouldContainAll` ["cursor://anysphere.cursor-mcp", "app on this device"])
+      -- A redirect stored before its scheme was refused is refused when used.
+      dbExec tr [sql|UPDATE users.oauth_clients SET redirect_uris = '{JavaScript:alert(1)}' WHERE client_id = ?::uuid|] (Only appCid)
+      authorizePage (authReqOf appCid "JavaScript:alert(1)" challenge) >>= (`shouldContainAll` ["does not match"])
+      -- Anyone may register a client, so opening a malformed request stays here; the member may follow the link back.
+      malformed <- authorizePage $ authReq callback Nothing
+      malformed `shouldContainAll` ["PKCE is required", "href=\"https://claude.ai/api/mcp/auth_callback?error=invalid_request&amp;", "Return to https://claude.ai"]
+      denied <- decide challenge "deny"
+      map (`param` denied) ["error", "state", "iss"] `shouldBe` [Just "access_denied", Just "st8", Just issuer]
+      noPkce <- decide Nothing "allow"
+      param "error" noPkce `shouldBe` Just "invalid_request"
+      allowed <- decide challenge "allow"
+      code <- maybe (fail $ "no code in " <> toString allowed) pure $ param "code" allowed
+      (param "iss" allowed, callback `T.isPrefixOf` allowed) `shouldBe` (Just issuer, True)
+      let exchange v = formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 code), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", v), ("resource", encodeUtf8 $ Auth.mcpResource host Nothing)]
+          mcpConnected = dbOne @_ @Bool tr [sql|SELECT EXISTS (SELECT 1 FROM projects.activation_milestones WHERE project_id = ? AND milestone = 'mcp_connected')|] (Only testPid)
+      fst <$> exchange "a-wrong-verifier-a-wrong-verifier-a-wrong-verifier" `shouldReturn` 400
+      mcpConnected `shouldReturn` False
+      (exchanged, tokens) <- exchange verifier
+      exchanged `shouldBe` 200
+      mcpConnected `shouldReturn` True
+      fst <$> exchange verifier `shouldReturn` 400
+      let tokenField k r = fromMaybe "" $ r ^? key k . _String
+          access = tokenField "access_token" tokens
+          refresh r = formPost "/oauth/token" [("grant_type", "refresh_token"), ("refresh_token", encodeUtf8 r), ("client_id", encodeUtf8 cid)]
+      -- The token speaks MCP as the member, and is no credential anywhere else (RFC 8707 audience).
+      mcpList [bearer access] `shouldReturn` 200
+      -- bearerScheme_caseInsensitive: ChatGPT sends "bearer"; RFC 6750 makes the scheme case-insensitive.
+      mcpList [("Authorization", encodeUtf8 $ "bearer " <> access)] `shouldReturn` 200
+      status <$> request app H.methodGet "/api/v1/schema" [bearer access] "" `shouldReturn` 401
+      -- Refresh rotates both secrets. A client that lost the answer asks again and hears the same one.
+      (refreshed, rotated) <- refresh (tokenField "refresh_token" tokens)
+      refreshed `shouldBe` 200
+      let secretsOf r = (tokenField "access_token" r, tokenField "refresh_token" r)
+      second secretsOf <$> refresh (tokenField "refresh_token" tokens) `shouldReturn` (200, secretsOf rotated)
+      let rotatedAccess = tokenField "access_token" rotated
+      mcpList [bearer rotatedAccess] `shouldReturn` 200
+      mcpList [bearer access] `shouldReturn` 401
+      -- refreshReuse_keepsGrant: past that minute, or once its successor is spent too, a spent token means two
+      -- holders, so the grant ends for both. Anything else presented as a refresh token ends nothing.
+      let connect = do
+            c <- decide challenge "allow" >>= maybe (fail "no code") pure . param "code"
+            snd <$> formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 c), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", verifier)]
+          next r = refresh (tokenField "refresh_token" r)
+          aged = dbExec tr [sql|UPDATE users.oauth_grants SET rotated_at = rotated_at - interval '2 minutes'|] ()
+          ended first' latest = do
+            next first' >>= (`shouldBe` 400) . fst
+            mcpList [bearer $ tokenField "access_token" latest] `shouldReturn` 401
+            fst <$> next latest `shouldReturn` 400
+      late <- connect
+      (_, lateNext) <- next late
+      aged
+      ended late lateNext
+      older <- connect
+      newest <- snd <$> (next older >>= next . snd)
+      for_ @[] ["msr_unknown", "msr_" <> T.replicate 64 "0", tokenField "access_token" newest] \stranger -> fst <$> refresh stranger `shouldReturn` 400
+      mcpList [bearer $ tokenField "access_token" newest] `shouldReturn` 200
+      ended older newest
+      mcpList [bearer rotatedAccess] `shouldReturn` 200
+      -- Revoking either token ends the grant's session.
+      fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 $ tokenField "refresh_token" rotated)] `shouldReturn` 200
+      mcpList [bearer rotatedAccess] `shouldReturn` 401
+
+      -- Self-hosted (#1337): the instance must be a public https origin answering /api/v1/me to the key
+      -- (test/golden serves selfhosted.example.com 200 and stale.example.com 404); a refusal re-renders
+      -- the page with the reason and never the key.
+      let selfHosted url secret =
+            Servant.runHandler
+              $ effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider
+              $ atAuthToBase tr.trSessAndHeader
+              $ OAuth.authorizePostH
+              $ Form.toForm (authReq callback challenge)
+              <> Form.toForm ([("project_id", "self_hosted"), ("instance_url", url), ("api_key", secret), ("decision", "allow")] :: [(Text, Text)])
+          refused url = selfHosted url "sk-self" <&> either (\e -> (Servant.errHTTPCode e, decodeUtf8 @Text (Servant.errBody e))) (const (0, ""))
+      forM_ @[] [("http://selfhosted.example.com", "https address"), ("https://10.0.0.8", "private or local"), ("https://[fd00::1]", "private or local"), ("https://stale.example.com", "v0.6.20 or later")] \(url, why) ->
+        refused url >>= \(st, page) -> (st, why `T.isInfixOf` page, url `T.isInfixOf` page, "sk-self" `T.isInfixOf` page) `shouldBe` (422, True, True, False)
+      relayCode <-
+        selfHosted "https://SelfHosted.example.com/" "sk-self" >>= \case
+          Right h | Header l <- lookupResponseHeader @"Location" h, Just c <- param "code" l -> pure c
+          other -> fail $ "no relay code: " <> show (void other)
+      (_, relayTokens) <- formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 relayCode), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", verifier)]
+      let relayAccess = tokenField "access_token" relayTokens
+      -- The key is sealed at rest, and the grant names no cloud project.
+      dbQuery tr [sql|SELECT project_id IS NULL, relay_url, relay_key NOT LIKE '%sk-self%' FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` [(True, "https://selfhosted.example.com" :: Text, True)]
+      -- The relay dials what 'tenantManager' vets; here every name resolves to the loopback fake instance,
+      -- over plain http since a test cannot present a trusted certificate (the stored origin is https-only).
+      (tenant, _, probe) <- Config.newProbeManagers (const $ Config.resolveHost "127.0.0.1") (const False)
+      seen <- newIORef []
+      instanceAnswer <- newIORef H.status200
+      let fakeInstance req respond = do
+            body <- Wai.strictRequestBody req
+            modifyIORef' seen ((Wai.rawPathInfo req, List.lookup "Authorization" (Wai.requestHeaders req), body) :)
+            answer <- readIORef instanceAnswer
+            respond $ Wai.responseLBS answer [(H.hContentType, "application/json"), ("Mcp-Session-Id", "sess-1"), ("Set-Cookie", "instance=1"), ("Cache-Control", "public, max-age=600")] "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}"
+          server = Server.mkServer tr.trLogger tr.trATCtx{tenantManager = tenant} tr.trTracerProvider
+      Warp.testWithApplication (pure fakeInstance) \port -> do
+        dbExec tr [sql|UPDATE users.oauth_grants SET relay_url = ? WHERE relay_url IS NOT NULL|] (Only $ "http://instance.test:" <> show @Text port)
+        let relayed = request server H.methodPost "/api/v1/mcp" [json, bearer relayAccess] (AE.encode $ rpc "tools/list" [])
+        r <- relayed
+        (status r, WT.simpleBody r, List.lookup "Mcp-Session-Id" (WT.simpleHeaders r), List.lookup "Set-Cookie" (WT.simpleHeaders r), List.lookup "Cache-Control" (WT.simpleHeaders r))
+          `shouldBe` (200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"from\":\"instance\"}}", Just "sess-1", Nothing, Just "private, no-store")
+        readIORef seen `shouldReturn` [("/api/v1/mcp", Just "Bearer sk-self", AE.encode $ rpc "tools/list" [])]
+        -- Only the MCP endpoint is relayed, and the token is no cloud credential.
+        status <$> request server H.methodGet "/api/v1/schema" [bearer relayAccess] "" `shouldReturn` 401
+        -- An oversized request is refused before it is read or sent.
+        status <$> WT.runSession (WT.request (WT.setPath Wai.defaultRequest{Wai.requestMethod = H.methodPost, Wai.requestHeaders = [json, bearer relayAccess], Wai.requestBodyLength = Wai.KnownLength 1_100_000} "/api/v1/mcp")) server `shouldReturn` 413
+        length <$> readIORef seen `shouldReturn` 1
+        -- An instance refusing its key ends the grant: the client is challenged to authorize again.
+        writeIORef instanceAnswer H.status401
+        refusedKey <- relayed
+        (status refusedKey, isJust $ List.lookup "WWW-Authenticate" (WT.simpleHeaders refusedKey)) `shouldBe` (401, True)
+        dbOne tr [sql|SELECT count(*) FROM users.oauth_grants WHERE relay_url IS NOT NULL|] () `shouldReturn` (0 :: Int)
+        status <$> relayed `shouldReturn` 401
+        length <$> readIORef seen `shouldReturn` 2
+      -- connectRelay_buffersWholeAnswer: only the status of the instance's /api/v1/me matters, so little of its body is read.
+      answered <- newIORef 0
+      Warp.testWithApplication (pure \_ respond -> respond $ Wai.responseLBS H.status200 [] $ LBS.replicate 5_000_000 120) \port -> do
+        let http :: forall x es. IOE :> es => Eff (HTTP ': es) x -> Eff es x
+            http = interpret \_ -> \case
+              GetWith opts _ -> liftIO do
+                r <- Wreq.getWith opts $ "http://instance.test:" <> show port <> "/api/v1/me"
+                r <$ writeIORef answered (LBS.length $ r ^. Wreq.responseBody)
+              _ -> error "unexpected request"
+        connected <-
+          Servant.runHandler
+            $ effToServantHandlerTestHTTP http tr.trTestClock tr.trUUIDRef tr.trATCtx{tenantManager = tenant, probeManager = probe} tr.trLogger tr.trTracerProvider
+            $ atAuthToBase tr.trSessAndHeader
+            $ OAuth.authorizePostH
+            $ Form.toForm (authReq callback challenge)
+            <> Form.toForm ([("project_id", "self_hosted"), ("instance_url", "https://instance.example.com"), ("api_key", "sk-self"), ("decision", "allow")] :: [(Text, Text)])
+        isRight connected `shouldBe` True
+      readIORef answered >>= (`shouldSatisfy` \n -> n > 0 && n <= 1_048_576)
+
     it "MCP JSON-RPC: initialize, tools/list, tool results as isError not RPC errors, POST bodies forwarded, notifications null" \tr -> do
       let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
           app = genericServeTWithContext (effToServantHandlerTest tr.trTestClock tr.trUUIDRef tr.trATCtx tr.trLogger tr.trTracerProvider) (apiV1Server (Authenticated testPid)) Servant.EmptyContext
-          via a = toBaseServantResponse tr . MCP.handleJsonRpc reg a testPid
+          via a = toBaseServantResponse tr . handleJsonRpc reg (open a) testPid
           -- Protocol and composite-toolCall paths must never reach the REST app.
           send = via (error "REST app invoked unexpectedly")
           isError r = r ^? key "result" . key "isError"
@@ -550,10 +995,18 @@ spec = describe "API v1" do
       -- mcpQueryArg_longKql_refusedBeforeTheApp: a tool's KQL reached the REST app unbounded.
       long <- send (toolCall "query_metrics" ["query" AE..= T.replicate 4001 "a"])
       long ^.. key "result" . key "content" . _Array . traverse . key "text" . _String `shouldBe` ["Query is 4001 characters; the limit is 4000."]
-      send (rpc "notifications/initialized" []) `shouldReturn` AE.Null
+      send (AE.object ["jsonrpc" AE..= ("2.0" :: Text), "method" AE..= ("notifications/initialized" :: Text)]) `shouldReturn` AE.Null
       teamHandle <- ("body-test-" <>) . UUID.toText <$> UUIDV4.nextRandom
       created <- via app (toolCall "create_team" ["body" AE..= AE.object ["name" AE..= teamHandle, "handle" AE..= teamHandle]])
       (isError created, created ^? key "result" . key "structuredContent" . key "summary" . key "handle" . _String) `shouldBe` (Just (AE.Bool False), Just teamHandle)
+      -- listAndNoContent_structuredObjects: list results came back as a bare array and deletes as
+      -- nothing, so neither had an outputSchema and a list's structuredContent was not an object.
+      let outputOf n = [t ^? key "outputSchema" | t <- tools, t ^? key "name" . _String == Just n]
+      (outputOf "list_teams" ^.. traverse . _Just . key "properties" . key "items" . key "type" . _Array . traverse . _String, outputOf "delete_team" ^.. traverse . _Just . key "properties" . key "ok" . key "type" . _String) `shouldBe` (["array", "null"], ["boolean"])
+      listed <- via app (toolCall "list_teams" [])
+      teamHandle `elem` (listed ^.. key "result" . key "structuredContent" . key "items" . _Array . traverse . key "handle" . _String) `shouldBe` True
+      deleted <- via app (toolCall "delete_team" ["team_id" AE..= (created ^? key "result" . key "structuredContent" . key "summary" . key "id" . _String)])
+      (deleted ^? key "result" . key "structuredContent", deleted ^.. key "result" . key "content" . _Array . traverse . key "text" . _String) `shouldBe` (Just (AE.object ["ok" AE..= True]), ["OK"])
 
     let specJson = AE.toJSON apiV1OpenApiSpec
     let reg = MCP.allTools apiV1OpenApiSpec (\pid tz input -> pure $ Right $ AE.object ["query" AE..= input, "project_id" AE..= pid, "timezone" AE..= tz])
@@ -574,7 +1027,7 @@ spec = describe "API v1" do
           rpcCall (AE.object ["name" AE..= (name :: Text), "arguments" AE..= args])
 
     it "returns an empty dashboard's title and widget list" $ \tr -> do
-      created <- toBaseServantResponse tr $ ApiH.apiDashboardCreate ApiT.ApiKeyPrincipal testPid ApiT.DashboardInput{ApiT.title = "empty dashboard", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
+      created <- toBaseServantResponse tr $ ApiH.apiDashboardCreate keyActor testPid ApiT.DashboardInput{ApiT.title = "empty dashboard", ApiT.tags = Nothing, ApiT.teams = Nothing, ApiT.filePath = Nothing, ApiT.schema = Nothing}
       rendered <- toBaseServantResponse tr $ DashPage.apiDashboardData testPid created.summary.id Nothing Nothing (Just "1h") Nothing Nothing []
       rendered.id `shouldBe` created.summary.id
       rendered.title `shouldBe` "empty dashboard"
@@ -622,7 +1075,7 @@ spec = describe "API v1" do
 
     it "toolsList_bodySchemaIncludesReferencedApiFields" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           body name = do
             input <- find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "inputSchema")
@@ -648,7 +1101,7 @@ spec = describe "API v1" do
 
     it "tools/list derives read hints from operation policy, including POST queries and privileged reads" $ \tr -> do
       let req = AE.object ["jsonrpc" AE..= ("2.0" :: Text), "id" AE..= (1 :: Int), "method" AE..= ("tools/list" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       let tools = resp ^.. key "result" . key "tools" . _Array . traverse
           hint name = find (\tool -> (tool ^? key "name" . _String) == Just name) tools >>= (^? key "annotations" . key "readOnlyHint")
       for_ ([("search_events", True), ("get_api_key", True), ("analyze_issue", True), ("create_monitor", False), ("delete_dashboard", False)] :: [(Text, Bool)]) $ \(name, readOnly) ->
@@ -669,18 +1122,18 @@ spec = describe "API v1" do
           VALUES (#{testPid}, 'checkout.old', 'GAUGE', 'ms', 'old metric', 'checkout', 'test', '{}', #{oldTime}, #{oldTime}, #{oldTime}, #{oldTime})|]
       resp <-
         toBaseServantResponse tr
-          $ MCP.handleJsonRpc
+          $ handleJsonRpc
             reg
-            (buildTestApp tr testPid)
+            (open $ buildTestApp tr testPid)
             testPid
             (rpcCallNamed "list_metrics" $ AE.object ["service" AE..= ("checkout" :: Text), "limit" AE..= (1 :: Int)])
       (resp ^? key "result" . key "isError") `shouldBe` Just (AE.Bool False)
       (resp ^? key "result" . key "structuredContent" . key "metrics" . _Array . ix 0 . key "metricName" . _String) `shouldBe` Just "checkout.duration"
       inactive <-
         toBaseServantResponse tr
-          $ MCP.handleJsonRpc
+          $ handleJsonRpc
             reg
-            (buildTestApp tr testPid)
+            (open $ buildTestApp tr testPid)
             testPid
             (rpcCallNamed "list_metrics" $ AE.object ["service" AE..= ("checkout" :: Text), "active" AE..= False])
       (inactive ^? key "result" . key "structuredContent" . key "active") `shouldBe` Just (AE.Bool False)
@@ -688,7 +1141,7 @@ spec = describe "API v1" do
 
     it "tools/call search_events_nl passes project and timezone to the registered translator" $ \tr -> do
       let req = rpcCallNamed "search_events_nl" $ AE.object ["input" AE..= ("checkout errors" :: Text), "timezone" AE..= ("Europe/Berlin" :: Text)]
-      resp <- toBaseServantResponse tr (MCP.handleJsonRpc reg dummyApp testPid req)
+      resp <- toBaseServantResponse tr (handleJsonRpc reg (open dummyApp) testPid req)
       (resp ^? key "result" . key "structuredContent" . key "project_id") `shouldBe` Just (AE.toJSON testPid)
       (resp ^? key "result" . key "structuredContent" . key "query") `shouldBe` Just (AE.String "checkout errors")
       (resp ^? key "result" . key "structuredContent" . key "timezone") `shouldBe` Just (AE.String "Europe/Berlin")

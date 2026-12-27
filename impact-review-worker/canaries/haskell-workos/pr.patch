@@ -1,0 +1,12 @@
+diff --git a/app/Main.hs b/app/Main.hs
+--- a/app/Main.hs
++++ b/app/Main.hs
+@@ -37,7 +37,7 @@
+         signedIn = any (\sid -> ("sid=" <> sid) `B.isInfixOf` cookie) known
+     respond $
+       if signedIn
+-        then html status200 "<title>Canary</title><main style=\"width:600px\"><h1>Orders</h1><p>Signed in as Proof User</p></main>"
++        then html status200 "<title>Canary</title><main style=\"width:600px\"><h1>Recent orders</h1><p>Signed in as Proof User</p></main>"
+         else html status404 "<title>Not found</title><main style=\"width:600px\"><p>Looks like this page took a wrong turn.</p></main>"
+   where
+     redirect to = responseLBS status302 [(hLocation, to)] ""

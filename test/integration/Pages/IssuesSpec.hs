@@ -11,6 +11,8 @@ import Data.UUID qualified as DataUUID
 import Data.UUID.V4 qualified as UUID
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PGS
+import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
+import Effectful.Reader.Static qualified as Reader
 import Hasql.Interpolate qualified as HI
 import Lucid (toHtml)
 import Models.Apis.ApiChanges qualified as ApiChanges
@@ -19,20 +21,26 @@ import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogPatterns qualified as LogPatterns
 import Models.Apis.Monitors qualified as Monitors
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..))
 import Pages.Issues qualified as IssuesPage
+import Pages.Projects qualified as ProjectsPage
 import Pages.Telemetry qualified as Trace
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.TimePicker (TimePicker (..))
+import Pkg.Git qualified as Git
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Pkg.TestUtils
+import Pkg.Tickets qualified as Tickets
 import Relude.Unsafe qualified as Unsafe
 import Servant qualified
 import Servant.API (ResponseHeader (..), lookupResponseHeader)
 import System.Config (AuthContext (..), EnvConfig (..))
+import System.Config qualified as Config
+import System.Types (ATBackgroundCtx)
 import Web.ApiHandlers qualified as ApiH
 import Web.ApiTypes qualified as ApiT
 
@@ -72,6 +80,17 @@ spec = around withTestResources $ describe "Issues" do
     (i2, d2) <- driftIssue
     (hasField "password" d2.newFields, hasField "username" d2.modifiedFields, hasField "password" d2.modifiedFields, i2.id == i0.id, i2.critical, i2.severity) `shouldBe` (True, True, False, True, False, Issues.Warning)
     current <- detail tr i2.id
+    -- issueFields_repeatedAdditions_frozeThePage: another server records a known field as added again, with 60 new ones.
+    dbExec
+      tr
+      [sql| UPDATE apis.anomalies SET field_evidence = field_evidence || (
+              SELECT jsonb_agg(jsonb_set(jsonb_set(field_evidence->0, '{path}', to_jsonb(path)), '{before}', 'null'))
+              FROM unnest(ARRAY[field_evidence->0->>'path'] || ARRAY(SELECT 'extra_' || n FROM generate_series(1, 60) n)) path)
+            WHERE project_id=? AND target_hash IN ? AND cardinality(modified_fields)>0 AND jsonb_array_length(field_evidence)>0 |]
+      (testPid, PGS.In $ V.toList d2.anomalyHashes)
+    repeated <- renderT <$> detail tr i2.id
+    let fieldRows = T.count "<th scope=\"row\"" . renderT
+    (T.count "<th scope=\"row\"" repeated - fieldRows current, T.isInfixOf "more fields" repeated, T.isInfixOf "more fields" (renderT current)) `shouldBe` (60, True, False)
     -- Legacy rows captured no field evidence; NULL evidence (checked last) must not hide the issue either.
     dbExec tr [sql| UPDATE apis.anomalies SET field_evidence='[]', created_at=CASE WHEN cardinality(modified_fields)=0 THEN '2026-01-01'::timestamptz ELSE '2026-01-02'::timestamptz END WHERE project_id=? AND target_hash IN ? |] (testPid, PGS.In $ V.toList d2.anomalyHashes)
     legacy <- detail tr i2.id
@@ -86,18 +105,210 @@ spec = around withTestResources $ describe "Issues" do
     goldenHtml "issue-list-api-change-groups" do grouped; singleton
 
     -- Detail resolves the originating trace and honours relative and absolute ranges on both routes.
+    -- Read after the page: other shards write to this project too, and a trace the page found must be in here.
+    shownTrace <- fmap fst . (.traceRef) <$> detailView tr iid
     endpointTraces <- map fromOnly <$> telemetryDbQuery tr [sql| SELECT DISTINCT context___trace_id FROM otel_logs_and_spans WHERE project_id=? AND attributes___url___path='/' AND context___trace_id IS NOT NULL |] (Only testPid)
-    fmap fst . (.traceRef) <$> detailView tr iid >>= (`shouldSatisfy` maybe False (`elem` endpointTraces))
+    shownTrace `shouldSatisfy` maybe False (`elem` endpointTraces)
     hashed <- viewOf tr $ IssuesPage.issueDetailHashGetH testPid i0.targetHash Nothing (Just "14D") Nothing Nothing Nothing
     hashed.tp.since `shouldBe` Just "14D"
     let (from, to) = ("2026-09-02T06:04:43Z", "2026-09-02T10:04:43Z")
     absolute <-
-      forM [IssuesPage.issueDetailGetH testPid i0.id, IssuesPage.issueDetailHashGetH testPid i0.targetHash] \h ->
+      forM [\a b c d e -> IssuesPage.issueDetailGetH testPid i0.id a b c d e Nothing, IssuesPage.issueDetailHashGetH testPid i0.targetHash] \h ->
         viewOf tr (h Nothing Nothing (Just from) (Just to) Nothing)
     map (\v -> (v.tp.from, v.tp.to, v.isFirst)) absolute `shouldBe` replicate 2 (Just from, Just to, False)
     dbExec tr [sql| UPDATE apis.anomalies SET field_evidence='null'::jsonb WHERE project_id=? |] (Only testPid)
     unavailable <- detail tr i2.id
     goldenHtml "issue-api-change-evidence" do toHtml current; toHtml legacy; toHtml unavailable
+
+  it "signals: grouped by the finding they became, noise set apart; the Inbox leads with what is happening now" \tr -> do
+    let ago mins = addUTCTime (negate $ mins * 60) frozenTime
+        seed ty h = seedIssue tr (issueSeed ty h)
+        episode iid source start endM = dbExec tr [sql| INSERT INTO apis.incident_episodes (project_id, source_kind, source_id, issue_id, phase, started_at, last_event_at, closed_at) VALUES (?, 'monitor', ?, ?, ?, ?, ?, ?) |] (testPid, source :: DataUUID.UUID, iid, maybe "active" (const "recovered") endM :: Text, start, fromMaybe start endM, endM)
+        verdicts since = do
+          PageCtx _ page <- call tr $ IssuesPage.issueSignalsGetH testPid since
+          pure (page, [(s.issue.id, (Issues.signalVerdict s.issue.issueType s.evidence.firing s.evidence.recoveries s.evidence.longestAlertSecs s.evidence.markedSpam, s.evidence.events)) | s <- page.found.signals])
+    [flappy, outage, slow, err, dup, change] <- zipWithM seed [Issues.QueryAlert, Issues.QueryAlert, Issues.Performance, Issues.RuntimeException, Issues.RuntimeException, Issues.ApiChange] ["sig-flap", "sig-outage", "sig-slow", "sig-err", "sig-dup", "sig-change"]
+    [flapSource, outageSource] <- replicateM 2 UUID.nextRandom
+    for_ [600, 500, 400] \m -> episode flappy flapSource (ago m) (Just $ ago $ m - 6)
+    episode outage outageSource (ago 300) (Just $ ago 100)
+    episode outage outageSource (ago 30) Nothing
+    Just (kept, [folded]) <- runQueryEffect tr $ mapMaybeM (Issues.selectIssueById testPid) [err, dup] >>= Issues.mergeIssues testPid Nothing Nothing
+    dbExec tr [sql| INSERT INTO apis.issue_activity_log (issue_id, event, created_at, metadata) VALUES (?, 'acknowledged', ?, '{"reason": "scanner_probe"}') |] (change, ago 5)
+    (page, became) <- verdicts Nothing
+    [snd <$> find ((== i) . fst) became | i <- [flappy, outage, slow, kept.id, folded, change]] `shouldBe` [Just (Issues.SignalFlapping, 3), Just (Issues.SignalIssue, 2), Just (Issues.SignalImprovement, 1), Just (Issues.SignalIssue, 2), Nothing, Nothing]
+    renderT page `shouldContainAll` ["Noise: flapping", "Recovered by itself 3 times, longest 6.0 min", "Firing now", "2 issues merged", "Improvement #", "8 signals: 2 issues, 1 improvement, 1 noise", "1 endpoint change filtered automatically (from scanners)"]
+    -- A stale critical issue ranks below a firing monitor and anything active today.
+    dbExec tr [sql| UPDATE apis.issues SET critical = TRUE, severity = 'critical', created_at = ?, updated_at = ? WHERE id = ? |] (ago 100000, ago 100000, slow)
+    order <- filter (`elem` [outage, slow, kept.id]) . map issueIdOf <$> listRows tr "Inbox" []
+    order `shouldBe` [outage, kept.id, slow]
+
+  it "signals: a new service version is a deployment, linked to the issues first seen after it" \tr -> do
+    pid <- createTestProject tr "deploy-signals"
+    apiKey <- createTestAPIKey tr pid "deploy-key"
+    let ago mins = addUTCTime (negate $ mins * 60) frozenTime
+        report service version mins = ingestTraceWithExceptionAttrs tr apiKey ([], [("service.name", service), ("service.version", version), ("deployment.environment.name", "production")], []) "GET /pay" "E" "m" "s" (ago mins)
+        sha = T.replicate 40 "a"
+        deployedBy runAt = do
+          runTestBg frozenTime tr $ BackgroundJobs.recordDeployments runAt
+          PageCtx _ page <- call tr $ IssuesPage.issueSignalsGetH pid Nothing
+          pure (page, [(d.version, V.toList d.services, V.toList d.issueIds) | d <- page.found.deployments])
+    for_ ["pay", "cart"] \service -> report service "v1" 200 >> report service sha 50
+    -- Components sharing one service name, all first seen in the same scan.
+    report "infra" "13.1.0" 100 >> report "infra" "3.7.0" 50
+    for_ ["b1", "b2", "b3", "b4", "b5", "b6"] \build -> report "mobile" build 40
+    let failing h service mins = seedIssue tr (issueSeed Issues.RuntimeException h){pid, service = Just service, at = ago mins}
+    linked <- failing "dep-after" "pay" 38
+    failing "dep-before" "pay" 70 >> void (failing "dep-other" "ads" 38)
+    flushTelemetry tr
+    -- The first version of a service is where recording began, not a deployment.
+    snd <$> deployedBy (ago 150) `shouldReturn` []
+    (page, shipped) <- deployedBy frozenTime
+    shipped `shouldBe` [(sha, ["cart", "pay"], [linked])]
+    renderT page `shouldContainAll` ["Deployed aaaaaaa<", "cart, pay · production", "New within an hour", "12.0 min after aaaaaaa deployed", "1 deployment"]
+
+  it "tickets: one per issue in the connected tracker, with the fix pull request on it" \tr -> do
+    [a, b, c, d] <- forM ["ticket-a", "ticket-b", "ticket-c", "ticket-d"] $ seedIssue tr . issueSeed Issues.RuntimeException
+    linearUp <- newIORef True
+    linearState <- newIORef ("started" :: Text)
+    issuesPermission <- newIORef ("read" :: Text)
+    githubVisibility <- newIORef ("private" :: Text)
+    let secret = "lin_api_fixture" :: Text
+        prUrl = "https://github.com/acme/shop/pull/7" :: Text
+        linearUrl = "https://linear.app/acme/issue/ENG-1" :: Text
+        -- One reply holding every field the Linear calls read, so each parses its own.
+        linearReply current up
+          | up = [aesonQQ|{"data": {"teams": {"nodes": [{"id": "00000000-0000-0000-0000-0000000000aa", "name": "Engineering"}]}, "issueCreate": {"issue": {"id": "lin-1", "url": #{linearUrl}}}, "attachmentCreate": {"success": true}, "issue": {"id": "lin-1", "url": #{linearUrl}, "state": {"type": #{current}}, "team": {"states": {"nodes": [{"id": "st-done-2", "type": "completed", "position": 5}, {"id": "st-done", "type": "completed", "position": 3}, {"id": "st-todo", "type": "unstarted", "position": 1}]}}}}}|]
+          | otherwise = [aesonQQ|{"errors": [{"message": "Authentication required", "extensions": {"code": "AUTHENTICATION_ERROR"}}]}|]
+        reply url
+          | "linear.app" `T.isInfixOf` url = linearReply <$> readIORef linearState <*> readIORef linearUp
+          | "/access_tokens" `T.isSuffixOf` url = pure [aesonQQ|{"token": "fixture-token", "expires_at": "2030-01-01T00:00:00Z"}|]
+          | "/app/installations/" `T.isInfixOf` url = readIORef issuesPermission <&> \level -> [aesonQQ|{"events": [], "permissions": {"issues": #{level}}}|]
+          | "/issues" `T.isSuffixOf` url = pure [aesonQQ|{"number": 42, "html_url": "https://github.com/acme/shop/issues/42"}|]
+          | "/comments" `T.isSuffixOf` url = pure [aesonQQ|{"id": 9}|]
+          | otherwise = readIORef githubVisibility <&> \visibility -> [aesonQQ|{"full_name": "acme/shop", "visibility": #{visibility}, "permissions": {"push": true}}|]
+        sending :: ATBackgroundCtx r -> IO ([(Text, Text)], r)
+        sending action = first (map (second $ decodeUtf8 . toStrict)) <$> runTestBgRecordingHTTP frozenTime tr (withHTTPResponses (\_ url -> Just . AE.encode <$> reply (toText url)) action)
+        file iid = fmap (.url) <$> Tickets.fileTicket testPid iid Nothing
+        fixed iid = sending $ BackgroundJobs.processBackgroundJob tr.trATCtx $ BackgroundJobs.FileFixTicket testPid iid "Draft fix PR #7" prUrl
+        linked iid = dbOne tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'linked' |] (Only iid) :: IO Int
+        -- Runs the updates queued so far, oldest first, and returns what each one sent.
+        updates = do
+          queued <- dbQuery @_ @(Int, Aeson BackgroundJobs.BgJobs, Bool) tr [sql| DELETE FROM background_jobs WHERE payload->>'tag' = 'UpdateTicket' RETURNING id, payload, run_at > ? |] (Only $ addUTCTime 300 frozenTime)
+          forM (sortOn (\(key, _, _) -> key) queued) \(_, Aeson job, waits) -> (waits,) . map snd . fst <$> sending (BackgroundJobs.processBackgroundJob tr.trATCtx job)
+        log' iid event = runQueryEffect tr $ Issues.logIssueActivity testPid iid event Nothing Nothing
+        feed iid = renderT <$> call tr (IssuesPage.issueActivityGetH testPid iid Nothing Nothing)
+
+    -- Text a sender chose must reach the tracker as text: no live mention, link or image.
+    dbExec tr [sql| UPDATE apis.issues SET service = '@acme/oncall [docs](https://example.com/docs)', recommended_action = E'![chart](https://example.com/c.png)\nRestart it' WHERE id IN ? |] (Only $ PGS.In ([b, d] :: [Issues.IssueId]))
+    let inert sent = do
+          T.concat (map snd sent) `shouldContainAll` ["＠acme/oncall", "\\nRestart it", "[Open in Monoscope](http"]
+          for_ ["@acme/oncall", "](https://example.com"] \live -> T.concat (map snd sent) `shouldNotSatisfy` T.isInfixOf live
+
+    -- Without a tracker nothing is sent, by hand or by a published fix.
+    (void <$> call tr (IssuesPage.ticketPostH testPid a)) `shouldReturn` Left Tickets.NoTracker
+    fst <$> fixed a `shouldReturn` []
+    feed a >>= (`shouldSatisfy` T.isInfixOf "Connect Linear or GitHub Issues")
+
+    -- Linear: a key it refuses is not saved; a good one is stored sealed.
+    writeIORef linearUp False
+    snd <$> sending (void <$> Tickets.connectLinear testPid (Tickets.LinearForm secret "eng")) `shouldReturn` Left (Tickets.ProviderFailed Tickets.Linear "Authentication required")
+    isJust <$> runQueryEffect tr (Tickets.getTracker testPid) `shouldReturn` False
+    writeIORef linearUp True
+    (connected, _) <- sending $ Tickets.connectLinear testPid $ Tickets.LinearForm (secret <> " ") "eng"
+    map snd connected `shouldSatisfy` all (T.isInfixOf "\"ENG\"")
+    dbOne tr [sql| SELECT linear_key LIKE '%lin_api%' FROM projects.issue_trackers WHERE project_id = ? |] (Only testPid) `shouldReturn` False
+    feed a >>= (`shouldSatisfy` T.isInfixOf "Create ticket in Engineering")
+
+    -- A refused create leaves the issue free to try again, and a second click opens nothing.
+    writeIORef linearUp False
+    snd <$> sending (file a) `shouldReturn` Left (Tickets.ProviderFailed Tickets.Linear "Authentication required")
+    writeIORef linearUp True
+    (opened, first') <- sending $ file a
+    first' `shouldBe` Right linearUrl
+    map snd opened `shouldSatisfy` all (T.isInfixOf $ "/issues/" <> a.toText)
+    sending (file a) `shouldReturn` ([], Right linearUrl)
+    linked a `shouldReturn` 1
+    feed a >>= (`shouldNotSatisfy` T.isInfixOf "Create ticket in")
+
+    -- A published fix attaches to that ticket, and opens one for an issue that has none.
+    (attached, _) <- fixed a
+    map (T.isInfixOf "attachmentCreate" . snd) attached `shouldBe` [True]
+    (created, _) <- fixed b
+    map (\(_, body) -> (T.isInfixOf "issueCreate" body, T.isInfixOf prUrl body)) created `shouldBe` [(True, True), (False, True)]
+    inert created
+    linked b `shouldReturn` 1
+
+    -- The ticket hears where its issue stands. Opening it, a comment and a fix say nothing, and an
+    -- automatic change waits, then is dropped if another has replaced it.
+    void updates
+    void $ call tr $ IssuesPage.commentPostH testPid a (IssuesPage.CommentForm "looking")
+    void $ call tr $ IssuesPage.resolveIssueGetH testPid a
+    resolved <- updates
+    map fst resolved `shouldSatisfy` all not
+    concatMap snd resolved `shouldSatisfy` \sent -> length sent == 1 && all (\body -> all (`T.isInfixOf` body) ["commentCreate", "lin-1", "**Resolved** in Monoscope by"]) sent
+    log' a Issues.IERegressed >> log' a Issues.IEAutoResolved
+    updates >>= \case
+      [(True, []), (True, [body])] -> body `shouldSatisfy` T.isInfixOf "**Resolved** in Monoscope automatically"
+      other -> expectationFailure $ show other
+    log' c Issues.IEAutoResolved
+    updates `shouldReturn` []
+    -- A demo visitor's triage stays in the demo.
+    guest <- dbOne tr [sql| SELECT id FROM users.users WHERE email = ? |] (Only Projects.demoGuestEmail)
+    runQueryEffect tr $ Issues.logIssueActivity testPid a Issues.IEResolved (Just guest) Nothing
+    concatMap snd <$> updates `shouldReturn` []
+
+    -- A project can have its tickets close with their issue. Off by default, as the changes above show; the
+    -- state moves before the comment, and a ticket someone cancelled is left alone.
+    let closing enabled = call tr $ ProjectsPage.trackerSettingsH testPid $ Tickets.TrackerSettings $ guard enabled $> True
+        moves event = log' a event >> map (T.isInfixOf "commentCreate" &&& find (`elem` (["st-done", "st-todo"] :: [Text])) . T.splitOn "\"") . concatMap snd <$> updates
+    void $ closing True
+    moves Issues.IEResolved `shouldReturn` [(False, Nothing), (False, Just "st-done"), (True, Nothing)]
+    writeIORef linearState "completed"
+    -- issueMovedBackToTheInbox_reopensItsTicket: this is the event a person's undo records.
+    for_ @[] [Issues.IERegressed, Issues.IEUnarchived] \back -> moves back `shouldReturn` [(False, Nothing), (False, Just "st-todo"), (True, Nothing)]
+    writeIORef linearState "canceled"
+    moves Issues.IEResolved `shouldReturn` [(False, Nothing), (True, Nothing)]
+    void $ closing False
+    moves Issues.IEResolved `shouldReturn` [(True, Nothing)]
+
+    -- A claim another worker holds is refused, until it is old enough that the worker must have died.
+    let claim iid age = dbExec tr [sql| INSERT INTO apis.issue_tickets (issue_id, opened_in, claimed_at) VALUES (?, gen_random_uuid(), ?) |] (iid, addUTCTime (negate age) frozenTime)
+    claim c 30
+    sending (file c) `shouldReturn` ([], Left Tickets.FilingInProgress)
+    dbExec tr [sql| DELETE FROM apis.issue_tickets WHERE issue_id = ? |] (Only c)
+    claim c 300
+    snd <$> sending (file c) `shouldReturn` Right linearUrl
+
+    -- GitHub Issues: refused while the repository is public, then a ticket that names the fix.
+    void $ call tr $ ProjectsPage.trackerDisconnectH testPid
+    credential <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) testPid Git.GitHub Nothing "acme" Nothing (Just "ghp_fixture")
+    repository <- dbOne tr [sql| INSERT INTO projects.repositories (project_id, host, owner, repo, credential_id) SELECT project_id, host, 'acme', 'shop', id FROM projects.git_credentials WHERE project_id = ? AND account = 'acme' RETURNING id |] (Only testPid)
+    let connect = snd <$> sending (void <$> Tickets.connectGitHub testPid (Tickets.GitHubForm repository))
+    writeIORef githubVisibility "public"
+    connect `shouldReturn` Left Tickets.PublicRepository
+    writeIORef githubVisibility "private"
+    connect `shouldReturn` Right ()
+    (posted, githubTicket) <- sending $ file d
+    inert posted
+    githubTicket `shouldBe` Right "https://github.com/acme/shop/issues/42"
+    (commented, _) <- fixed d
+    [body | (url, body) <- commented, "/issues/42/comments" `T.isSuffixOf` url] `shouldSatisfy` \bodies -> length bodies == 1 && all (T.isInfixOf prUrl) bodies
+    log' d Issues.IEArchived
+    updates >>= \sent -> filter (T.isInfixOf "**Archived** in Monoscope") (concatMap snd sent) `shouldSatisfy` ((== 1) . length)
+    void $ closing True
+    log' d Issues.IEResolved
+    updates >>= \sent -> concatMap snd sent `shouldSatisfy` any (T.isInfixOf "\"state\":\"closed\"")
+    -- movedTracker_commentedOnAnotherReposIssue: the same number in a different repository is a different issue.
+    fst <$> fixed a `shouldReturn` []
+    dbExec tr [sql| UPDATE apis.issue_tickets SET opened_in = gen_random_uuid() WHERE issue_id = ? |] (Only d)
+    fst <$> fixed d `shouldReturn` []
+
+    -- A GitHub App installation must have been granted issue writes.
+    app <- githubApp tr
+    dbExec tr [sql| UPDATE projects.git_credentials SET installation_id = 42, access_token = NULL WHERE id = ? |] (Only ((.id) <$> credential))
+    for_ ([("read", Left Tickets.IssuesPermissionMissing), ("write", Right ())] :: [(Text, Either Tickets.TicketError ())]) \(granted, expected) -> do
+      writeIORef issuesPermission granted
+      snd <$> sending (Reader.local (\ctx -> ctx{Config.config = app}) $ void <$> Tickets.connectGitHub testPid (Tickets.GitHubForm repository)) `shouldReturn` expected
 
   it "detail renders each issue type from its typed view" \tr -> do
     let errorIssue :: Text -> Text -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO Issues.IssueId
@@ -119,7 +330,7 @@ spec = around withTestResources $ describe "Issues" do
     let spanTrace = "5d0e0000000000000000000000000001"
     ingestSpanLinked tr apiKey spanTrace "5d0e000000000001" Nothing "GET /checkout" [] frozenTime
     traced <- errorIssue "SyntaxError" "JSON parse failed" "at parse (a.js:1)" Nothing (Just spanTrace) (Just "checkout") Nothing
-    fmap fst . (.traceRef) <$> viewOf tr (IssuesPage.issueDetailGetH testPid traced (Just "true") Nothing Nothing Nothing Nothing) `shouldReturn` Just spanTrace
+    fmap fst . (.traceRef) <$> viewOf tr (IssuesPage.issueDetailGetH testPid traced (Just "true") Nothing Nothing Nothing Nothing Nothing) `shouldReturn` Just spanTrace
     let fetchTrace tr' t = call tr' $ Trace.traceH testPid t (Just frozenTime) Nothing Nothing (Just "true") Nothing
         starved = tr{trATCtx = (tr.trATCtx){config = (tr.trATCtx.config){traceViewTimeoutSecs = 0}}}
     fetchTrace tr spanTrace >>= \case Trace.TraceDetails{} -> pass; _ -> expectationFailure "default budget renders the trace"
@@ -150,6 +361,13 @@ spec = around withTestResources $ describe "Issues" do
 
     pages <- forM [java, go, noTrace, traced, alert, logPattern, spanSchema] (detail tr)
     goldenHtml "issue-detail-types" $ traverse_ toHtml pages
+
+    -- An API change stored before issues kept their source takes it from the learned schema.
+    let source = SchemaLearning.emptyScope{SchemaLearning.service = Just "orders-api", SchemaLearning.method = Just "PATCH", SchemaLearning.urlPath = Just "/orders/{id}", SchemaLearning.host = Just "shop.example"}
+    dbExec tr [sql| INSERT INTO apis.schema_template (template_hash, key_kind, fields) VALUES ('sourceless-template', 'http_endpoint', '{}') |] ()
+    dbExec tr [sql| INSERT INTO apis.schema_catalog (project_id, key_kind, key_hash, template_hash, scope, first_seen, last_seen) VALUES (?, 'http_endpoint', 'sourceless', 'sourceless-template', ?, ?, ?) |] (testPid, Aeson source, frozenTime, frozenTime)
+    void $ seedIssue tr (issueSeed Issues.ApiChange "sourceless"){payload = [aesonQQ|{ "endpoint_method": "UNKNOWN", "endpoint_path": "/", "endpoint_host": "Unknown", "anomaly_hashes": [], "shape_changes": [], "format_changes": [], "new_fields": [], "deleted_fields": [], "modified_fields": [] }|]}
+    (renderT <$> (listHtml =<< list tr "Inbox" Nothing (Just "100") Nothing [] ["api_change"])) >>= (`shouldContainAll` ["shop.example"])
 
     forM_ ([("status_code;badge-4xx", Nothing, "ERROR"), ("status_code;badge-5xx", Nothing, "ERROR"), ("status;badge-error⇒ERROR", Nothing, "ERROR"), ("status_code;badge-5xx", Just "warning", "WARN"), ("plain message", Nothing, "Unknown")] :: [(Text, Maybe Text, Text)]) \(patternText, level, chip) -> do
       let hash = patternText <> fold level
@@ -227,6 +445,24 @@ spec = around withTestResources $ describe "Issues" do
     runTestBg frozenTime tr (Issues.selectIssueViews testPid) >>= traverse_ (call tr . IssuesPage.deleteViewPostH testPid . (.id))
     saved `shouldReturn` []
 
+  it "httpRegressions_compareRatesAndLatencyWithoutCustomMonitors" \tr -> do
+    key <- createTestAPIKey tr testPid "http"
+    let traffic route ago total failures duration = forM_ ([1 .. total] :: [Int]) \i -> do
+          tid <- T.replace "-" "" . DataUUID.toText <$> UUID.nextRandom
+          let attrs = [mkAttr "http.route" route, mkAttr "http.request.method" "GET", mkAttr "http.response.status_code" (if i <= failures then "503" else "200")]
+          ingestSpanReq tr
+            . withSpanDuration duration
+            $ mkSpanRequest tid (T.take 16 tid) Nothing ("GET " <> route) [] Nothing attrs (mkResource key []) (addUTCTime (-ago) frozenTime)
+        detect = runTestBg frozenTime tr $ BackgroundJobs.detectPerformanceIssues testPid >> Issues.liveHighlights testPid
+    traffic "/checkout" 5400 50 0 100_000_000
+    traffic "/checkout" 600 50 15 600_000_000
+    traffic "/stable" 5400 50 5 100_000_000
+    traffic "/stable" 600 100 10 100_000_000
+    traffic "/new" 600 50 50 900_000_000
+    void $ eventually detect ((== 2) . length)
+    highlights <- detect
+    sort (map (.title) highlights) `shouldBe` ["5xx rate rose on test-service · GET /checkout", "p95 latency rose on test-service · GET /checkout"]
+
   -- Seeded through ingestion: CI's detectors read TimeFusion, which a Postgres INSERT never reaches.
   it "detectors open performance, frontend and feedback issues with their evidence" \tr -> do
     apiKey <- createTestAPIKey tr testPid "detector-key"
@@ -234,7 +470,7 @@ spec = around withTestResources $ describe "Issues" do
         span' (sid, parent, name, q, durNs, dt) = ingestSpanReq tr . withSpanDuration durNs $ mkSpanRequest "0e7f0000000000000000000000000001" sid parent name [] Nothing (mkAttr "db.system.name" "postgresql" : [mkAttr "db.query.text" q' | Just q' <- [q]]) (mkResource apiKey [mkAttr "service.name" "catalog"]) (at dt)
         click (name, sid, label, dt) = do
           spanId <- T.replace "-" "" . DataUUID.toText <$> UUID.nextRandom
-          ingestSpanLinked tr apiKey spanId spanId Nothing name [("session.id", sid), ("page.url", "https://shop.example.com/checkout"), ("monoscope.display.label", label), ("target.tag_name", "button"), ("target.id", "place-order")] (at dt)
+          ingestSpanLinked tr apiKey spanId spanId Nothing name [("session.id", sid), ("page.url", if name == "dead_click" then "javascript:void(0)" else "https://shop.example.com/checkout"), ("monoscope.display.label", label), ("target.tag_name", "button"), ("target.id", "place-order")] (at dt)
         feedback tid msg = ingestSpanLinked tr apiKey tid tid Nothing "user.feedback" [("feedback.message", msg), ("feedback.contact_email", "ada@example.com"), ("user.name", "Ada"), ("url.full", "https://shop.example.com/cart")] (at (-60))
         detect job ty = runTestBg frozenTime tr (job testPid) >> issuesOfType tr ty :: IO [(Issues.IssueId, Text)]
     span' ("1", Nothing, "GET /products", Nothing, 900_000_000, -60)
@@ -261,6 +497,9 @@ spec = around withTestResources $ describe "Issues" do
     map (T.takeWhile (/= ':') . snd) perf `shouldBe` ["N+1 Query", "Slow DB Query"]
     map snd frontend `shouldBe` ["Dead Click: Apply coupon", "Rage Click: Place order"]
     map snd fb `shouldBe` ["Feedback: The cart button does nothing"]
+    -- frontendIssue_nonWebPageUrl_isInert: the page address is telemetry, so it was linked whatever its scheme.
+    deadClick <- foldMap renderT <$> forM (map fst $ take 1 frontend) (detail tr)
+    (T.isInfixOf "javascript:void(0)" deadClick, T.isInfixOf "href=\"javascript:" deadClick) `shouldBe` (True, False)
     pages <- forM (map fst $ take 1 perf <> drop 1 frontend <> fb) (detail tr)
     goldenHtml "issue-detail-detected" $ traverse_ toHtml pages
 
@@ -286,14 +525,18 @@ spec = around withTestResources $ describe "Issues" do
             Header loc -> pure loc
             _ -> fail "no Location"
     void $ eventually (stepTo Telemetry.Older (IssuesPage.EventRef tc (at 0))) (T.isInfixOf tb)
-    stepTo Telemetry.Older (IssuesPage.EventRef ta (at (-600))) >>= (`shouldSatisfy` T.isInfixOf ta)
+    stepTo Telemetry.Older (IssuesPage.EventRef ta (at (-600))) >>= (`shouldSatisfy` \loc -> all (`T.isInfixOf` loc) [ta, "end=older"])
+    stepTo Telemetry.Newer (IssuesPage.EventRef ta (at (-600))) >>= (`shouldNotSatisfy` T.isInfixOf "end=")
+    -- issueStep_deadEndSaysSo: that click took 2s, changed nothing and said nothing.
+    oldest <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef ta (at (-600))) (Just Telemetry.Older))
+    map (`T.isInfixOf` oldest) ["No earlier event in the day before this one", "step?dir=older", "step?dir=newer"] `shouldBe` [True, False, True]
     -- A triage edit must not move a chosen event's window off the event.
     dbExec tr [sql| UPDATE apis.issues SET updated_at=? WHERE id=? |] (at 86400, iid)
-    chosen <- viewOf tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300)))
+    chosen <- viewOf tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))) Nothing
     (chosen.traceRef, chosen.tp.from, chosen.tp.to) `shouldBe` (Just (tb, at (-300)), Just "2024-12-31T21:55:00Z", Just "2025-01-01T01:55:00Z")
     -- issueActivity_timelineDoesNotWaitOnTheTrace: the journey reads the issue's trace, which took
     -- 42s on prod, and the comments and timeline sat behind it.
-    page <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))))
+    page <- renderT <$> call tr (IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing (Just $ IssuesPage.EventRef tb (at (-300))) Nothing)
     let tagWith marker = find (T.isInfixOf marker) (T.splitOn "<" page)
     (T.isInfixOf "trace_id" <$> tagWith "id=\"issue-activity\"", T.isInfixOf "trace_id" <$> tagWith "hx-select=\"#issue-journey\"") `shouldBe` (Just False, Just True)
 
@@ -402,11 +645,13 @@ spec = around withTestResources $ describe "Issues" do
       , void $ IssuesPage.saveViewPostH pid (IssuesPage.SaveViewForm "Mine" "q")
       , void $ IssuesPage.deleteViewPostH pid vid
       , void $ IssuesPage.commentPostH pid iid (IssuesPage.CommentForm "viewer note")
+      , void $ IssuesPage.ticketPostH pid iid
       , void $ IssuesPage.linkPostH pid iid (IssuesPage.LinkForm "https://github.com/acme/shop/issues/1" Nothing)
       ]
-      `shouldReturn` replicate 9 403
+      `shouldReturn` replicate 10 403
     -- Unassigned, the viewer's resolve is refused by the assignee rule.
     void $ httpStatus tr (void $ IssuesPage.resolveErrorPostH pid member False)
+    call tr (IssuesPage.reopenErrorPostH pid member) <&> void >>= (`shouldBe` Left IssuesPage.ResolveDenied)
     snapshot `shouldReturn` before
     -- Recording that the viewer opened the issue is a read, not a write.
     httpStatus tr (void $ IssuesPage.issueViewedPostH pid iid) `shouldReturn` 200
@@ -419,6 +664,21 @@ spec = around withTestResources $ describe "Issues" do
     expected <- getTestTime tr.trTestClock
     runHasqlEffect tr $ EHasql.interpExecute_ [HI.sql| UPDATE apis.error_patterns SET state = 'resolved' WHERE project_id = #{testPid} AND hash = #{errHash} |]
     dbQuery tr [sql| SELECT created_at FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'auto_resolved' |] (Only resolved) `shouldReturn` [Only expected]
+
+    -- resolvedError_canBeReopened: a mistaken resolve had no undo. Reopening twice records it once, and an
+    -- open error is left as it is.
+    errId <- dbOne @_ @DataUUID.UUID tr [sql| UPDATE apis.error_patterns SET resolved_in_release = '1.0', error_data = ? WHERE hash = ? RETURNING id |] ([aesonQQ|{"when":"2026-01-01T00:00:00Z","error_type":"T","root_error_type":"T","message":"m","root_error_message":"m","stack_trace":"","hash":"auto-resolve-hash","is_framework":false}|], errHash)
+    let reopen = either (fail . show) (pure . renderT) =<< call tr (IssuesPage.reopenErrorPostH testPid errId)
+        stored = dbQuery @_ @(Text, Maybe Text, Bool) tr [sql| SELECT state::text, resolved_in_release, resolved_at IS NULL FROM apis.error_patterns WHERE id = ? |] (Only errId)
+    control <- reopen
+    control `shouldSatisfy` T.isInfixOf "Resolve issue"
+    void reopen
+    stored `shouldReturn` [("ongoing", Nothing, True)]
+    dbOne @_ @Int tr [sql| SELECT count(*)::int FROM apis.issue_activity_log WHERE issue_id = ? AND event = 'reopened' |] (Only resolved) `shouldReturn` 1
+    dbExec tr [sql| UPDATE apis.error_patterns SET state = 'regressed' WHERE id = ? |] (Only errId)
+    void reopen
+    stored `shouldReturn` [("regressed", Nothing, True)]
+    dbExec tr [sql| UPDATE apis.error_patterns SET state = 'resolved' WHERE id = ? |] (Only errId)
 
     recent <- seedIssue tr (issueSeed Issues.RuntimeException "window-target"){at = expected}
     let window = map (\r -> (r.base.id, V.sum r.activityBuckets)) . fst <$> runHasqlEffect tr (Issues.selectIssues testPid Issues.PIssueL Issues.defIssueFilters{Issues.period = "24h", Issues.limit = 100})
@@ -448,7 +708,7 @@ spec = around withTestResources $ describe "Issues" do
     apiChangeIds tr = map fromOnly <$> dbQuery tr [sql| SELECT id FROM apis.issues WHERE project_id=? AND issue_type='api_change' ORDER BY created_at |] (Only testPid)
     issuesOfType tr ty = dbQuery @_ @(Issues.IssueId, Text) tr [sql| SELECT id, title FROM apis.issues WHERE project_id = ? AND issue_type = ? ORDER BY title |] (testPid, ty)
     inner = fmap \(PageCtx _ x) -> x
-    detail tr iid = inner $ call tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing Nothing
+    detail tr iid = inner $ call tr $ IssuesPage.issueDetailGetH testPid iid Nothing Nothing Nothing Nothing Nothing Nothing
     detailView tr = found . detail tr
     viewOf tr = found . inner . call tr
     found act =

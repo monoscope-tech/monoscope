@@ -61,6 +61,7 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `API_KEY_ENCRYPTION_SECRET_KEY` | Secret for API key encryption (min 32 chars) | - |
 | `MESSAGES_PER_PUBSUB_PULL_BATCH` | Batch size for message processing | 100 |
 | `ENABLE_BACKGROUND_JOBS` | Enable background job processing | True |
+| `JOB_QUEUES` | Job tables to run: `all`, or `long` for a review worker (reviews and workspace builds only) | all |
 | `MAX_CONCURRENT_JOBS` | Maximum concurrent background jobs | 4 |
 | `ENABLE_DAILY_JOB_SCHEDULING` | Enable daily scheduled jobs | True |
 
@@ -95,6 +96,7 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `SLACK_CLIENT_SECRET` | Slack app client secret |
 | `SLACK_REDIRECT_URI` | Slack OAuth redirect URI |
 | `SLACK_BOT_TOKEN` | Slack bot token |
+| `SLACK_OPS_WEBHOOK_URL` | Incoming webhook for the operator's internal channel (signups, daily admin digest, usage audit, pipeline alerts) |
 
 #### Discord Integration
 | Variable | Description |
@@ -103,7 +105,6 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 | `DISCORD_CLIENT_SECRET` | Discord app client secret |
 | `DISCORD_REDIRECT_URI` | Discord OAuth redirect URI |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DISCORD_WEBHOOK_URL` | Discord webhook URL |
 
 ### AI & LLM Configuration
 
@@ -111,6 +112,10 @@ postgresql://user:password@localhost:5432/monoscope?sslmode=disable
 |----------|-------------|---------|
 | `OPENAI_API_KEY` | OpenAI API key for AI features | - |
 | `OPENAI_BASE_URL` | Custom OpenAI API endpoint | https://api.openai.com |
+| `TYPESAFE_API_KEY` | TypeSafe decision-model key for typed judgments (merges, signals, issue severity, [proof guidance](agent-operations.md#proof-decisions-and-replay), setup checks, repeated investigation queries, scanner probes); unset skips them (issue enrichment then omits severity, category and complexity) | - |
+| `PROOF_DECISION_PERCENT` | Jev proof guidance and repeated investigation queries. Unset disables, 0 scores in shadow, 1–100 enables for that percentage of PR threads or conversations. | - |
+| `TYPESAFE_MODEL` | TypeSafe model or alias | jev-latest |
+| `DECISION_INPUT_MICROUSD_PER_MILLION_TOKENS` | Price billed per million decision input tokens | 0 |
 
 ### Feature Flags
 

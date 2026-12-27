@@ -9,6 +9,7 @@ module Pkg.QueryCache (
   newQueryFlights,
   coalesceQuery,
   withSharedCache,
+  sharedCached,
   sharedCacheKey,
   cachedRawQuery,
   lookupRawCache,
@@ -371,26 +372,31 @@ replaceTimeseriesRange cached fresh start end =
   mergeTimeseriesData (filterByTimestamp (\ts -> ts < toPosix start || ts >= toPosix end) cached) fresh
 
 
--- | Recent buckets first. Grow to six hours of work, or one wider bucket, per
--- query. Adjacent chunks have exclusive upper bounds, so boundary events occur
--- exactly once. The original request keeps its inclusive final endpoint.
+-- | Recent buckets first. Grow to six hours of events or ten days of metrics, or one
+-- wider bucket, per query. A day of events can time out; metrics are cheap to read, but
+-- each cold query has a fixed cost of about a second, so small pieces add up. Adjacent
+-- chunks have exclusive upper bounds, so boundary events occur exactly once. The original
+-- request keeps its inclusive final endpoint.
 --
--- >>> chartChunks "1 hour" (mkTime 17, mkTime 20000) == [(mkTime 14400, mkTime 20000, InclusiveEnd), (mkTime 17, mkTime 14400, ExclusiveEnd)]
+-- >>> chartChunks SSpans "1 hour" (mkTime 17, mkTime 20000) == [(mkTime 14400, mkTime 20000, InclusiveEnd), (mkTime 17, mkTime 14400, ExclusiveEnd)]
 -- True
--- >>> chartChunks "1 hour" (mkTime 0, mkTime 0)
+-- >>> chartChunks SSpans "1 hour" (mkTime 0, mkTime 0)
 -- []
--- >>> let ok iv = let cs = chartChunks iv (mkTime 17, mkTime 864000) in all (\(lo, hi, _) -> (lo == mkTime 17 || bucketStart iv lo == lo) && (hi == mkTime 864000 || bucketStart iv hi == hi)) cs && map (\(lo, _, _) -> lo) (take (length cs - 1) cs) == map (\(_, hi, _) -> hi) (drop 1 cs)
--- >>> all ok (["5h", "7h"] :: [Text])
+-- >>> [length $ chartChunks source "2h" (mkTime 0, mkTime $ 30 * 86400) | source <- [SSpans, SMetrics]]
+-- [121,7]
+-- >>> let ok (source, iv) = let cs = chartChunks source iv (mkTime 17, mkTime 864000) in all (\(lo, hi, _) -> (lo == mkTime 17 || bucketStart iv lo == lo) && (hi == mkTime 864000 || bucketStart iv hi == hi)) cs && map (\(lo, _, _) -> lo) (take (length cs - 1) cs) == map (\(_, hi, _) -> hi) (drop 1 cs)
+-- >>> all ok ((,) <$> [SSpans, SMetrics] <*> (["5h", "7h"] :: [Text]))
 -- True
-chartChunks :: Text -> (UTCTime, UTCTime) -> [(UTCTime, UTCTime, RangeEnd)]
-chartChunks interval (start, end) = go 1 end InclusiveEnd
+chartChunks :: Sources -> Text -> (UTCTime, UTCTime) -> [(UTCTime, UTCTime, RangeEnd)]
+chartChunks source interval (start, end) = go 1 end InclusiveEnd
   where
     width = max 1 $ parseBinIntervalToSeconds interval
+    longest = case source of SSpans -> 21600; SMetrics -> 864000
     go buckets upper endMode
       | upper <= start = []
       | otherwise =
           let lower = max start $ addUTCTime (negate $ fromIntegral $ width * buckets) $ bucketStart interval upper
-              next = min (max 1 $ 21600 `div` width) (buckets * 4)
+              next = min (max 1 $ longest `div` width) (buckets * 4)
            in (lower, upper, endMode) : go next lower ExclusiveEnd
 
 
@@ -427,6 +433,10 @@ generateCacheKey pid sourceM sections sqlCfg =
       Search expr -> fingerprint expr
       WhereClause expr -> fingerprint expr
       HavingClause expr -> fingerprint expr
+      -- Historical rows from the one-measure compiler are incomplete. Remove this salt
+      -- after 2026-12-12: #1279 deployed 2026-12-11, and cleanupExpiredCache purges four-hour idle rows.
+      SummarizeCommand (_ : _ : _) (Just (SummarizeByClause items))
+        | any (isJust . binOf) items -> "\NULbinned-multi-aggregate"
       _ -> ""
 
 
@@ -636,8 +646,7 @@ cleanupExpiredCache = do
 -- publish. @rawKey@ is hashed, so callers pass a readable @show@n key. Expired rows are pruned
 -- on write, which is rare enough (one per cold key per TTL) to need no cleanup job.
 withSharedCache :: (AE.FromJSON a, AE.ToJSON a, DB es) => Text -> Int64 -> Eff es a -> Eff es a
-withSharedCache rawKey ttl compute =
-  Hasql.interpOne [HI.sql|SELECT payload FROM rum_panel_cache WHERE cache_key = #{key} AND expires_at > now()|] >>= maybe publish (pure . unAesonText . HI.getOneColumn)
+withSharedCache rawKey ttl compute = sharedCached rawKey >>= maybe publish pure
   where
     key = sharedCacheKey rawKey
     publish = do
@@ -648,6 +657,11 @@ withSharedCache rawKey ttl compute =
           ON CONFLICT (cache_key) DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at|]
       Hasql.interpExecute_ [HI.sql|DELETE FROM rum_panel_cache WHERE expires_at < now() - interval '12 hours'|]
       pure fresh
+
+
+-- | What 'withSharedCache' holds for this key now, without computing it.
+sharedCached :: (AE.FromJSON a, DB es) => Text -> Eff es (Maybe a)
+sharedCached rawKey = fmap (unAesonText . HI.getOneColumn) <$> Hasql.interpOne [HI.sql|SELECT payload FROM rum_panel_cache WHERE cache_key = #{sharedCacheKey rawKey} AND expires_at > now()|]
 
 
 -- | The shared cache table is fleet-wide with no project column, so the key is a full SHA-256:

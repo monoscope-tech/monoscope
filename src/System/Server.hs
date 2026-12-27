@@ -1,13 +1,15 @@
-module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit) where
+module System.Server (runMonoscope, publishedDefaults, mkServer, ShutdownPlan (..), awaitShutdown, drainExtraction, cancelAllConcurrently, hashedAssetMiddleware, otlpBodyLimit, clientDisconnects) where
 
 import BackgroundJobs qualified
 import Colourista.IO (blueMessage)
 import Control.Concurrent (forkIO, threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, mapConcurrently_, race, waitAnyCatch)
+import Control.Concurrent.Async (Async, AsyncCancelled, async, cancel, mapConcurrently_, race, waitAnyCatch)
 import Control.Concurrent.STM (check)
 import Control.Exception.Safe qualified as Safe
 import Data.Aeson qualified as AE
+import Data.ByteString.Builder (toLazyByteString)
 import Data.ByteString.Char8 qualified as BS
+import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.HashMap.Strict qualified as HM
 import Data.Pool as Pool (destroyAllResources)
@@ -29,10 +31,11 @@ import Log (LogLevel (..), runLogT)
 import Log qualified as LogBase
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
-import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500)
-import Network.HTTP.Types.Header (hCacheControl, hVary)
+import Network.HTTP.Types (methodGet, methodHead, status200, status403, status404, status413, status500, statusCode)
+import Network.HTTP.Types.Header (hCacheControl, hContentType, hVary)
 import Network.Wai
-import Network.Wai.Handler.Warp (defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Handler.Warp (InvalidRequest (ConnectionClosedByPeer), defaultSettings, defaultShouldDisplayException, runSettings, setGracefulShutdownTimeout, setHost, setOnException, setOnExceptionResponse, setPort)
+import Network.Wai.Internal (Response (ResponseBuilder))
 import Network.Wai.Log qualified as WaiLog
 import Network.Wai.Middleware.Cors
 import Network.Wai.Middleware.Gzip (GzipFiles (..), GzipSettings (..), defaultGzipSettings, gzip)
@@ -41,13 +44,14 @@ import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Context qualified as Context
 import OpenTelemetry.Instrumentation.Wai (newOpenTelemetryWaiMiddleware, requestContext)
 import OpenTelemetry.Trace (TracerProvider)
-import OpenTelemetry.Trace.Core (addAttributes)
+import OpenTelemetry.Trace.Core (SpanStatus (Ok), addAttributes, setStatus)
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (frontendBuild)
 import Pages.Replay (processReplayEvents)
 import Pkg.AdConversions qualified as AdConversions
 import Pkg.DeriveUtils (addKeepaliveParams, staticAssetHashes, stripAssetHash)
 import Pkg.ExtractionWorker qualified as ExtractionWorker
+import Pkg.HostedActivation qualified as HostedActivation
 import Pkg.LiveTail qualified as LiveTail
 import Pkg.Metrics qualified as Metrics
 import Pkg.Queue qualified as Queue
@@ -61,6 +65,7 @@ import System.Config (
   DeploymentEnv (Dev),
   EnvConfig (..),
   getAppContext,
+  hostedActivation,
  )
 import System.Exit (ExitCode (ExitFailure))
 import System.Logging qualified as Logging
@@ -71,6 +76,7 @@ import System.Timeout (timeout)
 import System.Tracing (NotInstrumented, inRootSpan, withSpan_)
 import System.Types (ATBackgroundCtx, effToServantHandler, runBackground)
 import Web.Auth qualified as Auth
+import Web.OAuth qualified as OAuth
 import Web.Routes qualified as Routes
 
 
@@ -95,7 +101,13 @@ runMonoscope tp =
           $ "Refusing to start outside ENVIRONMENT=DEV with the published default "
           <> T.intercalate ", " published
           <> "; set your own values."
-        runServer l envWithLiveTail{backgroundScope = Just backgroundScope} tp
+        -- Before serving: a pre-v1 git PAT no longer decrypts until it is re-sealed.
+        retired <- liftIO (Safe.tryAny $ runBackground l env tp $ ProjectApiKeys.retireLegacyCtr $ encodeUtf8 env.config.apiKeyEncryptionSecretKey)
+        runLogT "startup" l LogInfo case retired of
+          Left e -> LogBase.logAttention "Legacy AES-CTR ciphertexts were not retired" (AE.object ["error" AE..= show @Text e])
+          Right (keys, pats, left) -> (if left > 0 then LogBase.logAttention else LogBase.logInfo) "Legacy AES-CTR ciphertexts retired" (AE.object ["api_keys" AE..= keys, "git_pats" AE..= pats, "git_pats_unreadable" AE..= left])
+        browserKey <- liftIO $ runBackground l env tp $ ProjectApiKeys.browserTelemetryKey env.config.telemetryApiKey
+        runServer l envWithLiveTail{backgroundScope = Just backgroundScope, config = env.config{telemetryApiKey = browserKey}} tp
 
 
 -- | Settings still on the values the quick-start compose publishes: with them anyone can forge
@@ -373,6 +385,16 @@ optionsMiddleware app req respond =
     else app req respond
 
 
+-- | A client that leaves mid-response (navigation, a closed stream) is not a server failure. The request span
+-- is marked Ok, which outranks the Error the tracing middleware sets next, and the exception still reaches
+-- Warp: absorbing it would skip Warp's keep-alive bookkeeping ("keepAliveRef not filled").
+clientDisconnects :: Middleware
+clientDisconnects app req respond =
+  app req respond `Safe.catch` \e -> do
+    when (e == ConnectionClosedByPeer) $ traverse_ (`setStatus` Ok) (Context.lookupSpan =<< requestContext req)
+    Safe.throwIO e
+
+
 runServer :: IOE :> es => LogBase.Logger -> AuthContext -> TracerProvider -> Eff es ()
 runServer appLogger env tp = do
   loggingMiddleware <- Logging.runLog (show env.config.environment) appLogger env.config.logLevel WaiLog.mkLogMiddleware
@@ -422,6 +444,7 @@ runServer appLogger env tp = do
           . heartbeatMiddleware
           . gzip compressionSettings
           . otelWaiMw
+          . clientDisconnects
           -- Behind the proxy the span's peer is the proxy; ingest reads the client from these ('deriveClientAddress').
           . (\app req respond -> traverse_ (\sp -> addAttributes sp $ HM.fromList [("http.request.header." <> decodeUtf8 (CI.foldedCase k), OA.toAttribute ([decodeUtf8 v] :: [Text])) | (k, v) <- requestHeaders req, k `elem` ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"]]) (Context.lookupSpan =<< requestContext req) >> app req respond)
           -- . loggingMiddleware
@@ -435,7 +458,8 @@ runServer appLogger env tp = do
         if env.config.replayBatchSize == 0
           then max 1 (env.config.messagesPerPubsubPullBatch `div` 2)
           else env.config.replayBatchSize
-  let logExc = logException (show env.config.environment) appLogger env.config.logLevel
+  let logAt = logException (show env.config.environment) appLogger env.config.logLevel
+      logExc = logAt LogAttention
   -- Extraction worker shard fibers. Each shard runs `processEagerBatch` per
   -- batch inside its own `runBackground` effect stack. The error-decay fiber
   -- owns propagateMergedCounts/updateOccurrenceCounts on a 1-minute tick.
@@ -461,6 +485,14 @@ runServer appLogger env tp = do
         [ fiber "error-decay" $ BackgroundJobs.runErrorDecayFiber appLogger env tp
         , fiber "session-backfill" $ BackgroundJobs.runSessionBackfillTimer appLogger env tp
         ]
+          <> [ fiber "hosted-activation" $ forever do
+                 result <- Safe.tryAny $ timeout (10 * 60_000_000) $ runBackground appLogger env tp HostedActivation.refresh
+                 case result of
+                   Right (Just ()) -> pass
+                   _ -> logExc "hosted-activation" "activation refresh failed or timed out"
+                 threadDelay (15 * 60_000_000)
+             | hostedActivation env.config
+             ]
   let consumerOnly = env.config.consumerOnly -- CONSUMER_ONLY: queue consumers + schema-learning workers; skip Warp/gRPC/odd-jobs/global-timers
   -- Live Tail splits across two roles, and one process can hold both. Matching needs the
   -- subscription cache wherever telemetry is processed; delivery needs the side-topic
@@ -502,7 +534,7 @@ runServer appLogger env tp = do
               -- The exception is logged here because `awaitShutdown` discards fiber results,
               -- so an unlogged Warp death is a silent crash-loop (2026-08-04 incident: healthy
               -- replicas dropped their listener every ~10-50min with nothing in the logs).
-              guard (not consumerOnly) $> ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> logExc "warp" ("runSettings threw: " <> show e))
+              guard (not consumerOnly) $> ((runSettings warpSettings wrappedServer >> logExc "warp" "runSettings returned cleanly") `Safe.withException` \(e :: SomeException) -> unless (isJust $ Safe.fromException @AsyncCancelled e) (logExc "warp" ("runSettings threw: " <> show e)))
             , guard env.config.enablePubsubService $> fiber "pubsub" (Queue.pubsubService appLogger env tp env.config.requestPubsubTopics processMessages)
             , guard (not consumerOnly && env.config.enableBackgroundJobs) $> fiber "background-jobs" bgJobWorker
             , guard (not consumerOnly && env.config.enableOtlpGrpcService) $> fiber "otlp-grpc" (OtlpServer.runServer appLogger env tp)
@@ -545,7 +577,7 @@ runServer appLogger env tp = do
   -- The hard-exit watchdog calls exitImmediately (_exit), which under ghcid
   -- (`make live-reload`) would kill the whole `cabal repl` process on every
   -- reload's interrupt-driven teardown. Only arm it in deployed envs.
-  liftIO $ awaitShutdown (logExc "shutdown") (env.config.environment /= Dev) ShutdownPlan{services, workers = extractionFibers, drainWorkers = drainExtraction appLogger env tp}
+  liftIO $ awaitShutdown (`logAt` "shutdown") (env.config.environment /= Dev) ShutdownPlan{services, workers = extractionFibers, drainWorkers = drainExtraction appLogger env tp}
 
 
 -- | Wall-clock budget for tearing every service fiber down once shutdown
@@ -592,7 +624,7 @@ data ShutdownPlan f a = ShutdownPlan
 -- listener — as an orphaned thread with its socket still bound. The next
 -- reload's `otlp-grpc` fiber then failed to bind port 4317 ("Address already
 -- in use") and, being wrapped in 'supervise', retried that failure forever.
-awaitShutdown :: (Text -> IO ()) -> Bool -> ShutdownPlan IO a -> IO ()
+awaitShutdown :: (LogLevel -> Text -> IO ()) -> Bool -> ShutdownPlan IO a -> IO ()
 awaitShutdown logEnd hardExit plan = do
   owned <- newIORef ShutdownPlan{services = [], workers = [], drainWorkers = plan.drainWorkers}
   stop <- newEmptyMVar
@@ -628,10 +660,11 @@ awaitShutdown logEnd hardExit plan = do
           launch plan.services (\child running -> running{services = child : running.services})
           running <- readIORef owned
           Safe.tryAsync (restore $ race (takeMVar stop) (waitAnyCatch $ running.services <> running.workers)) >>= \case
-            Left (e :: SomeException) -> logEnd ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
-            Right (Left ()) -> logEnd "SIGINT/SIGTERM received; shutting down"
-            Right (Right (_, Right _)) -> logEnd "a service fiber exited cleanly; shutting down"
-            Right (Right (_, Left e)) -> logEnd ("a service fiber died: " <> show e <> "; shutting down")
+            Left (e :: SomeException) -> logEnd LogAttention ("shutdown thread killed by: " <> show e) >> Safe.throwIO e
+            -- Every deploy and scale-down sends SIGTERM: routine, so it must not file an issue.
+            Right (Left ()) -> logEnd LogInfo "SIGINT/SIGTERM received; shutting down"
+            Right (Right (_, Right _)) -> logEnd LogAttention "a service fiber exited cleanly; shutting down"
+            Right (Right (_, Left e)) -> logEnd LogAttention ("a service fiber died: " <> show e <> "; shutting down")
       )
         `Safe.finally` teardown
 
@@ -649,7 +682,9 @@ instance FromHttpApiData ByteString where
 mkServer :: LogBase.Logger -> AuthContext -> TracerProvider -> Servant.Application
 mkServer logger env tp =
   privateByDefault
+    . errorsAsPages env
     . agentChangesRefused
+    . OAuth.mcpRelay env
     $ genericServeTWithContext
       (effToServantHandler env logger tp)
       -- OTLP/HTTP handlers injected here: Routes can't import OtlpServer
@@ -664,14 +699,32 @@ mkServer logger env tp =
 --
 -- Pages may be framed only by Monoscope itself, or another site could overlay a signed-in (or
 -- basic-auth) page and steer its clicks. Public share links and status pages stay embeddable.
+-- Every response refuses MIME sniffing and keeps full URLs (project ids, query strings) out of
+-- cross-origin Referer headers.
 privateByDefault :: Middleware
 privateByDefault app req respond = app req $ respond . mapResponseHeaders policy
   where
     section = take 1 req.pathInfo
     policy hs =
-      (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
+      setIfAbsent "X-Content-Type-Options" "nosniff"
+        . setIfAbsent "Referrer-Policy" "strict-origin-when-cross-origin"
+        . (if section `elem` [["public"], ["share"], ["status"]] then id else setIfAbsent "Content-Security-Policy" "frame-ancestors 'self'" . setIfAbsent "X-Frame-Options" "SAMEORIGIN")
         $ if section == ["public"] || any ((== hCacheControl) . fst) hs then hs else (hCacheControl, "private, no-store") : (hVary, "Cookie, Authorization") : hs
     setIfAbsent k v hs = if any ((== k) . fst) hs then hs else (k, v) : hs
+
+
+-- | A handler's bare @throwError err403@ has no body, which a browser opening the address shows as a
+-- blank page. Such a request gets the error page instead; htmx, scripts and API clients keep the bare status.
+errorsAsPages :: AuthContext -> Middleware
+errorsAsPages env app req respond
+  | req.requestMethod == methodGet && "text/html" `BS.isPrefixOf` header "Accept" && BS.null (header "HX-Request") = app req \case
+      ResponseBuilder status hs body
+        | statusCode status >= 400 && LBS.null (toLazyByteString body) ->
+            respond $ responseLBS status ((hContentType, "text/html; charset=utf-8") : filter ((/= hContentType) . fst) hs) $ Auth.errorPageHtml env.config $ statusCode status
+      response -> respond response
+  | otherwise = app req respond
+  where
+    header name = maybe "" snd $ find ((== name) . fst) req.requestHeaders
 
 
 -- | The tab marks requests its assistant's click or fill starts (ai-browser-call.ts). They may only read:
@@ -686,7 +739,7 @@ agentChangesRefused app req respond
 -- | Called while extraction workers and their pools are still alive.
 drainExtraction :: LogBase.Logger -> AuthContext -> TracerProvider -> IO ()
 drainExtraction logger env tp = do
-  let logEnd = logException (show env.config.environment) logger env.config.logLevel "shutdown"
+  let logEnd = logException (show env.config.environment) logger env.config.logLevel LogAttention "shutdown"
       worker = env.extractionWorker
       wait = atomically $ ExtractionWorker.allQueuesDrained worker >>= check
       within label budget action = MaybeT do
@@ -742,10 +795,10 @@ cpuProfileCycler enabled = forever do
   threadDelay (14 * 60_000_000)
 
 
-logException :: Text -> LogBase.Logger -> LogLevel -> Text -> Text -> IO ()
-logException envTxt logger logLevel name msg =
+logException :: Text -> LogBase.Logger -> LogLevel -> LogLevel -> Text -> Text -> IO ()
+logException envTxt logger logLevel level name msg =
   runLogT envTxt logger logLevel
-    $ LogBase.logAttention ("Service thread " <> name) msg
+    $ LogBase.logMessage level ("Service thread " <> name) (AE.toJSON msg)
 
 
 -- | Supervisor: restarts on crash with 1s delay. Rethrows async exceptions for

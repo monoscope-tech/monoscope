@@ -15,6 +15,8 @@ module Pkg.OnboardingInstrument (
   listServiceRoots,
   buildDiffPreview,
   safeRepoPath,
+  generateInstrumentationPlan,
+  ensureActiveApiKey,
 ) where
 
 import Control.Lens ((.~), (?~), (^.))
@@ -46,6 +48,7 @@ import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Types.Header (hContentType)
 import Network.Wreq qualified as Wreq
+import Pkg.AI qualified as AI
 import Pkg.Git qualified as Git
 import Pkg.OnboardingDiscovery qualified as Discovery
 import Relude hiding (Reader, ask)
@@ -162,11 +165,11 @@ runOnboardingInstrument pid rid = do
                 concat <$> forM candidateDocUrls \u ->
                   case Discovery.normalizeTargetUrl u of
                     Nothing -> pure []
-                    Just norm -> snd <$> Discovery.discoverEndpoints ctx.scrapeManager norm
+                    Just norm -> snd <$> Discovery.discoverEndpoints ctx.config pid ctx.scrapeManager norm
               let phases2 = setPhase "patch" OI.PhaseRunning Nothing $ setPhase "detect" OI.PhaseDone (Just detected) phases1
               OI.updateRunProgress rid OI.RunPatching detected phases2 "" suggestedUrls
               -- Phase 3: Generate secret-free OpenTelemetry instrumentation
-              plan <- (\pl -> pl{files = [f{path = bool (root <> "/") "" (T.null root) <> f.path} | f <- pl.files]}) <$> generateInstrumentationPlan detected service paths fileContents
+              plan <- (\pl -> pl{files = [f{path = bool (root <> "/") "" (T.null root) <> f.path} | f <- pl.files]}) <$> generateInstrumentationPlan ctx.config pid detected service paths fileContents
               let diffTxt = buildDiffPreview plan.files
                   phases3 = setPhase "verify" OI.PhaseRunning Nothing $ setPhase "patch" OI.PhaseDone (Just $ show (length plan.files) <> " file(s)") phases2
               OI.updateRunProgress rid OI.RunVerifying plan.stack phases3 diffTxt suggestedUrls
@@ -260,8 +263,8 @@ isContextFile p =
    in base `elem` ["package.json", "go.mod", "pyproject.toml", "requirements.txt", "cargo.toml", "pom.xml", "dockerfile", "docker-compose.yml", "docker-compose.yaml", "readme.md", "chart.yaml", ".env.example"]
 
 
-generateInstrumentationPlan :: LLM.LLM :> es => Text -> Text -> [Text] -> [(Text, Text)] -> Eff es PatchPlan
-generateInstrumentationPlan detected repoName paths fileContents = do
+generateInstrumentationPlan :: (DB es, LLM.LLM :> es, Time :> es) => EnvConfig -> Projects.ProjectId -> Text -> Text -> [Text] -> [(Text, Text)] -> Eff es PatchPlan
+generateInstrumentationPlan config pid detected repoName paths fileContents = do
   let sysPrompt =
         "You are Monoscope's OpenTelemetry instrumentation agent. Given a repository's file list and key manifests, "
           <> "produce a minimal, idiomatic, secret-free OpenTelemetry setup file (and optional env example) that exports "
@@ -277,7 +280,7 @@ generateInstrumentationPlan detected repoName paths fileContents = do
           <> T.intercalate ", " (take 80 paths)
           <> "\n\nKey file snippets:\n"
           <> T.intercalate "\n---\n" [p <> ":\n" <> c | (p, c) <- fileContents]
-  LLM.callLLM sysPrompt userPrompt "" <&> \case
+  AI.meteredLLM (Just config) pid Projects.UsageBackground config.openaiModel config.openaiApiKey (sysPrompt <> "\n\n" <> userPrompt) <&> \case
     Right raw ->
       -- The model only adds files at plain paths: never one that exists, nor one under a dot directory.
       case AE.eitherDecodeStrict @PatchPlan (encodeUtf8 $ LLM.stripCodeBlock raw) of
@@ -377,10 +380,11 @@ fallbackPlan detected repoName
         ]
 
 
+-- | The key setup instructions embed, browser bundles included: ingest-only, minted when the project has none.
 ensureActiveApiKey :: (DB es, Time :> es, UUIDEff.UUIDEff :> es) => Text -> Projects.ProjectId -> Eff es Text
 ensureActiveApiKey encKey pid = do
   keys <- ProjectApiKeys.projectApiKeysByProjectId pid
-  case find (.active) keys of
+  case find (\k -> k.active && isNothing k.deletedAt && k.keyScope == ProjectApiKeys.ScopeIngest) keys of
     Just k -> pure k.keyPrefix
     Nothing -> do
       keyUuid <- UUIDEff.genUUID

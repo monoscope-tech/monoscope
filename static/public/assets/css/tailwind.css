@@ -9,7 +9,7 @@
 
 @config '../../../../config/tailwind.config.js';
 @plugin "@tailwindcss/typography";
-@plugin "daisyui" {
+@plugin "../../../../config/daisyui.mjs" {
   themes:
     light --default,
     dark --prefersdark,
@@ -22,6 +22,13 @@
 @custom-variant hover-only (@media (hover: hover) and (pointer: fine));
 
 @layer custom {
+  /* Stand-ins for the rules config/daisyui.mjs drops. */
+  :is(.input, .select, .textarea, .file-input):is(:disabled, fieldset:disabled *)::placeholder,
+  :is(.input, .select, .textarea) > :disabled::placeholder {
+    color: var(--color-base-content);
+    opacity: 20%;
+  }
+
   .widget-editor {
     overflow-anchor: none;
   }
@@ -256,11 +263,6 @@
     to { opacity: 1; transform: translateY(0); }
   }
 
-  @keyframes tableRowIn {
-    from { opacity: 0.7; }
-    to { opacity: 1; }
-  }
-
   @keyframes modalIn {
     from { opacity: 0; transform: scale(0.95); }
     to { opacity: 1; transform: scale(1); }
@@ -269,14 +271,6 @@
 
 /* Animation and component styles */
 @layer custom {
-  /* Gentle row reveal: keep content visible and cap the stagger at 60ms. */
-  .stagger-fade > * { animation: tableRowIn 140ms var(--ease-out-expo) backwards; }
-  .stagger-fade > *:nth-child(2) { animation-delay: 15ms; }
-  .stagger-fade > *:nth-child(3) { animation-delay: 30ms; }
-  .stagger-fade > *:nth-child(4) { animation-delay: 45ms; }
-  .stagger-fade > *:nth-child(n+5) { animation-delay: 60ms; }
-  .stagger-fade > *:focus-visible { opacity: 1 !important; animation: none; }
-
   /* Button press feedback - applies to all DaisyUI buttons for tactile feel */
   .btn { transition: transform 75ms ease-out; }
   .btn:active:not(:disabled) { transform: scale(0.98); }
@@ -329,7 +323,6 @@
       animation-iteration-count: 1 !important;
       transition-duration: 0.01ms !important;
     }
-    .stagger-fade > * { animation: none; opacity: 1; }
   }
 
   /* Disable transitions during theme switch */
@@ -503,38 +496,10 @@
   details summary > svg:last-child {
     transition: transform 200ms var(--ease-out-expo);
   }
-  details[open] summary > svg:last-child,
+  details[open] summary > svg:last-child:not([class*='rotate-']),
   .dropdown[open] summary > svg:last-child,
   .dropdown.dropdown-open [tabindex] > svg:last-child {
     transform: rotate(180deg);
-  }
-
-  /* HTMX transition smoothing for less jarring content swaps */
-  .htmx-swapping {
-    opacity: 0.7;
-    transition: opacity 100ms ease-out;
-  }
-  .htmx-settling > * {
-    animation: fadeSlideIn 120ms var(--ease-out-expo) forwards;
-  }
-  /* Dashboard tabs already arrive with their final GridStack geometry. Moving
-     the swapped grid during hydration makes a stable layout look unstable. */
-  #dashboard-tabs-content.htmx-settling > * {
-    animation: none;
-  }
-  /* A table's deferred stats fill-in (and event refreshes) self-swap the same
-     container the rows already live in; replaying the entry animation makes a
-     filled-in number read as a reload. First paint still animates — it arrives
-     via the page-level swap, not this container. */
-  .table-refresh.htmx-settling > * {
-    animation: none;
-  }
-  /* Opt-in class for containers that want smoother HTMX transitions */
-  .htmx-fade-target {
-    transition: opacity 150ms ease-out;
-  }
-  .htmx-fade-target.htmx-swapping {
-    opacity: 0.5;
   }
 
   /* Tab indicator slide animation */
@@ -597,35 +562,9 @@
     transition: background-color 150ms ease-out, border-color 150ms ease-out, box-shadow 150ms ease-out;
   }
 
-  /* Smooth skeleton to content transition */
-  .skeleton-to-content {
-    transition: opacity 200ms ease-out;
-  }
-  .skeleton-to-content.loaded {
-    opacity: 1;
-  }
-
   /* Alert/notification entrance */
   .alert {
     animation: fadeSlideIn 200ms var(--ease-out-expo);
-  }
-
-  /* Empty state gentle entrance animation */
-  section:has(.emptyState), .empty-state {
-    animation: emptyStateIn 400ms var(--ease-out-expo);
-  }
-  @keyframes emptyStateIn {
-    from { opacity: 0; transform: translateY(16px) scale(0.98); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
-  }
-
-  /* Empty state icon float animation for delight */
-  .empty-state svg, .empty-state-filtered svg {
-    animation: gentleFloat 3s ease-in-out infinite;
-  }
-  @keyframes gentleFloat {
-    0%, 100% { transform: translateY(0); }
-    50% { transform: translateY(-6px); }
   }
 
   /* Table row interactions */
@@ -822,6 +761,7 @@
   @media (hover: none) and (pointer: coarse) {
     /* Larger tap targets on mobile */
     .btn-sm { min-height: 40px; }
+    details > summary { min-height: 24px; }
     .tab { min-height: 44px; }
 
     /* Touch device visibility for elements normally hidden on hover */
@@ -1207,10 +1147,15 @@ body, :host {
     width: var(--grid-preload-width, var(--gs-column-width)) !important;
     height: var(--grid-preload-height, var(--gs-cell-height)) !important;
   }
+  /* Here the grid has 6 columns (columnOpts in dashboard-page.ts) but the preloaded positions are for 12. */
+  @container dashboard (400px < width <= 800px) {
+    .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) { visibility: hidden; }
+  }
   @container dashboard (max-width: 400px) {
     .grid-stack { display: flex !important; flex-direction: column; gap: .5rem; height: auto !important; }
     .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) > .grid-stack-item { position: relative !important; left: auto !important; top: auto !important; width: 100% !important; }
-    .grid-stack > .grid-stack-item:not([data-mobile-autofit]) { height: 180px !important; }
+    .grid-stack > .grid-stack-item:not([data-mobile-autofit]),
+    .grid-stack.grid-stack-preloaded:not(.grid-stack-initialized) > .grid-stack-item:not([data-mobile-autofit]) { height: 180px !important; }
     .grid-stack > .grid-stack-item[data-mobile-autofit] { height: auto !important; }
     .nested-grid > .grid-stack-item { height: 120px !important; }
   }
@@ -1280,7 +1225,8 @@ body, :host {
     so the card centres on its bar and is free to extend past it; naming the block axis `center`
     would confine it to the bar's own 20px, which every card overflows.
   */
-  .latency-card {
+  .latency-card,
+  .info-card {
     position: fixed;
     position-area: inline-start;
     inset: auto;
@@ -1302,17 +1248,25 @@ body, :host {
     interest-delay-start: 0.2s;
     interest-delay-end: 0.1s;
   }
+  /* A field label's info text: above its icon, or below when there is no room. */
+  .info-card {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin: 0.375rem 0;
+    max-width: min(20rem, calc(100vw - 2rem));
+    font-size: 0.75rem;
+    line-height: 1.5;
+  }
   /* Top-layer entry needs the discrete properties to be transitionable, or the card snaps in. */
   @supports (transition-behavior: allow-discrete) {
-    .latency-card {
-      opacity: 0;
+    /* Only an open card transitions: a page swap can turn a visible block into a closed card,
+       which then faded out in front of the reader though nobody had opened it. */
+    .latency-card:popover-open, .info-card:popover-open {
+      opacity: 1;
       transition: opacity 0.12s ease-out, overlay 0.12s allow-discrete, display 0.12s allow-discrete;
     }
-    .latency-card:popover-open {
-      opacity: 1;
-    }
     @starting-style {
-      .latency-card:popover-open {
+      .latency-card:popover-open, .info-card:popover-open {
         opacity: 0;
       }
     }
@@ -2615,8 +2569,8 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
 .dashboard-table th > div > span {
   min-width: 0;
 }
-/* A narrow table widget stacks each row: the label on its own line, then its metrics,
-   each named by its column (the hidden header's job). */
+/* A narrow table widget with more than a label and one value stacks each row: the label on
+   its own line, then its metrics, each named by its column (the hidden header's job). */
 .dashboard-table-wrap {
   container: dtable / inline-size;
 }
@@ -2632,16 +2586,16 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
   }
 }
 @container dtable (max-width: 30rem) {
-  .dashboard-table,
-  .dashboard-table tbody {
+  .dashboard-table-stacks,
+  .dashboard-table-stacks tbody {
     display: block;
     min-width: 0;
   }
-  .dashboard-table colgroup {
+  .dashboard-table-stacks colgroup {
     display: none;
   }
   /* Out of sight but still the table's column headers, for assistive tech. */
-  .dashboard-table thead {
+  .dashboard-table-stacks thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -2649,24 +2603,24 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .dashboard-table tbody tr {
+  .dashboard-table-stacks tbody tr {
     display: flex;
     flex-wrap: wrap;
     gap: 0.125rem 0.75rem;
     padding: 0.5rem 1rem;
     border-bottom: 1px solid color-mix(in oklch, var(--color-strokeWeak) 50%, transparent);
   }
-  .dashboard-table tbody :is(td, th) {
+  .dashboard-table-stacks tbody :is(td, th) {
     display: flex;
     align-items: baseline;
     gap: 0.25rem;
     padding: 0 !important;
     border: 0 !important;
   }
-  .dashboard-table tbody :is(td:first-child, th) {
+  .dashboard-table-stacks tbody :is(td:first-child, th) {
     flex-basis: 100%;
   }
-  .dashboard-table td:not(:first-child)::before {
+  .dashboard-table-stacks td:not(:first-child)::before {
     content: attr(data-label);
     color: var(--color-textWeak);
   }
@@ -2817,13 +2771,21 @@ table td a[href]:not(.btn):not([data-no-preview]) { --tooltip-z: 100; --tooltip-
   display: none;
 }
 
+/* DaisyUI's 50% placeholder is 3.2:1 in light. */
+:where(.input, .textarea)::placeholder { color: color-mix(in oklab, var(--color-base-content) 68%, transparent); }
+
+/* iOS zooms the page into a focused field under 16px. */
+@media (hover: none) and (pointer: coarse) {
+  .input, .select, .textarea { font-size: 1rem; }
+}
+
 /* Controls need a 3:1 boundary. strokeWeak remains available for decorative dividers. */
 :where(.btn:not(.btn-primary):not(.btn-ghost), .input, .select, .textarea, .checkbox, .radio, .toggle, button.border:not(.btn-primary):not([class*='border-stroke']), label[role='switch']) {
   border-color: var(--color-strokeStrong) !important;
 }
 
 /* Selection is an interaction signal, not another neutral surface. */
-:where(.tab.tab-active, .tab[aria-selected='true'], .tab[aria-current='page'], input.tab:checked) {
+:where(.tab.tab-active, .tab[aria-selected='true'], .tab[aria-current='page'], input.tab:checked, .tab:has(> input:checked)) {
   background-color: var(--color-fillBrand-weak) !important;
   border-color: var(--color-strokeBrand-strong) !important;
   color: var(--color-textBrand) !important;

@@ -1,15 +1,14 @@
-{-# LANGUAGE OrPatterns #-}
-
-module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
+module Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), CandidateCause, CandidatePatch, mkCandidatePatch, checkFixDiff, conventionalTestFile, CapturedCandidate, candidateMatchesPatch, candidateStep, candidateIdentity, candidateRevision, FixSummary, FixBlocker (..), FixOutcome (..), candidateResult, captureCandidate, CandidateSnapshot, candidateSnapshot, restoreCandidate, verifyReproduction, verifyComparison, retainAdmission, VerifiedArtifacts, artifactCheckout, peerPreparation, verifyArtifacts, withVerifiedArtifacts, readPrivateArtifact, writePrivateArtifact, sha256) where
 
 import Data.Aeson qualified as AE
-import Data.Aeson.Encoding qualified as Encoding
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Char (isHexDigit)
+import Data.Char (isAlphaNum, isHexDigit)
+import Data.Effectful.AgentWorkspace qualified as Workspace
 import Data.Effectful.CodeReview.Types hiding (sha256)
+import Data.List (isSubsequenceOf)
 import Data.Map.Strict qualified as Map
 import Data.Scientific (Scientific)
 import Data.Text qualified as T
@@ -28,6 +27,7 @@ import System.Posix.Files qualified as Posix
 import System.Posix.IO qualified as Posix
 import System.Posix.Unistd (fileSynchronise)
 import System.Process.Typed (readProcessStdout_)
+import Text.Regex.TDFA qualified as TDFA
 import UnliftIO.Exception (bracket, bracketOnError, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
 import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
@@ -84,6 +84,7 @@ data Execution = Execution
   , sourceAfter :: Text
   , testFilesSha256 :: Text
   , testPatchDisposition :: Placement
+  , benchmark :: Maybe Workspace.Trial
   }
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON)
@@ -100,6 +101,7 @@ data Report rows = Report
   , testPatchSha256 :: Text
   , regressionSha256 :: Text
   , failureMessage :: Text
+  , benchmark :: Maybe Workspace.Workload
   , status :: ReportStatus
   , results :: rows
   }
@@ -107,8 +109,8 @@ data Report rows = Report
   deriving anyclass (AE.FromJSON)
 
 
-verifyArtifacts :: ArtifactStore -> ArtifactRequest -> IO (Either Text ())
-verifyArtifacts store request = withVerifiedArtifacts store request $ const pass
+verifyArtifacts :: ArtifactStore -> ArtifactRequest -> IO (Either Text [Text])
+verifyArtifacts store request = withVerifiedArtifacts store request \(VerifiedArtifacts _ _ (ReviewEvidence regression _ _)) -> pure $ changedCode "+" regression.testPatch
 
 
 withVerifiedArtifacts :: ArtifactStore -> ArtifactRequest -> (VerifiedArtifacts -> IO a) -> IO (Either Text a)
@@ -141,7 +143,9 @@ verifyEvidence store repository result baseline candidate directory = do
   (report, artifact, execution) <- readEvidence @(Execution, Execution) store (result.projectId, result.runId, result.attemptId) candidate
   let (baseRow, headRow) = report.results
   requireEvidence $ baseRow.testFilesSha256 == headRow.testFilesSha256
+  requireEvidence $ isNothing artifact.benchmark || isJust (Workspace.measuredSpeedup baseline.runtime candidate.runtime)
   (baseLog, headLog) <- (,) <$> verifiedLog execution report (baseRow, baseline) <*> verifiedLog execution report (headRow, candidate)
+  requireEvidence $ isNothing $ testRunError [(baseline.status, decodeUtf8 baseLog), (candidate.status, decodeUtf8 headLog)]
   checkout <- verifyCandidate store repository result directory
   pure (checkout, ReviewEvidence artifact baseLog headLog)
   where
@@ -160,8 +164,8 @@ readEvidence store (project, run, attempt) receipt = do
   case report.status of Completed -> pass
   script <- readPrivateArtifact directory "script.sh" 262144
   patch <- readPrivateArtifact directory "test.patch" 1048576
-  let artifact = TestArtifact (decodeUtf8 script) (decodeUtf8 patch) report.failureMessage
-  requireEvidence $ sha256 script == receipt.scriptSha256 && sha256 patch == report.testPatchSha256 && not (T.null report.failureMessage) && testArtifactHash artifact == report.regressionSha256
+  let artifact = TestArtifact (decodeUtf8 script) (decodeUtf8 patch) report.failureMessage report.benchmark
+  requireEvidence $ sha256 script == receipt.scriptSha256 && sha256 patch == report.testPatchSha256 && not (T.null report.failureMessage) && Workspace.testArtifactHash artifact == report.regressionSha256
   pure (report, artifact, directory)
 
 
@@ -170,6 +174,7 @@ verifiedLog directory report (row, receipt) = do
   requireEvidence $ receipt.attemptId == report.attemptId && receipt.checkId == report.id && regressionHash receipt.regression == Just report.regressionSha256
   requireEvidence $ receipt.cpus > 0 && receipt.memoryMiB > 0 && receipt.logBytes <= 1048576
   requireEvidence $ (row.id, row.side, revisionText row.revision, row.status, row.exitCode, row.logBytes, row.logSha256) == (receipt.id, receipt.side, receipt.revision, receipt.status, receipt.exitCode, receipt.logBytes, receipt.logSha256)
+  requireEvidence $ (receipt.runtime >>= (.benchmark)) == row.benchmark && isJust report.benchmark == isJust row.benchmark
   requireEvidence $ row.durationMs >= 0 && ceiling @Scientific @Integer row.durationMs == toInteger receipt.durationMs
   requireEvidence $ (row.configuredResources.cpus, row.configuredResources.memoryMiB) == (receipt.cpus, receipt.memoryMiB)
   requireEvidence $ digest row.sourceBefore && row.sourceBefore == row.sourceAfter && digest row.testFilesSha256 && Just row.testPatchDisposition == regressionPlacement receipt.regression
@@ -199,7 +204,11 @@ verifyReproduction store job artifact receipt = do
     requireEvidence $ receipt.side == Base && receipt.status == Failed && receipt.revision == request.base && receipt.imageBuildId == job.imageBuildId.toText && maybe False (\code -> code > 0 && code `notElem` [126, 127]) receipt.exitCode
     (report, retained, directory) <- readEvidence @(NonEmpty Execution) store (request.projectId, request.runId, request.attemptId) receipt
     requireEvidence $ retained == artifact
-    case report.results of row :| [] -> void $ verifiedLog directory report (row, receipt); _ -> fail "Reproduction requires one base execution"
+    case report.results of
+      row :| [] -> do
+        output <- verifiedLog directory report (row, receipt)
+        requireEvidence $ isNothing $ testRunError [(receipt.status, decodeUtf8 output)]
+      _ -> fail "Reproduction requires one base execution"
     root <- canonicalizePath store.usageDir
     let admissions = root </> "fixes" </> toString request.runId.toText </> "checks" </> "admissions"
     entries <- listDirectory admissions
@@ -244,7 +253,7 @@ verifyCandidate store repository result directory = do
   void $ git checkout ["bundle", "unbundle", directory </> "candidate.bundle"]
   git checkout ["rev-list", "--parents", "-n", "1", toString $ revisionText result.head] >>= ensure . (== revisionText result.head <> " " <> revisionText result.base)
   void $ git checkout ["checkout", "--quiet", "--detach", toString $ revisionText result.base]
-  void $ git checkout ["apply", "--index", directory </> "fix.patch"]
+  applyCandidate (git checkout) $ directory </> "fix.patch"
   tree <- git checkout ["write-tree"]
   git checkout ["rev-parse", toString $ revisionText result.head <> "^{tree}"] >>= ensure . (== tree)
   pure checkout
@@ -257,6 +266,18 @@ verifyCandidate store repository result directory = do
 -- >>> import Relude
 -- >>> import Data.Aeson qualified as AE
 -- >>> import Data.Text qualified as T
+
+
+-- Files that decide what a repository's CI runs, with its secrets, as soon as a fix is pushed.
+pipelines :: [String]
+pipelines = [".github/workflows", ".github/actions", ".circleci", ".buildkite", ".woodpecker", ":(glob)**/.gitlab-ci.yml", ":(glob)**/Jenkinsfile*", ".travis.yml", ".drone.yml", ".woodpecker.yml", ".cirrus.yml", "appveyor.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml"]
+
+
+applyCandidate :: ([String] -> IO Text) -> FilePath -> IO ()
+applyCandidate git patch = do
+  void $ git ["apply", "--index", patch]
+  void $ git $ ["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--"] <> pipelines
+  git ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0", "--src-prefix=a/"] >>= either (throwIO . userError . toString) pure . checkFixDiff
 
 
 -- | Candidate input preserves its byte budget and bounded visual explanation.
@@ -288,8 +309,79 @@ instance AE.FromJSON CandidatePatch where
 
 mkCandidatePatch :: Text -> CandidateCause -> Either Text CandidatePatch
 mkCandidatePatch patch cause
-  | BS.length (encodeUtf8 patch) <= 1048576 && not (T.null patch) = Right $ CandidatePatch patch cause
+  | BS.length (encodeUtf8 patch) <= 1048576 && not (T.null patch) = CandidatePatch patch cause <$ checkFixDiff patch
   | otherwise = Left "Candidate patch must be nonempty and within its 1 MiB limit"
+
+
+conventionalTestFile :: Text -> Bool
+conventionalTestFile path =
+  any (`elem` ["test", "tests", "__tests__", "spec"]) (T.splitOn "/" $ T.toLower parent)
+    || any (`T.isSuffixOf` name) ["Spec.hs", "Test.hs", "_test.go", "_test.py", "Test.java", "Test.kt", "_spec.rb"]
+    || any (`T.isInfixOf` name) [".spec.", ".test."]
+    || ("test_" `T.isPrefixOf` name && ".py" `T.isSuffixOf` name)
+  where
+    (parent, name) = T.breakOnEnd "/" path
+
+
+-- | Fast checks on proposed edits, repeated on Git's canonical diff at verification.
+--
+-- >>> let blocked = isLeft . checkFixDiff
+-- >>> map blocked ["+test.only('works')", "+it.skip('works')", "-assertEqual(actual, expected)", "+@pytest.mark.xfail", "+catch (e) {}", "+Sentry.init({sampleRate: 0})"]
+-- [True,True,True,True,True,True]
+-- >>> map blocked ["+test('works')", "+assertEquals(actual, expected)", "+catch (err) { throw err; }", "+sampleRate = 0.1", "+process.exit(1)"]
+-- [False,False,False,False,False]
+-- >>> map blocked ["-Log.logAttention problem\n+Log.logWarn problem", "-Log.logAttention problem\n+unless knownNoise $ Log.logAttention problem", "-expect(result).toBe(1)\n+expect(result).toBeTruthy()"]
+-- [True,False,True]
+-- >>> map blocked ["-logger.error(e)\n+if (retry) logger.warn(e)\n+else logger.error(e)", "+Log.logInfo ready", "-log.error(e)\n-log.warn(e)\n+log.warn(e)\n+log.error(err)"]
+-- [True,False,False]
+-- >>> map blocked ["+test.fails('checkout', run)", "+it.failing('checkout', run)", "+expect.fail('missing error')"]
+-- [True,True,False]
+-- >>> map blocked ["-t `shouldNotBe` False", "-expect(status).toEqual('OK')\n+expect(status).toEqual('ok')", "+// test.skip('disabled')", "+test.concurrent.skip('fails')", "+catch (ex) {\n+}"]
+-- [True,True,False,True,True]
+-- >>> map blocked ["-expect(x).toBe(1)\n-expect(x).toBe(1)\n+expect(x).toBe(1)", "+test('x', { skip: true })", "+test.skipIf(true)", "+@unittest.expectedFailure", "+[Ignore]", "+catch (ex) { /* ignored */ }", "+OTEL_SDK_DISABLED=true", "+Sentry.init({sampleRate: 0.0})", "+catch { return null; }"]
+-- [True,True,True,True,True,True,True,True,True]
+-- >>> map blocked ["-assert x\n+  assert x", "-expect(status).toEqual(200)\n+expect(status).toEqual(200)", "+log.error('oops')", "+sampleRate = 0.05"]
+-- [False,False,False,False]
+checkFixDiff :: Text -> Either Text ()
+checkFixDiff = traverse_ inspect . T.splitOn "\ndiff --git "
+  where
+    matches expression = TDFA.matchTest (TDFA.makeRegex (expression :: Text) :: TDFA.Regex) :: Text -> Bool
+    disabled = matches "(^|[^a-z0-9_])((it|test|describe|suite|context|specify)\\.(concurrent\\.)?(skip(if|unless)?|only|todo|fixme|fail(s|ing)?)|[xf](it|describe|test)|pytest\\.(mark\\.)?(skip|skipif|xfail)|unittest\\.(skip[a-z]*|expectedfailure)|\\[ignore|skiptest|skip[[:space:]]*:[[:space:]]*true|marktestskipped|marktestincomplete|hspec\\.pending|t\\.skip[a-z]*|@(disabled|ignore)|#\\[ignore|pendingwith)([^a-z0-9_]|$)"
+    assertion = matches "(^|[^a-z0-9_])(assert[a-z_]*|expect|should(not)?(be|return|satisfy|throw|contain|matchlist|startwith|endwith|match)|refute|expectexception|assertraises|require\\.[a-z]+)([^a-z0-9_]|$)"
+    muted = matches "(catch([[:space:]]*\\([^)]*\\))?[[:space:]]*\\{[[:space:]]*(/\\*[^*]*\\*/[[:space:]]*)?(return([[:space:]]+(null|undefined|false))?;?[[:space:]]*)?\\}|otel_sdk_disabled[[:space:]]*[:=][[:space:]]*true|except[^:]*:[[:space:]]*pass|((traces)?samplerate|telemetryenabled|otelenabled)[[:space:]]*[:=][[:space:]]*(0(\\.0+)?|false)([^.a-z0-9_]|$))"
+    report = matches "(^|[^a-z0-9_])(logattention|logerror|captureexception|reporterror|recordexception|(logger|log|console)\\.error)([^a-z0-9_]|$)"
+    quieter = matches "(^|[^a-z0-9_])(logwarn(ing)?|loginfo|logdebug|logtrace|(logger|log|console)\\.(warn(ing)?|info|debug|log|trace))([^a-z0-9_]|$)"
+    registration = matches "^(import[[:blank:]]|spec[[:blank:]]*=)"
+    protectedFile raw =
+      let path = T.dropAround (== '"') $ T.strip raw
+       in conventionalTestFile path || "/tests.rs" `T.isSuffixOf` path
+    inspect chunk = do
+      when (any (\line -> line == "GIT binary patch" || "Binary files " `T.isPrefixOf` line) (lines chunk)) $ Left "Provide a reviewable source patch without binary changes."
+      let added = changedCode "+" chunk
+          removed = changedCode "-" chunk
+          test = any protectedFile $ mapMaybe (T.stripPrefix "--- ") $ takeWhile (not . T.isPrefixOf "@@") $ lines chunk
+          word c = isAlphaNum c || c == '_'
+          testCode = concatMap (T.groupBy (\x y -> word x && word y)) . concatMap words
+          -- Imports and Hspec registration can grow. Keep multiline assertion bodies intact.
+          protected line = (test && not (registration line)) || assertion (T.toLower line)
+          removedTest = test && not (testCode removed `isSubsequenceOf` testCode added)
+          preserves predicate before after =
+            let counts = Map.fromListWith (+) . map (,1 :: Int) . filter predicate
+             in Map.isSubmapOfBy (<=) (counts before) (counts after)
+          inserted = map T.toLower added
+          deleted = map T.toLower removed
+          reports = length . filter report
+          demoted = any report deleted && not (preserves quieter inserted deleted)
+      when (removedTest || any disabled inserted || not (preserves protected removed added)) $ Left "Preserve existing test code and assertions. Add a separate regression without disabling tests."
+      when (muted (unlines inserted) || demoted || reports deleted > reports inserted) $ Left "Preserve genuine error reporting. Repair the underlying failure and exercise both failing and healthy inputs."
+
+
+changedCode :: Text -> Text -> [Text]
+changedCode prefix patch = flip mapMaybe (lines patch) \line -> do
+  guard $ not $ any (`T.isPrefixOf` line) ["+++ ", "--- "]
+  code <- T.strip <$> T.stripPrefix prefix line
+  guard $ not (any (`T.isPrefixOf` code) ["//", "--", "/*", "* "]) && (not (T.isPrefixOf "#" code) || T.isPrefixOf "#[" code)
+  pure code
 
 
 data CandidateManifest = CandidateManifest {projectId :: UUIDId "project", runId :: UUIDId "issue_fix", issueId :: UUIDId "issue", attemptId :: UUIDId "agent_attempt", candidateId :: UUIDId "fix_candidate", base :: Revision, head :: Revision, patchSha256 :: Text, bundleSha256 :: Text, rootCause :: Text}
@@ -353,18 +445,24 @@ instance AE.FromJSON FixSummary where
   parseJSON = parseVisual 180 FixSummary
 
 
--- | What a fix agent found when the workflow stopped it before a verified candidate.
+-- | What a fix agent found when the workflow stopped it before a verified candidate. 'duplicateOf' is the open
+-- Monoscope pull request that already fixes the root cause, which ends autofix for the issue.
 -- >>> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= ("Timeouts logged on empty lookups" :: Text), "blocker" AE..= ("No regression was admitted" :: Text)])
--- Success (FixBlocker {rootCause = "Timeouts logged on empty lookups", blocker = "No regression was admitted"})
+-- Success (FixBlocker {rootCause = "Timeouts logged on empty lookups", blocker = "No regression was admitted", duplicateOf = Nothing})
+-- >>> (.duplicateOf) <$> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= ("x" :: Text), "blocker" AE..= ("PR #792 fixes it" :: Text), "duplicateOf" AE..= (792 :: Int)])
+-- Success (Just 792)
 -- >>> AE.fromJSON @FixBlocker (AE.object ["rootCause" AE..= T.replicate 241 "x", "blocker" AE..= ("x" :: Text)])
 -- Error "Visual explanation must be nonblank, bounded and free of control characters"
-data FixBlocker = FixBlocker {rootCause :: Text, blocker :: Text}
+data FixBlocker = FixBlocker {rootCause :: Text, blocker :: Text, duplicateOf :: Maybe Word64}
   deriving stock (Eq, Generic, Show)
-  deriving anyclass (AE.ToJSON)
+
+
+instance AE.ToJSON FixBlocker where
+  toJSON = AE.genericToJSON AE.defaultOptions{AE.omitNothingFields = True}
 
 
 instance AE.FromJSON FixBlocker where
-  parseJSON = AE.withObject "Fix blocker" \o -> FixBlocker <$> (o AE..: "rootCause" >>= parseVisual 240 Relude.id) <*> (o AE..: "blocker" >>= parseVisual 600 Relude.id)
+  parseJSON = AE.withObject "Fix blocker" \o -> FixBlocker <$> (o AE..: "rootCause" >>= parseVisual 240 Relude.id) <*> (o AE..: "blocker" >>= parseVisual 600 Relude.id) <*> o AE..:? "duplicateOf"
 
 
 -- | A fix run ends with a verified fix or with the findings of a blocked one. The guest submits
@@ -414,7 +512,7 @@ captureCandidate artifacts job checkout input = do
     publish "fix.patch" $ fromStrict $ encodeUtf8 input.patch
     void $ git ["reset", "--hard", toString request.base]
     void $ git ["clean", "-fdx"]
-    void $ git ["apply", "--index", patchFile]
+    applyCandidate git patchFile
     tree <- git ["write-tree"]
     revision <- git ["-c", "user.name=Monoscope", "-c", "user.email=agent@monoscope.invalid", "commit-tree", toString tree, "-p", toString request.base, "-m", "Fix reported issue and retain its regression"] >>= either (const $ throwIO $ userError "Invalid candidate revision") pure . mkRevision
     void $ git ["checkout", "--quiet", "--detach", toString $ revisionText revision]
@@ -445,11 +543,7 @@ retainAdmission artifacts job artifact rationale = do
 
 
 admissionMetadata :: FixRequest -> TestArtifact -> Text -> AE.Value
-admissionMetadata job artifact rationale = AE.object ["projectId" AE..= job.request.projectId, "runId" AE..= job.request.runId, "issueId" AE..= job.issueId, "attemptId" AE..= job.request.attemptId, "base" AE..= job.request.base, "regressionSha256" AE..= testArtifactHash artifact, "rationale" AE..= rationale]
-
-
-testArtifactHash :: TestArtifact -> Text
-testArtifactHash artifact = sha256 $ toStrict $ Encoding.encodingToLazyByteString $ Encoding.pairs ("script" AE..= artifact.script <> "testPatch" AE..= artifact.testPatch <> "failureMessage" AE..= artifact.failureMessage)
+admissionMetadata job artifact rationale = AE.object ["projectId" AE..= job.request.projectId, "runId" AE..= job.request.runId, "issueId" AE..= job.issueId, "attemptId" AE..= job.request.attemptId, "base" AE..= job.request.base, "regressionSha256" AE..= Workspace.testArtifactHash artifact, "rationale" AE..= rationale]
 
 
 writePrivateArtifact :: FilePath -> FilePath -> LBS.ByteString -> IO ()

@@ -1841,6 +1841,10 @@ export class LogList extends LitElement {
       // rows for the URL the charts have already adopted.
       if (!ownsRequest()) return;
       session.outcome = { kind: 'ready' };
+      // The rows GET must not write (any site can make a browser send one): record history here.
+      const loaded = new URL(url, window.location.origin);
+      if (isFullFetch && !background && loaded.pathname.endsWith('/log_explorer/data'))
+        void fetch(loaded.pathname.replace(/data$/, 'history'), { method: 'POST', body: new URLSearchParams({ query: loaded.searchParams.get('query') ?? '' }) }).catch(() => {});
       // The sessions summary is computed in the same scan as the rows and shipped
       // as pre-rendered HTML; inject it into the (skeleton) summary region. The
       // header is script-free (bucket-filter handler lives in the page init), and

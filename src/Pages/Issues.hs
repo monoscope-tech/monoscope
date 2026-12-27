@@ -1,7 +1,7 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Pages.Issues (
   issueListGetH,
+  issueSignalsGetH,
+  IssueSignals (..),
   hourlyRollupSql,
   issueBulkActionsPostH,
   IssueBulkAction (..),
@@ -25,6 +25,7 @@ module Pages.Issues (
   commentPostH,
   issueViewedPostH,
   linkPostH,
+  ticketPostH,
   triagePostH,
   issueDetailGetH,
   IssueDetail (..),
@@ -42,9 +43,11 @@ module Pages.Issues (
   AssignErrorForm (..),
   assignErrorPostH,
   resolveErrorPostH,
+  reopenErrorPostH,
   ErrorPatternRejection (..),
   AssigneeChanged,
   ErrorResolved,
+  ErrorReopened,
   ErrorSubscribed,
   ErrorSubscriptionForm (..),
   errorSubscriptionPostH,
@@ -82,6 +85,7 @@ import Control.Lens (preview, (%~))
 import Data.Aeson qualified as AE
 import Data.Aeson.Types (Pair, Parser, parseMaybe)
 import Data.CaseInsensitive qualified as CI
+import Data.Char (isHexDigit)
 import Data.Default (def)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.UUID qualified as UUIDEff
@@ -97,7 +101,7 @@ import Data.Ord (clamp)
 import Data.Pool (withResource)
 import Data.Text qualified as T
 import Data.Text.Display (display)
-import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, nominalDay)
 import Data.Time.Clock.POSIX qualified as POSIX
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.Time.LocalTime (zonedTimeToUTC)
@@ -152,6 +156,7 @@ import Pkg.Parser (ScopedQuery (..), applyScopedKqlContext, mkScopedQuery)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.SchemaLearning (FieldStruct (..))
 import Pkg.SchemaLearning qualified as SchemaLearning
+import Pkg.Tickets qualified as Tickets
 import PyF (fmt)
 import Relude hiding (ask)
 import Relude.Extra.Foldable1 (minimum1)
@@ -160,10 +165,10 @@ import System.Config (AuthContext (..), EnvConfig (..), withDemoSlot)
 import System.IO.Error (userError)
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), Rendered (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, successToast)
-import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
+import Utils (LoadingSize (..), LoadingType (..), TabStrip (..), countNoun, faSprite_, fmtDate, fmtInt, formatOffset, formatUTC, formatWithCommas, getDurationNSMS, hostPath, isoT, kqlQuoted, loadingIndicator_, lookupValueText, navTabStrip_, nonEmptyT, popoverPanel_, popoverTrigger_, renderMarkdown, summaryWords, uiToggle_)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (parseQueryParamMaybe)
-import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), explorerUrl, urls)
+import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), MonitorsRoutes' (..), ProjectsRoutes' (..), explorerUrl, urls)
 
 
 newtype IssueBulkForm = IssueBulk
@@ -276,9 +281,9 @@ triagePostH pid issueId form = act do
     Nothing -> pure $ Left UnknownIssue
     Just issue ->
       forM (first TriageAssignee $ parseAssignee members form.assigneeId) \assigneeM -> do
+        assignIssues pid sess.user.id [issue] assigneeM
         whenJust form.severity $ void . Issues.setIssuePriority pid [issueId]
         addTriggerEvent "issuesListChanged" AE.Null
-        assignIssues pid sess.user.id [issue] assigneeM
         saved <- fromMaybe issue <$> Issues.selectIssueById pid issueId
         pure $ IssueTriage pid saved members
 
@@ -303,6 +308,7 @@ issueTriage_ pid issue members =
 assignIssues :: Projects.ProjectId -> Projects.UserId -> [Issues.Issue] -> Maybe Projects.UserId -> ATAuthCtx ()
 assignIssues pid actor issues assigneeM = do
   let changed = filter ((/= assigneeM) . (.assigneeId)) issues
+  unless (null changed) $ memberToAssign pid assigneeM
   void $ Issues.setIssueAssignee pid ((.id) <$> changed) assigneeM
   forM_ changed \i -> Issues.logIssueActivity pid i.id (maybe Issues.IEUnassigned (const Issues.IEAssigned) assigneeM) (Just actor) (assigneeM <&> \u -> AE.object ["assignee_id" AE..= u])
   issueErrors pid changed >>= traverse_ (assignError pid assigneeM . snd)
@@ -311,10 +317,16 @@ assignIssues pid actor issues assigneeM = do
 -- | Set an error pattern's assignee, queueing the assignment email.
 assignError :: Projects.ProjectId -> Maybe Projects.UserId -> ErrorPatterns.ErrorPattern -> ATAuthCtx ()
 assignError pid assigneeM err = do
+  memberToAssign pid assigneeM
   now <- Time.currentTime
   appCtx <- ask @AuthContext
   void $ ErrorPatterns.setErrorPatternAssignee err.id assigneeM now
   whenJust assigneeM \a -> BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.ErrorAssigned pid err.id a]
+
+
+-- | Assigning mails the assignee, so it needs a real member; clearing an assignee does not.
+memberToAssign :: Projects.ProjectId -> Maybe Projects.UserId -> ATAuthCtx ()
+memberToAssign pid assigneeM = when (isJust assigneeM) $ void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
 
 
 -- | An assignee field: empty means unassigned, anything else must be one of @members@' user ids. A
@@ -324,8 +336,7 @@ assignError pid assigneeM err = do
 -- [Right Nothing,Right Nothing,Left NotAMember,Left (MalformedAssignee "bob")]
 parseAssignee :: [ProjectMembers.ProjectMemberVM] -> Maybe Text -> Either AssigneeRejection (Maybe Projects.UserId)
 parseAssignee members = \case
-  Nothing -> Right Nothing
-  Just "" -> Right Nothing
+  Nothing; Just "" -> Right Nothing
   Just t -> case UUIDId <$> UUID.fromText t of
     Nothing -> Left $ MalformedAssignee t
     Just uid -> bool (Left NotAMember) (Right $ Just uid) (any ((== uid) . (.userId)) members)
@@ -413,16 +424,16 @@ issueBulkActionsPostH pid action durationM valueM items = do
       addRespHeaders Bulk
 
 
-issueDetailGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueById pid issueId
+issueDetailGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> Maybe Telemetry.EventStep -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
+issueDetailGetH pid issueId firstM sinceM fromM toM eventM endM = issueDetailCore pid firstM eventM endM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueById pid issueId
 
 
 issueDetailHashGetH :: Projects.ProjectId -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe EventRef -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailHashGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueByHash pid issueId Issues.AnyIssue
+issueDetailHashGetH pid issueId firstM sinceM fromM toM eventM = issueDetailCore pid firstM eventM Nothing (TimePicker.TimePicker sinceM fromM toM) $ Issues.selectIssueByHash pid issueId Issues.AnyIssue
 
 
-issueDetailCore :: Projects.ProjectId -> Maybe Text -> Maybe EventRef -> TimePicker.TimePicker -> ATAuthCtx (Maybe Issues.Issue) -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
-issueDetailCore pid firstM eventM requestedRange fetchIssue = do
+issueDetailCore :: Projects.ProjectId -> Maybe Text -> Maybe EventRef -> Maybe Telemetry.EventStep -> TimePicker.TimePicker -> ATAuthCtx (Maybe Issues.Issue) -> ATAuthCtx (RespHeaders (PageCtx IssueDetail))
+issueDetailCore pid firstM eventM endM requestedRange fetchIssue = do
   (sess, project, bw) <- mkPageCtx pid
   issueM <- fetchIssue
   now <- Time.currentTime
@@ -457,14 +468,14 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
       patternM <- case Issues.issuePayload issue of
         Just (Issues.LogPatternP d) -> LogPatterns.getLogPatternByHash pid d.sourceField d.patternHash
         Just (Issues.LogPatternRateChangeP d) -> LogPatterns.getLogPatternByHash pid d.sourceField d.patternHash
-        Just (Issues.RuntimeExceptionP _) -> pure Nothing
-        Just (Issues.ApiChangeP _) -> pure Nothing
-        Just (Issues.QueryAlertP _) -> pure Nothing
-        Just (Issues.PerformanceP _) -> pure Nothing
-        Just (Issues.FrontendP _) -> pure Nothing
-        Just (Issues.UptimeP _) -> pure Nothing
-        Just (Issues.CronP _) -> pure Nothing
-        Just (Issues.FeedbackP _) -> pure Nothing
+        Just (Issues.RuntimeExceptionP _)
+        Just (Issues.ApiChangeP _)
+        Just (Issues.QueryAlertP _)
+        Just (Issues.PerformanceP _)
+        Just (Issues.FrontendP _)
+        Just (Issues.UptimeP _)
+        Just (Issues.CronP _)
+        Just (Issues.FeedbackP _)
         Nothing -> pure Nothing
       stateEvent <- enriching "latest_state_event" $ Issues.selectLatestStateEvent issue.id
       errorM <- bool (pure Nothing) (ErrorPatterns.getErrorPatternLByHash pid issue.targetHash now) (issue.issueType == Issues.RuntimeException)
@@ -508,13 +519,10 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
                 let near = Telemetry.getEndpointTraceId pid d.endpointMethod d.endpointPath isFirst
                     created = zonedTimeToUTC issue.createdAt
                 if isFirst then near created else near now >>= maybe (near created) (pure . Just)
-            Just (Issues.QueryAlertP _) -> pure Nothing
-            Just (Issues.LogPatternP _) -> pure Nothing
-            Just (Issues.LogPatternRateChangeP _) -> pure Nothing
+            Just (Issues.QueryAlertP _); Just (Issues.LogPatternP _); Just (Issues.LogPatternRateChangeP _) -> pure Nothing
             Just (Issues.PerformanceP d) -> pure $ Just (d.traceId, d.observedAt)
             Just (Issues.FrontendP d) -> pure $ (,d.observedAt) <$> d.traceId
-            Just (Issues.UptimeP _) -> pure Nothing
-            Just (Issues.CronP _) -> pure Nothing
+            Just (Issues.UptimeP _); Just (Issues.CronP _) -> pure Nothing
             Just (Issues.FeedbackP d) -> pure $ (,d.observedAt) <$> d.traceId
             Nothing -> pure Nothing
       mTraceRef <- maybe defaultTraceRef (\ev -> pure $ Just (ev.traceId, ev.at)) eventM
@@ -528,8 +536,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
             Just (Issues.FeedbackP d) -> d.observedAt
             Just (Issues.UptimeP d) -> d.downSince
             Just (Issues.CronP d) -> d.expectedBy
-            Just (Issues.ApiChangeP _) -> zonedTimeToUTC issue.createdAt
-            Nothing -> zonedTimeToUTC issue.createdAt
+            Just (Issues.ApiChangeP _); Nothing -> zonedTimeToUTC issue.createdAt
           selectedAt = maybe recordedAt snd mTraceRef
           defaultSinceRange
             | ageH < 1 = "1H" :: Text
@@ -576,7 +583,7 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
       addRespHeaders
         $ PageCtx bwconf
         $ IssueFound
-        $ let view = IssueView{pid, issue, requestId, apiEvidence, traceRef = mTraceRef, selectedAt, replaySession, errM = errorM, patternM, now, isFirst, tp, stateEvent, canResolve, members, tagCounts, errHourlyFrom, rollupSqlSig = Nothing}
+        $ let view = IssueView{pid, issue, requestId, apiEvidence, traceRef = mTraceRef, selectedAt, endM, replaySession, errM = errorM, patternM, now, isFirst, tp, stateEvent, canResolve, members, tagCounts, errHourlyFrom, rollupSqlSig = Nothing}
            in view{rollupSqlSig = issueRollupSql view <&> \(sql, _) -> Widget.sqlSignature secret pid [] def{Widget.rollupSql = Just sql}}
   where
     -- A lookup that only decides whether an optional panel renders: a throw or a 10s stall
@@ -588,17 +595,17 @@ issueDetailCore pid firstM eventM requestedRange fetchIssue = do
 
 -- | ‹ › stepping (and Recommended): the matching event carrying the issue's hash within a day of
 -- @current@ (the hash predicate is an unindexed array scan, so the window is the cost bound). With
--- none the reader stays on @current@: a redirect cannot carry a toast, and the default event would
--- lose their place.
+-- none the reader stays on @current@, and @end@ turns that arrow off. A lookup that failed or timed
+-- out is not an end.
 issueStepGetH :: Projects.ProjectId -> Issues.IssueId -> Maybe Telemetry.EventStep -> Maybe EventRef -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 issueStepGetH pid issueId dirM current = do
   _ <- Projects.sessionAndProject pid
   issueM <- Issues.selectIssueById pid issueId
   from <- maybe Time.currentTime (pure . (.at)) current
   nextM <-
-    join . join <$> forM (issueHashKey =<< issueM) \key ->
+    join <$> forM (issueHashKey =<< issueM) \key ->
       tryWithin (Just 5_000_000) "ISSUE_STEP" ["issue_id" AE..= issueId] $ Hasql.withHasqlTimefusion $ Telemetry.adjacentHashEvent pid key (fromMaybe Telemetry.Older dirM) from
-  pure $ addHeader ((urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing (uncurry EventRef <$> nextM <|> current)) NoContent
+  pure $ addHeader ((urls.issues pid).detailGet issueId Nothing Nothing Nothing Nothing (uncurry EventRef <$> join nextM <|> current) (dirM <* guard (nextM == Just Nothing))) NoContent
 
 
 -- | @secs@ either side of @t@.
@@ -607,7 +614,7 @@ windowAround secs t = TimePicker.TimePicker Nothing (Just $ isoT $ addUTCTime (-
 
 
 issueDetailUrl :: Projects.ProjectId -> Issues.IssueId -> Text
-issueDetailUrl pid iid = (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing
+issueDetailUrl pid iid = (urls.issues pid).detailGet iid Nothing Nothing Nothing Nothing Nothing Nothing
 
 
 issuesListUrl :: Projects.ProjectId -> Text
@@ -973,6 +980,8 @@ data IssueView = IssueView
   , apiEvidence :: Maybe ([ApiChanges.AnomalyVM], Maybe SchemaLearning.CatalogEntry)
   , traceRef :: Maybe (Text, UTCTime)
   , selectedAt :: UTCTime
+  , endM :: Maybe Telemetry.EventStep
+  -- ^ The direction stepping found no further event in.
   , replaySession :: Maybe (Text, Replay.SessionMeta)
   , errM :: Maybe ErrorPatterns.ErrorPatternL
   , patternM :: Maybe LogPatterns.LogPattern
@@ -1088,6 +1097,14 @@ issueDetailPage v@IssueView{..} = div_ [class_ "flex h-full overflow-hidden rela
   aiSidePanel_ pid issue.id requestId
 
 
+databaseSignal :: Issues.PerformanceData -> Bool
+databaseSignal d = d.kind `elem` [Issues.PKNPlusOne, Issues.PKSlowQuery]
+
+
+performanceIcon :: Issues.PerformanceData -> Text
+performanceIcon d = bool "gauge-high" "database" $ databaseSignal d
+
+
 -- | Title, culprit, the state line, the Events figure, then the workflow bar — the
 -- zone that identifies the issue and acts on it, full width above both columns.
 issueHeader_ :: IssueView -> Html ()
@@ -1125,13 +1142,12 @@ issueHeader_ v@IssueView{..} = header_ [class_ "max-md:px-3 px-4 max-md:pt-4 pt-
           Just (Issues.RuntimeExceptionP d) -> do
             whenJust (errM >>= (.base.errorData.runtime)) $ metadataChip_ "code"
             whenJust ((\m p -> m <> " " <> p) <$> d.requestMethod <*> d.requestPath) $ span_ [class_ "text-xs font-mono text-textWeak break-all"] . toHtml
-          Just (Issues.QueryAlertP _) -> pass
-          Just (Issues.ApiChangeP _) -> pass
+          Just (Issues.QueryAlertP _); Just (Issues.ApiChangeP _) -> pass
           Just (Issues.CronP d) -> metadataChip_ "clock" $ bool "Failed run" "Missed check-in" (d.failure == Issues.CFMissed)
           Just (Issues.FeedbackP d) -> metadataChip_ "comment" $ fromMaybe "Anonymous" (d.userName <|> d.contactEmail)
           Just (Issues.UptimeP d) -> metadataChip_ "clock" $ "Down since " <> agoText now d.downSince
           Just (Issues.FrontendP d) -> metadataChip_ "arrow-pointer" $ bool "Dead click" "Rage click" (d.kind == Issues.FKRageClick)
-          Just (Issues.PerformanceP d) -> metadataChip_ "database" $ unwords $ catMaybes [Just (bool "Slow query" "N+1 query" (d.kind == Issues.PKNPlusOne)), d.dbSystem]
+          Just (Issues.PerformanceP d) -> metadataChip_ (performanceIcon d) $ unwords $ catMaybes [Just (Issues.performanceLabel d.kind), d.dbSystem]
           Nothing -> unparsablePayload_
     -- The chart's own total, hoisted: `naked` suppresses the widget's value slot, so
     -- this is the only place it renders and it cannot disagree with the chart.
@@ -1201,8 +1217,7 @@ issueAggregate_ v@IssueView{..} = do
       a_ [href_ $ issueDetailUrl pid issue.id, class_ "text-textBrand hover:underline"] "Jump to latest occurrence"
   case Issues.issuePayload issue of
     Nothing -> unparsablePayload_
-    Just (Issues.LogPatternP _) -> issueVolumeChart_ "Pattern Volume"
-    Just (Issues.LogPatternRateChangeP _) -> issueVolumeChart_ "Pattern Volume"
+    Just (Issues.LogPatternP _); Just (Issues.LogPatternRateChangeP _) -> issueVolumeChart_ "Pattern Volume"
     Just (Issues.PerformanceP d) ->
       contextCard_ "Impact in the sample trace" $ div_ [class_ "p-4 flex items-start gap-8"] $ figures_ [("Duration", show @Text (round d.durationImpactMs :: Int) <> " ms"), ("Queries", show d.repeatCount), ("Database", fromMaybe "\x2014" d.dbSystem)]
     Just (Issues.FeedbackP d) ->
@@ -1217,7 +1232,7 @@ issueAggregate_ v@IssueView{..} = do
       contextCard_ "Failing check" $ div_ [class_ "p-4 flex items-start gap-8"] $ figures_ [("Status", maybe "\x2014" show d.statusCode), ("Expected", show d.expectedStatus), ("Response", show d.durationMs <> " ms")]
     Just (Issues.FrontendP d) ->
       contextCard_ "Where it happened" $ div_ [class_ "p-4 flex flex-col gap-2"] do
-        whenJust d.pageUrl \u -> a_ [href_ u, target_ "_blank", rel_ "noopener", class_ "text-sm text-textBrand break-all hover:underline"] $ toHtml u
+        whenJust d.pageUrl \u -> a_ [href_ $ Widget.safeHref u, target_ "_blank", rel_ "noopener", class_ "text-sm text-textBrand break-all hover:underline"] $ toHtml u
         detailRow_ [("arrow-pointer", "text-iconBrand", "Clicks in the burst", show d.clickCount)]
     Just (Issues.RuntimeExceptionP d) ->
       sideBySide_ (issueVolumeChart_ "Error Frequency")
@@ -1354,7 +1369,7 @@ eventCard_ :: IssueView -> Html ()
 -- @--event-nav-h@ is the navigator's height (h-10 + h-9 + its 1px border); the trace
 -- waterfall's sticky rows and the jump-link landing offset read it.
 eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflow-clip [--event-nav-h:77px]"] do
-  let occurrenceUrl useFirst = (urls.issues pid).detailGet issue.id (guard useFirst $> "true") (nonEmptyT tp.since) (nonEmptyT tp.from) (nonEmptyT tp.to) Nothing
+  let occurrenceUrl useFirst = (urls.issues pid).detailGet issue.id (guard useFirst $> "true") (nonEmptyT tp.since) (nonEmptyT tp.from) (nonEmptyT tp.to) Nothing Nothing
       -- Only issues keyed by an event hash have a stream of occurrences to step through.
       hasOccurrences = isJust (Issues.hashPrefix issue.issueType) && not isLogPatternIssue && issue.issueType /= Issues.ApiChange
   nav_ [id_ "issue-event-nav", class_ "sticky top-0 z-20 bg-bgRaised border-b border-strokeWeak", Aria.label_ "Issue evidence"] do
@@ -1366,9 +1381,11 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
       div_ [class_ "ml-auto flex items-center gap-1 text-xs"] do
         when hasOccurrences do
           span_ [class_ "text-textWeak mr-1 max-md:hidden"] "Occurrence"
-          whenJust traceRef \(tid, at) -> forM_ ([(Telemetry.Older, "chevron-left", "Earlier event"), (Telemetry.Newer, "chevron-right", "Later event")] :: [(Telemetry.EventStep, Text, Text)]) \(dir, icon, tip) ->
-            a_ [href_ $ (urls.issues pid).stepGet issue.id (Just dir) (Just $ EventRef tid at), class_ "px-1.5 py-1 rounded text-textWeak hover:text-textStrong hover:bg-fillWeaker", Aria.label_ tip, term "data-tippy-content" tip]
-              $ faSprite_ icon "regular" "w-3 h-3"
+          whenJust traceRef \(tid, at) -> forM_ ([(Telemetry.Older, "chevron-left", "Earlier event", "No earlier event in the day before this one"), (Telemetry.Newer, "chevron-right", "Later event", "No later event in the day after this one")] :: [(Telemetry.EventStep, Text, Text, Text)]) \(dir, icon, tip, endTip) ->
+            let arrow_ attrs tip' cls = a_ (attrs <> [class_ $ "px-1.5 py-1 rounded " <> cls, Aria.label_ tip', term "data-tippy-content" tip']) $ faSprite_ icon "regular" "w-3 h-3"
+             in if endM == Just dir
+                  then arrow_ [role_ "link", Aria.disabled_ "true", tabindex_ "0"] endTip "text-textDisabled cursor-not-allowed"
+                  else arrow_ [href_ $ (urls.issues pid).stepGet issue.id (Just dir) (Just $ EventRef tid at)] tip "text-textWeak hover:text-textStrong hover:bg-fillWeaker"
           forM_ ([(True, isFirst, "Show the first occurrence", "First"), (False, not isFirst, "Show the most recent occurrence", "Recent")] :: [(Bool, Bool, Text, Text)]) \(useFirst, active, tip, lbl) ->
             a_ [href_ $ occurrenceUrl useFirst, class_ $ "px-2 py-1 rounded " <> bool "text-textWeak hover:text-textStrong hover:bg-fillWeaker" "bg-fillBrand-weak text-textBrand font-medium" active, term "data-tippy-content" tip] $ toHtml lbl
           a_ [href_ $ (urls.issues pid).stepGet issue.id (Just Telemetry.Recommended) Nothing, class_ "px-2 py-1 rounded text-textWeak hover:text-textStrong hover:bg-fillWeaker", term "data-tippy-content" "The last day's event with the most context: a replay, then a user, then a URL"] "Recommended"
@@ -1607,13 +1624,13 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
       Just (Issues.PerformanceP d) ->
         evidence
           "issue-span-evidence"
-          "database"
+          (performanceIcon d)
           "Span evidence"
           [ ("transaction", d.transaction)
           , ("parent span", d.parentSpan)
-          , (bool "slow query" ("repeating query (\x00d7" <> show d.repeatCount <> ")") (d.kind == Issues.PKNPlusOne), Just d.query)
+          , (case d.kind of Issues.PKNPlusOne -> "repeating query (\x00d7" <> show d.repeatCount <> ")"; Issues.PKSlowQuery -> "slow query"; Issues.PKSlowEndpoint -> "route"; (Issues.PKExcessiveRetries; Issues.PKRepeatedWork) -> "operation key", Just d.query)
           , ("database", d.dbSystem)
-          , ("duration impact", Just $ show @Text (round d.durationImpactMs :: Int) <> " ms")
+          , (if databaseSignal d then "duration impact" else "p95 duration", Just $ show @Text (round d.durationImpactMs :: Int) <> " ms")
           , ("trace.id", Just d.traceId)
           ]
       Just (Issues.QueryAlertP d) ->
@@ -1651,9 +1668,14 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                     when (V.length snapshot.examples > 3) $ details_ do
                       summary_ [class_ "cursor-pointer text-xs text-textBrand py-1"] $ toHtml $ "Show " <> countNoun (V.length snapshot.examples - 3) "more sample value"
                       samples (V.drop 3 snapshot.examples)
+                -- One row per field, its latest change first. Every detection is recorded, and servers that learn a
+                -- field separately each record it as added: one issue had 3,048 rows for 292 fields, a 10s freeze.
+                latest = sortWith (Down . fst) $ map lastChange $ NE.groupAllWith ((.path) . snd) snapshots
+                lastChange (firstChange :| later) = last $ firstChange :| filter (isJust . (.before) . snd) later
+                (shownFields, foldedFields) = splitAt 50 latest
                 -- One tbody per detection time, headed by that time.
                 detectedBatches :: [(Maybe UTCTime, a)] -> (a -> Html ()) -> Html ()
-                detectedBatches rows row = forM_ (NE.groupAllWith fst rows) \batch@((timestamp, _) :| _) -> tbody_ do
+                detectedBatches rows row = forM_ (NE.groupAllWith (Down . fst) rows) \batch@((timestamp, _) :| _) -> tbody_ do
                   tr_
                     $ th_ [scope_ "rowgroup", colspan_ "4", class_ "px-2 py-2 text-xs font-normal text-textWeak bg-fillWeaker/40 border-t border-strokeWeak"]
                     $ case timestamp of
@@ -1675,7 +1697,7 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                             col_ [class_ "w-[32%]"]
                             col_ [class_ "w-[32%]"]
                           thead_ $ tr_ $ forM_ (["Field", "Change", "Before", "After"] :: [Text]) $ th_ [scope_ "col", class_ "p-2 font-medium text-textWeak"] . toHtml
-                          detectedBatches (first Just <$> snapshots) \change -> tr_ [class_ "border-t border-strokeWeak align-top"] do
+                          forM_ [(Relude.id, shownFields), (template_, foldedFields)] \(wrap, changes) -> unless (null changes) $ wrap $ detectedBatches (first Just <$> changes) \change -> tr_ [class_ "border-t border-strokeWeak align-top"] do
                             let typeChanged = maybe True ((/= change.after.structure.types) . (.structure.types)) change.before
                                 formatChanged = maybe True ((/= change.after.structure.formats) . (.structure.formats)) change.before
                             th_ [scope_ "row", class_ "p-2 font-mono text-xs font-normal break-normal [overflow-wrap:anywhere]"] $ toHtml change.path
@@ -1707,6 +1729,11 @@ eventCard_ view@IssueView{..} = div_ [class_ "surface-raised rounded-2xl overflo
                               Just current -> do
                                 div_ [class_ "text-xs text-textWeak mb-1"] "Current observations"
                                 snapshotCell False False (Just current)
+                        unless (null foldedFields)
+                          $ button_ [type_ "button", class_ "py-2 text-xs text-textBrand cursor-pointer hover:underline", [__|on click put (previous <template/>).content after previous <template/> then remove me|]]
+                          $ toHtml
+                          $ "Show "
+                          <> countNoun (length foldedFields) "more field"
                       else
                         let (heading, message) = case schemaSubjectFor view of
                               Just (ApiChanges.SpanSchema _) -> ("Span schema observed", "Matching events below show the recorded spans.")
@@ -1916,9 +1943,13 @@ errorResolveAction pid err errState canResolve =
         resolveBtn url lbl tip = button_ [class_ "btn btn-sm btn-ghost join-item gap-1.5 text-textSuccess hover:bg-fillSuccess-weak", Aria.label_ tip, term "data-tippy-content" tip, hxPost_ url, hxTarget_ "#error-resolve-action", hxSwap_ "outerHTML"] lbl
     div_ [id_ "error-resolve-action", class_ "join"] do
       if errState == ErrorPatterns.ESResolved
-        then button_ [class_ "btn btn-sm btn-ghost text-textWeak", disabled_ "true"] do
-          faSprite_ "circle-check" "regular" "w-4 h-4"
-          toHtml $ maybe "Resolved" ("Resolved after " <>) err.resolvedInRelease
+        then do
+          button_ [class_ "btn btn-sm btn-ghost join-item text-textWeak", disabled_ "true"] do
+            faSprite_ "circle-check" "regular" "w-4 h-4"
+            toHtml $ maybe "Resolved" ("Resolved after " <>) err.resolvedInRelease
+          button_ [type_ "button", class_ "btn btn-sm btn-ghost join-item gap-1.5", Aria.label_ "Reopen issue", hxPost_ $ (urls.issues pid).reopenErrorPost err.id.unErrorPatternId, hxTarget_ "#error-resolve-action", hxSwap_ "outerHTML"] do
+            faSprite_ "arrow-rotate-left" "regular" "w-4 h-4"
+            "Reopen"
         else do
           resolveBtn (actionUrl False) (faSprite_ "circle-check" "regular" "w-4 h-4" >> "Resolve") "Resolve issue"
           -- Occurrences still reporting this release will not reopen it; a newer one will.
@@ -1966,7 +1997,7 @@ instance Refusal ErrorPatternRejection where
   refusalMessage = \case
     ErrorNotFound -> "Error not found"
     ErrorAssignee a -> refusalMessage a
-    ResolveDenied -> "You do not have permission to resolve this error"
+    ResolveDenied -> "You do not have permission to resolve or reopen this error"
     IncidentChanged -> "The incident changed. Refresh and try resolving again."
 
 
@@ -2023,20 +2054,46 @@ instance ToHtml ErrorResolved where
 
 resolveErrorPostH :: Projects.ProjectId -> UUID.UUID -> Bool -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorResolved)
 resolveErrorPostH pid errUuid inNextRelease = act do
+  withResolvableError pid errUuid \user err -> do
+    let resolved = Right (ErrorResolved pid err inNextRelease) <$ ErrorPatterns.setResolvedInRelease err.id inNextRelease
+    Time.currentTime >>= resolveErrorAs user err >>= \case
+      Incidents.ErrorResolutionDenied -> pure $ Left ResolveDenied
+      Incidents.ErrorResolutionConflict conflict -> do
+        Log.logAttention "Error resolution could not commit incident updates" (pid, err.id, show @Text conflict)
+        pure $ Left IncidentChanged
+      Incidents.ErrorResolved; Incidents.ErrorAlreadyResolved -> resolved
+
+
+-- | The project's error pattern, for an editor or its assignee.
+withResolvableError :: Projects.ProjectId -> UUID.UUID -> (Projects.User -> ErrorPatterns.ErrorPattern -> ATAuthCtx (Either ErrorPatternRejection a)) -> ATAuthCtx (Either ErrorPatternRejection a)
+withResolvableError pid errUuid allowed = do
   (sess, _) <- Projects.sessionAndProject pid
   userPermission <- ProjectMembers.getUserPermission pid sess.user.id
-  withErrorPattern pid errUuid \err -> do
-    let resolved = Right (ErrorResolved pid err inNextRelease) <$ ErrorPatterns.setResolvedInRelease err.id inNextRelease
-    if not (userPermission >= Just ProjectMembers.PEdit || err.assigneeId == Just sess.user.id)
-      then pure $ Left ResolveDenied
-      else
-        Time.currentTime >>= resolveErrorAs sess.user err >>= \case
-          Incidents.ErrorResolutionDenied -> pure $ Left ResolveDenied
-          Incidents.ErrorResolutionConflict conflict -> do
-            Log.logAttention "Error resolution could not commit incident updates" (pid, err.id, show @Text conflict)
-            pure $ Left IncidentChanged
-          Incidents.ErrorResolved -> resolved
-          Incidents.ErrorAlreadyResolved -> resolved
+  withErrorPattern pid errUuid \err ->
+    if userPermission >= Just ProjectMembers.PEdit || err.assigneeId == Just sess.user.id then allowed sess.user err else pure $ Left ResolveDenied
+
+
+-- | The resolve control after a reopen.
+data ErrorReopened = ErrorReopened Projects.ProjectId ErrorPatterns.ErrorPattern
+
+
+instance Outcome ErrorReopened where
+  outcomeBody = toHtml
+  outcomeToast _ = Just "Error reopened"
+
+
+instance ToHtml ErrorReopened where
+  toHtml (ErrorReopened pid err) = toHtml $ errorResolveAction pid err ErrorPatterns.ESOngoing True
+  toHtmlRaw = toHtml
+
+
+reopenErrorPostH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorReopened)
+reopenErrorPostH pid errUuid = act $ withResolvableError pid errUuid \user err -> do
+  now <- Time.currentTime
+  whenM (ErrorPatterns.reopenErrorPattern err.id now)
+    $ Issues.selectIssueByHash pid err.hash Issues.AnyIssue
+    >>= traverse_ \issue -> Issues.logIssueActivity pid issue.id Issues.IEReopened (Just user.id) Nothing
+  pure $ Right $ ErrorReopened pid err
 
 
 -- | Resolve an error pattern and close its incident episode, notifying as the user.
@@ -2062,7 +2119,7 @@ instance ToHtml ErrorSubscribed where
 
 errorSubscriptionPostH :: Projects.ProjectId -> UUID.UUID -> ErrorSubscriptionForm -> ATAuthCtx (ActionResult ErrorPatternRejection ErrorSubscribed)
 errorSubscriptionPostH pid errUuid form = act do
-  _ <- ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  _ <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   withErrorPattern pid errUuid \err -> do
     let notifyEveryRaw = fromMaybe 0 form.notifyEveryMinutes
         notifyEvery = clamp (1, 1440) $ if notifyEveryRaw == 0 then 30 else notifyEveryRaw
@@ -2099,18 +2156,18 @@ aiChatPostHWithTools projectTools pid issueId form = do
   admit Nothing pid convId sess.user.id requestId form.query Issues.Observe (Issues.WebIssue issueId) >>= \case
     Issues.ConflictingRequest -> throwError err409{errBody = "Request ID already belongs to another request"}
     Issues.AcceptedRequest _ -> pass
-  fullSystemPrompt <- Bots.buildIssuePrompt pid issue now
+  (guide, context) <- Bots.buildIssuePrompt pid issue now
   when browserOnly do
     mode <- fmap AI.DurableRun $ AI.requireRunContext pid $ Issues.InteractiveClaim sess.user.id convId requestId
     let access = AI.MemberAccess AI.WebSession sess.user.id
-        config = (AI.defaultAgenticConfig pid){AI.facetContext = Nothing, AI.customContext = Nothing, AI.conversationId = Just convId, AI.conversationType = Just Issues.CTAnomaly, AI.systemPromptOverride = Just fullSystemPrompt, AI.sourceConfig = Just appCtx.config, AI.access = access, AI.projectTools = projectTools, AI.invocationMode = mode}
+        config = (AI.defaultAgenticConfig pid){AI.facetContext = Nothing, AI.customContext = Nothing, AI.conversationId = Just convId, AI.conversationType = Just Issues.CTAnomaly, AI.systemPromptOverride = Just guide, AI.projectData = Just context, AI.sourceConfig = Just appCtx.config, AI.access = access, AI.projectTools = projectTools, AI.invocationMode = mode}
     answer <- AI.runAgenticChatWithHistory config form.query appCtx.config.openaiModel appCtx.config.openaiApiKey >>= either (\err -> throwError err502{errBody = encodeUtf8 err}) pure
     void $ AI.completeAgenticResponse config form.query appCtx.config.openaiModel appCtx.config.openaiApiKey answer
   messages <- Issues.selectChatHistory pid convId
   runs <- Issues.listConversationRuns pid convId 10
   nextRequestId <- UUIDId <$> UUIDEff.genUUID
   addRespHeaders do
-    issueChatHistory_ pid issueId (any ((== Issues.RunRunning) . (.status)) runs) fullSystemPrompt messages
+    issueChatHistory_ pid issueId (any ((== Issues.RunRunning) . (.status)) runs) (guide <> "\n\n" <> context) messages
     aiChatForm_ pid issueId nextRequestId [term "hx-swap-oob" "outerHTML"]
 
 
@@ -2135,10 +2192,10 @@ aiChatHistoryGetH pid issueId = do
   Issues.selectIssueById pid issueId >>= \case
     Nothing -> addRespHeaders $ IssueChatMissing pid
     Just issue -> do
-      systemPrompt <- Bots.buildIssuePrompt pid issue now
+      (guide, context) <- Bots.buildIssuePrompt pid issue now
       messages <- Issues.selectChatHistory pid (UUIDId issueId.unUUIDId :: UUIDId "conversation")
       runs <- Issues.listConversationRuns pid (UUIDId issueId.unUUIDId) 10
-      addRespHeaders $ IssueChatHistory pid issueId (any ((== Issues.RunRunning) . (.status)) runs) systemPrompt messages
+      addRespHeaders $ IssueChatHistory pid issueId (any ((== Issues.RunRunning) . (.status)) runs) (guide <> "\n\n" <> context) messages
 
 
 issueChatHistory_ :: Projects.ProjectId -> Issues.IssueId -> Bool -> Text -> [Issues.AIChatMessage] -> Html ()
@@ -2307,7 +2364,7 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
       tabFilters = tabIssueFilters tab
       pageInt = fromMaybe 0 $ readMaybe . toString =<< pageM
       perPage = fromMaybe 25 $ readMaybe . toString =<< perPageM
-      currentSort = fromMaybe "-last_seen" sortM
+      currentSort = fromMaybe (bool "-last_seen" "-attention" $ tab == TabInbox) sortM
       period = fromMaybe "24h" periodM
       scope = mkScopedQuery pid (Nothing, Nothing) session.environment session.service
       issueFilters =
@@ -2339,27 +2396,27 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
       )
 
   -- Recover source identity for issues written before subjects were stored.
-  schemas <- SchemaCatalog.getByKeysBatch $ V.fromList [(pid, row.base.targetHash) | row <- issues, row.base.issueType == Issues.ApiChange]
-  let withSchema row = case (apiChangeData row.base, HM.lookup (pid, row.base.targetHash) schemas) of
-        (Just d, Just entry) ->
+  schemas <- SchemaCatalog.scopesByKeys pid $ V.fromList [row.base.targetHash | row <- issues, row.base.issueType == Issues.ApiChange]
+  let withSchema row = case (apiChangeData row.base, HM.lookup row.base.targetHash schemas) of
+        (Just d, Just (kind, source)) ->
           row
             & Optics.field @"base"
             %~ \base ->
               base
-                { Issues.service = entry.scope.service <|> base.service
+                { Issues.service = source.service <|> base.service
                 , Issues.issueData =
                     Aeson
                       $ AE.toJSON
                         d
-                          { Issues.subject = Just $ ApiChanges.schemaSubject entry.template.keyKind entry.scope
-                          , Issues.endpointMethod = fromMaybe d.endpointMethod entry.scope.method
-                          , Issues.endpointPath = fromMaybe d.endpointPath entry.scope.urlPath
-                          , Issues.endpointHost = fromMaybe d.endpointHost entry.scope.host
+                          { Issues.subject = Just $ ApiChanges.schemaSubject kind source
+                          , Issues.endpointMethod = fromMaybe d.endpointMethod source.method
+                          , Issues.endpointPath = fromMaybe d.endpointPath source.urlPath
+                          , Issues.endpointHost = fromMaybe d.endpointHost source.host
                           }
                 }
         _ -> row
   let listQuery types = "filter=" <> currentFilterTab <> "&sort=" <> currentSort <> "&period=" <> period <> foldMap ("&service=" <>) serviceFilters <> foldMap ("&type=" <>) types
-      listUrl = (urls.issues pid).listGet (Just currentFilterTab) (Just currentSort) Nothing Nothing Nothing Nothing (Just period) serviceFilters
+      listUrl = (urls.issues pid).listGet (Just currentFilterTab) sortM Nothing Nothing Nothing Nothing (Just period) serviceFilters
       baseUrl = listUrl typeFilters
       paginationConfig =
         Pagination
@@ -2377,7 +2434,8 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
           { baseUrl
           , targetId = "anomalyListContainer"
           , sortOptions =
-              [ ("Newest", "Most recently created", "-created_at")
+              [ ("Needs attention", "Firing now, then active in the last day, then by severity and users", "-attention")
+              , ("Newest", "Most recently created", "-created_at")
               , ("Oldest", "Oldest issues first", "+created_at")
               , ("Recently Updated", "Most recently updated", "-updated_at")
               , ("Recently Active", "Most recently seen", "-last_seen")
@@ -2435,7 +2493,7 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
                 $ faSprite_ "circle-info" "regular" "h-4 w-4 text-iconNeutral"
               -- Category views are presets of the type filter; saved views are stored query strings.
               span_ [class_ "w-px h-4 bg-strokeWeak mx-1"] ""
-              navTabStrip_ ViewTabs "Issue type" "tabs-xs md:tabs-sm" [(toHtml lbl, listUrl types, sortNub typeFilters == sortNub types) | (lbl, types) <- [("All", []), ("Errors", ["runtime_exception"]), ("Alerts", ["query_alert"]), ("Log patterns", ["log_pattern", "log_pattern_rate_change"]), ("API changes", ["api_change"]), ("Feedback", ["feedback"])] :: [(Text, [Text])]]
+              issueViewTabs_ pid listUrl $ Just typeFilters
               savedViewsMenu_
                 SavedViewsMenu
                   { menuId = "issue-views-menu"
@@ -2485,6 +2543,129 @@ issueListGetH pid filterTM sortM _since pageM perPageM loadM periodM serviceFilt
 -- ["Inbox","Acknowledged","Archived","Spam","Synthetic"]
 data IssueTab = TabInbox | TabAcknowledged | TabArchived | TabSpam | TabSynthetic
   deriving stock (Bounded, Enum, Eq, Ord, Show)
+
+
+-- | Presets of the list's type filter, and the signals behind the issues. No types: the signals are open.
+issueViewTabs_ :: Projects.ProjectId -> ([Text] -> Text) -> Maybe [Text] -> Html ()
+issueViewTabs_ pid listUrl typesM =
+  navTabStrip_ ViewTabs "Issue type" "tabs-xs md:tabs-sm"
+    $ preset ("All", [])
+    -- Second, not last: the strip scrolls, and the end is off screen at laptop widths.
+    : ("Signals", (urls.issues pid).signalsGet Nothing, isNothing typesM)
+    : map preset presets
+  where
+    preset (lbl, types) = (toHtml lbl, listUrl types, (sortNub <$> typesM) == Just (sortNub types))
+    presets :: [(Text, [Text])]
+    presets = [("Errors", ["runtime_exception"]), ("Alerts", ["query_alert"]), ("Log patterns", ["log_pattern", "log_pattern_rate_change"]), ("Improvements", ["performance"]), ("API changes", ["api_change"]), ("Feedback", ["feedback"])]
+
+
+data IssueSignals = IssueSignals {projectId :: Projects.ProjectId, now :: UTCTime, period :: Text, found :: Issues.Signals}
+
+
+instance ToHtml IssueSignals where
+  toHtml = toHtml . issueSignals_
+  toHtmlRaw = toHtml
+
+
+signalsLimit :: Int
+signalsLimit = 100
+
+
+-- | What came in over the period and the issue or improvement each signal became.
+issueSignalsGetH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders (PageCtx IssueSignals))
+issueSignalsGetH pid periodM = do
+  (session, project, bw) <- mkPageCtx pid
+  freeTierStatus <- checkFreeTierStatus pid project.paymentPlan
+  now <- Time.currentTime
+  let period = if periodM == Just "7d" then "7d" else "24h"
+      since = addUTCTime (negate $ bool nominalDay (7 * nominalDay) $ period == "7d") now
+  found <- Issues.selectSignals pid (mkScopedQuery pid (Nothing, Nothing) session.environment session.service) since signalsLimit
+  let listUrl = (urls.issues pid).listGet Nothing Nothing Nothing Nothing Nothing Nothing Nothing []
+  addRespHeaders $ PageCtx bw{pageTitle = "Issues", menuItem = Just "Issues", freeTierStatus, navTabs = Just $ issueViewTabs_ pid listUrl Nothing} IssueSignals{projectId = pid, now, period, found}
+
+
+issueSignals_ :: IssueSignals -> Html ()
+issueSignals_ s = div_ [class_ "p-4 sm:p-6 space-y-4", id_ "issue-signals"] do
+  div_ [class_ "flex flex-wrap items-center justify-between gap-3"] do
+    p_ [class_ "text-sm text-textWeak"] $ toHtml $ T.intercalate " · " $ catMaybes [Just summary, guarded (not . T.null) filteredText, guard (length s.found.signals >= signalsLimit) $> ("showing the latest " <> show signalsLimit <> " findings")]
+    navTabStrip_ ViewTabs "Period" "tabs-xs" [(toHtml label, (urls.issues s.projectId).signalsGet $ Just p, s.period == p) | (label, p) <- [("24 hours", "24h"), ("7 days", "7d")] :: [(Text, Text)]]
+  if null s.found.signals && null s.found.deployments
+    then emptyState_ def "No signals in this period" "Errors, alerts, log patterns, slow operations and deployments show up here as they are detected."
+    else table_ [class_ "table w-full table-fixed border border-strokeWeak"] do
+      thead_ $ tr_ [class_ "text-left text-xs text-textWeak"] do
+        th_ [class_ "w-24 max-md:hidden"] "Last signal"
+        th_ [class_ "w-40 max-md:hidden"] "Source"
+        th_ "Event"
+        th_ [class_ "w-28 sm:w-40"] "Finding"
+      tbody_ $ mapM_ snd $ sortWith (Down . fst) $ [(x.evidence.latestAt, signalRow x) | x <- s.found.signals] <> [(d.deployedAt, deploymentRow d) | d <- s.found.deployments]
+  where
+    verdictOf Issues.Signal{issue, evidence = e} = Issues.signalVerdict issue.issueType e.firing e.recoveries e.longestAlertSecs e.markedSpam
+    isNoise verdict = verdict `elem` [Issues.SignalSpam, Issues.SignalFlapping]
+    summary =
+      let verdicts = verdictOf <$> s.found.signals
+          tally = [countNoun n noun | (noun, is) <- [("issue", (== Issues.SignalIssue)), ("improvement", (== Issues.SignalImprovement))], let { n = length $ filter is verdicts }, n > 0] <> [show n <> " noise" | let n = length $ filter isNoise verdicts, n > 0]
+          deployed = if null s.found.deployments then "" else " · " <> countNoun (length s.found.deployments) "deployment"
+       in countNoun (sum $ (.evidence.events) <$> s.found.signals) "signal" <> bool (": " <> T.intercalate ", " tally) "" (null tally) <> deployed
+    filteredText = case s.found.filtered of
+      [] -> ""
+      [(reason, n)] -> countNoun n "endpoint change" <> " filtered automatically (" <> reasonText reason <> ")"
+      reasons -> countNoun (sum $ snd <$> reasons) "endpoint change" <> " filtered automatically (" <> T.intercalate ", " [fmtInt n <> " " <> reasonText reason | (reason, n) <- reasons] <> ")"
+    reasonText = \case
+      "endpoint_proven_by_traffic" -> "confirmed by traffic"
+      "scanner_probe" -> "from scanners"
+      other -> T.replace "_" " " other
+    -- A commit reads as its short form; a release name stays whole.
+    versionText v = if T.length v == 40 && T.all isHexDigit v then T.take 7 v else v
+    deploymentRow d = tr_ [class_ "align-top border-t border-strokeWeak"] do
+      td_ [class_ "max-md:hidden"] $ lastSeenCell_ s.now $ Just d.deployedAt
+      td_ [class_ "max-md:hidden text-xs"] "Deployment"
+      td_ [class_ "min-w-0"] do
+        span_ [class_ "block truncate text-sm font-medium text-textStrong"] $ toHtml $ "Deployed " <> versionText d.version
+        span_ [class_ "block truncate text-xs text-textWeak"] $ toHtml $ T.intercalate " · " $ filter (not . T.null) [T.intercalate ", " $ V.toList d.services, d.environment]
+      td_ [class_ "text-xs"] case V.toList $ V.zip d.issueIds d.issueNumbers of
+        [] -> span_ [class_ "text-textWeak"] "No new issues"
+        started -> do
+          span_ [class_ "block text-textWeak"] "New within an hour"
+          forM_ (take 3 started) \(iid, n) -> a_ ([href_ $ issueDetailUrl s.projectId iid, class_ "mr-1.5 font-medium text-textBrand"] <> navTabAttrs) $ toHtml $ "#" <> show @Text n
+          when (length started > 3) $ toHtml $ "+" <> show @Text (length started - 3)
+    signalRow signal@Issues.Signal{issue, evidence = e} = do
+      let verdict = verdictOf signal
+          noise = isNoise verdict
+          detail =
+            T.intercalate " · "
+              $ catMaybes
+                [ issue.service
+                , listToMaybe [getDurationNSMS (round $ diffUTCTime (zonedTimeToUTC issue.createdAt) d.deployedAt * 1e9) <> " after " <> versionText d.version <> " deployed" | d <- s.found.deployments, issue.id `V.elem` d.issueIds]
+                , Just $ if e.events == 1 then "1 signal" else countNoun e.events "related signal"
+                , guard (e.issues > 1) $> (show e.issues <> " issues merged")
+                , guard (e.recoveries > 0) $> ("Recovered by itself " <> bool (fmtInt e.recoveries <> " times") "once" (e.recoveries == 1) <> foldMap (\secs -> ", longest " <> getDurationNSMS (round $ secs * 1e9)) e.longestAlertSecs)
+                ]
+      tr_ [class_ $ "align-top border-t border-strokeWeak" <> bool "" " text-textWeak" noise] do
+        td_ [class_ "max-md:hidden"] $ lastSeenCell_ s.now $ Just e.latestAt
+        td_ [class_ "max-md:hidden text-xs"] $ toHtml $ T.intercalate ", " $ ordNub $ sourceLabel <$> V.toList e.sources
+        td_ [class_ "min-w-0"] do
+          a_ ([href_ $ issueDetailUrl s.projectId issue.id, class_ $ "block truncate text-sm font-medium hover:text-textBrand " <> bool "text-textStrong" "text-textWeak" noise] <> navTabAttrs) $ renderIssueTitle_ issue
+          span_ [class_ "block truncate text-xs text-textWeak"] do
+            when e.firing $ span_ [class_ "font-medium text-textError"] "Firing now" >> " · "
+            toHtml detail
+        td_ do
+          span_ [class_ "block text-xs font-medium"] case verdict of
+            Issues.SignalSpam -> "Noise"
+            Issues.SignalFlapping -> "Noise: flapping"
+            Issues.SignalImprovement -> toHtml $ "Improvement #" <> show @Text issue.seqNum
+            Issues.SignalIssue -> toHtml $ "Issue #" <> show @Text issue.seqNum
+          unless noise $ severityBadge_ issue.severity
+    sourceLabel :: Issues.IssueType -> Text
+    sourceLabel = \case
+      Issues.ApiChange -> "API"
+      Issues.RuntimeException -> "Errors"
+      Issues.QueryAlert -> "Monitors"
+      (Issues.LogPattern; Issues.LogPatternRateChange) -> "Logs"
+      Issues.Performance -> "Traces"
+      Issues.Frontend -> "Browser"
+      Issues.Uptime -> "Uptime checks"
+      Issues.Cron -> "Cron jobs"
+      Issues.Feedback -> "User feedback"
 
 
 -- | The tab's wire spelling, used for both the URL and the visible label.
@@ -2561,8 +2742,7 @@ issueRowAttrs (IssueVM _ issue) = class_ "group/row hover:bg-fillWeaker" : sty
     sty = case issue.base.severity of
       Issues.Critical -> [style_ "box-shadow: inset 3px 0 0 var(--color-fillError-strong)"]
       Issues.Warning -> [style_ "box-shadow: inset 3px 0 0 var(--color-fillWarning-strong)"]
-      Issues.Info -> []
-      Issues.Low -> []
+      Issues.Info; Issues.Low -> []
 
 
 apiChangeData :: Issues.Issue -> Maybe Issues.APIChangeData
@@ -2604,8 +2784,7 @@ anomalyStatusIndicator issue
   | otherwise = case issue.severity of
       Issues.Critical -> Just ("octagon-exclamation", "text-iconError", "Critical")
       Issues.Warning -> Just ("triangle-alert", "text-iconWarning", "Warning")
-      Issues.Info -> Nothing
-      Issues.Low -> Nothing
+      Issues.Info; Issues.Low -> Nothing
 
 
 statusIcon_ :: Text -> Issues.Issue -> Html ()
@@ -2654,7 +2833,7 @@ issueColumns pid period names toggleM =
           div_ [class_ "text-sm truncate min-w-0"] do
             statusIcon_ "inline-flex align-middle mr-1" b
             span_ [class_ "text-xs tabular-nums mr-1 text-textWeak max-md:text-textStrong max-md:font-medium"] $ toHtml $ "#" <> show b.seqNum <> " "
-            a_ ([href_ issueUrl, class_ "font-medium text-textStrong hover:text-textBrand transition-colors"] <> navTabAttrs) $ renderIssueTitle_ issue
+            a_ ([href_ issueUrl, class_ "font-medium text-textStrong hover:text-textBrand transition-colors"] <> navTabAttrs) $ renderIssueTitle_ issue.base
           span_ [class_ "shrink-0 flex items-center gap-1.5 max-md:hidden"] stateBadges
           div_ [class_ "ml-auto shrink-0 flex gap-1 items-center opacity-0 pointer-events-none group-hover/row:opacity-100 group-hover/row:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity max-md:hidden"] do
             inlineIconBtn_ (bool "Acknowledge \x2014 pause notifications" "Unacknowledge \x2014 resume notifications" isAcknowledged) (bool "check" "arrow-rotate-left" isAcknowledged) [hxPost_ ackUrl]
@@ -2706,8 +2885,8 @@ renderSummaryText_ :: Monad m => Text -> HtmlT m ()
 renderSummaryText_ = traverse_ (summaryToken_ False) . summaryWords
 
 
-renderIssueTitle_ :: Issues.IssueL -> Html ()
-renderIssueTitle_ Issues.IssueL{base}
+renderIssueTitle_ :: Issues.Issue -> Html ()
+renderIssueTitle_ base
   | Just d <- apiChangeData base =
       let sourceTitle = case d.subject of
             Just (ApiChanges.SpanSchema scope) -> fromMaybe "Span schema observation" scope.spanName
@@ -2740,7 +2919,7 @@ issueCardCompact_ pid now issue = do
     div_ [class_ "flex items-center gap-2 min-w-0"] do
       statusIcon_ "shrink-0" b
       span_ [class_ "text-xs text-textWeak shrink-0 tabular-nums"] $ toHtml $ "#" <> show b.seqNum
-      span_ [class_ "text-sm font-medium text-textStrong truncate min-w-0"] $ renderIssueTitle_ issue
+      span_ [class_ "text-sm font-medium text-textStrong truncate min-w-0"] $ renderIssueTitle_ issue.base
       severityBadge_ b.severity
       span_ [class_ "text-xs text-textWeak shrink-0 ml-auto"] $ toHtml $ agoText now $ zonedTimeToUTC b.createdAt
     issuePreview_ Nothing issue
@@ -2761,16 +2940,14 @@ severityTone :: Issues.IssueSeverity -> Maybe BadgeColor
 severityTone = \case
   Issues.Critical -> Just ErrorBadge
   Issues.Warning -> Just WarningBadge
-  Issues.Info -> Nothing
-  Issues.Low -> Nothing
+  Issues.Info; Issues.Low -> Nothing
 
 
 issueStateBadge_ :: Maybe Issues.IssueEvent -> Html ()
 issueStateBadge_ = \case
   Just Issues.IERegressed -> tonePill_ ErrorBadge "REGRESSED"
   Just Issues.IEEscalated -> tonePill_ ErrorBadge "ESCALATED"
-  Just Issues.IEResolved -> tonePill_ SuccessBadge "RESOLVED"
-  Just Issues.IEAutoResolved -> tonePill_ SuccessBadge "RESOLVED"
+  Just Issues.IEResolved; Just Issues.IEAutoResolved -> tonePill_ SuccessBadge "RESOLVED"
   Just Issues.IEReopened -> tonePill_ WarningBadge "REOPENED"
   Just Issues.IEAckExpired -> tonePill_ WarningBadge "ACK EXPIRED"
   _ -> pass
@@ -2917,6 +3094,8 @@ data IssueActivityFeed = IssueActivityFeed
   , activities :: [Issues.IssueActivity]
   , users :: Map.Map Projects.UserId Projects.User
   , journey :: V.Vector Telemetry.SpanRecord
+  , tracker :: Maybe Tickets.Tracker
+  , ticket :: Maybe Tickets.Ticket
   }
 
 
@@ -2937,6 +3116,13 @@ instance ToHtml IssueActivityFeed where
             faSprite_ "link" "regular" "w-3 h-3 shrink-0"
             span_ [class_ "text-xs text-textWeak shrink-0"] $ toHtml $ linkProvider url
             span_ [class_ "truncate"] $ toHtml title
+        when (isNothing f.ticket) $ div_ [class_ "px-4 pb-2"] case f.tracker of
+          Just tracker ->
+            button_ [type_ "button", class_ "btn btn-xs gap-1", hxPost_ $ (urls.issues f.projectId).ticketPost f.issueId, hxSwap_ "none", term "hx-disabled-elt" "this"]
+              $ toHtml
+              $ "Create ticket in "
+              <> tracker.label
+          Nothing -> a_ [href_ $ urls.projects.integrationGet f.projectId, class_ "text-xs text-textBrand"] "Connect Linear or GitHub Issues to create tickets"
         disclosure_ [class_ "px-4 pb-3"] "text-xs text-textBrand" "+ Link issue" do
           form_ [class_ "mt-2 flex flex-col gap-2", hxPost_ $ (urls.issues f.projectId).linkPost f.issueId, hxSwap_ "none"] do
             input_ [type_ "url", name_ "url", required_ "", placeholder_ "https://github.com/org/repo/issues/42", Aria.label_ "Issue URL", class_ "input input-sm w-full"]
@@ -2986,7 +3172,9 @@ issueActivityGetH projectId issueId traceIdM traceTsM = do
         ["issue_id" AE..= issueId, "trace_id" AE..= tId]
         (Telemetry.getTraceDetailsForView projectId tId (Just tTs) now Nothing)
   users <- Projects.usersByIds (V.fromList $ ordNub $ mapMaybe (.createdBy) activities)
-  addRespHeaders IssueActivityFeed{projectId, issueId, now, activities, users = Map.fromList $ map (\u -> (u.id, u)) users, journey}
+  tracker <- Tickets.getTracker projectId
+  ticket <- Tickets.issueTicket issueId
+  addRespHeaders IssueActivityFeed{projectId, issueId, now, activities, tracker, ticket, users = Map.fromList $ map (\u -> (u.id, u)) users, journey}
 
 
 issueActivityTimeline_ :: Map.Map Projects.UserId Projects.User -> UTCTime -> [Issues.IssueActivity] -> Html ()
@@ -3126,6 +3314,13 @@ linkPostH pid issueId form =
     $ maybeToRight NotAnHttpLink
     $ guarded (\u -> any (`T.isPrefixOf` u) ["https://", "http://"]) (T.strip form.url)
     <&> \url -> (Issues.IELinked, ["url" AE..= url, "title" AE..= mfilter (not . T.null) (T.strip <$> form.title)])
+
+
+-- | Open a ticket for the issue in the project's tracker.
+ticketPostH :: Projects.ProjectId -> Issues.IssueId -> ATAuthCtx (ActionResult Tickets.TicketError TimelineLogged)
+ticketPostH pid issueId = act do
+  (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  Tickets.fileTicket pid issueId (Just sess.user.id) >>= traverse \_ -> TimelineLogged <$ addTriggerEvent "issueActivityChanged" AE.Null
 
 
 -- | Log a user's timeline entry on an existing issue.

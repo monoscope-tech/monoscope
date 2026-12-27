@@ -55,6 +55,7 @@ import Pages.CodeContext qualified as PageCodeContext
 import Pages.Components (stackTrace_)
 import Pages.Dashboards qualified as DashboardPage
 import Pages.GitSync qualified as GitSyncPage
+import Pages.Onboarding qualified as Onboarding
 import Pkg.Git qualified as Git
 import Pkg.TestUtils
 import Servant (ServerError (..), err404, getHeaders, getResponse)
@@ -238,6 +239,14 @@ wikiApp tr =
 
 isImport :: BackgroundJobs.BgJobs -> Bool
 isImport = \case BackgroundJobs.GitSyncFromRepo{} -> True; BackgroundJobs.GitSyncRepository{} -> True; _ -> False
+
+
+-- | Deliver a webhook and count the imports it queued.
+deliverWebhook :: TestResources -> Git.GitHost -> Text -> Maybe Text -> ByteString -> IO Int
+deliverWebhook tr host ev sig body = do
+  dbExec tr "DELETE FROM background_jobs WHERE payload->>'tag' LIKE 'GitSync%'" ()
+  void $ toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH host Nothing Git.WebhookReq{event = Just ev, signature = sig, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
+  length . filter isImport <$> pendingJobs tr
 
 
 spec :: Spec
@@ -464,7 +473,7 @@ spec = do
         renderT forged `shouldSatisfy` T.isInfixOf "missing, expired, or already used"
         runQueryEffect tr (GitSync.getGitHubCredentials testPid) >>= (`shouldSatisfy` null)
         (installState, authorizePage) <- runAuthHandler configured do
-          initialState <- GitSync.createInstallationAttempt session (GitSync.InstallationAttempt testPid GitSync.InstallCode GitSync.InstallApp)
+          initialState <- GitSync.createInstallationAttempt session (GitSync.InstallationAttempt testPid GitSync.InstallOnboarding GitSync.InstallApp)
           response <- withUnavailableRepositoryAPI $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just $ UUID.toText initialState) Nothing
           pure (initialState, getResponse response)
         renderT authorizePage `shouldSatisfy` T.isInfixOf "https://github.com/login/oauth/authorize?client_id=fixture-client"
@@ -472,10 +481,11 @@ spec = do
         Just (HI.OneColumn nonce) <- runQueryEffect tr $ Hasql.interpOne @(HI.OneColumn UUID.UUID) [HI.sql| SELECT id FROM projects.github_installation_attempts WHERE project_id = #{testPid} AND session_id = #{session} AND installation_id = 42 |]
         nonce `shouldNotBe` installState
         verified <- renderT <$> call configured (provider $ GitSyncPage.githubAppCallbackH (Just 999999) Nothing (Just $ UUID.toText nonce) (Just "private-code"))
-        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/repositories/connect")
+        verified `shouldSatisfy` T.isInfixOf ("/p/" <> testPid.toText <> "/onboarding/repositories")
         for_ ["private-user-token", "private-code", "fixture-secret"] \secret -> verified `shouldNotSatisfy` T.isInfixOf secret
         [bound] <- runQueryEffect tr $ GitSync.getGitHubCredentials testPid
         bound.installationId `shouldBe` Just 42
+        verified `shouldSatisfy` T.isInfixOf bound.id.toText
         replay <- call configured $ withUnavailableRepositoryAPI $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just $ UUID.toText nonce) (Just "private-code")
         renderT replay `shouldSatisfy` T.isInfixOf "missing, expired, or already used"
         runQueryEffect tr (GitSync.getGitSyncs testPid) >>= (`shouldSatisfy` null)
@@ -514,6 +524,24 @@ spec = do
         (account.account, account.installationId, account.accessToken) `shouldBe` ("team", Just 42, Nothing)
         runQueryEffect tr (GitSync.getGitSyncs owned) >>= (`shouldSatisfy` null)
 
+        -- githubAppInstall_offersInstallationsOfTheUsersOtherProjects: GitHub's install page never returns
+        -- from an account that already has the App, so a second project could not connect to it.
+        another <- createTestProject tr "Second project"
+        void $ runQueryEffect tr $ GitSync.upsertGitHubCredential (encKeyOf tr) owned Git.GitHub Nothing "elsewhere" (Just 77) Nothing
+        let install = fmap renderT . call configured . GitSyncPage.githubAppInstallH another (Just "code")
+        offered <- install Nothing
+        for_ ["installation_id=42", "installation_id=77", "elsewhere", "/installations/new?state="] \part -> offered `shouldSatisfy` T.isInfixOf part
+        offered `shouldNotSatisfy` T.isInfixOf "http-equiv=\"refresh\""
+        reused <- install $ Just 42
+        reused `shouldSatisfy` T.isInfixOf "https://github.com/login/oauth/authorize?client_id=fixture-client"
+        runQueryEffect tr (GitSync.getGitHubCredentials another) >>= (`shouldSatisfy` null)
+        Just (HI.OneColumn reuse) <- runQueryEffect tr $ Hasql.interpOne @(HI.OneColumn UUID.UUID) [HI.sql| SELECT id FROM projects.github_installation_attempts WHERE project_id = #{another} AND installation_id = 42 |]
+        void $ call configured $ provider $ GitSyncPage.githubAppCallbackH Nothing Nothing (Just $ UUID.toText reuse) (Just "private-code")
+        map (.installationId) <$> runQueryEffect tr (GitSync.getGitHubCredentials another) `shouldReturn` [Just 42]
+        runQueryEffect tr $ Hasql.interpExecute_ [HI.sql| UPDATE projects.project_members SET active = FALSE WHERE project_id = #{owned} |]
+        afterLeaving <- install Nothing
+        for_ ["elsewhere", "installation_id=42"] \part -> afterLeaving `shouldNotSatisfy` T.isInfixOf part
+
         -- installationSelection_rejectsAnInstallationWithoutAProjectGrant
         let isolated = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppPrivateKey = ""}}}
         status <- runAuthHandler isolated $ catchError @ServerError (GitSyncPage.githubAppSelectRepoH testPid (GitSyncPage.RepoSelectForm ["foreign/private"] "main" Nothing 424242) $> 200) (\_ err -> pure err.errHTTPCode)
@@ -549,13 +577,24 @@ spec = do
         assertNonMemberDenied tr victim $ GitSyncPage.gitSyncSettingsPostH victim syncForm
         assertNonMemberDenied tr victim $ GitSyncPage.gitSyncSettingsDeleteH victim
         assertNonMemberDenied tr victim $ GitSyncPage.githubAppSelectRepoH victim (GitSyncPage.RepoSelectForm ["attacker/evil"] "main" Nothing 42)
-        assertNonMemberDenied tr victim $ GitSyncPage.githubAppInstallH victim Nothing
+        assertNonMemberDenied tr victim $ GitSyncPage.githubAppInstallH victim Nothing Nothing
         assertNonMemberDenied tr victim $ PageCodeContext.codeMappingsPostH victim (mappingForm "attacker-repo" "/evil/")
         forM_ seeded $ assertNonMemberDenied tr victim . PageCodeContext.codeMappingsDeleteH victim
         -- @state@ is a session-bound nonce, so a project id in it is no grant at all.
         _ <- testServant tr $ GitSyncPage.githubAppCallbackH (Just 42) Nothing (Just victim.toText) Nothing
         syncState `shouldReturn` syncs
         mappingIds `shouldReturn` seeded
+
+      it "repositoryPicker_tokenConnectionReturnsToOnboardingWithoutOfferingAGitHubSetupPR" \tr -> do
+        pid <- createTestProject tr "Northwind"
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only pid)
+        let form = PageCodeContext.RepositoryTokenForm Git.GitLab Nothing "team/checkout" "fixture-token" Nothing
+        (response, _) <- testServant tr $ getOnly Nothing "{\"path_with_namespace\":\"team/checkout\",\"visibility\":\"private\",\"default_branch\":\"stable\"}" $ PageCodeContext.repositoryTokenPostH pid form
+        getHeaders response `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> pid.toText <> "/onboarding?step=AutoInstrument"))
+        hub <- renderT <$> call tr (Onboarding.onboardingGetH pid (Just Projects.AutoInstrument))
+        hub `shouldContainAll` ["1 repository connected", "Connect GitHub", "Automatic PR reviews require the GitHub App"]
+        hub `shouldNotSatisfy` T.isInfixOf "Request setup PR"
+        dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only pid) `shouldReturn` 1
 
       it "repositoryTokenConnection_checksAccessOnEveryHostWithoutEnablingSyncAndRequiresExplicitReplacement" \tr -> do
         let form = PageCodeContext.RepositoryTokenForm Git.GitHub Nothing "team/checkout" "fixture-token" Nothing
@@ -615,8 +654,8 @@ spec = do
         [repository] <- runQueryEffect tr $ GitSync.getRepositories testPid
         dbExec tr "UPDATE projects.project_members SET permission = 'view' WHERE project_id = ?" (Only testPid)
         details <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
-        details `shouldSatisfy` T.isInfixOf "View source context"
-        details `shouldNotSatisfy` T.isInfixOf "Configure source context"
+        details `shouldSatisfy` T.isInfixOf "View<span class=\"sr-only\"> source context"
+        details `shouldNotSatisfy` T.isInfixOf "Configure<span class=\"sr-only\"> source context"
         let noProvider = interpose @W.HTTP \_ _ -> liftIO $ expectationFailure "Read-only repository settings must not contact the provider" >> throwIO (InvalidUrlException "https://git.invalid" "Unexpected provider call")
         for_ [renderT <$> call tr (noProvider $ PageCodeContext.repositoriesGetH testPid (Just PageCodeContext.Overview) Nothing), renderT <$> call tr (noProvider $ PageCodeContext.repositorySourceGetH testPid repository.id Nothing Nothing), renderT <$> call tr (noProvider $ PageCodeContext.codeMappingsEditorGetH testPid (Just account.id) Nothing)] \rendered -> do
           html <- rendered
@@ -624,7 +663,9 @@ spec = do
           html `shouldNotSatisfy` T.isInfixOf "name=\"credentialId\""
           for_ ["Unlink", "Link repository", "Save review settings", "Install GitHub App", "Connect with token"] \control -> html `shouldNotSatisfy` T.isInfixOf control
 
-      it "credentialEncryption_usesFreshNoncesAuthenticatesCiphertextAndReadsLegacyTokens" \tr -> do
+      -- legacyCtrPat_keystreamFromAnyLegacyKey: PATs sealed before the v1 envelope were AES-CTR under the
+      -- null IV, so one legacy key's (id, token) pair decrypted them; they are re-sealed, never read as is.
+      it "credentialEncryption_usesFreshNoncesAuthenticatesCiphertextAndReencryptsLegacyTokens" \tr -> do
         let encKey = BS.replicate 32 7
             token = "same-provider-token"
             credential cid = runQueryEffect tr $ GitSync.getGitHubCredential encKey testPid cid
@@ -638,8 +679,10 @@ spec = do
         let corrupt = "v1:" <> extractBase64 (B64.encodeBase64 $ BS.map (`xor` 1) bytes)
             legacy = extractBase64 $ B64.encodeBase64 $ Keys.encryptAPIKey encKey $ encodeUtf8 token
         for_ [(corrupt, alpha.id), (legacy, beta.id)] $ dbExec tr "UPDATE projects.git_credentials SET access_token = ? WHERE id = ?"
-        credential alpha.id >>= (`shouldSatisfy` isNothing)
+        for_ [alpha.id, beta.id] \cid -> credential cid >>= (`shouldSatisfy` isNothing)
+        runQueryEffect tr (Keys.retireLegacyCtr encKey) `shouldReturn` (0, 1, 0)
         fmap (.accessToken) <$> credential beta.id `shouldReturn` Just (Just token)
+        dbOne @_ @Bool tr "SELECT access_token LIKE 'v1:%' FROM projects.git_credentials WHERE id = ?" (Only beta.id) `shouldReturn` True
         runQueryEffect tr (GitSync.saveTokenCredential encKey testPid Git.GitHub Nothing "empty" "" Nothing) `shouldThrow` (== Keys.EmptySecret)
 
       it "repositoryConnections_foldGithubCasingAndKeepNestedNamespaces" \tr -> do
@@ -695,6 +738,23 @@ spec = do
         denied <- call tr $ PageCodeContext.repositoryConnectPostH testPid (Just foreignAccount.id) (connectForm ["team/catalog"])
         denied.content.connectionError `shouldSatisfy` isJust
         runQueryEffect tr (GitSync.getRepositories otherPid) >>= (`shouldSatisfy` null)
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?" (Only otherPid)
+        onboardingPicker <- call tr $ PageCodeContext.repositoryConnectGetH otherPid (Just foreignAccount.id)
+        renderT onboardingPicker.content `shouldContainAll` ["Select repository", "Connect multiple repositories", "Selecting a repository"]
+        replicateM_ 2 do
+          (onboarded, _) <- testServant tr $ PageCodeContext.repositoryConnectPostH otherPid (Just foreignAccount.id) (connectForm ["team/checkout"])
+          getHeaders onboarded `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=AutoInstrument"))
+        dbOne @_ @Int tr "SELECT count(*)::int FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve'" (Only otherPid) `shouldReturn` 1
+        runQueryEffect tr (OI.latestRunForProject otherPid) >>= (`shouldSatisfy` isNothing)
+        let request = Onboarding.onboardingStartInstrumentPostH otherPid (Onboarding.StartInstrumentForm "team/checkout" (Just "trunk") Nothing Nothing)
+        (queued, _) <- testServant tr request
+        getHeaders queued `shouldSatisfy` elem ("HX-Redirect", encodeUtf8 ("/p/" <> otherPid.toText <> "/onboarding?step=Alerts"))
+        Just run <- runQueryEffect tr $ OI.latestRunForProject otherPid
+        (run.repoFullName, run.branch) `shouldBe` ("team/checkout", "trunk")
+        retry <- call tr request
+        retry.statusRefusal `shouldBe` Just OI.RunInProgress
+        alerts <- renderT <$> call tr (Onboarding.onboardingGetH otherPid (Just Projects.Alerts))
+        alerts `shouldSatisfy` T.isInfixOf "team/checkout"
         Cache.insert tr.trATCtx.repoListCache account.id []
         emptyPicker <- call tr $ PageCodeContext.repositoryConnectGetH testPid (Just account.id)
         emptyPicker.content.repositories `shouldBe` Right []
@@ -854,7 +914,7 @@ spec = do
         _ <- testServant tr $ PageCodeContext.repositorySourceEnabledPostH testPid repository.id (PageCodeContext.SourceContextForm False)
         map (.service) <$> runQueryEffect tr (CodeContext.getCodeMappings testPid) `shouldReturn` [Just "checkout"]
         runQueryEffect tr (W.runHTTPWreq $ withUnavailableRepositoryAPI $ CodeContext.fetchSnippet tr.trATCtx.codeBlobCache tr.trATCtx.config testPid (Just "checkout") Nothing "main.py" 1) `shouldReturn` Left (CodeContext.NoMapping "main.py")
-        void $ runQueryEffect tr $ ImpactReviews.receiveEvent Nothing (ImpactReviews.PullRequestEvent "team" "checkout" 42 1 (T.replicate 40 "a") (T.replicate 40 "b") frozenTime ImpactReviews.Open Nothing)
+        void $ runQueryEffect tr $ ImpactReviews.receiveEvent Nothing (ImpactReviews.PullRequestEvent "team" "checkout" 42 1 (T.replicate 40 "a") (T.replicate 40 "b") frozenTime ImpactReviews.Open Nothing False)
         length <$> runQueryEffect tr (ImpactReviews.latestRuns testPid) `shouldReturn` 1
 
       it "repositoryOverview_listsEveryRepositoryOnceWithoutCallingTheProvider" \tr -> do
@@ -905,13 +965,22 @@ spec = do
         html <- renderT <$> call tr (PageCodeContext.repositorySourceGetH testPid repository.id Nothing (Just "/app/main.py"))
         for_ ["value=\"team/checkout\"", "value=\"trunk\"", "value=\"/app/main.py\"", "name=\"credentialId\" value=\"" <> account.id.toText <> "\""] \value -> html `shouldSatisfy` T.isInfixOf value
         html `shouldNotSatisfy` T.isInfixOf "Unlink team/catalog"
+        reviews <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
+        ("name=\"recheckProofs\"" `T.isInfixOf` reviews) `shouldBe` True
         -- A forged owner/repo in the form cannot retarget the repository the route names.
         _ <- call tr $ PageCodeContext.repositorySourcePostH testPid repository.id (PageCodeContext.CodeMappingForm (Just "foreign/private") (Just "release") (Just "checkout") Nothing (Just "/app/") Nothing Nothing)
         mappings <- runQueryEffect tr $ CodeContext.getCodeMappings testPid
         map (\m -> (m.owner, m.repo, m.ref, m.credentialId)) (filter ((== Just "checkout") . (.service)) mappings) `shouldBe` [("team", "checkout", "release", account.id)]
-        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing)
+        _ <- testServant tr $ PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "foreign" "private" ImpactReviews.WhenAsked False Nothing Nothing Nothing Nothing Nothing (Just True))
+        -- A name without [bot] was dropped under a "saved" toast.
+        let saveBots bots = snd <$> testServant tr (PageCodeContext.repositoryReviewsPostH testPid repository.id (ImpactReviews.ReviewSettingsForm "" "" ImpactReviews.WhenAsked False Nothing Nothing (Just bots) Nothing Nothing Nothing))
+            savedBots = foldMap (toList . (.trustedBots)) . filter ((== "checkout") . (.repo)) <$> runQueryEffect tr (ImpactReviews.repositorySettings testPid)
+        saveBots "CI-App[bot]" >>= \case Done (PageCodeContext.SettingsSaved _) -> pass; _ -> expectationFailure "A full app name must save"
+        saveBots "other[bot], my-ci-app" >>= \case Done (PageCodeContext.BotsRefused names _) -> names `shouldBe` one "my-ci-app"; _ -> expectationFailure "A name without [bot] must be refused"
+        savedBots `shouldReturn` ["ci-app[bot]"]
         settings <- runQueryEffect tr $ ImpactReviews.repositorySettings testPid
-        map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.ReadyPullRequests)]
+        map (.repo) (filter ((== Just True) . (.recheckProofs)) settings) `shouldBe` ["checkout"]
+        map (\s -> (s.owner, s.repo, s.trigger)) settings `shouldMatchList` [("team", "checkout", ImpactReviews.WhenAsked), ("team", "catalog", ImpactReviews.AllPullRequests)]
         -- Unsaved evidence follows visibility (connect records it); a saved choice wins either way.
         repository.private `shouldBe` Just True
         let evidence = map (\s -> (s.repo, s.includeEvidence)) <$> runQueryEffect tr (ImpactReviews.repositorySettings testPid)
@@ -919,7 +988,7 @@ spec = do
         dbExec tr "UPDATE projects.repositories SET private = true WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", True), ("checkout", False)]
         -- A public repository's comments are readable by anyone: links only, even when aggregates were saved.
-        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True mempty)
+        runQueryEffect tr $ ImpactReviews.updateSettings testPid (ImpactReviews.ReviewSettings "team" "catalog" ImpactReviews.ReadyPullRequests True mempty Nothing Nothing Nothing)
         dbExec tr "UPDATE projects.repositories SET private = false WHERE project_id = ? AND repo = 'catalog'" (Only testPid)
         evidence `shouldReturn` [("catalog", False), ("checkout", False)]
         for_ (filter ((== "checkout") . (.repo)) mappings) \mapping -> void $ testServant tr $ PageCodeContext.repositorySourceDeleteH testPid repository.id mapping.id
@@ -1172,10 +1241,14 @@ spec = do
         Just otherRepository <- runQueryEffect tr $ GitSync.connectRepository otherPid otherAccount.id (Git.GitRepo "team/checkout" "checkout" True "main")
         let analyzeOther = void $ runJob tr provider (BackgroundJobs.AnalyzeRepository otherPid otherRepository.id)
         analyzeOther
+        let improvements pid = dbQuery tr "SELECT policy FROM apis.ai_routines WHERE project_id = ? AND template_key = 'auto-improve' AND active" (Only pid)
+        improvements otherPid `shouldReturn` [Only Issues.Observe]
+        dbExec tr "UPDATE apis.ai_routines SET active = false, next_run_at = NULL WHERE project_id = ? AND template_key = 'auto-improve'" (Only otherPid)
         Just installed <- triage otherPid
         void $ call tr $ AIThreads.routineDeleteH otherPid installed.conversationId
         analyzeOther
         isJust <$> triage otherPid `shouldReturn` False
+        improvements otherPid `shouldReturn` []
         -- repositoryConnect_enablesPullRequestReviews_evenWhenAnalysisFails: connecting any repository
         -- leaves an active review routine, so reviews work without visiting the routine catalog.
         reviewsPid <- createTestProject tr "reviews"
@@ -1189,6 +1262,7 @@ spec = do
         isJust <$> runQueryEffect tr (Issues.getEventRoutine reviewsPid Issues.EventPullRequest) `shouldReturn` True
         dbOne tr "SELECT r.state FROM projects.pr_review_runs r JOIN projects.pr_review_threads t ON t.id = r.thread_id WHERE t.project_id = ?" (Only reviewsPid) `shouldReturn` ("queued" :: Text)
         isJust <$> triage reviewsPid `shouldReturn` False
+        improvements reviewsPid `shouldReturn` []
         -- An older installation still on its template's text follows the newer version; an edited one keeps its own.
         let older = Issues.issueTriageTemplate{Issues.version = 1, Issues.prompt = "Older triage instructions", Issues.reportWhen = Issues.ReportFindings}
             user = (getResponse tr.trSessAndHeader :: Projects.Session).user.id
@@ -1206,7 +1280,13 @@ spec = do
         let ambiguousProvider = withHTTPResponses \_ endpoint -> pure $ if "/git/trees/" `T.isInfixOf` toText endpoint then Just "{\"tree\":[{\"path\":\"a/dashboards\",\"type\":\"tree\",\"sha\":\"a\"},{\"path\":\"b/monitors\",\"type\":\"tree\",\"sha\":\"b\"}]}" else Nothing
         void $ runJob tr (provider . ambiguousProvider) (BackgroundJobs.AnalyzeRepository testPid ambiguous.id)
         length <$> runQueryEffect tr (GitSync.getGitSyncs testPid) `shouldReturn` 1
-        runQueryEffect tr (CodeContext.getCodeMappings testPid) >>= (`shouldSatisfy` null)
+        -- No service names it, so it is mapped for all of them (Shipbubble, 2026-12-11: unmapped, it reviewed and fixed nothing).
+        map ((.repo) &&& (.service)) <$> runQueryEffect tr (CodeContext.getCodeMappings testPid) `shouldReturn` [("other", Nothing)]
+        shipPid <- createTestProject tr "unmatched"
+        shipAccount <- grantOf tr shipPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+        Just shipRepository <- runQueryEffect tr $ GitSync.connectRepository shipPid shipAccount.id (Git.GitRepo "team/other" "other" True "main")
+        void $ runJob tr (provider . ambiguousProvider) (BackgroundJobs.AnalyzeRepository shipPid shipRepository.id)
+        isJust <$> runQueryEffect tr (Issues.getEventRoutine shipPid Issues.EventIssueFix) `shouldReturn` True
 
       it "repositoryAnalysis_dailyRunReanalysesARepositoryAnalysedJustOverADayAgo" \tr -> do
         account <- grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
@@ -1265,7 +1345,7 @@ spec = do
           sync <- syncOf tr testPid origin "team" "checkout" (GitSync.PersonalToken "fixture") "ops"
           void $ seedDash tr \d -> d{Dashboards.title = "Local overview", Dashboards.schema = Just def, Dashboards.gitSyncId = Just sync.id, Dashboards.filePath = Just "overview.yaml", Dashboards.fileSha = Just "provider-version"}
         repository <- runQueryEffect tr (GitSync.getRepositories testPid) >>= maybe (fail "public repository missing") pure . find (isNothing . (.apiBase))
-        let review n sha = void $ runQueryEffect tr $ ImpactReviews.receiveEvent Nothing (ImpactReviews.PullRequestEvent "team" "checkout" 42 n (T.replicate 40 sha) (T.replicate 40 "b") frozenTime ImpactReviews.Open Nothing)
+        let review n sha = void $ runQueryEffect tr $ ImpactReviews.receiveEvent Nothing (ImpactReviews.PullRequestEvent "team" "checkout" 42 n (T.replicate 40 sha) (T.replicate 40 "b") frozenTime ImpactReviews.Open Nothing False)
             runIds = map (.id) <$> runQueryEffect tr (ImpactReviews.latestRuns testPid)
         review 1 "a"
         history <- runIds
@@ -1315,14 +1395,14 @@ spec = do
         runQueryEffect tr (GitSync.getGitSyncs testPid) >>= (`shouldSatisfy` null)
         connected <- call configured $ GitSyncPage.repositoryDashboardPostH testPid repository.id selection
         sync <- maybe (fail "Expected dashboard sync") pure connected.content.sync
-        (sync.owner, sync.repo, sync.branch, sync.pathPrefix, sync.installationId, sync.webhookSecret) `shouldBe` ("team", "checkout", "trunk", "ops", Just 42, Just "fixture")
+        (sync.owner, sync.repo, sync.branch, sync.pathPrefix, sync.installationId, sync.webhookSecret) `shouldBe` ("team", "checkout", "trunk", "ops", Just 42, Nothing)
         _ <- testServant configured $ GitSyncPage.repositoryDashboardPostH testPid repository.id selection{GitSyncPage.branch = "different"}
         map (.branch) <$> runQueryEffect tr (GitSync.getGitSyncs testPid) `shouldReturn` ["trunk"]
         jobs <- pendingJobs tr
         length [() | BackgroundJobs.GitSyncRepository project sid <- jobs, project == testPid, sid == sync.id] `shouldBe` 1
         otherPid <- createTestProject tr "Foreign dashboard account"
         foreignAccount <- grantOf tr otherPid Git.GitHub Nothing "foreign" (Just 43) Nothing
-        runQueryEffect tr (GitSync.enableRepositoryDashboardSync testPid repository.id foreignAccount.id "main" "" Nothing) >>= (`shouldSatisfy` isNothing)
+        runQueryEffect tr (GitSync.enableRepositoryDashboardSync testPid repository.id foreignAccount.id "main" "") >>= (`shouldSatisfy` isNothing)
         -- A token repository detects its default branch and gets a generated webhook secret.
         tokenAccount <- grantOf tr testPid Git.GitLab (Just "https://git.example.com") "team" Nothing (Just "fixture-token")
         Just tokenRepo <- runQueryEffect tr $ GitSync.connectRepository testPid tokenAccount.id (Git.GitRepo "team/catalog" "catalog" True "main")
@@ -1338,6 +1418,34 @@ spec = do
         renderT tokenSetup.content `shouldSatisfy` T.isInfixOf "Webhook secret"
 
     describe "Configuration folder" do
+      it "configurationFolder_newChecks_followPlanLimits" \tr -> do
+        free <- createTestProject tr "Synced limits"
+        dbExec tr "UPDATE projects.projects SET payment_plan = 'Free' WHERE id = ?" (Only free)
+        sync <- syncOf tr free Nothing "team" "limits" (GitSync.AppInstallation 42) ""
+        let push localId kind definition = do
+              let path = "monitors/" <> UUID.toText localId <> ".yaml"
+              runQueryEffect tr $ RepositorySync.registerResource free sync.id kind localId path
+              resource <- runQueryEffect tr (RepositorySync.resources free sync.id) >>= maybe (fail "resource missing") pure . find ((== localId) . (.localId))
+              seen <- runQueryEffect tr $ RepositorySync.resourceSnapshot resource
+              runQueryEffect tr $ RepositorySync.importDefinition resource seen (Just definition)
+            query window = RepositorySync.QueryDefinition def{MonitorDefinitions.title = "Errors", MonitorDefinitions.query = "status_code >= 500 | summarize count()", MonitorDefinitions.alertThreshold = 5, MonitorDefinitions.timeWindowMins = window, MonitorDefinitions.checkIntervalMins = 60}
+            uptime n = RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition n ("https://example.com/" <> T.replace " " "-" n) 60 200 True
+            new kind definition = UUID.nextRandom >>= \localId -> push localId kind definition
+        [monitor, check] <- replicateM 2 UUID.nextRandom
+        push monitor RepositorySync.Query (query 15) `shouldReturn` Right ()
+        push check RepositorySync.Uptime (uptime "Site") `shouldReturn` Right ()
+        new RepositorySync.Query (query 50000) `shouldReturn` Left "A monitor's time window is at most 43200 minutes"
+        dbExec tr "INSERT INTO monitors.query_monitors SELECT (jsonb_populate_record(NULL::monitors.query_monitors, to_jsonb(m) || jsonb_build_object('id', gen_random_uuid()))).* FROM monitors.query_monitors m, generate_series(1, 20) WHERE m.id = ?" (Only monitor)
+        dbExec tr "INSERT INTO apis.prometheus_scrape_configs (project_id, kind, name, url, scrape_interval_seconds, extra_labels) SELECT ?, 'uptime', 'c' || g, 'https://example.com/' || g, 60, '{}' FROM generate_series(1, 20) g" (Only free)
+        new RepositorySync.Query (query 15) `shouldReturn` Left "This plan allows 20 monitors per project"
+        new RepositorySync.Uptime (uptime "One more") `shouldReturn` Left "This plan allows 20 uptime checks per project"
+        -- What is already saved still syncs, over the limit or not.
+        push monitor RepositorySync.Query (query 30) `shouldReturn` Right ()
+        push check RepositorySync.Uptime (uptime "Site renamed") `shouldReturn` Right ()
+        -- A removed monitor left the count, so bringing it back is a new one.
+        dbExec tr "UPDATE monitors.query_monitors SET deleted_at = now() WHERE id = ?" (Only monitor)
+        push monitor RepositorySync.Query (query 30) `shouldReturn` Left "This plan allows 20 monitors per project"
+
       it "configurationFolder_roundTripsDefinitionsWithoutClobberingRuntimeStateOrLaterEdits" \tr -> do
         sync <- syncOf tr testPid Nothing "team" "checkout" (GitSync.AppInstallation 42) ""
         let register pid sid kind path = do
@@ -1375,11 +1483,13 @@ spec = do
           -- maskedUptimeHeaders_repositoryRetarget_areDropped: a pushed URL kept the stored headers, which the
           -- next probe sent to the new host.
           when (kind == RepositorySync.Uptime) do
-            dbExec tr "UPDATE apis.prometheus_scrape_configs SET request_headers = '[[\"Authorization\",\"Bearer s3cret\"]]' WHERE id = ?" (Only localId)
-            retarget <- resource localId
-            seen <- snapshot retarget
-            importDef retarget seen (Just $ RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition "Site" "https://collector.example.org" 60 200 True) `shouldReturn` Right ()
-            dbOne @_ @Text tr "SELECT request_headers::text FROM apis.prometheus_scrape_configs WHERE id = ?" (Only localId) `shouldReturn` "[]"
+            -- uptimeBody_repositoryRetarget_isDropped: so did the stored request body.
+            dbExec tr "UPDATE apis.prometheus_scrape_configs SET url = 'https://site.example.com', http_method = 'post', request_body = '{\"ping\":true}', request_headers = '[[\"Authorization\",\"Bearer s3cret\"]]' WHERE id = ?" (Only localId)
+            for_ ([("https://site.example.com", ("[[\"Authorization\", \"Bearer s3cret\"]]", Just "{\"ping\":true}")), ("https://collector.example.org", ("[]", Nothing))] :: [(Text, (Text, Maybe Text))]) \(url, kept) -> do
+              retarget <- resource localId
+              seen <- snapshot retarget
+              importDef retarget seen (Just $ RepositorySync.UptimeDefinitionConfig $ RepositorySync.UptimeDefinition "Site" url 60 200 True) `shouldReturn` Right ()
+              dbQuery tr "SELECT request_headers::text, request_body FROM apis.prometheus_scrape_configs WHERE id = ?" (Only localId) `shouldReturn` [kept]
           when (kind == RepositorySync.Query) do
             beforeDelete <- resource localId
             importDef beforeDelete runtimeAfter Nothing `shouldReturn` Right ()
@@ -1512,10 +1622,7 @@ spec = do
       it "webhooks_queueImportsOnlyForVerifiedPushesToTheTrackedRow" \tr -> do
         let pushBody owner repo = toStrict $ AE.encode $ AE.object ["push" AE..= AE.object ["changes" AE..= ([AE.object ["new" AE..= AE.object ["name" AE..= ("main" :: Text)]]] :: [AE.Value])], "ref" AE..= ("refs/heads/main" :: Text), "repository" AE..= AE.object ["full_name" AE..= (owner <> "/" <> repo :: Text)]]
             signed secret body = Just $ "sha256=" <> Utils.hmacSha256Hex secret body
-            deliver host ev sig body = do
-              dbExec tr "DELETE FROM background_jobs WHERE payload->>'tag' LIKE 'GitSync%'" ()
-              void $ toBaseServantResponse tr $ GitSyncPage.gitWebhookPostH host Nothing Git.WebhookReq{event = Just ev, signature = sig, gitlabToken = Nothing, gitlabWebhookId = Nothing, gitlabTimestamp = Nothing, body}
-              length . filter isImport <$> pendingJobs tr
+            deliver = deliverWebhook tr
             announced = (>>= (.announcedRevision)) <$> onlySync tr
         setupSyncOn tr Git.GitHub "webhook-owner" "webhook-repo" (Just "s3cret")
         let body = pushBody "webhook-owner" "webhook-repo"
@@ -1560,6 +1667,35 @@ spec = do
         let collision = pushBody "acme" "config"
         deliver Git.Gitea "push" (Just $ Utils.hmacSha256Hex "gl-secret" collision) collision `shouldReturn` 0
 
+      it "webhookSecret_tokenRepositoriesNeverHoldTheAppSecret" \tr -> do
+        let withAppSecret secret = tr{trATCtx = tr.trATCtx{config = tr.trATCtx.config{githubAppWebhookSecret = secret}}}
+            configured = withAppSecret "app-secret"
+            ownSecret secret = isJust secret && secret /= Just "app-secret"
+        account <- grantOf tr testPid Git.GitHub Nothing "team" Nothing (Just "fixture")
+        Just repository <- runQueryEffect tr $ GitSync.connectRepository testPid account.id (Git.GitRepo "team/checkout" "checkout" True "main")
+        void $ runJob configured (gitHost [("/commits/", "{\"sha\":\"head\"}"), ("/git/trees/", "{\"tree\":[]}")] "{\"full_name\":\"team/checkout\",\"name\":\"checkout\",\"private\":true,\"default_branch\":\"main\"}") (BackgroundJobs.AnalyzeRepository testPid repository.id)
+        [tokenSync] <- runQueryEffect tr $ GitSync.getGitSyncs testPid
+        tokenSync.webhookSecret `shouldSatisfy` ownSecret
+        page <- call configured $ GitSyncPage.repositoryDashboardGetH testPid repository.id
+        renderT page.content `shouldNotSatisfy` T.isInfixOf "app-secret"
+        -- Rows written before this rule are given their own secret; a secret someone chose is kept.
+        otherPid <- createTestProject tr "App installation"
+        appSync <- syncOf tr otherPid Nothing "acme" "config" (GitSync.AppInstallation 42) ""
+        chosenSync <- syncOf tr testPid Nothing "acme" "chosen" (GitSync.PersonalToken "tok") ""
+        dbExec tr "UPDATE projects.git_sync SET webhook_secret = 'app-secret' WHERE id IN (?, ?)" (tokenSync.id, appSync.id)
+        dbExec tr "UPDATE projects.git_sync SET webhook_secret = 'chosen' WHERE id = ?" (Only chosenSync.id)
+        migration <- Query <$> readFileBS "static/migrations/0371_token_webhook_secrets.sql"
+        dbExec tr migration ()
+        (.webhookSecret) <$> syncById tr tokenSync >>= (`shouldSatisfy` ownSecret)
+        (.webhookSecret) <$> syncById tr chosenSync `shouldReturn` Just "chosen"
+        -- Rotating the App's secret takes effect for repositories connected before the rotation.
+        let body = "{\"ref\":\"refs/heads/main\",\"repository\":{\"full_name\":\"acme/config\"}}"
+            deliver configuredAs secret = deliverWebhook (withAppSecret configuredAs) Git.GitHub "push" (Just $ "sha256=" <> Utils.hmacSha256Hex secret body) body
+        deliver "rotated" "app-secret" `shouldReturn` 0
+        deliver "rotated" "rotated" `shouldReturn` 1
+        -- With no App secret configured nothing can be verified, so nothing is accepted.
+        for_ ["", "app-secret"] \secret -> deliver "" secret `shouldReturn` 0
+
       it "webhooks_ignoreGitHubInstallationEventsWithoutRepositories" \tr -> do
         let body =
               toStrict
@@ -1595,7 +1731,7 @@ spec = do
         pendingJobs tr >>= \queued -> [sid | BackgroundJobs.GitSyncPushRepository pid sid <- queued, pid == testPid] `shouldBe` [sync.id]
         firstRequests <- push "open"
         ((,) <$> (.pullRequestNumber) <*> (.lastError)) <$> syncById tr sync `shouldReturn` (Just 17, Nothing)
-        void $ call tr $ DashboardPage.dashboardRenamePatchH testPid did (DashboardPage.DashboardRenameForm "Updated overview" Nothing)
+        void $ call tr $ DashboardPage.dashboardRenamePatchH testPid did (DashboardPage.DashboardRenameForm "Updated overview" Nothing Nothing)
         secondRequests <- push "open"
         (.pullRequestNumber) <$> syncById tr sync `shouldReturn` Just 17
         length [() | (url, _) <- firstRequests <> secondRequests, "/pulls" `T.isSuffixOf` url] `shouldBe` 1
@@ -1649,7 +1785,9 @@ spec = do
         rowVersion `shouldReturn` before
         [repository] <- runQueryEffect tr $ GitSync.getRepositories testPid
         status <- renderT . (.content) <$> call tr (PageCodeContext.repositoryGetH testPid repository.id)
-        for_ ["Both versions changed", "Keep Monoscope", "Compare versions", "Active in Monoscope"] \part -> status `shouldSatisfy` T.isInfixOf part
+        for_ ["Keep Monoscope", "Compare versions", "Active in Monoscope"] \part -> status `shouldSatisfy` T.isInfixOf part
+        -- "Use Git" overwrote the live dashboard on one click, and every row's controls had the same name.
+        for_ ["1 conflict", "Replace this dashboard with the Git version? Changes made in Monoscope are lost.", "<span class=\"sr-only\"> dashboards/overview.yaml</span>"] \part -> status `shouldSatisfy` T.isInfixOf part
         void $ testServant tr $ PageCodeContext.repositoryConflictPostH testPid repository.id conflict.id (PageCodeContext.ConflictForm False)
         void $ pull "remote-conflict" remote
         fmap (.title) <$> dashOf tr did `shouldReturn` Just "Local overview"

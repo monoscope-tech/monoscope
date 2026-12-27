@@ -49,6 +49,24 @@ The suite uses real local VMs and a deterministic loopback provider. Guest/profi
 
 The guest's proof kit has its own suite: `cd proof-kit && npm ci && npx playwright install chromium && npm test`. Canary repositories for each stack live in `canaries/` (`canaries/run.sh`).
 
+### Comparing prepared workspaces
+
+In a disposable Linux worker container with KVM, a private reflink-capable XFS volume at `/tmp` and the browser guest mounted read-only at `/guest`, run this from the worker directory without project credentials.
+
+```sh
+XDG_CACHE_HOME=/tmp PROOF_CACHE_DRIVES=1 node canaries/benchmark.mjs 5
+```
+
+Each round builds a fresh Go repository, changes one commit, then restores head and base independently. The harness verifies the two revision and executable pairs, checks an 80-table PostgreSQL fixture through SQL and tests isolation after truncation. It fails if the first restored database misses the guest overlay. A subsequent start in the same VM must use a fresh copy. The first clone uses up to 512 MiB of private writable memory per VM. Custom template roots and guests without OverlayFS keep the copy path.
+
+Compare `buildMs` separately from `startMs`. The latter includes bridge startup. The profile breaks down checkpoint validation, cache attachment, overlay creation and VM boot. Disk sizes count allocated blocks and can include shared extents. A zero copy count measures the restore operation alone. For interpreted apps, the listener digest identifies the interpreter. Verify application behaviour on both revisions before relying on a proof.
+
+For a paired preboot run, append `--preboot` and allow 8 GiB for the container. Each pair gets two disposable VMs. The first pair starts on demand. Subsequent pairs get three seconds of lead time. `waitMs` runs from the simulated request until the first successful mount check, including any remaining boot time. Compare the slower side of each pair. The lead time is synthetic.
+
+On a Linux x86-64 KVM worker, run the same benchmark with `--standby` and 16 GiB. Both 6 GiB guests pause for eight seconds. `parkMs` measures the migration to a suspended process and `waitMs` includes wake, guest clock synchronization and the first successful mount check. The same guest keeps its boot identity. The backing file is unlinked before boot and never shared with another proof. When slots, hardware or time are unavailable, checks use the ordinary verifier path.
+
+To isolate lazy RAM restore on Linux x86-64, run `timeout 120 node canaries/ram.mjs` in a fresh container with networking disabled and no tenant volumes. QEMU pauses a shell in the release initramfs before mounting any disks. Each restore uses its own writable XFS reflink and verifies the original shell state before modifying it. `readyMs` includes cloning, QEMU startup and a serial round trip. This excludes the proof agent, network and workspace. Never attach credentials or tenant data to these clones. They share the original kernel identity and random state.
+
 The Haskell comparison runner is `monoscope-server evaluate-impact [MODE] CASE.json RESULT.json`. Select `bounded-patch` or `checkout-harness` to run one mode; omit the selector to run both. Run it from the matching Monoscope source checkout, with `IMPACT_REVIEW_AGENT`, `IMPACT_REVIEW_USAGE_DIR`, `IMPACT_REVIEW_CACHE_DIR` and the guest/model configuration above. It uses the production CodeReview interpreter for the selected modes. Results use `native-impact-evaluation/v1`, record source/skill hashes and durable call/usage receipts, and reject an existing output file. The private rubric stays outside model input. Provider failures remain failed comparisons with unknown costs where usage is missing.
 
 The command belongs to the server binary because it reuses server validation and effects; the public `monoscope` CLI stays DB-free. The native source-review comparison is `monoscope-server evaluate-source CASE.json RESULT.json`; insert `bounded-patch` or `checkout-harness` before the paths to run one mode. Its case has `projectId`, local `repository`, `base`, `head`, `provider`, `model`, and `pullRequest: {repo, pr_number, title, body}`. It returns a private `native-source-evaluation/v1` report with the original source-finding fields and measured receipts. This replaces the unpublished `reviewbench.mjs`/`RB_*` launcher; it is not the official ReviewBench submission envelope. Source mode has no telemetry or wiki tools and protects its checkout before inference. Production impact findings retain their existing evidence requirements. Historical comparison records remain in Git history; the [workflow and recovery guide](../docs/agent-operations.md#workflow-and-recovery) describes current behavior.

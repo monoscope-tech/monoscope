@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import * as echarts from 'echarts';
 import { chartLayoutForSize, drawSized, isNearChartViewport, nextQueued, registerChartDisposer } from '../src/widgets';
 
@@ -108,5 +108,20 @@ test('drawSized_buildsTheTooltipOnHoverAndKeepsItAcrossRedraws', () => {
   drawSized(chart, el, option({}), '', true);
   expect(tooltip?.isConnected).toBe(true);
   expect((chart.getOption() as any).legend ?? []).toHaveLength(0); // a dropped component still goes
+  chart.dispose();
+});
+
+// Painting inside setOption makes the browser lay out the page mid-task (the canvas reads its font),
+// once per chart; three charts refreshing together held one frame for 120ms.
+test('drawSized_leavesPaintingToTheNextFrame', () => {
+  const el = document.createElement('div');
+  Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 200 } });
+  const chart = echarts.init(el);
+  const flush = vi.spyOn(chart.getZr(), 'flush');
+  const option = { xAxis: { type: 'time' }, yAxis: { type: 'value' }, dataset: { source: [['t', 'v'], [0, 1]] }, series: [{ type: 'line', encode: { x: 0, y: 1 } }] };
+  drawSized(chart, el, option);
+  drawSized(chart, el, option, '', true);
+  expect(flush).not.toHaveBeenCalled();
+  expect((chart.getOption() as any).series).toHaveLength(1); // readers still see the new data at once
   chart.dispose();
 });

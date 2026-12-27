@@ -222,8 +222,7 @@ encodeDefinition :: Definition -> ByteString
 encodeDefinition = \case
   DashboardDefinition schema -> Yaml.encode schema
   QueryDefinition input -> encodeMonitorConfig (monitorConfig input)
-  value@UptimeDefinitionConfig{} -> Yaml.encode value
-  value@CronDefinitionConfig{} -> Yaml.encode value
+  value@(UptimeDefinitionConfig{}; CronDefinitionConfig{}) -> Yaml.encode value
 
 
 localDefinition :: DB es => Resource -> Eff es (Maybe Definition)
@@ -296,17 +295,19 @@ importDefinition resource observed definition = runExceptT do
           unless (all (`elem` map (.id) teams) input.teams) $ hoistEither $ Left "Monitor teams must belong to this project."
           existing <- lift $ Monitors.queryMonitorByProjectId resource.projectId (Monitors.QueryMonitorId resource.localId)
           monitor <- hoistEither $ first ("The monitor query could not be compiled: " <>) $ monitorFromInput resource.projectId now (Monitors.QueryMonitorId resource.localId) existing input
+          lift (Monitors.monitorLimitBreach existing monitor) >>= traverse_ (hoistEither . Left . Monitors.monitorLimitMessage)
           pure (Monitors.queryMonitorUpsertSql monitor, QueryDefinition $ monitorToInput monitor)
         UptimeDefinitionConfig input -> do
           let name = T.strip input.name
               url = T.strip input.url
           unless (PromCfg.safeScrapeUrl url && not (T.null name) && input.intervalSeconds >= 60 && input.expectedStatus >= 100 && input.expectedStatus <= 599) $ hoistEither $ Left "Uptime checks require a name, public HTTP URL, interval of at least 60 seconds, and HTTP status 100–599."
+          when (isNothing observed) $ lift (PromCfg.uptimeLimitBreach resource.projectId) >>= traverse_ (hoistEither . Left . PromCfg.uptimeLimitMessage)
           pure
             ( [HI.sql| INSERT INTO apis.prometheus_scrape_configs (id, project_id, kind, name, url, scrape_interval_seconds, extra_labels, expected_status, enabled)
               VALUES (#{resource.localId}, #{resource.projectId}, 'uptime', #{name}, #{url}, #{input.intervalSeconds}, '{}', #{input.expectedStatus}, #{input.enabled})
-              -- Headers can hold credentials the file never carries: a new URL doesn't inherit them.
-              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, url = EXCLUDED.url, request_headers = CASE WHEN apis.prometheus_scrape_configs.url = EXCLUDED.url THEN apis.prometheus_scrape_configs.request_headers ELSE EXCLUDED.request_headers END, scrape_interval_seconds = EXCLUDED.scrape_interval_seconds, expected_status = EXCLUDED.expected_status, enabled = EXCLUDED.enabled, updated_at = #{now}
-              WHERE apis.prometheus_scrape_configs.project_id = EXCLUDED.project_id |]
+              -- Headers and the body can hold credentials the file never carries: a new URL doesn't inherit them.
+              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, url = EXCLUDED.url, request_headers = CASE WHEN apis.prometheus_scrape_configs.url = EXCLUDED.url THEN apis.prometheus_scrape_configs.request_headers ELSE EXCLUDED.request_headers END, request_body = CASE WHEN apis.prometheus_scrape_configs.url = EXCLUDED.url THEN apis.prometheus_scrape_configs.request_body END, scrape_interval_seconds = EXCLUDED.scrape_interval_seconds, expected_status = EXCLUDED.expected_status, enabled = EXCLUDED.enabled, updated_at = #{now}
+              WHERE apis.prometheus_scrape_configs.project_id = EXCLUDED.project_id AND apis.prometheus_scrape_configs.kind = EXCLUDED.kind |]
             , incoming
             )
         CronDefinitionConfig input -> do

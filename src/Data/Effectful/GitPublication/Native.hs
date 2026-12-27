@@ -1,5 +1,3 @@
-{-# LANGUAGE OrPatterns #-}
-
 module Data.Effectful.GitPublication.Native (publish, validToken) where
 
 import Conduit (runConduit, (.|))
@@ -10,7 +8,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isAlphaNum, isAscii, isHexDigit)
 import Data.Conduit.Combinators qualified as CC
-import Data.Effectful.AgentArtifacts (fixMarker, ownsBody)
+import Data.Effectful.AgentArtifacts (appendedBody, fixBranchPrefix, fixMarker, ownsBody)
 import Data.Effectful.CodeReview.Artifacts (ArtifactStore (..), artifactCheckout, readPrivateArtifact, withVerifiedArtifacts)
 import Data.Effectful.CodeReview.Types (ArtifactRequest (..), Explanation (..), FixResult (..), revisionText, validExplanation)
 import Data.Effectful.GitPublication.Types
@@ -44,8 +42,8 @@ data Journal = Journal {identity :: Authorization, state :: PublicationState}
 
 
 -- Backend returns a receipt, never the application's PublishedFix capability.
-publish :: ArtifactStore -> FilePath -> Credential -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
-publish store executable credential artifacts explanation context authorize = do
+publish :: ArtifactStore -> FilePath -> Installation -> ArtifactRequest -> Explanation -> Authorization -> (Stage -> IO (Either Failure ())) -> IO (Either Failure Receipt)
+publish store executable Installation{token} artifacts explanation context authorize = do
   outcome <- tryAny $ Timeout.timeout (480 * 1000000) $ runExceptT $ do
     ensure NativeUnavailable $ isAbsolute executable && validToken token
     permit Prepare
@@ -110,9 +108,8 @@ publish store executable credential artifacts explanation context authorize = do
             access = do
               metadata <- api "GET" endpoint Nothing
               ensure VisibilityChanged $ (metadata :: Git.RepositoryAccess).visibility == context.visibility
-              -- GitHub reports no repository role to an App installation token (every permission false); its
-              -- write access is the installation's grant, which the push and pull request enforce themselves.
-              ensure AccessRevoked $ metadata.permissions.push || case credential of Installation _ -> True; Personal _ -> False
+              -- GitHub reports no repository role to an App installation token (every permission false), so its
+              -- write access is left to the push and pull request to enforce.
               ensure IdentityChanged $ T.toCaseFold metadata.fullName == T.toCaseFold context.repo
             guardRemote stage = do
               permit stage
@@ -133,7 +130,29 @@ publish store executable credential artifacts explanation context authorize = do
           permit Discover
           access
           matches <- concat <$> (pages (endpoint <> "/pulls?state=all&head=" <> encoded (T.takeWhile (/= '/') context.repo <> ":" <> context.branch) <> "&per_page=100") :: ExceptT Failure IO [[Git.PullNumber]])
-          existing <- case matches of [] -> pure Nothing; [pr] -> Just <$> fetch pr.number; _ -> throwE PullRequestChanged
+          existing <- case (context.revisionOf, matches) of
+            (Nothing, []) -> pure Nothing
+            (Nothing, [pr]) -> Just <$> fetch pr.number
+            (Just (number, oldHead, marker), [listed]) -> do
+              ensure PullRequestChanged $ listed.number == number && fixBranchPrefix `T.isPrefixOf` context.branch
+              current <- api @Git.PublicationPullRequest "GET" (endpoint <> "/pulls/" <> show number) Nothing
+              let body = normalized $ fromMaybe "" current.body
+                  newHead = revisionText result.head
+              if current.head.sha == newHead && ownsBody context.description body
+                then Just <$> checked current
+                else do
+                  ensure PullRequestChanged $ current.number == number && current.state == Open && current.head.ref == context.branch && current.base.ref == context.targetBranch && marker `elem` lines body
+                  ensure IdentityChanged $ all @[] ((== T.toCaseFold context.repo) . T.toCaseFold) [current.head.repo.fullName, current.base.repo.fullName]
+                  -- Only replace the exact verified bot candidate. A retry after the push only refreshes the description.
+                  unless (current.head.sha == newHead) do
+                    ensure SourceChanged $ current.head.sha == revisionText oldHead
+                    guardRemote Branch
+                    let ref = "refs/heads/" <> toString context.branch
+                    void $ git PushFailed checkout (HostGit.GitHub $ Just token) ["push", "--porcelain", "--force-with-lease=" <> ref <> ":" <> toString (revisionText oldHead), toString artifacts.repository, toString newHead <> ":" <> ref]
+                  guardRemote Create
+                  let updated = T.intercalate "\n\n" $ filter (not . T.null) [context.description, appendedBody body]
+                  Just <$> (api "PATCH" (endpoint <> "/pulls/" <> show number) (Just $ AE.object ["body" AE..= updated]) >>= checked)
+            _ -> throwE PullRequestChanged
           ensure StateChanged $ case journal.state of Prepared -> True; Draft n -> fmap (.number) existing == Just n; Finished n -> fmap (.number) existing == Just n
           pr <- case existing of
             Just found -> pure found
@@ -150,7 +169,7 @@ publish store executable credential artifacts explanation context authorize = do
           case journal.state of Finished _ -> permit Complete >> access; (Prepared; Draft{}) | final.state == Closed -> permit Complete >> access; (Prepared; Draft{}) -> guardRemote Complete
           ensure PullRequestChanged $ final.state == Open || final.merged == Just True
           -- Adding labels a pull request already has changes nothing, so a resumed publication adds them again.
-          when (final.state == Open) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
+          when (final.state == Open && not (null context.labels)) $ void (api "POST" (endpoint <> "/issues/" <> show final.number <> "/labels") (Just $ AE.object ["labels" AE..= context.labels]) :: ExceptT Failure IO AE.Value)
           ensure InvalidReceipt $ ownsBody context.description (fromMaybe "" final.body)
           save $ Finished final.number
           pure $ Receipt final.number final.htmlUrl result.head explanation.source context.mediaSha256 final.draft final.state
@@ -158,7 +177,6 @@ publish store executable credential artifacts explanation context authorize = do
   pure $ case outcome of Left _ -> Left GitHubFailure; Right Nothing -> Left DeadlineExceeded; Right (Just result') -> result'
   where
     result = artifacts.result
-    token = credentialToken credential
     permit stage = ExceptT $ authorize stage
     ensure failure = flip unless $ throwE failure
     normalized = T.strip . T.replace "\r\n" "\n"

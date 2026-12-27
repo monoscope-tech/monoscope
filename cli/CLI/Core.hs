@@ -25,6 +25,7 @@ module CLI.Core (
   apiPatchJson,
   apiDelete,
   withAPIResult,
+  urlEncode,
   Ingestion (..),
   ingestionKey,
   runIngestion,
@@ -59,6 +60,7 @@ import Effectful.Environment qualified as Env
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), Request, host, method, path, port, responseTimeoutMicro, secure)
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Client.TLS (tlsManagerSettings)
+import Network.HTTP.Types qualified as HT
 import Network.Wreq qualified as Wreq
 import Pkg.CLIFormat (colWidths, formatRow)
 import System.Console.ANSI qualified as ANSI
@@ -383,6 +385,16 @@ jsonCall action cfg path params body = do
         pure $ decodeBody (Right (resp ^. responseBody))
     )
     (pure . Left . loginHint cfg.credential . httpExToError)
+
+
+-- | Percent-encode everything outside the unreserved set. Deliberately
+-- conservative — these strings end up in a URL, and KQL and the names people
+-- give things are full of quotes, spaces and comparison operators.
+--
+-- >>> urlEncode "trace_id==\"a b\""
+-- "trace_id%3D%3D%22a%20b%22"
+urlEncode :: Text -> Text
+urlEncode = decodeUtf8 . HT.urlEncode True . encodeUtf8
 
 
 -- | Decode a JSON response body. Empty bodies are treated as an explicit error —

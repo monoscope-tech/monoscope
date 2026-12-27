@@ -23,7 +23,7 @@ import Data.Map qualified as Map
 import Data.Pool (withResource)
 import Data.ProtoLens (defMessage, encodeMessage)
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
@@ -43,22 +43,21 @@ import Kafka.Effectful.Consumer.Effect (KafkaConsumer (..))
 import Kafka.Effectful.Producer.Effect (KafkaProducer (..))
 import Kafka.Producer qualified as KP
 import Ki qualified
-import Log qualified as LogBase
-import Log.Backend.LogList qualified as LogList
 import Log.Data (LogMessage (..))
 import Models.Apis.Endpoints qualified as Endpoints
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry hiding (BulkCol (..))
-import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, withConnection, withRPC)
-import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata, def)
+import Network.GRPC.Client (Address (..), ConnParams (..), Server (..), recvFinalOutput, sendFinalInput, sendNextInput, withConnection, withRPC)
+import Network.GRPC.Common (GrpcError (..), GrpcException (..), NoMetadata, RequestMetadata, ResponseInitialMetadata, ResponseTrailingMetadata)
 import Network.GRPC.Common.Binary (RawRpc)
 import Network.GRPC.Common.Compression qualified as Compr
+import Network.GRPC.Common.Protobuf (Proto (..))
+import Network.GRPC.Server.Run (InsecureConfig (..), ServerConfig (..), runServerWithHandlers)
 import Network.HTTP.Types (status200, statusCode)
+import Network.Socket qualified as NS
 import Network.Wai (RequestBodyLength (..), requestBodyLength, requestMethod, responseLBS, strictRequestBody)
 import Network.Wai.Test (SRequest (..), defaultRequest, runSession, setPath, simpleStatus, srequest)
-import Network.GRPC.Common.Protobuf (Proto (..))
-import Network.Socket qualified as NS
 import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import OpenTelemetry.Trace (SpanKind (Consumer))
 import OpenTelemetry.Trace.Core (SpanHot (hotName))
@@ -265,6 +264,7 @@ spec = do
         timeout 500000 (OtlpServer.runServer tr.trLogger ctx{config = ctx.config{grpcHosts = []}} tr.trTracerProvider) `shouldReturn` Just ()
         timeout 500000 (atomically $ Ki.awaitAll scope) `shouldReturn` Just ()
     it "otlpExportLimits_oversizeRefusedBeforeDecode: gRPC exports past the cap as sent or as inflated, HTTP /v1 bodies past it; replay uploads keep their own limit" \tr -> do
+      key <- createTestAPIKey tr testPid "otlp-grpc"
       let mib :: Num a => a
           mib = 1024 * 1024
           ctx = tr.trATCtx{config = tr.trATCtx.config{grpcHosts = ["127.0.0.1"], grpcPort = 14318}}
@@ -272,28 +272,61 @@ spec = do
           -- Receive alongside the send, as real clients do: the server stops reading at the cap.
           export (compr, body) =
             withConnection def{connCompression = compr} (ServerInsecure $ Address "127.0.0.1" 14318 Nothing) \conn ->
-              for_ @[] [logOf 1, body] \b -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> withAsync (sendFinalInput rpc b) \_ -> void (recvFinalOutput rpc)
+              for_ @[] [keyed, body] \b -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> withAsync (sendFinalInput rpc b) \_ -> void (recvFinalOutput rpc)
           logOf n = BL.fromStrict $ encodeMessage $ createOtelLogAtTime "" [T.replicate n "a"] frozenTime
+          keyed = BL.fromStrict $ encodeMessage $ createOtelLogAtTime key ["grpc"] frozenTime
+          http atCtx k = first errHTTPCode <$> OtlpServer.httpLogsExport tr.trLogger atCtx tr.trTracerProvider (k <$ guard (k /= "")) Nothing (encodeMessage $ createOtelLogAtTime k ["http"] frozenTime)
+          status = fmap (first (.grpcError)) . try @_ @GrpcException . export
       withAsync (OtlpServer.runServer tr.trLogger ctx tr.trTracerProvider) \_ -> do
-        void $ eventually (try @_ @SomeException $ export (Compr.none, logOf 1)) isRight
+        void $ eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight
         -- No key on any of them: a 64 MiB gzip bomb used to be inflated and decoded before auth.
-        traverse @[] (fmap (fmap (first (.grpcError))) . timeout 30000000 . try @_ @GrpcException . export) [(Compr.none, logOf 1), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
+        traverse @[] (timeout 30000000 . status) [(Compr.none, keyed), (Compr.insist Compr.gzip, logOf (64 * mib)), (Compr.none, logOf (17 * mib))]
           `shouldReturn` [Just (Right ()), Just (Left GrpcResourceExhausted), Just (Left GrpcResourceExhausted)]
         -- otlpDecode_preAuthBytes_areBounded: direct exports were decoded before their key was checked, with no
         -- bound on the bytes decoding at once. Past the budget a call is refused with a status exporters retry,
         -- and every call hands back what it reserved.
-        key <- createTestAPIKey tr testPid "otlp-decode-budget"
         let budget = tr.trATCtx.ingestBudget
             holdingAll :: (Bool -> IO a) -> IO a
             holdingAll = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit)
-            http = OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["decode budget"] frozenTime)
-        holdingAll (\_ -> (,) . first (.grpcError) <$> try @_ @GrpcException (export (Compr.none, logOf 1)) <*> (first errHTTPCode <$> http))
+        holdingAll (\_ -> (,) <$> status (Compr.none, logOf 1) <*> http tr.trATCtx key)
           `shouldReturn` (Left GrpcUnavailable, Left 503)
         eventually (holdingAll pure) id `shouldReturn` True
-        http >>= (`shouldSatisfy` isRight)
+        http tr.trATCtx key >>= (`shouldSatisfy` isRight)
+        -- otlpDecode_inflatedBytes_areReserved: a compressed export reserved only what it sent, not what is decoded.
+        let allBut64KiB = IngestBudget.ingestByteLimit - 64 * 1024
+        bracket (IngestBudget.reserveDecode budget allBut64KiB) (`when` IngestBudget.releaseDecode budget allBut64KiB) \_ ->
+          traverse @[] status [(Compr.insist Compr.gzip, logOf mib), (Compr.insist Compr.gzip, logOf 1024)] `shouldReturn` [Left GrpcUnavailable, Left GrpcUnauthenticated]
+        eventually (holdingAll pure) id `shouldReturn` True
+        -- grpcFailure_answeredAsSuccess: a failed export was logged, then answered OK, so the client dropped it.
+        status (Compr.none, logOf 1) `shouldReturn` Left GrpcUnauthenticated
+        -- otlpHttp_invalidKey_is401: a missing or malformed key answered 500, as if the server had failed.
+        traverse @[] (http tr.trATCtx) ["", "not-a-key"] `shouldReturn` [Left 401, Left 401]
+      -- Postgres down, on a key not yet looked up: it fails at once, where a write retries for its whole budget.
+      unseen <- createTestAPIKey tr testPid "otlp-pg-down"
+      broken <- breakPools True False tr{trATCtx = ctx}
+      http broken.trATCtx unseen `shouldReturn` Left 503
+      withAsync (OtlpServer.runServer tr.trLogger broken.trATCtx tr.trTracerProvider) \_ -> do
+        eventually (try @_ @SomeException $ export (Compr.none, keyed)) isRight >>= (`shouldSatisfy` isRight)
+        status (Compr.none, BL.fromStrict $ encodeMessage $ createOtelLogAtTime unseen ["grpc"] frozenTime) `shouldReturn` Left GrpcUnavailable
       let app = Server.otlpBodyLimit \req respond -> strictRequestBody req >> respond (responseLBS status200 [] "")
           post (path, n) = statusCode . simpleStatus <$> runSession (srequest $ SRequest (setPath defaultRequest{requestMethod = "POST", requestBodyLength = KnownLength (fromIntegral n)} path) (BL.replicate n 0)) app
       traverse @[] post [("/v1/logs", 1024), ("/v1/traces", 17 * mib), ("/api/v1/rrweb", 17 * mib)] `shouldReturn` [200, 413, 200]
+
+    -- otlpReceive_unfinishedExport_isEnded: a call that never finished sending kept its share of the decode budget.
+    it "an OTLP call that never finishes sending its export is ended, and gives back what it reserved" \tr -> do
+      key <- createTestAPIKey tr testPid "otlp-unfinished"
+      let keyed = BL.fromStrict $ encodeMessage $ createOtelLogAtTime key ["grpc"] frozenTime
+          budget = tr.trATCtx.ingestBudget
+          budgetFree = bracket (IngestBudget.reserveDecode budget IngestBudget.ingestByteLimit) (`when` IngestBudget.releaseDecode budget IngestBudget.ingestByteLimit) pure
+          export send = try @_ @SomeException $ withConnection def (ServerInsecure $ Address "127.0.0.1" 14319 Nothing) \conn -> withRPC conn def (Proxy @OtlpLogsRaw) \rpc -> send rpc keyed >> void (recvFinalOutput rpc)
+          listener = ServerConfig{serverInsecure = Just (InsecureConfig (Just "127.0.0.1") 14319), serverSecure = Nothing}
+      withAsync (runServerWithHandlers (OtlpServer.otlpServerParams 2 budget) listener (OtlpServer.services tr.trLogger tr.trATCtx tr.trTracerProvider)) \_ -> do
+        eventually (export sendFinalInput) isRight >>= (`shouldSatisfy` isRight)
+        eventually budgetFree id `shouldReturn` True
+        withAsync (export sendNextInput) \unfinished -> do
+          eventually budgetFree not `shouldReturn` False
+          fmap (first $ fmap (.grpcError) . fromException @GrpcException) <$> timeout 20_000_000 (wait unfinished) `shouldReturn` Just (Left (Just GrpcUnavailable))
+          eventually budgetFree id `shouldReturn` True
 
     it "storedAttributes_neverKeepIngestCredentials: metric points and nested grpc.metadata / http.headers maps" \tr -> do
       pid <- createTestProject tr "otlp-credential-strip"
@@ -335,7 +368,7 @@ spec = do
               %~ (\resources -> resources <> map (PLF.resource .~ uncredentialed) resources)
           siblingTraces =
             createOtelSpanAtTime key "abc124" "def457" Nothing "GET /resource-only" frozenTime
-            & TSF.resourceSpans
+              & TSF.resourceSpans
               . traverse
               . PTF.resource
               .~ mkResource key [mkAttr "service.name" siblingService]
@@ -361,6 +394,8 @@ spec = do
       counted <- metricsQuery tr mpid (Just Charts.DTMetric) "metrics" "metrics | summarize count(*) by bin_auto(timestamp)"
       V.null counted.dataset `shouldBe` False
       tf tr [HI.sql| SELECT count(*)::bigint FROM otel_metrics WHERE project_id = #{mpid.toText} |] `shouldReturn` V.singleton (4 :: Int)
+      -- No point stores an id; the explorer names each by its series and time.
+      tf tr [HI.sql| SELECT count(id)::bigint FROM otel_metrics WHERE project_id = #{mpid.toText} |] `shouldReturn` V.singleton (0 :: Int)
       dbOne tr [sql| SELECT count(*)::int FROM otel_metrics_meta WHERE project_id = ? |] (Only mpid) `shouldReturn` (4 :: Int)
       dbOne tr [sql| SELECT array_to_string(metric_labels, ',') FROM otel_metrics_meta WHERE project_id = ? AND metric_name = 'cpu.usage' |] (Only mpid) >>= (`shouldSatisfy` T.isInfixOf "resource.service.name")
       -- Metric cards query the native scalar column, not the removed telemetry.metrics JSON payload.
@@ -435,6 +470,10 @@ spec = do
       processMetrics [("overflow-ack", encodeMessage overflow)] metricsCeType >>= \case
         Right (acks, poison) -> (acks, map (\(ack, _, reason) -> (ack, reason)) poison) `shouldBe` ([], [("overflow-ack", "OTLP metric count exceeds BIGINT maximum")])
         Left failure -> expectationFailure $ "expected poison, got write failure: " <> toString (Telemetry.writeFailureSummary failure)
+      -- otlpExport_withNoItems_isAckedNotDeadLettered: the collector's sqlquery receiver exports a resource and
+      -- scope with no metrics; its zero rows lose nothing, yet ~1.6k a day went to the DLQ as "unresolved project".
+      let emptyExport = defMessage & MSF.resourceMetrics .~ [defMessage & PMF.resource .~ mkResource key [] & PMF.scopeMetrics .~ [defMessage]] :: MS.ExportMetricsServiceRequest
+      processMetrics [("empty-ack", encodeMessage emptyExport)] metricsCeType >>= either (fail . toString . Telemetry.writeFailureSummary) (`shouldBe` (["empty-ack"], []))
       -- A write persists the point exactly once, and a replay of it is idempotent.
       for_ ([("wt.live", Nothing), ("wt.replay", Just "tf-failed")] :: [(Text, Maybe Text)]) \(name, failure) -> do
         let send = processMetrics [("wt-ack", encodeMessage (createGaugeMetricAtTime key [] [] name 7 frozenTime))] (maybe id (HM.insert "monoscope-write-failure") failure metricsCeType)
@@ -453,9 +492,10 @@ spec = do
       claimed <- totalsIn backDated
       (received.events, received.metrics, claimed.events, claimed.metrics) `shouldBe` (1, 1, 0, 0)
 
-    -- usageMeter_eventTimestampOutsideReceiptBand_isBilled: the meter prunes on the sender's timestamp, so
-    -- an OTLP log dated past the band and a Pub/Sub message dated a year ahead were stored but never billed.
-    it "usageMeter_eventTimestampOutsideReceiptBand_isBilled" \tr -> do
+    -- usageMeter_futureDatedBilled_pastRetentionNot: a Pub/Sub message dated a year ahead is billed when it
+    -- arrives. A log dated past the 7-day retention is not: bounding the count there is what lets TimeFusion
+    -- prune partitions, and unbounded counts timed out ~40 times an hour (2026-12-11), billing nothing.
+    it "usageMeter_futureDatedBilled_pastRetentionNot" \tr -> do
       unless tr.trATCtx.timefusionWrite.stampsReceipt $ pendingWith "this TimeFusion has no ingested_at column, so receive time is not stamped"
       pid <- createTestProject tr "usage-out-of-band"
       key <- createTestAPIKey tr pid "usage-out-of-band-key"
@@ -466,7 +506,38 @@ spec = do
       runTestBg frozenTime tr (processMessages [("future", msg, Just key)] HM.empty) >>= either (const $ fail "processMessages returned Left WriteFailure") ((`shouldBe` ["future"]) . fst)
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
       let eventsAround t = (.events) <$> runTestBg frozenTime tr (Telemetry.getUsageTotals pid (addUTCTime (-3600) t) (addUTCTime 3600 t))
-      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (1, 1)
+      (,) <$> eventsAround now <*> eventsAround frozenTime `shouldReturn` (0, 1)
+
+    -- patternsOnAttributePath_runsOnTimeFusion (2026-12-12): the fallback bound the path as a
+    -- text[] parameter, which TimeFusion read as NULL ("json_as_text … got Null"), so patterns over
+    -- any attributes.* field without precomputed patterns failed.
+    it "patternsOnAttributePath_runsOnTimeFusion" \tr -> do
+      pid <- createTestProject tr "patterns-attribute-path"
+      key <- createTestAPIKey tr pid "patterns-attribute-path-key"
+      for_ ["vanilla", "vanilla", "pistachio"] \flavor -> ingestSessionEvent tr key "GET /scoop" [("custom.flavor", flavor)] Nothing frozenTime
+      Log.PatternsView total rows _ _ <- call tr (Log.logPatternsH pid Nothing Nothing (Just $ fst testTimeRange) (Just $ snd testTimeRange) (Just "spans") (Just "attributes.custom.flavor") Nothing)
+      (total, sort [(r.logPattern, r.count) | r <- V.toList rows]) `shouldBe` (2, [("pistachio", 1), ("vanilla", 2)])
+
+    -- Windows over two days are read in pieces: an event on a cut, or on either end, counts once.
+    it "sessions: one that spans the pieces of a long window reads as one session" \tr -> do
+      spid <- createTestProject tr "sessions-pieces"
+      key <- createTestAPIKey tr spid "sessions-pieces-key"
+      let daysAgo d = addUTCTime (negate $ d * 86400) frozenTime
+          stamp = Just . toText . iso8601Show . daysAgo
+          event d attrs isError = ingestSessionEvent tr key "GET /long" (("session.id", "long") : attrs) ("error" <$ guard isError) (daysAgo d)
+          sessionsOver from = call tr (Log.logSessionsH spid Nothing Nothing (stamp from) (stamp 0) Nothing Nothing Nothing)
+      event 5 [("user.id", "u1")] False
+      event 3 [] True
+      event 2.5 [("user.email", "long@example.com")] False
+      event 0 [] True
+      ingestSessionEvent tr key "GET /short" [("session.id", "short")] Nothing (daysAgo 1)
+      void $ runAllBackgroundJobs frozenTime tr.trATCtx
+      Log.SessionsView total rows summaryM <- sessionsOver 5
+      (total, (.totalEvents) <$> summaryM, (.erroredSessions) <$> summaryM) `shouldBe` (2, Just 5, Just 1)
+      [(r.eventCount, r.errorCount, r.userId, r.userEmail, r.firstSeen, length r.services) | r <- V.toList rows, r.sessionId == "long"]
+        `shouldBe` [(4, 2, Just "u1", Just "long@example.com", daysAgo 5, 1)]
+      Log.SessionsView _ short _ <- sessionsOver 1.5
+      sort (V.toList $ (\r -> (r.sessionId, r.eventCount)) <$> short) `shouldBe` [("long", 1), ("short", 1)]
 
     it "sessions: aggregated by session and user identity with a reconciled summary, sorted, filtered, expanded, replay-flagged, isolated per project" \tr -> do
       -- Sessions derive from user identity, so project-wide totals are only meaningful over a
@@ -575,7 +646,13 @@ spec = do
               ]
               (mkResource key [])
               frozenTime
-            & TSF.resourceSpans . traverse . PTF.scopeSpans . traverse . PTF.spans . traverse . PTF.endTimeUnixNano
+              & TSF.resourceSpans
+              . traverse
+              . PTF.scopeSpans
+              . traverse
+              . PTF.spans
+              . traverse
+              . PTF.endTimeUnixNano
               .~ toNanos (addUTCTime (-1) frozenTime)
       ingestSpanReq tr req
       void $ runAllBackgroundJobs frozenTime tr.trATCtx
@@ -608,14 +685,16 @@ spec = do
       send "deadbeef11223344deadbeef11223344" "span33334444" "has-user" [("user.id", "usr-merge")] frozenTime
       send "deadbeef11223344deadbeef11223344" "span55556666" "has-neither" [] frozenTime
       find (\(n, _, _) -> n == "has-neither") <$> sessionAndUser "deadbeef11223344deadbeef11223344" `shouldReturn` Just ("has-neither", Just "sess-merge", Just "usr-merge")
-      -- The sweep's window is relative to the DB's NOW(): spans aged 5 min on that clock land
-      -- in its lagged 2–17 min window, which only rows the ingest cache missed reach.
-      base <- dbOne tr [sql| SELECT now() |] ()
+      -- Spans aged 5 min land in the sweep's lagged 2–17 min window, which only rows the ingest cache missed reach.
+      -- Its clock is a day of its own: another shard's server sweeps the shared TimeFusion on the real one, and got here first.
+      let base = addUTCTime (-3 * nominalDay) frozenTime
       send "cafebabe11223344cafebabe11223344" "spaneeee1111" "early-span" [] (addUTCTime (-300) base)
       send "cafebabe11223344cafebabe11223344" "spanffff2222" "late-span" [("session.id", "sess-backfill"), ("user.id", "usr-backfill")] (addUTCTime (-300) base)
       find (\(n, _, _) -> n == "early-span") <$> sessionAndUser "cafebabe11223344cafebabe11223344" `shouldReturn` Just ("early-span", Nothing, Nothing)
-      -- Its project list is a cross-project scan, which sees flushed rows only (prod's 2–17 min lag covers it).
+      -- Its project list is a cross-project scan, which sees flushed rows only (prod's 2–17 min lag covers it),
+      -- and reaches a FLUSH's commit a moment after FLUSH returns.
       flushTelemetry tr
+      void $ eventually (runTestBg base tr $ Hasql.withHasqlTimefusion $ BackgroundJobs.activeSessionProjects (addUTCTime (-600) base) base) (elem testPid)
       runTestBg base tr (BackgroundJobs.backfillSessionAttributes tr.trATCtx) `shouldReturn` 1
       find (\(n, _, _) -> n == "early-span") <$> sessionAndUser "cafebabe11223344cafebabe11223344" `shouldReturn` Just ("early-span", Just "sess-backfill", Just "usr-backfill")
 
@@ -801,8 +880,12 @@ spec = do
       let apiKeyOf = T.justifyLeft 48 '0'
       for_ @[] [(a, apiKeyOf "pubsubA"), (b, apiKeyOf "pubsubB")] \(pid, apiKey) ->
         dbExec tr [sql| INSERT INTO projects.project_api_keys (id, project_id, title, key_prefix) VALUES (gen_random_uuid(), ?, 'pubsub', ?) |] (pid, apiKey)
-      let legacy pid = dbExec tr [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
-                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |] (Only pid)
+      let legacy pid =
+            dbExec
+              tr
+              [sql| WITH p AS (UPDATE projects.projects SET require_bound_pubsub = false WHERE id = ? RETURNING id)
+                                       INSERT INTO projects.pubsub_unkeyed SELECT id, now() - interval '31 days' FROM p |]
+              (Only pid)
       legacy a
       nowTxt <- toText . formatTime defaultTimeLocale "%FT%T%QZ" <$> getCurrentTime
       let msg pid = UUIDV4.nextRandom <&> \mid -> toStrict . AE.encode . Unsafe.fromJust . convert $ testRequestMsgs.reqMsg1 nowTxt & AEL.key "project_id" .~ AE.toJSON pid & AEL.atKey "msg_id" ?~ AE.toJSON mid
@@ -872,14 +955,23 @@ spec = do
       -- reset — an EMPTY SQLSTATE, as pgdog / datafusion-postgres send when resetting a backend
       -- mid-statement — instead of dead-lettering a batch the write path would accept. A real
       -- SQLSTATE stays poison: fail fast → DLQ.
-      let retryRead sqlState = do
+      let retryReadWithin budget t sqlState = do
             counter <- newIORef (0 :: Int)
-            res <- try @_ @SomeException $ runTestBg frozenTime tr $ Hasql.retryTransientEff 2_000_000 "read-gate" do
+            res <- try @_ @SomeException $ runTestBg frozenTime t $ Hasql.retryTransientEff budget "read-gate" do
               n <- atomicModifyIORef' counter \c -> (c + 1, c + 1)
               maybe (pure n) (throwIO . serverError) (sqlState n)
             (rightToMaybe res,) <$> readIORef counter
+          retryRead = retryReadWithin 2_000_000 tr
       retryRead (\n -> "" <$ guard (n < 3)) `shouldReturn` (Just 3, 3)
       retryRead (const $ Just "23505") `shouldReturn` (Nothing, 1)
+      -- Dec 2026: each TimeFusion restart logged hundreds of ERROR lines for retries that then succeeded.
+      -- A retry is a warning; only a budget the error outlasts needs a person.
+      let retriesIn = logsNamed "retryTransientEff: transient read error, retrying"
+          gaveUp = logsNamed "Transient database error outlasted its retry budget"
+      (_, recovered) <- withCapturedLogs tr \logged -> retryReadWithin 2_000_000 logged (\n -> "" <$ guard (n < 3))
+      (map (elem "warn" . (.lmDomain)) (retriesIn recovered), gaveUp recovered) `shouldBe` ([True, True], [])
+      (_, exhausted) <- withCapturedLogs tr \logged -> retryReadWithin 300_000 logged (const $ Just "")
+      map (elem "warn" . (.lmDomain)) (gaveUp exhausted) `shouldBe` [False]
       -- TimeFusion's PGWire answers an INSERT with TuplesOk; retryHasqlWrite swallows that into
       -- a 0-row success without reading back. That fabricated success made the 2026-06-12 loss
       -- silent; the under-persist cross-check below is what catches it now.
@@ -992,9 +1084,9 @@ spec = do
       -- key projectIdsByProjectApiKeys can't resolve drops out of keyToId, convert yields zero
       -- records for a payload that carried spans, and the allEmpty branch acked every offset.
       -- Converted to zero rows is a DROP: it must surface as poison or a failure, never a clean ack.
-      -- deadKeyClassifiedFresh: a key absent from or revoked in the database is tagged dead, which
-      -- Pkg.Queue drops once the retry tiers run out. A live key behind a cached miss (a key racing
-      -- its own creation) keeps the reason that parks: classifying it from the cache loses its rows.
+      -- deadKeyClassifiedFresh: a payload under a key absent from or revoked in the database is acked
+      -- and never stored. A live key behind a cached miss (a key racing its own creation) still goes
+      -- to the DLQ: classifying it from the cache loses its rows.
       liveBehindMiss <- createTestAPIKey tr testPid "cached-miss-2026-07-27"
       revoked <- createTestAPIKey tr testPid "revoked-2026-07-27"
       dbExec tr [sql| UPDATE projects.project_api_keys SET active = false WHERE key_prefix = ? |] (Only revoked)
@@ -1004,12 +1096,8 @@ spec = do
       send tr [validLogMsg k a | (a, k) <- unresolvable] logsAttrs
         >>= right
         >>= ( `shouldBe`
-                ( []
-                ,
-                  [ ("ack-unknown-key", Telemetry.deadIdentityReason <> ": no-such-project-key-2026-07-27")
-                  , ("ack-revoked-key", Telemetry.deadIdentityReason <> ": " <> revoked)
-                  , ("ack-cached-miss", "unresolved project: payload carried telemetry but did not resolve or convert")
-                  ]
+                ( ["ack-unknown-key", "ack-revoked-key"]
+                , [("ack-cached-miss", "unresolved project: payload carried telemetry but did not resolve or convert")]
                 )
             )
       traverse (countDemoSpans tr . fst) unresolvable `shouldReturn` unresolvedBefore
@@ -1017,6 +1105,15 @@ spec = do
       tfReplayBefore <- countDemoSpans tr "ack-tf-replay"
       send tr [validLogMsg key "ack-tf-replay"] (HM.insert "monoscope-write-failure" "tf-failed" logsAttrs) >>= right >>= (`shouldBe` (["ack-tf-replay"], []))
       countDemoSpans tr "ack-tf-replay" `shouldReturn` (tfReplayBefore + 1)
+
+    -- deadKeyFlood_notStored: one sender's never-issued key raised two attention logs per retry pass
+    -- (2026-12-10), and another put ~70k messages through the DLQ in a night (2026-12-24), which
+    -- alerted as write failures. It is acked with one info log that carries only a key prefix.
+    it "deadKeyFlood_notStored" \tr -> do
+      (outcome, logs) <- withCapturedLogs tr \logged -> runTestBg frozenTime logged $ OtlpServer.processList [validLogMsg "no-such-project-key-2026-12-10" "ack-dead-only"] logsAttrs
+      (second (map (\(a, _, r) -> (a, r))) <$> rightToMaybe outcome) `shouldBe` Just (["ack-dead-only"], [])
+      logsNamed "processList: unresolved or zero-row payload — routing to DLQ instead of acking" logs `shouldBe` []
+      map (logField "keys") (logsNamed "processList: dead api key payloads dropped" logs) `shouldBe` [Just (AE.toJSON @[Text] ["no-such-…"])]
 
     -- kafka_oneUnresolvedKeyParksCobatchedTenantRecords: the public collector batches every sender into one
     -- Kafka record, so a junk or read-only key beside a valid one withheld and parked the valid tenant's rows.
@@ -1031,6 +1128,20 @@ spec = do
         >>= either (const $ fail "processList returned Left WriteFailure") (pure . second (map (\(a, _, r) -> (a, r))))
         >>= (`shouldBe` (["ack-junk", "ack-read"], []))
       telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_logs_and_spans WHERE project_id = ? |] (Only pid) `shouldReturn` (2 :: Int)
+
+    -- metrics_firstKeyOwnsWholeRecord: a metrics record was filed whole under its first key's project,
+    -- so a dead key ahead of live ones lost their metrics and a live one received its neighbours'.
+    it "metrics_firstKeyOwnsWholeRecord" \tr -> do
+      pids <- traverse (createTestProject tr) ["metrics-cobatched-a", "metrics-cobatched-b"]
+      keys <- traverse (\pid -> createTestAPIKey tr pid "metrics-cobatched") pids
+      let resourcesOf name k = createGaugeMetricAtTime k [] [] name 1 frozenTime ^. MSF.resourceMetrics
+          cobatched name = defMessage & MSF.resourceMetrics .~ concatMap (resourcesOf name) ("no-such-project-key-metrics" : keys)
+          stored name = traverse (\pid -> telemetryDbOne tr [sql| SELECT count(*)::int FROM otel_metrics WHERE project_id = ? AND metric_name = ? |] (pid, name :: Text)) pids
+      runTestBg frozenTime tr (OtlpServer.processList [("ack-metrics", encodeMessage $ cobatched "cobatched.queue")] (HM.singleton "ce-type" "org.opentelemetry.otlp.metrics.v1"))
+        >>= either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map (\(a, _, r) -> (a, r))))
+        >>= (`shouldBe` (["ack-metrics"], []))
+      runTestBg frozenTime tr $ OtlpServer.processMetricsRequest Nothing (cobatched "cobatched.direct")
+      traverse stored ["cobatched.queue", "cobatched.direct"] `shouldReturn` [[1, 1], [1, 1 :: Int]]
 
     -- tfInsert_oneTenantsPoisonRow_failsCoTenants: a chunk is one TimeFusion insert, so one row TF rejects
     -- (JSON nested past its depth limit, a number past a double) sent every tenant's rows to the DLQ.
@@ -1058,10 +1169,13 @@ spec = do
             , "CREATE TRIGGER test_tf_refuse_row BEFORE INSERT ON otel_logs_and_spans FOR EACH ROW EXECUTE FUNCTION test_tf_refuse_row()"
             ]
       withResource tr.trPool \c -> for_ (refuseDDL :: [Query]) (execute_ c)
-      split <-
-        withPgBackedTf tr "" (\pg -> runTestBg frozenTime pg $ OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row"] logsAttrs)
+      -- pubsubInsert_oneRefusedRow_failsCoTenants: a pull is one insert too, and had no such split.
+      pulled <- sequence [("pull-kept",,Just goodKey) <$> request innocent id, ("pull-refused",,Just badKey) <$> request attacker (AEL.key "request_body" .~ AE.toJSON @Text "InRmLXJlZnVzZWQtcm93Ig=="), ("pull-far-future",,Just badKey) <$> request attacker (AEL.key "timestamp" .~ AE.toJSON @Text "12000-01-01T00:00:00Z")]
+      (pulledSplit, split) <-
+        withPgBackedTf tr "" (\pg -> (,) <$> runTestBg frozenTime pg (processMessages pulled HM.empty) <*> runTestBg frozenTime pg (OtlpServer.processList [validLogMsg goodKey "ack-split-kept", validLogMsg badKey "tf-refused-row", validLogMsg "no-such-project-key-split" "ack-split-dead"] logsAttrs))
           `finally` withResource tr.trPool \c -> void (execute_ c "DROP FUNCTION IF EXISTS test_tf_refuse_row() CASCADE")
-      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-kept"], ["tf-refused-row"])
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) split `shouldReturn` (["ack-split-dead", "ack-split-kept"], ["tf-refused-row"])
+      either (fail . toString . Telemetry.writeFailureSummary) (pure . second (map \(a, _, _) -> a)) pulledSplit `shouldReturn` (["pull-kept", "pull-far-future"], ["pull-refused"])
 
     -- kafkaKeys_distinctPerBatch_resolveInOneQuery: the Kafka path resolved every distinct key of a poll
     -- batch with its own sequential query on the app pool; anyone can name thousands of well-formed keys.
@@ -1134,7 +1248,9 @@ spec = do
         bracket (either throwIO pure =<< KP.newProducer (KP.brokersList [K.BrokerAddress address] <> KP.logLevel KP.KafkaLogEmerg)) KP.closeProducer \producer -> do
           publish "first"
           control "fail"
-          outcome <- timeout 20_000_000 (run producer 1)
+          -- A replay that polled nothing never attempted the delivery this checks (CI, 272621731).
+          let attempt = timeout 20_000_000 (run producer 1)
+          outcome <- attempt >>= \result -> if result == Just (Right 0) then attempt else pure result
           committed `shouldReturn` [K.PartitionOffsetInvalid]
           outcome `shouldBe` Just (Left $ K.KafkaResponseError K.RdKafkaRespErrTopicAuthorizationFailed)
           control "allow"
@@ -1166,26 +1282,28 @@ spec = do
               KE.produceMessage record >> KE.flushProducer >> KE.flushProducer
         outcome `shouldBe` Just (Right ())
 
-    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored or dropped messages" \tr -> do
+    it "pubsub acknowledgement: wait for DLQ flush, retain flush failures, skip Kafka for stored messages" \tr -> do
       broker <- newTVarIO emptyBroker
       let messages = [("source-ack", "poison bytes")]
           poison reason = Right $ Right ([], [("source-ack", "poison bytes", reason)])
           unavailable = K.KafkaBadSpecification "delivery unavailable"
-          settle failFlush attrs outcome = runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
-            $ runErrorNoCallStack @K.KafkaError
-            $ runMockProducer broker
-            $ interpose @KafkaProducer (\handlerEnv operation -> case operation of
-                FlushProducer | failFlush -> throwError unavailable
-                other -> passthrough handlerEnv other)
-            $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
+          settle failFlush attrs outcome =
+            runBackground tr.trLogger tr.trATCtx tr.trTracerProvider
+              $ runErrorNoCallStack @K.KafkaError
+              $ runMockProducer broker
+              $ interpose @KafkaProducer
+                ( \handlerEnv operation -> case operation of
+                    FlushProducer | failFlush -> throwError unavailable
+                    other -> passthrough handlerEnv other
+                )
+              $ Queue.pubsubBatchAcks "otlp_deadletter" "otlp_logs" messages attrs outcome
           delivered expected = do
             afterBatch <- readTVarIO broker
             (length (Map.findWithDefault [] "otlp_deadletter" afterBatch.logs), null afterBatch.pending) `shouldBe` (expected, True)
       settle False mempty (poison "invalid payload") `shouldReturn` Right ["source-ack"]
       delivered 1
-      -- Neither a stored batch nor an intentional drop depends on a Kafka connection.
+      -- A stored batch does not depend on a Kafka connection.
       settle True mempty (Right $ Right (["source-ack"], [])) `shouldReturn` Right ["source-ack"]
-      settle True (one ("monoscope-attempt-count", "3")) (poison Telemetry.deadIdentityReason) `shouldReturn` Right ["source-ack"]
       delivered 1
       settle True mempty (poison "invalid payload") `shouldReturn` Left unavailable
       (length . (.pending) <$> readTVarIO broker) `shouldReturn` 1
@@ -1224,12 +1342,10 @@ spec = do
       (length deadLetters, null dlq.pending, Map.lookup ("otlp_logs", 0) dlq.committed) `shouldBe` (5, True, Just 5)
       let firstHeaders = foldMap (K.headersToList . (.crHeaders)) (take 1 deadLetters)
       map (\name -> snd <$> find ((== name) . fst) firstHeaders) ["monoscope-attempt-count", "original-topic"] `shouldBe` [Just "1", Just "otlp_logs"]
-      -- deadIdentityDroppedAtParking: on the attempt that would park, a dead identity is dropped
-      -- (nothing published) while other poison in the same batch still parks; all of it commits.
+      -- Poison that has exhausted the retry tiers parks, and commits.
       parkVar <- newTVarIO $ appendRecords "otlp_logs" (K.headersFromList [("monoscope-attempt-count", "3")]) (offsets [0 .. 4]) emptyBroker
-      let deadOrParked raw = if raw `elem` offsets [0, 2, 4] then Telemetry.deadIdentityReason <> ": dummy" else "forced poison"
-      parked <- drive tr parkVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, deadOrParked raw) | (t, raw) <- tuples]))) (committedTo 5 parkVar)
-      (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [1, 3], Just 5)
+      parked <- drive tr parkVar ["otlp_logs"] Queue.KafkaPrimary (\tuples _ -> pure (Right ([], [(t, raw, "forced poison") | (t, raw) <- tuples]))) (committedTo 5 parkVar)
+      (sort $ map (.crValue) (Map.findWithDefault [] "otlp_deadletter-parking" parked.logs), Map.lookup ("otlp_logs", 0) parked.committed) `shouldBe` (Just <$> offsets [0 .. 4], Just 5)
       -- 2026-06-25 commit-starvation wedge: a no-ack chunk pinned the commit base while the poll
       -- cursor moved on, and librdkafka never redelivers in-session (a 7.6M-lag stall). The loop
       -- seeks back to an un-acked base, including partial acks; ≥2 calls proves a retry happened.
@@ -1383,13 +1499,6 @@ silentTfDDL =
 -- | A hasql server error with the given SQLSTATE.
 serverError :: Text -> Hasql.HasqlException
 serverError code = Hasql.HasqlException $ HP.SessionUsageError (HE.StatementSessionError 1 0 "select 1" [] True (HE.ServerStatementError (HE.ServerError code "Server error" Nothing Nothing Nothing)))
-
-
-withCapturedLogs :: TestResources -> (TestResources -> IO a) -> IO (a, [LogMessage])
-withCapturedLogs tr action = do
-  messages <- LogList.newLogList
-  result <- LogList.withLogListLogger messages \logger -> action tr{trLogger = logger, trATCtx = tr.trATCtx{config = tr.trATCtx.config{logLevel = LogBase.LogTrace}}}
-  (result,) <$> LogList.getLogList messages
 
 
 logField :: AE.Key -> LogMessage -> Maybe AE.Value

@@ -12,6 +12,7 @@ import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
+import Data.Aeson.Key qualified as AEKey
 import Data.Aeson.KeyMap qualified as AEKM
 import Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
@@ -36,7 +37,10 @@ import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Error.Static (catchError)
 import Hasql.Transaction.Sessions qualified as TxS
 import Models.Apis.Issues qualified as Issues
+import Models.Projects.Activation qualified as Activation
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.OnboardingInstrument qualified as OI
+import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), defaultRequest)
 import Network.HTTP.Client.Internal (Response (..))
@@ -47,6 +51,7 @@ import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Opentelemetry.OtlpServer qualified as OtlpServer
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Dashboards qualified as Dashboards
+import Pages.Home qualified as Home
 import Pages.LogExplorer.Log qualified as Log
 import Pages.Monitors qualified as Monitors
 import Pages.Onboarding qualified as Onboarding
@@ -54,6 +59,8 @@ import Pages.Projects qualified as CreateProject
 import Pages.Replay qualified as Replay
 import Pages.Settings qualified as Settings
 import Pkg.DeriveUtils (mkHasqlPool)
+import Pkg.Git qualified as Git
+import Pkg.HostedActivation qualified as Hosted
 import Pkg.IngestBudget qualified as IngestBudget
 import Pkg.TestUtils
 import Proto.Opentelemetry.Proto.Collector.Logs.V1.LogsService qualified as LS
@@ -67,18 +74,83 @@ import Servant.API.UVerb (matchUnion)
 import Servant.Server qualified as ServantS
 import System.Config qualified as Config
 import System.IO.Error (userError)
-import System.Types (Done (..), RespHeaders)
+import System.Timeout qualified as Timeout
+import System.Types (ATBackgroundCtx, Done (..), RespHeaders, atAuthToBaseTest)
 import UnliftIO.Async (concurrently, wait, withAsync)
 import UnliftIO.Exception (bracket, throwIO, tryAny)
 import Utils (usageSettleTime)
 import Web.Auth qualified as Auth
 import Web.I18n qualified as I18n
+import Web.Links (CookieProtectedRoutes (..), urls)
 import "cryptonite" Crypto.Hash (SHA256)
 import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
 
 
 spec :: Spec
 spec = around withTestResources do
+  it "hosted onboarding verifies Kit messages and rechecks subscription before enrollment" \tr -> do
+    let past3 = "87576849-4941-49d3-a15d-680fef88a1a8" :: Text
+        token = T.replicate 48 "A"
+        cfg = tr.trATCtx.config{Config.environment = Config.Prod, Config.hostUrl = "https://app.monoscope.tech/", Config.enableHostedActivation = True, Config.telemetryApiKey = token, Config.activationCutover = Just (toText $ iso8601Show $ addUTCTime (-3600) frozenTime), Config.kitApiKey = "test"}
+        hosted = tr{trATCtx = tr.trATCtx{Config.config = cfg}}
+    dbExec tr "INSERT INTO projects.projects (id,title,payment_plan,active) VALUES (?::uuid,'past3','Open Source',true)" (Only past3)
+    dbExec tr "INSERT INTO projects.project_api_keys (id,project_id,title,key_prefix,key_scope) VALUES (gen_random_uuid(),?::uuid,'activation',?,'ingest')" (past3, token)
+    Right templates <- AE.eitherDecodeFileStrict @(AEKM.KeyMap AE.Object) "src/Pkg/ActivationEmails.json"
+    let items = zip [1 :: Int ..] (AEKM.toList templates)
+        page :: AEKey.Key -> [AE.Value] -> AE.Value
+        page field xs = AE.object [field AE..= xs, "pagination" AE..= AE.object ["has_next_page" AE..= False]]
+        sequenceRow (i, (name, _)) = AE.object ["name" AE..= ("Monoscope activation / " <> AEKey.toText name), "active" AE..= True, "repeat" AE..= False, "id" AE..= i]
+        message fields = AE.Object $ fields <> AEKM.fromList [("delay_value", AE.Number 0), ("email_template_id", AE.Number 3340052), ("published", AE.Bool True)]
+        subscriber status = AE.object ["id" AE..= (19 :: Int), "email_address" AE..= ("owner@example.test" :: Text), "state" AE..= (status :: Text), "added_at" AE..= frozenTime]
+        endpoints status =
+          [ ("sequences/1551852", AE.object ["sequence" AE..= AE.object ["active" AE..= False]])
+          , ("sequences", page "sequences" (map sequenceRow items))
+          , ("sequences/1551852/subscribers", page "subscribers" [])
+          , ("forms/5502985/subscribers", page "subscribers" [subscriber "active"])
+          , ("subscribers/19", AE.object ["subscriber" AE..= subscriber status])
+          ]
+            <> [("sequences/" <> show i <> "/emails", AE.object ["emails" AE..= ([message fields] :: [AE.Value])]) | (i, (_, fields)) <- items]
+        run delta status = do
+          let fixture _ url = pure $ AE.encode <$> (L.stripPrefix "https://api.kit.com/v4/" url >>= (\path -> lookup path (endpoints status)))
+          (requests, ()) <- runTestBgRecordingHTTP (addUTCTime delta frozenTime) hosted $ withHTTPResponses fixture Hosted.refresh
+          pure [url | (url, _) <- requests, "/subscribers/19" `T.isSuffixOf` url, "/sequences/" `T.isInfixOf` url]
+    run 0 "cancelled" `shouldReturn` []
+    length <$> run 901 "active" `shouldReturn` 1
+    run 1802 "active" `shouldReturn` []
+    dbOne @_ @Bool tr "SELECT confirmed FROM projects.activation_deliveries WHERE subscriber=? AND action='welcome'" (Only (19 :: Int)) `shouldReturn` True
+
+  it "onboarding activation uses real traffic and reserves each email once across workers" \tr -> do
+    let run :: ATBackgroundCtx a -> IO a
+        run = runTestBackground frozenTime tr.trATCtx
+        ago n = addUTCTime (-(86400 * n)) frozenTime
+        address = "member@example.test"
+        owner = Hosted.Subscriber 19 address "active" (ago 6)
+        next = Hosted.eligible frozenTime (ago 7) False owner []
+    pid <- createTestProject tr "activation"
+    dbExec tr "UPDATE projects.projects SET created_at=? WHERE id=?" (ago 6, pid)
+    run (traverse Hosted.claim [frozenTime, frozenTime, addUTCTime 901 frozenTime]) `shouldReturn` [True, False, True]
+    run (replicateM 2 $ Hosted.reserve 19 Hosted.Choose frozenTime) `shouldReturn` [True, False]
+    dbOne @_ @Bool tr "SELECT confirmed FROM projects.activation_deliveries WHERE subscriber=?" (Only (19 :: Int)) `shouldReturn` False
+    let current = run (Hosted.cohort frozenTime) >>= maybe (fail "Project absent from cohort") pure . find (\p -> p.pid == pid)
+    p <- current
+    let starting = p{Hosted.recipient = Just address}
+        installed = starting{Hosted.installed = True}
+        linked = installed{Hosted.linked = True}
+    map next [starting, installed, linked, linked{Hosted.prompt = Just frozenTime}, linked{Hosted.pending = True}, linked{Hosted.ready = Just frozenTime}, starting{Hosted.usage = True}]
+      `shouldBe` [Just Hosted.Start, Just Hosted.Choose, Just Hosted.Instrument, Nothing, Nothing, Just Hosted.Review, Nothing]
+    Hosted.eligible frozenTime (ago 7) False owner{Hosted.state = "cancelled"} [] starting `shouldBe` Nothing
+    Hosted.eligible frozenTime frozenTime True owner [] starting `shouldBe` Just Hosted.Start
+    Hosted.eligible frozenTime frozenTime True owner [("welcome", ago 2)] starting `shouldBe` Nothing
+    Hosted.eligible frozenTime (ago 7) False owner [("welcome", frozenTime)] starting `shouldBe` Nothing
+    apiKey <- createTestAPIKey tr pid "activation"
+    ingestTrace tr apiKey "GET /orders" (ago 1)
+    live <- current
+    Hosted.stage live `shouldBe` Hosted.Github
+    Hosted.stage live{Hosted.linked = True} `shouldBe` Hosted.Explore
+    let cfg = tr.trATCtx.config{Config.hostUrl = "https://app.monoscope.tech/", Config.environment = Config.Prod, Config.enableHostedActivation = True, Config.convertkitApiKey = ""}
+    Config.hostedKitKey cfg `shouldBe` Nothing
+    runTestBackground frozenTime tr.trATCtx{Config.config = cfg{Config.hostUrl = "https://self.example/"}} Hosted.refresh
+
   it "onboarding walks one project from profile to its first event, a plan and every activation milestone" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step s = call tr (Onboarding.onboardingGetH pid (Just s)) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d
@@ -115,17 +187,36 @@ spec = around withTestResources do
 
     apiKey <- createTestAPIKey tr pid "integration-test-key"
     eventTime <- getCurrentTime
+    Hasql.setTestTime tr.trTestClock (addUTCTime 2 eventTime)
+    ingestTrace tr apiKey "monoscope.onboarding.verify" (addUTCTime (-3) eventTime)
+    (_, probe) <- checked (Just "onboarding")
+    renderT probe `shouldSatisfy` T.isInfixOf "Waiting for your first event"
     ingestTrace tr apiKey "onboarding-first-span" eventTime
     -- The first verification carries the project's one-time ad activation instead of a toast.
-    (verifiedHeaders, verified) <- checked (Just "Javascript")
+    (verifiedHeaders, preview) <- checked (Just "onboarding")
+    renderT preview `shouldContainAll` ["Trace received", "test-service", "onboarding-first-span", "100.0 ms", "Inspect trace", "log_explorer?query=", "trace_id", "target=\"_blank\""]
+    ingestTrace tr apiKey "GET /orders" (addUTCTime 1 eventTime)
+    (repeatHeaders, stream) <- checked (Just "onboarding")
+    renderT stream `shouldContainAll` ["GET /orders", "onboarding-first-span", "app-activity"]
+    trigger repeatHeaders `shouldBe` Header ("{}" :: Text)
+    Hasql.setTestTime tr.trTestClock (addUTCTime 610 eventTime)
+    (_, earlier) <- checked (Just "onboarding")
+    renderT earlier `shouldContainAll` ["Your app has sent data", "Open Explorer", "hx-trigger", "app-activity"]
+    Hasql.setTestTime tr.trTestClock (addUTCTime 2 eventTime)
+    offline <- createTestProject tr "closed onboarding"
+    offlineKey <- createTestAPIKey tr offline "offline"
+    ingestTrace tr offlineKey "GET /offline" eventTime
+    runQueryEffect tr $ Activation.captureTraffic (addUTCTime 1 eventTime)
+    runQueryEffect tr (Activation.reachedMilestone offline Activation.AppTraffic) `shouldReturn` True
+    (_, verified) <- checked (Just "Javascript")
     (verified, trigger verifiedHeaders, redirect verifiedHeaders) `shouldBe` (Onboarding.Verified, Header ("{\"adConversion\":{\"value\":[{\"id\":\"" <> pid.toText <> "\",\"name\":\"activated\"}]}}" :: Text), noRedirect)
     goldenHtml "onboarding-integration-verified" verified
     -- TF-only deployments write no Postgres telemetry: an event behind the "timefusion" pool
     -- (a schema search_path routes otel_logs_and_spans to) still verifies a project with none.
     tfOnly <- createTestProject tr "tf-only"
     db <- dbOne @_ @Text tr [sql|CREATE SCHEMA tf_only; CREATE TABLE tf_only.otel_logs_and_spans (project_id text, context___span_id text, timestamp timestamptz); INSERT INTO tf_only.otel_logs_and_spans VALUES (?, 'span-1', ?); SELECT current_database()|] (tfOnly.toText, eventTime)
-    host <- fromMaybe "localhost" <$> lookupEnv "DB_HOST"
-    bracket (mkHasqlPool 1 $ encodeUtf8 $ "host=" <> toText host <> " user=postgres password=postgres dbname=" <> db <> " options='-c search_path=tf_only'") OHasql.release \tfPool -> do
+    connInfo <- testConnInfo
+    bracket (mkHasqlPool 1 $ PGS.postgreSQLConnectionString (connInfo $ toString db) <> " options='-c search_path=tf_only'") OHasql.release \tfPool -> do
       let ctx = tr.trATCtx
       Right tfVerified <- call tr{trATCtx = ctx{Config.hasqlTimefusionPool = tfPool}} $ Onboarding.checkIntegrationGet tfOnly (Just "Javascript")
       goldenHtml "onboarding-integration-verified" tfVerified
@@ -138,14 +229,14 @@ spec = around withTestResources do
     events <- call tr $ Log.logExplorerDataH pid def{Log.query = Just "span_name == \"onboarding-first-span\"", Log.from = Just (around' (-60)), Log.to = Just (around' 60)}
     V.length events.logsData `shouldBe` 1
 
-    -- The activation funnel: only the four privacy-safe milestones, reached through public handlers.
+    replicateM_ 2 $ void $ runAuthHandler tr $ Onboarding.promptCopiedH pid
     _ <- testServant tr $ Dashboards.dashboardsPostH pid Dashboards.DashboardForm{file = "", teams = [], title = "First dashboard", fileDir = Nothing, copyWidgetId = Nothing, sourceDashboardId = Nothing, widgetJson = Nothing}
     _ <- testServant tr $ Monitors.alertUpsertPostH pid firstMonitor
     dbExec tr [sql|UPDATE projects.teams SET notify_emails = ARRAY['activation@example.com'] WHERE project_id = ? AND is_everyone AND deleted_at IS NULL|] (Only pid)
     (testNotifications, _) <- testServantWithNotifications tr $ Settings.notificationsTestPostH pid Settings.TestForm{Settings.issueType = "runtime_exception", Settings.channel = Settings.TCEmail, Settings.teamId = Nothing}
     length testNotifications `shouldBe` 1
     dbQuery tr [sql|SELECT milestone FROM projects.activation_milestones WHERE project_id = ? ORDER BY milestone|] (Only pid)
-      `shouldReturn` map Only ["dashboard_created", "ingest_verified", "monitor_created", "notification_test_sent" :: Text]
+      `shouldReturn` map Only ["app_traffic", "dashboard_created", "ingest_verified", "monitor_created", "notification_test_sent", "prompt_copied" :: Text]
 
     -- Steps were once recorded by a read-modify-write of the whole array, discarding a step
     -- completed in between; a pricing write must keep it. The conversion service failing must
@@ -155,7 +246,7 @@ spec = around withTestResources do
     call configured (interpose @HTTP (\_ _ -> throwIO $ userError "conversion service unavailable") $ CreateProject.pricingUpdateH pid def{CreateProject.isOnboarding = Just True})
       `shouldReturn` Right (CreateProject.PricingOnboarded pid)
     project <- projectOf tr pid
-    (project.paymentPlan, sort (V.toList project.onboardingStepsCompleted)) `shouldBe` ("Free", ["Info", "Integration", "NotifChannel", "Pricing", "Survey", "created_monitor", "explored_logs"])
+    (project.paymentPlan, sort (V.toList project.onboardingStepsCompleted)) `shouldBe` ("Free", ["Info", "Integration", "NotifChannel", "Pricing", "QuickStart", "Survey", "created_monitor", "explored_logs"])
     landing <- toBaseServantResponse tr $ atAuthToBase tr.trSessAndHeader $ Dashboards.entrypointRedirectGetH "_overview.yaml" pid []
 
     -- The form's order id was spliced into the provider URL, and its subscription could already
@@ -182,26 +273,75 @@ spec = around withTestResources do
     (.firstSubItemId) <$> projectOf tr pid `shouldReturn` Just "7006"
     lookupResponseHeader @"Location" landing `shouldSatisfy` \case Header l -> ("/p/" <> pid.toText <> "/dashboards/") `T.isPrefixOf` l; _ -> False
 
-  it "redesigned quick-start onboarding saves name/region, creates verified uptime checks, and queues durable repo instrumentation" \tr0 -> do
+  it "onboardingFree_doesNotEmailNewUsersThatTheirSubscriptionWasCancelled" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    notices <- newIORef []
+    void $ runAsBaseRecordingHTTP tr $ atAuthToBaseTest notices tr.trSessAndHeader $ CreateProject.pricingUpdateH pid def
+    (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    sent <- readIORef notices
+    [email.subject | EmailNotification email <- sent, "Plan downgraded" `T.isInfixOf` email.subject] `shouldBe` []
+
+  it "onboardingAlerts_savesEmailAndPhoneTogetherAndKeepsInvalidInputOnTheForm" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let submit phone = call tr (Onboarding.onboardingAlertsPostH pid (Onboarding.NotifChannelForm phone ["alerts@example.com"]))
+    submit "+1 202 555 0145" `shouldReturn` Right (Onboarding.OnboardingRedirect $ urls.homeGet pid)
+    Onboarding.OnboardingGet (PageCtx _ (Onboarding.AlertsStep{alertsPhone, alertsEmails})) <- call tr (Onboarding.onboardingGetH pid (Just Onboarding.Alerts))
+    (alertsPhone, V.toList alertsEmails) `shouldBe` ("+12025550145", ["alerts@example.com"])
+    submit "invalid" `shouldReturn` Left Onboarding.InvalidAlertPhone
+
+  it "onboardingRepo_resumesAnInstallationAtItsPickerBeforeOfferingSetupPRs" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let screen = renderT <$> call tr (Onboarding.onboardingGetH pid (Just Onboarding.AutoInstrument))
+    Just account <- runQueryEffect tr $ GitSync.upsertGitHubCredential (encodeUtf8 tr.trATCtx.config.apiKeyEncryptionSecretKey) pid Git.GitHub Nothing "northwind" (Just 987654) Nothing
+    screen >>= (`shouldContainAll` ["Step 2 of 3", "Which repository runs your app?", "Choose a repository to continue", "Once you select a repository", "Auto Fix", "Auto Improve", "Continue without a repository", "hx-get=\"" <> urls.repositoryConnectGet pid (Just account.id), "hx-select=\"#repository-connect-content\""])
+    void $ runQueryEffect tr $ GitSync.connectRepository pid account.id (Git.GitRepo "northwind/checkout" "checkout" True "main")
+    screen >>= (`shouldContainAll` ["1 repository connected", "northwind/checkout", "Copy setup prompt", "Let Monoscope set it up", "Request setup PR", "Waiting for your first event", "Connect your coding agent with MCP", "id=\"mcp-server-url\""])
+    runQueryEffect tr (Activation.reachedMilestone pid Activation.SetupReached) `shouldReturn` True
+
+  it "onboardingQuickStart_resumesAfterSavedStepsAndKeepsBackNavigation" \tr0 -> do
+    (tr, pid) <- onboarded tr0
+    let screen target = renderT <$> call tr (Onboarding.onboardingGetH pid target)
+    screen Nothing >>= (`shouldNotSatisfy` T.isInfixOf "monitorErrors")
+    void $ concurrentlyAtProjectLock tr pid $ testServant tr $ Onboarding.onboardingQuickStartPostH pid (Onboarding.QuickStartForm "Acme" "eu" "repositories")
+    screen Nothing >>= (`shouldContainAll` ["Step 2 of 3", "Connect GitHub"])
+    screen (Just Onboarding.QuickStart) >>= (`shouldContainAll` ["Step 1 of 3", "Acme"])
+    -- Projects that finished alerts while the plan picker still blocked Home resume there, one click from Home.
+    void $ runQueryEffect tr $ Projects.completeOnboardingStep pid "Alerts"
+    screen Nothing >>= (`shouldContainAll` ["Step 3 of 3", "How should we notify you"])
+
+  it "redesigned quick-start onboarding saves name/region, creates uptime checks, and queues durable repo instrumentation" \tr0 -> do
     (tr, pid) <- onboarded tr0
     let step m = call tr (Onboarding.onboardingGetH pid m) <&> \(Onboarding.OnboardingGet (PageCtx _ d)) -> d
-    -- Default landing is QuickStart
+    -- The project starts named from the email, so setup opens on connecting code
     step Nothing >>= \case
-      Onboarding.QuickStartStep{} -> pass
-      other -> expectationFailure $ "expected QuickStartStep, got " <> show other
+      Onboarding.InstrumentHubStep{} -> pass
+      other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
+    projectOf tr pid >>= (`shouldNotBe` "Onboarding Project") . (.title)
     -- Submitting QuickStart saves project name + region and routes to MonitorUrl
     (qsHeaders, _) <- testServant tr $ Onboarding.onboardingQuickStartPostH pid Onboarding.QuickStartForm{projectName = "Acme Cloud", location = "eu", next = "url"}
     lookupResponseHeader @"HX-Redirect" qsHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=MonitorUrl")
-    -- Creating uptime checks records an initial probe result and auto-creates an Internal default status page
-    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{selected = ["https://api.acme.com/health||Acme Health"]}
+    -- Creating uptime checks also creates an internal status page
+    created <- call tr $ Onboarding.onboardingCreateUptimesPostH pid Onboarding.CreateUptimesForm{projectName = Nothing, selected = ["{\"url\":\"https://api.acme.com/health\",\"name\":\"Acme Health\",\"expectedStatus\":200}"]}
     length created.createdChecks `shouldBe` 1
     created.createdStatusPage `shouldSatisfy` isJust
     project <- projectOf tr pid
     project.title `shouldBe` "Acme Cloud"
     project.paymentPlan `shouldBe` "ONBOARDING"
-    -- Finishing Alerts routes an ONBOARDING project to the plan picker (never auto-Free)
-    (finishHeaders, _) <- testServant tr $ Onboarding.onboardingFinishPostH pid
-    lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header ("/p/" <> pid.toText <> "/onboarding?step=Pricing")
+    -- onboardingFinish_landsOnHomeOnFreeWithDefaultAlerting: finishing used to stop on the plan picker,
+    -- and Home refused every project still on ONBOARDING, so most new projects never saw their data.
+    let defaults = dbQuery tr [sql|SELECT alert_config->>'title', ? = ANY(teams) FROM monitors.query_monitors WHERE project_id = ? ORDER BY 1|]
+    Just everyone <- runQueryEffect tr $ ProjectMembers.getEveryoneTeam pid
+    -- newProject_startedWithNoAlertRecipients: the creator was never added, so alerts were mailed to nobody.
+    everyone.notify_emails `shouldBe` ["test@monoscope.tech"]
+    replicateM_ 2 do
+      (finishHeaders, _) <- testServant tr $ Onboarding.onboardingFinishPostH pid
+      lookupResponseHeader @"HX-Redirect" finishHeaders `shouldBe` Header (urls.homeGet pid)
+    (.paymentPlan) <$> projectOf tr pid `shouldReturn` "Free"
+    defaults (everyone.id, pid) `shouldReturn` [("Error rate above 5%" :: Text, True), ("p95 latency above 2s", True)]
+    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.status_pages WHERE project_id = ? AND visibility = 'internal'|] (Only pid) `shouldReturn` 1
+    -- Defaults are not the member's own monitor.
+    runQueryEffect tr (Activation.reachedMilestone pid Activation.MonitorCreated) `shouldReturn` False
+    void $ call tr $ Home.homeGetH pid
     -- Starting durable auto-instrumentation creates a persisted run visible via status endpoint
     started <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Just "main", targetKind = Just "backend", rootPath = Nothing}
     run <- maybe (fail "expected instrumentation run") pure started.statusRun
@@ -228,9 +368,11 @@ spec = around withTestResources do
     scoped <- call tr $ Onboarding.onboardingStartInstrumentPostH pid Onboarding.StartInstrumentForm{repoFullName = "acme/api", branch = Nothing, targetKind = Nothing, rootPath = Just " /services/api/ "}
     (.rootPath) <$> scoped.statusRun `shouldBe` Just "services/api"
     renderT <$> call tr (Onboarding.onboardingServiceRootsGetH pid (Just "acme/api")) >>= (`shouldSatisfy` T.isInfixOf "will start from its root")
-    -- Instrument hub exposes active API key for editors
+    -- onboardingSnippet_fullKey_isNeverShown: the hub's browser snippet ships its key in a public bundle,
+    -- and it showed whichever active key came first, a full-access one included.
+    dbExec tr [sql|UPDATE projects.project_api_keys SET key_scope = 'full' WHERE project_id = ?|] (Only pid)
     step (Just Onboarding.Instrument) >>= \case
-      Onboarding.InstrumentHubStep{apiKey = k} -> k `shouldNotBe` "<API_KEY>"
+      Onboarding.InstrumentHubStep{apiKey = k} -> dbOne @_ @Text tr [sql|SELECT key_scope FROM projects.project_api_keys WHERE key_prefix = ?|] (Only k) `shouldReturn` "ingest"
       other -> expectationFailure $ "expected InstrumentHubStep, got " <> show other
 
   it "onboardingInstrument_concurrentStartsAdmitOneRun" \tr0 -> do
@@ -424,6 +566,13 @@ spec = around withTestResources do
     goldenParts "settings-storage-states" $ concatMap storageContent [renderT rejected, renderT removed, renderT viewer]
     for_ @[] [void $ Settings.brings3PostH pid saved{Projects.bucket = "INVALID_bucket"}, void $ Settings.brings3RemoveH pid] \mutation ->
       runAuthHandler tr (catchError @ServantS.ServerError (mutation $> 200) (\_ err -> pure err.errHTTPCode)) `shouldReturn` (403 :: Int)
+    bucketOf `shouldReturn` Just "fixture-bucket"
+    -- s3BucketRemoval_startsRetention_needsAnAdmin: without its bucket a project on a 30-day plan has its older
+    -- telemetry deleted by the next daily run, so an editor may change the connection but not drop it.
+    dbExec tr [sql|UPDATE projects.project_members SET permission = 'edit' WHERE project_id = ? AND user_id = ?|] (pid, uid)
+    editor <- renderT <$> call tr (Settings.bringS3GetH pid)
+    (T.isInfixOf "id=\"accessKey\"" editor, T.isInfixOf "remove-modal" editor) `shouldBe` (True, False)
+    httpStatus tr (void $ Settings.brings3RemoveH pid) `shouldReturn` 403
     bucketOf `shouldReturn` Just "fixture-bucket"
     -- Save once skipped the membership check: anyone signed in could repoint another project's archive.
     victim <- createTestProject tr "victim"
@@ -656,13 +805,24 @@ spec = around withTestResources do
         checkout subId trialEnd = snd <$> stripeWebhook tr (subscription subId trialEnd) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= subId, "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text)])
     checkout "sub_trial" (Just (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int)) `shouldReturn` 200
     dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 20000000, 0, 0, ?)|] (pid, now)
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
     checkout "sub_billed" Nothing `shouldReturn` 200
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` True
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
     -- A trial granted later, from Stripe's dashboard or portal, caps it again.
     let extended = AE.object ["id" AE..= ("sub_billed" :: Text), "status" AE..= ("trialing" :: Text), "trial_end" AE..= (floor (utcTimeToPOSIXSeconds $ addUTCTime 86400 now) :: Int), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_trial" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
     snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" extended `shouldReturn` 200
-    runQueryEffect tr (Projects.withinAIBudget pid) `shouldReturn` False
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    -- stripeCheckout_unreadableSubscription_wasTakenAsBilled: Stripe not answering the read left no trial end, which
+    -- read as billed. It counts as the trial checkout grants until Stripe says otherwise.
+    let unread plan = snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "checkout.session.completed" (AE.object ["client_reference_id" AE..= pid.toText, "subscription" AE..= ("sub_unread_" <> plan), "customer" AE..= ("cus_test" :: Text), "payment_status" AE..= ("paid" :: Text), "metadata" AE..= AE.object ["plan" AE..= (plan :: Text)]])
+        active subId = AE.object ["id" AE..= (subId :: Text), "status" AE..= ("active" :: Text), "items" AE..= AE.object ["data" AE..= ([AE.object ["id" AE..= ("si_read" :: Text), "price" AE..= AE.object ["id" AE..= ("price_graduated" :: Text)]]] :: [AE.Value])]]
+    unread "GraduatedPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` False
+    snd <$> stripeWebhook tr (\_ _ -> pure Nothing) "customer.subscription.updated" (active "sub_unread_GraduatedPricing") `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
+    -- This plan is sold without a trial, so it is billed from the start.
+    unread "SystemsPricing" `shouldReturn` 200
+    runQueryEffect tr (Projects.withinAIBudget 0 pid) `shouldReturn` True
 
   it "a Lemon Squeezy subscription: created, locally-cycled, cancelled, expired, resumed and deleted by webhook" \tr0 -> do
     (tr, pid) <- onboarded tr0
@@ -717,6 +877,14 @@ spec = around withTestResources do
     lsRaw "subscription_payment_success" "subscription-invoices" "9098357" ["subscription_id" AE..= (12345 :: Int)] `shouldReturn` (200 :: Int)
     plan `shouldReturn` "Test Plan"
     lsRaw "subscription_expired" "subscriptions" "12345" ["order_id" AE..= AE.Null, "first_subscription_item" AE..= AE.Null, "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
+    plan `shouldReturn` "Free"
+    webhook "subscription_resumed"
+    plan `shouldReturn` "Test Plan"
+    -- lsUnpaid_downgrades (Lunix, KrosAI and others kept a paid plan for months): Lemon Squeezy ends failed dunning
+    -- with subscription_updated at status unpaid; any other update stays a no-op.
+    lsRaw "subscription_updated" "subscriptions" "12345" ["status" AE..= ("active" :: Text), "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
+    plan `shouldReturn` "Test Plan"
+    lsRaw "subscription_updated" "subscriptions" "12345" ["status" AE..= ("unpaid" :: Text), "product_name" AE..= ("Test Plan" :: Text)] `shouldReturn` 200
     plan `shouldReturn` "Free"
     webhook "subscription_resumed"
     plan `shouldReturn` "Test Plan"
@@ -803,6 +971,16 @@ spec = around withTestResources do
     runAt 3600
     sum . map (\(e, _, _) -> e) <$> dailyUsage tr pid `shouldReturn` 3
 
+  -- "Open Source" parsed as a paid plan, so with no subscription item every hourly run skipped
+  -- the project at attention and recorded no usage (prod dogfood project, ~25 a day).
+  it "the self-hosted Open Source edition records usage like Free and is never billed" \tr -> do
+    pid <- createTestProject tr "report-usage"
+    setBilling tr pid "Open Source" Nothing Nothing frozenTime
+    let noon = addUTCTime (12 * 3600) frozenTime
+    seedUsage tr pid (addUTCTime (-60) noon) 3 0 0
+    report tr pid noon `shouldReturn` []
+    map (\(e, _, _) -> e) <$> dailyUsage tr pid `shouldReturn` [3]
+
   it "Stripe metering bills a replay-only window and AI usage in micro-dollars, each on its own meter" \tr -> do
     let paid seed = do
           pid <- createTestProject tr "report-usage"
@@ -862,6 +1040,14 @@ spec = around withTestResources do
     length . lsPosts <$> lsAnswers 422 (addUTCTime 18000 frozenTime) `shouldReturn` 1
     lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected")]
     lsPosts <$> report tr pid (addUTCTime 21600 frozenTime) `shouldReturn` []
+    -- usageHold_rejectedMeterRetriedDaily (Engine/API Prod, LS sub 445873, rejected since April): each new
+    -- hourly chunk was sent, rejected and logged at attention again. Within a day of a rejection the meter's
+    -- new chunks wait, still owed; a day later one call settles them.
+    seedUsage tr pid (addUTCTime 22000 frozenTime) 7 0 0
+    lsPosts <$> lsAnswers 422 (addUTCTime 25200 frozenTime) `shouldReturn` []
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "pending")]
+    length . lsPosts <$> lsAnswers 422 (addUTCTime (16200 + 86400) frozenTime) `shouldReturn` 1
+    lastChunks `shouldReturn` [(2, "rejected"), (5, "rejected"), (7, "rejected")]
 
   -- "Engine/API Prod" (LS sub 445873) was left active = false, deleted_at IS NULL by a direct DB
   -- write while its subscription kept billing; once API-key lookup joined on projects.active its
@@ -906,8 +1092,8 @@ spec = around withTestResources do
     ingestLog tr key "over the cap" frozenTime
     logCount tr pid `shouldReturn` 5
     -- Capped data is acked, not dead-lettered as unresolved (~10k capped messages/hour looped the
-    -- DLQ tiers, 2026-10-22). An unresolved key still is, as are zero rows from a project that is
-    -- not capped; a dead key mixed in beside a live one is dropped without holding the rest back.
+    -- DLQ tiers, 2026-10-22). So are an export carrying no records and one under a dead key; a dead
+    -- key mixed in beside a live one is dropped without holding the rest back.
     uncappedPid <- createTestProject tr "uncapped"
     uncappedKey <- createTestAPIKey tr uncappedPid "uncapped-key"
     let logs k = createOtelLogAtTime k ["capped?"] frozenTime
@@ -917,7 +1103,7 @@ spec = around withTestResources do
         $ OtlpServer.processList
           [("capped-ack", encodeMessage $ logs key), ("unknown-ack", encodeMessage $ logs "no-such-key"), ("mixed-ack", encodeMessage mixed), ("empty-ack", encodeMessage $ createOtelLogAtTime uncappedKey [] frozenTime)]
           (HM.singleton "ce-type" "org.opentelemetry.otlp.logs.v1")
-    (acks, map (^. _1) poison) `shouldBe` (["capped-ack", "mixed-ack"], ["unknown-ack", "empty-ack"])
+    (acks, map (^. _1) poison) `shouldBe` (["empty-ack", "unknown-ack", "capped-ack", "mixed-ack"], [])
     Right body <- OtlpServer.httpLogsExport tr.trLogger tr.trATCtx tr.trTracerProvider (Just key) Nothing (encodeMessage $ createOtelLogAtTime key ["rejected"] frozenTime)
     Right (res :: LS.ExportLogsServiceResponse) <- pure $ decodeMessage body
     (res ^. LSF.partialSuccess . LSF.rejectedLogRecords, "00:00 UTC" `T.isInfixOf` (res ^. LSF.partialSuccess . LSF.errorMessage)) `shouldBe` (1, True)
@@ -946,6 +1132,26 @@ spec = around withTestResources do
     let ghost = UUIDId (fromMaybe UUID.nil $ UUID.fromString "00000000-0000-4000-8000-00000000dead")
     runQueryEffect tr $ Projects.sampleUnderLock frozenTime [] (const ((), [((real, False), Projects.SampleCounts (Sum 1) (Sum 1)), ((ghost, False), Projects.SampleCounts (Sum 1) (Sum 1))]))
     dbQuery tr [sql|SELECT SUM(seen)::INT, SUM(kept)::INT FROM projects.ingest_sampling WHERE project_id = ?|] (Only real) `shouldReturn` [(1 :: Int, 1)]
+
+  -- samplingLock_waitersHoldThePool: every batch of a busy capped project waited for its lock on a connection of the
+  -- pool the web and every other project use.
+  it "batches of one capped project waiting to be sampled hold one connection between them" \tr0 -> do
+    (trC, pid, key) <- cappedExpecting tr0 0
+    let send tr body = runTestBg frozenTime tr $ OtlpServer.processLogsRequest Nothing (createOtelLogAtTime key [body] frozenTime)
+    send trC "first"
+    bracket (mkHasqlPool 2 trC.trConnStr) OHasql.release \pool -> do
+      let tr = trC{trATCtx = trC.trATCtx{Config.hasqlPool = pool}}
+          waiting = dbOne @_ @Int tr "SELECT count(*)::int FROM pg_locks WHERE locktype = 'advisory' AND NOT granted" ()
+      withAsync (withResource tr.trPool \c -> PGS.withTransaction c do
+        _ :: [Only Text] <- PGS.query c "SELECT pg_advisory_xact_lock(hashtextextended('ingest_sampling:' || ?::text, 0))::text" (Only pid)
+        threadDelay 8_000_000) \_ -> do
+        threadDelay 500_000
+        withAsync (concurrently (send tr "second") (send tr "third")) \both -> do
+          eventually waiting (> 0) >>= (`shouldSatisfy` (> 0))
+          threadDelay 1_000_000
+          Timeout.timeout 3_000_000 (runQueryEffect tr $ Projects.samplingToday testPid frozenTime) >>= (`shouldSatisfy` isJust)
+          void $ wait both
+    logCount trC pid `shouldReturn` 3
 
   -- Past its budget a capped project keeps a share paced across the day, each kept record
   -- weighted by how many it stands for. The bounds are statistical.
@@ -1129,7 +1335,7 @@ stripeSig secret at body = "t=" <> ts <> ",v1=" <> decodeUtf8 (B16.encode $ BA.c
 lsEvent :: Text -> Text -> Projects.ProjectId -> Settings.WebhookData
 lsEvent secret eventName pid =
   Settings.WebhookData
-    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com"}}
+    { dataVal = Settings.DataVals{id = "sub_123", attributes = Settings.Attributes{firstSubscriptionItem = Just Settings.FirstSubItem{id = 111, subscriptionId = 12345}, subscriptionId = Nothing, productName = Just "Test Plan", orderId = Just 67890, userEmail = "test@example.com", status = Nothing}}
     , meta = Settings.MetaData{customData = Just Settings.CustomData{projectId = Just pid.toText, projectSig = Just $ Settings.lsCheckoutSig secret pid}, eventName}
     }
 

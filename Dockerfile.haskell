@@ -1,0 +1,49 @@
+# ghcr.io/monoscope-tech/haskell: docker-haskell's bookworm recipe (same /opt/ghc layout) for a
+# GHC Docker Hub's `haskell` has not published. Built by .github/workflows/haskell-image.yml;
+# consumers pin its digest. Go back to `FROM haskell:X.Y.Z` once upstream catches up.
+FROM debian:bookworm
+
+ENV LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl dpkg-dev git gcc gnupg g++ libc6-dev libffi-dev libgmp-dev \
+    libnuma-dev libtinfo-dev make netbase xz-utils zlib1g-dev && \
+  rm -rf /var/lib/apt/lists/*
+
+# Checksums: https://downloads.haskell.org/~cabal/cabal-install-$CABAL_INSTALL/SHA256SUMS
+# cabal >= 3.18 speaks only jobserver protocol v2, which GHC gained in 9.14.2: bump them together.
+ARG CABAL_INSTALL=3.18.2.0
+RUN set -eux; \
+  arch="$(dpkg-architecture --query DEB_BUILD_GNU_CPU)"; \
+  case "$arch" in \
+    aarch64) sha=e4d940131ab0b78943a4b5ce64a9ef5acc452ea849df197787eaeecb1c3bf276 ;; \
+    x86_64) sha=b4f4c83135da77cfc18ccd6056398ca714a2dad86d5f635621ffdda8f9afe587 ;; \
+  esac; \
+  curl -fsSLo /tmp/cabal.tar.xz "https://downloads.haskell.org/~cabal/cabal-install-$CABAL_INSTALL/cabal-install-$CABAL_INSTALL-$arch-linux-unknown.tar.xz"; \
+  echo "$sha /tmp/cabal.tar.xz" | sha256sum --strict --check; \
+  tar -xf /tmp/cabal.tar.xz -C /usr/local/bin cabal; \
+  rm /tmp/cabal.tar.xz; \
+  cabal --version
+
+# Checksums: https://downloads.haskell.org/~ghc/$GHC/SHA256SUMS
+ARG GHC=9.14.2
+RUN set -eux; \
+  arch="$(dpkg-architecture --query DEB_BUILD_GNU_CPU)"; \
+  case "$arch" in \
+    aarch64) sha=3560380ba4fc300ecdbf7b8dfc3b7eac8db9c46bd327e939779b72fdc87efdcb ;; \
+    x86_64) sha=af49b76128d1745c9c279fb2f1bbc8ee09aed4750713f7614a3e228171b9eda7 ;; \
+  esac; \
+  mkdir /tmp/ghc; \
+  curl -fsSLo /tmp/ghc.tar.xz "https://downloads.haskell.org/~ghc/$GHC/ghc-$GHC-$arch-deb12-linux.tar.xz"; \
+  echo "$sha /tmp/ghc.tar.xz" | sha256sum --strict --check; \
+  tar -xf /tmp/ghc.tar.xz -C /tmp/ghc --strip-components=1; \
+  cd /tmp/ghc; \
+  ./configure --prefix "/opt/ghc/$GHC"; \
+  make install; \
+  rm -rf /tmp/ghc /tmp/ghc.tar.xz "/opt/ghc/$GHC/share/doc"; \
+  "/opt/ghc/$GHC/bin/ghc" --version
+
+ENV CABAL_DIR=/root/.cabal \
+    PATH=/root/.cabal/bin:/root/.local/bin:/opt/ghc/${GHC}/bin:$PATH
+
+CMD ["ghci"]

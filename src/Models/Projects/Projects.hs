@@ -28,6 +28,7 @@ module Models.Projects.Projects (
   projectEmailRecipients,
   projectPhoneRecipients,
   accessibleMembership,
+  guestOnlyOnDemo,
   freeTierOwner,
   usersByIds,
   selectProjectsForUser,
@@ -45,6 +46,7 @@ module Models.Projects.Projects (
   updateProjectPricing,
   updateProjectBilling,
   completeOnboardingStep,
+  completeOnboardingStepSql,
   PlanName (..),
   PlanChange (..),
   PlanTransition,
@@ -71,6 +73,7 @@ module Models.Projects.Projects (
   freeTierDailyMaxEvents,
   PlanLimits (..),
   planLimits,
+  projectLimits,
   maxMonitorWindowMins,
   freeTierExceededMessage,
   freeTierDailyReplayBytes,
@@ -103,6 +106,7 @@ module Models.Projects.Projects (
   isPaidPlan,
   isFreeTier,
   isByosPlan,
+  thirtyDayRetentionProjects,
   isOnboarding,
   LemonSub (..),
   LemonSubId,
@@ -114,7 +118,10 @@ module Models.Projects.Projects (
   AIUsageTotals (..),
   AIUsageSource (..),
   recordAIUsage,
+  hourlyCallCap,
   meteredAI,
+  pricedTokens,
+  estimatedTokens,
   getAIUsageTotals,
   aiDailyTokenCap,
   withinAIBudget,
@@ -127,6 +134,7 @@ module Models.Projects.Projects (
   UsageChunk (..),
   splitUsageIntoChunks,
   pendingUsageSubmissions,
+  lastRejections,
   recordUsageWindow,
   UsageTotals (..),
   -- Metered billing dimensions
@@ -163,16 +171,20 @@ module Models.Projects.Projects (
   sessionIdFromCookies,
   getSession,
   insertSession,
+  sessionMaxAgeDays,
   getPersistentSession,
   SessionLapse (..),
   sessionLapse,
-  newPersistentSessionId,
+  newSession,
   -- Audit Log
   AuditEvent (..),
   AuditTarget (..),
   AuditTargetKind (..),
+  AuditActor (..),
   logAuditS,
   logAudit,
+  logAuditAs,
+  auditedBulk,
   ActivitySource (..),
   ActorKind (..),
   ActivityEntry (..),
@@ -185,6 +197,7 @@ module Models.Projects.Projects (
 where
 
 import Data.Aeson qualified as AE
+import Data.ByteString.Lazy qualified as BSL
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isDigit)
 import Data.Default
@@ -588,7 +601,7 @@ data PlanLimits = PlanLimits {queryMonitors :: Int, minCheckIntervalMins :: Int,
 
 planLimits :: Text -> PlanLimits
 planLimits plan = case parsePlan plan of
-  Paid -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
+  (Paid; OpenSource) -> PlanLimits{queryMonitors = 1000, minCheckIntervalMins = 1, uptimeChecks = 500}
   Free -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 60, uptimeChecks = 20}
   Onboarding -> PlanLimits{queryMonitors = 20, minCheckIntervalMins = 5, uptimeChecks = 20}
 
@@ -673,6 +686,10 @@ projectCols = columnsAs @Project "p"
 -- 'activeProjectById' is what those want.
 projectById :: DB es => ProjectId -> Eff es (Maybe Project)
 projectById pid = EHasql.interpOne [HI.sql| SELECT ^{projectCols} FROM projects.projects p where id=#{pid}|]
+
+
+projectLimits :: DB es => ProjectId -> Eff es PlanLimits
+projectLimits pid = planLimits . maybe "" (.paymentPlan) <$> projectById pid
 
 
 -- | User identity in alerts is intentionally opt-out. The fallback keeps old
@@ -854,6 +871,18 @@ accessibleMembership =
   [HI.sql| AND pm.active AND pm.deleted_at IS NULL AND (lower(p.payment_plan) <> 'free' OR pm.user_id = |]
     <> freeTierOwner "p.id"
     <> ")"
+    <> guestOnlyOnDemo "p.id" "pm.user_id"
+
+
+-- | The shared demo guest's session id is public, so its membership counts on the demo alone: an
+-- invite anywhere else would hand that project to everyone holding the published cookie.
+guestOnlyOnDemo :: HI.Sql -> HI.Sql -> HI.Sql
+guestOnlyOnDemo pid uid =
+  " AND ("
+    <> pid
+    <> [HI.sql| = #{demoProjectId} OR NOT EXISTS (SELECT 1 FROM users.users guest WHERE guest.id = |]
+    <> uid
+    <> [HI.sql| AND guest.email = #{demoGuestEmail}))|]
 
 
 selectProjectsForUser :: DB es => UserId -> Eff es [ProjectListItem]
@@ -1043,9 +1072,12 @@ data OnboardingStep = QuickStart | AutoInstrument | MonitorUrl | Instrument | Al
 -- | Mark an onboarding step complete, idempotently and atomically.
 -- The single statement prevents concurrent requests from losing another completed step.
 completeOnboardingStep :: DB es => ProjectId -> Text -> Eff es Int64
-completeOnboardingStep pid step =
-  EHasql.interpExecute
-    [HI.sql| UPDATE projects.projects
+completeOnboardingStep pid step = EHasql.interpExecute $ completeOnboardingStepSql pid step
+
+
+completeOnboardingStepSql :: ProjectId -> Text -> HI.Sql
+completeOnboardingStepSql pid step =
+  [HI.sql| UPDATE projects.projects
              SET onboarding_steps_completed = array_append(onboarding_steps_completed, #{step})
              WHERE id = #{pid} AND NOT (#{step} = ANY(onboarding_steps_completed)) |]
 
@@ -1264,7 +1296,21 @@ data AIUsageTotals = AIUsageTotals
   deriving anyclass (HI.DecodeRow)
 
 
-data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageBackground
+-- | Tokens priced at micro-USD per million (input rate, output rate), each side rounded up and saturating.
+--
+-- >>> pricedTokens 2_500_000 0 1 7
+-- AIUsageTotals {inputTokens = 1, outputTokens = 7, costMicrousd = 3}
+pricedTokens :: Int -> Int -> Int -> Int -> AIUsageTotals
+pricedTokens inRate outRate inputTokens outputTokens = AIUsageTotals{inputTokens, outputTokens, costMicrousd = cost inputTokens inRate + cost outputTokens outRate}
+  where
+    cost tokens rate = fromInteger $ min (toInteger $ maxBound @Int) $ (toInteger tokens * toInteger rate + 999_999) `div` 1_000_000
+
+
+estimatedTokens :: AE.ToJSON a => a -> Int
+estimatedTokens = ceiling . (/ 4) . (fromIntegral :: Int64 -> Double) . BSL.length . AE.encode
+
+
+data AIUsageSource = UsageInteractive | UsageRoutine | UsageSlackInvestigation | UsageConversationTitle | UsageMcp | UsageSignal | UsageSignalTrial | UsageBackground
   deriving stock (Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, FromField, HI.DecodeValue, HI.EncodeValue, ToField) via WrappedEnumSC 'Nothing "Usage" AIUsageSource
 
@@ -1285,12 +1331,32 @@ recordAIUsage pid model source usage = do
 -- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
 meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
 meteredAI pid model source estimate usage call =
-  withinAIBudget pid >>= bool (pure Nothing) do
-    reserved <- recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+  withinAIBudget 0 pid >>= bool (pure Nothing) (maybe (Just <$> record) recordWithin $ hourlyCallCap source) >>= traverse \reserved -> do
     result <- call
     for_ (usage <$> result) \u ->
       EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
-    pure $ Just result
+    pure result
+  where
+    record = recordAIUsage pid model source $ AIUsageTotals estimate 0 0
+    -- Counted and recorded under one lock, so calls made at once cannot share the last place.
+    recordWithin cap = do
+      at <- currentTime
+      EHasql.transaction TxS.ReadCommitted TxS.Write do
+        void $ EHasql.queryTx @[Text] [HI.sql| SELECT pg_advisory_xact_lock(hashtextextended(concat_ws('/', 'ai_calls', #{source}::text, #{pid}::text), 0))::text |]
+        fmap HI.getOneColumn
+          <$> EHasql.queryTx
+            [HI.sql|
+          INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at)
+          SELECT #{pid}, #{model}, #{source}, #{estimate}, 0, 0, #{at}
+          WHERE (SELECT count(*) FROM projects.ai_usage WHERE project_id = #{pid} AND source = #{source} AND created_at > #{addUTCTime (-3600) at}) < #{cap}
+          RETURNING id |]
+
+
+-- | Calls a project may make in an hour, for a source someone can repeat at will: a paid plan has no other limit.
+hourlyCallCap :: AIUsageSource -> Maybe Int64
+hourlyCallCap = \case
+  UsageSignalTrial -> Just 100
+  UsageInteractive; UsageRoutine; UsageSlackInvestigation; UsageConversationTitle; UsageMcp; UsageSignal; UsageBackground -> Nothing
 
 
 -- | Operator-key LLM tokens a project may spend in a rolling day. Paid plans are billed for theirs;
@@ -1305,8 +1371,9 @@ aiDailyTokenCap pid plan trialing = 10_000_000 <$ guard (pid == demoProjectId ||
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
 -- other unpaid project its admins administer or did, deleted or demoted or not, so creating more does not multiply it.
-withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
-withinAIBudget pid = do
+-- @elsewhere@ is spend to count that is not billable AI usage.
+withinAIBudget :: (DB es, Time :> es) => Int -> ProjectId -> Eff es Bool
+withinAIBudget elsewhere pid = do
   now <- currentTime
   let since = addUTCTime (-nominalDay) now
   projects <-
@@ -1316,7 +1383,7 @@ withinAIBudget pid = do
         WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.id IN (
           SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
           WHERE own.project_id = #{pid} AND own.administered AND sibling.administered)) |]
-  let used = sum [spent | (p, plan, trialing, spent) <- projects, p == pid || isJust (aiDailyTokenCap p (parsePlan plan) trialing)]
+  let used = elsewhere + sum [spent | (p, plan, trialing, spent) <- projects, p == pid || isJust (aiDailyTokenCap p (parsePlan plan) trialing)]
   pure $ any (\(p, plan, trialing, _) -> p == pid && all (used <) (aiDailyTokenCap pid (parsePlan plan) trialing)) projects
 
 
@@ -1425,6 +1492,14 @@ pendingUsageSubmissions pid =
       ORDER BY status = 'failed', created_at ASC
       LIMIT 50
     |]
+
+
+-- | Each meter's newest rejected chunk's window end: about when the provider last refused it.
+lastRejections :: DB es => ProjectId -> Eff es [(MeterKind, UTCTime)]
+lastRejections pid =
+  EHasql.interp
+    [HI.sql| SELECT meter_kind, max(window_end) FROM projects.usage_report_submissions
+             WHERE project_id = #{pid} AND status = 'rejected' GROUP BY meter_kind |]
 
 
 -- | Per-window usage totals: row counts split between events (logs+spans) and
@@ -1570,6 +1645,18 @@ isOnboarding = (== "onboarding") . T.toLower
 -- [True,True,False,False]
 isByosPlan :: Text -> Bool
 isByosPlan = (== "bring your own storage") . T.toLower
+
+
+-- | Projects whose logs and traces are kept for 30 days (metrics for 13 months) in our bucket.
+-- Plans are listed rather than excluded, so an unlimited, self-hosted or unrecognised plan keeps its data.
+-- The public demo and our own past3 project are opted in by id.
+thirtyDayRetentionProjects :: DB es => Eff es [ProjectId]
+thirtyDayRetentionProjects =
+  EHasql.interp
+    [HI.sql|SELECT p.id FROM projects.projects p
+           WHERE (lower(p.payment_plan) IN ('free', 'onboarding', 'graduatedpricing', 'bring nothing')
+                  OR p.id IN (#{demoProjectId}, '87576849-4941-49d3-a15d-680fef88a1a8')) AND p.s3_bucket IS NULL
+             AND EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id)|]
 
 
 -- | Payment provider for a project. Stored authoritatively in the
@@ -1797,9 +1884,11 @@ setMeterSubItemId pid kind sid =
 -- 'isFreeTier'/'isOnboarding' call sites (ingestion hot path, several Pages) can
 -- migrate onto 'Plan' incrementally. See docs/design-notes/billing-plan-types.md.
 --
--- >>> map parsePlan ["ONBOARDING", "onboarding", "Free", "FREE", "Startup"]
--- [Onboarding,Onboarding,Free,Free,Paid]
-data Plan = Onboarding | Free | Paid
+-- The self-hosted Open Source edition has paid limits but no billing provider: it is never billed.
+--
+-- >>> map parsePlan ["ONBOARDING", "onboarding", "Free", "FREE", "Startup", "Open Source"]
+-- [Onboarding,Onboarding,Free,Free,Paid,OpenSource]
+data Plan = Onboarding | Free | OpenSource | Paid
   deriving stock (Eq, Generic, Show)
   deriving anyclass (NFData)
 
@@ -1808,16 +1897,18 @@ parsePlan :: Text -> Plan
 parsePlan t
   | isOnboarding t = Onboarding
   | isFreeTier t = Free
+  | T.toLower t == "open source" = OpenSource
   | otherwise = Paid
 
 
--- | >>> map (isPaidPlan . parsePlan) ["Startup", "Free", "ONBOARDING"]
--- [True,False,False]
+-- | Paid limits and features, whether or not anyone is billed for them.
+--
+-- >>> map (isPaidPlan . parsePlan) ["Startup", "Free", "ONBOARDING", "Open Source"]
+-- [True,False,False,True]
 isPaidPlan :: Plan -> Bool
 isPaidPlan = \case
-  Paid -> True
-  Free -> False
-  Onboarding -> False
+  (Paid; OpenSource) -> True
+  (Free; Onboarding) -> False
 
 
 downgradeToFreeBySubId :: Text -> DowngradeReason -> PlanTransition
@@ -1895,8 +1986,14 @@ data PersistentSession = PersistentSession
     via (GenericEntity '[Schema "users", TableName "persistent_sessions", PrimaryKey "id"] PersistentSession)
 
 
-newPersistentSessionId :: UUIDEff :> es => Eff es PersistentSessionId
-newPersistentSessionId = PersistentSessionId <$> genUUID
+-- | A fresh, empty session for the user: a login, an approved CLI device, or an MCP client's grant.
+-- @credential@ is the basic-auth credential it is minted under ('Web.Auth.basicCredential'), if any.
+newSession :: (DB es, UUIDEff :> es) => Maybe ByteString -> UserId -> Eff es PersistentSessionId
+newSession credential uid = do
+  sid <- PersistentSessionId <$> genUUID
+  insertSession sid uid (SessionData Map.empty)
+  whenJust credential \digest -> EHasql.interpExecute_ [HI.sql| UPDATE users.persistent_sessions SET basic_credential = #{digest} WHERE id = #{sid} |]
+  pure sid
 
 
 insertSession :: DB es => PersistentSessionId -> UserId -> SessionData -> Eff es ()
@@ -2007,6 +2104,8 @@ data Session = Session
   , service :: Maybe Text
   -- ^ Sticky service selection, read from the @service@ cookie. 'Nothing' means every
   -- service, including rows without a promoted service column.
+  , readsDemo :: Bool
+  -- ^ The request is for the public demo project, whoever makes it.
   }
   deriving stock (Generic, Show)
 
@@ -2080,10 +2179,25 @@ logAuditS pid event sess = logAudit pid event sess Nothing
 
 
 logAudit :: DB es => ProjectId -> AuditEvent -> Session -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
-logAudit pid event sess target metadataM =
+logAudit pid event sess = logAuditAs (ByUser sess.user.id) pid event
+
+
+-- | Who made an audited change: a person (named by their email), or an @/api/v1@ or MCP caller
+-- the request cannot tie to a person, named by its credential.
+data AuditActor = ByUser UserId | ByApi Text
+
+
+logAuditAs :: DB es => AuditActor -> ProjectId -> AuditEvent -> Maybe AuditTarget -> Maybe AE.Value -> Eff es ()
+logAuditAs actor pid event target metadataM = do
+  let (kind, uid, label) = case actor of ByUser u -> (AKUser, Just u, Nothing); ByApi l -> (AKApi, Nothing, Just l)
   EHasql.interpExecute_
-    [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_id, actor_email, metadata, target_kind, target_id, target_title)
-             VALUES (#{pid}, #{event}, #{sess.user.id}, #{CI.original sess.user.email}, #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+    [HI.sql| INSERT INTO projects.audit_log (project_id, event, actor_kind, actor_id, actor_email, metadata, target_kind, target_id, target_title)
+             VALUES (#{pid}, #{event}, #{kind}, #{uid}, COALESCE(#{label}, (SELECT email::text FROM users.users WHERE id = #{uid})), #{HI.AsJsonb <$> metadataM}, #{(.kind) <$> target}, #{(.targetId) <$> target}, #{(.title) <$> target}) |]
+
+
+-- | A bulk write, logged once with the ids it was asked for when it changed anything.
+auditedBulk :: (AE.ToJSON a, DB es) => AuditActor -> ProjectId -> AuditEvent -> [a] -> Eff es Int64 -> Eff es Int64
+auditedBulk who pid event ids act = act >>= \n -> n <$ when (n > 0) (logAuditAs who pid event Nothing (Just $ AE.object ["ids" AE..= ids]))
 
 
 -- | Which ledger an activity entry comes from: people's changes, issue lifecycle, or AI agent operations.
@@ -2092,9 +2206,10 @@ data ActivitySource = ASAudit | ASIssue | ASAgent
   deriving (AE.ToJSON, Display, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData, ToParamSchema, ToSchema) via WrappedEnumSC 'Nothing "AS" ActivitySource
 
 
-data ActorKind = AKUser | AKAgent | AKSystem
+-- | 'AKApi' is a caller of @/api/v1@ or MCP: an API key, or a session bearer the principal cannot name.
+data ActorKind = AKUser | AKAgent | AKSystem | AKApi
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
-  deriving (AE.ToJSON, Display, HI.DecodeValue, ToSchema) via WrappedEnumSC 'Nothing "AK" ActorKind
+  deriving (AE.ToJSON, Display, HI.DecodeValue, HI.EncodeValue, ToSchema) via WrappedEnumSC 'Nothing "AK" ActorKind
 
 
 -- | One project's activity from every ledger. Newest first; @before@ pages, the filters narrow.

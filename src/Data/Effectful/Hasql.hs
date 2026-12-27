@@ -9,6 +9,7 @@ module Data.Effectful.Hasql (
   isTransientHasqlError,
   isTransientException,
   isQueryCanceledException,
+  failureMessage,
   isStatementRefusal,
   transientBackoffMicros,
   retryTransientLoop,
@@ -18,6 +19,7 @@ module Data.Effectful.Hasql (
   isUniqueViolation,
   runHasqlPool,
   slotTimefusion,
+  boundTimefusion,
   use,
   statement,
   transaction,
@@ -53,6 +55,7 @@ module Data.Effectful.Hasql (
 import Control.Concurrent.QSem (QSem, signalQSem, waitQSem)
 import Control.Exception (ErrorCall (..), bracket_)
 import Control.Exception.Annotated qualified as Ann
+import Control.Monad.Except (catchError, throwError)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEK
 import Data.Effectful.Sleep (Sleep, monotonicMicros, runSleep, sleepMicros)
@@ -191,9 +194,7 @@ instance Exception HasqlException where
 -- True
 isTransientUsageError :: UsageError -> Bool
 isTransientUsageError = \case
-  AcquisitionTimeoutUsageError -> True
-  ConnectionUsageError _ -> True
-  SessionUsageError DriverSessionError{} -> True
+  AcquisitionTimeoutUsageError; ConnectionUsageError _; SessionUsageError DriverSessionError{} -> True
   SessionUsageError e -> isTransient e || emptySqlState e
   where
     -- A real PG/TimescaleDB execution error always carries a 5-char SQLSTATE.
@@ -277,13 +278,31 @@ isQueryCanceledException :: SomeException -> Bool
 isQueryCanceledException = maybe False ((== Just "57014") . serverErrorCode . Ann.exception) . fromException @(Ann.AnnotatedException HasqlException)
 
 
--- | SQLSTATE of a failed statement, if the error carries one — the nested walk
+-- | The server's refusal of a failed statement, if the error carries one — the nested walk
 -- shared by the by-code predicates below (Nothing for connection/acquisition faults).
-serverErrorCode :: HasqlException -> Maybe Text
-serverErrorCode (HasqlException ue) = case ue of
-  SessionUsageError (StatementSessionError _ _ _ _ _ (ServerStatementError (ServerError code _ _ _ _))) -> Just code
-  SessionUsageError (ScriptSessionError _ (ServerError code _ _ _ _)) -> Just code
+serverError :: HasqlException -> Maybe ServerError
+serverError (HasqlException ue) = case ue of
+  SessionUsageError (StatementSessionError _ _ _ _ _ (ServerStatementError err)) -> Just err
+  SessionUsageError (ScriptSessionError _ err) -> Just err
   _ -> Nothing
+
+
+serverErrorCode :: HasqlException -> Maybe Text
+serverErrorCode = fmap (\(ServerError code _ _ _ _) -> code) . serverError
+
+
+-- | Why a read failed, in words a caller can act on: the server's message, else the exception
+-- without its annotations, whose display opens with "! AnnotatedException !".
+--
+-- >>> let refused = HasqlException (SessionUsageError (ScriptSessionError "select 1" (ServerError "57014" "canceling statement\ndue to statement timeout" Nothing Nothing Nothing)))
+-- >>> failureMessage (toException (Ann.AnnotatedException [] refused))
+-- "canceling statement due to statement timeout"
+-- >>> failureMessage (toException (Ann.AnnotatedException [] (ErrorCall "boom")))
+-- "boom"
+failureMessage :: SomeException -> Text
+failureMessage e = maybe (toText $ displayException inner) (\(ServerError _ msg _ _ _) -> unwords (words msg)) (serverError =<< fromException inner)
+  where
+    inner = maybe e Ann.exception (fromException @(Ann.AnnotatedException SomeException) e)
 
 
 -- | Deadlock detected (SQLSTATE 40P01) — safe to retry the whole transaction.
@@ -313,6 +332,20 @@ runHasqlPool pool = interpret \_ -> liftIO . onPool pool
 
 -- | Every TimeFusion statement of @act@ holds a permit of @slots@ while it runs on @pool@. It runs
 -- here rather than passing on to an enclosing handler, so a nested call never takes a second permit.
+-- | Every TimeFusion statement in @act@ gets a deadline TimeFusion enforces, so a caller that gives up (an MCP tool call)
+-- stops the query too instead of leaving it running to TimeFusion's 90s cap. TimeFusion has no RESET; @0@ restores its
+-- default, on failure as well, so the pooled connection carries nothing to its next user.
+boundTimefusion :: Labeled "timefusion" Hasql :> es => Int -> Eff es a -> Eff es a
+boundTimefusion millis = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> send $ Labeled @"timefusion" $ case op of
+  UseSession s -> UseSession (bounded s)
+  UseLabeledSession name attrs s -> UseLabeledSession name attrs (bounded s)
+  UseStatement attrs params st -> UseLabeledSession "bounded statement" attrs (bounded $ Session.statement params st)
+  where
+    restore = Session.script "SET statement_timeout = 0"
+    bounded :: Session a -> Session a
+    bounded s = Session.script ("SET statement_timeout = " <> show millis) *> catchError (s <* restore) (\e -> restore *> throwError e)
+
+
 slotTimefusion :: (IOE :> es, Labeled "timefusion" Hasql :> es) => QSem -> TracedPool -> Eff es a -> Eff es a
 slotTimefusion slots pool = interpose @(Labeled "timefusion" Hasql) \_ (Labeled op) -> liftIO $ bracket_ (waitQSem slots) (signalQSem slots) (onPool pool op)
 
@@ -503,20 +536,12 @@ retryTransientLoop budgetMicros msg key label act = do
           Left e -> do
             elapsed <- subtract start <$> monotonicMicros
             let delayMicros = transientBackoffMicros attempt
-            if isTransientException e && elapsed + delayMicros <= budgetMicros
-              then do
-                Log.logAttention msg
-                  $ AE.object
-                    [ AEK.fromText key AE..= label
-                    , "attempt" AE..= attempt
-                    , "elapsed_us" AE..= elapsed
-                    , "budget_us" AE..= budgetMicros
-                    , "backoff_us" AE..= delayMicros
-                    , "error" AE..= show @Text e
-                    ]
-                sleepMicros delayMicros
-                go (attempt + 1)
-              else pure (Left e)
+                context = AE.object [AEK.fromText key AE..= label, "attempt" AE..= attempt, "elapsed_us" AE..= elapsed, "budget_us" AE..= budgetMicros, "backoff_us" AE..= delayMicros, "error" AE..= show @Text e]
+            -- A retry is expected while TimeFusion or a pooler restarts; only an error that outlasts the budget needs a person.
+            if
+              | not (isTransientException e) -> pure (Left e)
+              | elapsed + delayMicros <= budgetMicros -> Log.logWarn msg context >> sleepMicros delayMicros >> go (attempt + 1)
+              | otherwise -> Left e <$ Log.logAttention "Transient database error outlasted its retry budget" context
   go 1
 
 

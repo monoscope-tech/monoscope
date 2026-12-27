@@ -46,7 +46,7 @@ spec = do
             , p "https://app.acme.com/health" "/health" 200 "application/json" "{\"status\":\"ok\"}"
             , p "https://app.acme.com/ping" "/ping" 404 "text/plain" "Not Found"
             ]
-          ranked = Discovery.rankEndpointsDeterministic "https://app.acme.com/" probes
+          ranked = Discovery.rankEndpoints Discovery.healthPath "https://app.acme.com/" probes
       map (.url) ranked `shouldBe` ["https://app.acme.com/health", "https://app.acme.com/"]
       map (.recommended) ranked `shouldBe` [True, True]
 

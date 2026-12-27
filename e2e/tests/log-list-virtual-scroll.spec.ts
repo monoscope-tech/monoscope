@@ -251,3 +251,61 @@ test("deep paging and live delivery preserve the row under the reader", async ({
   expect(result.buffered).toBe(400);
   expect(result.liveRowsVisible).toBe(false);
 });
+
+// Regression: the page painted with its chart and filters, then scripts hid both at phone width and
+// the list below jumped up 268px.
+// Regression: the summary placeholder was 23px shorter than the summary, which pushed the list down.
+for (const viz of ['patterns', 'sessions']) test(`the ${viz} list keeps its place when its summary loads`, async ({ page }) => {
+  await page.addInitScript(() => {
+    const tops: Set<number> = ((window as any).__tops = new Set());
+    const look = () => { const list = document.getElementById('facets_and_loglist'); if (list) tops.add(Math.round(list.getBoundingClientRect().top)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer?viz_type=${viz}`);
+  await expect(page.locator('#page-summary-region strong').first()).toBeVisible();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => [...(window as any).__tops])).toHaveLength(1);
+});
+
+// Regression: the filters showed until their script ran, then collapsed and moved the list 287px.
+test('filters hidden earlier stay hidden from the first frame', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('toggle-filter-checked', 'true');
+    const lefts: Set<number> = ((window as any).__lefts = new Set());
+    const look = () => { const list = document.getElementById('logs_list_container'); if (list) lefts.add(Math.round(list.getBoundingClientRect().left)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  await expect(page.locator('#toggle-filters[data-hyperscript-powered]')).toBeChecked();
+  await expect(page.locator('#facets-container')).toHaveCSS('width', '0px');
+  expect(await page.evaluate(() => [...(window as any).__lefts])).toHaveLength(1);
+});
+
+// Regression: the line chart showed until its script ran, then gave way to the heatmap.
+test('a remembered latency heatmap is there from the first frame', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('latencyView', 'heatmap');
+    (window as any).__lines = 0;
+    const look = () => { if (document.querySelector<HTMLElement>('label[for="latency-view-lines"]')?.checkVisibility() && document.querySelector<HTMLInputElement>('#latency-view-lines')?.checked) (window as any).__lines++; requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  await expect(page.locator('#latency-view-heatmap[data-hyperscript-powered]')).toBeChecked();
+  expect(await page.evaluate(() => (window as any).__lines)).toBe(0);
+});
+
+test('on a phone the timeline and filters start hidden, so the list does not jump', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const tops: Set<number> = ((window as any).__tops = new Set());
+    const look = () => { const list = document.getElementById('logs_list_container'); if (list) tops.add(Math.round(list.getBoundingClientRect().top)); requestAnimationFrame(look); };
+    look();
+  });
+  await page.goto(`/p/${DEMO_PROJECT}/log_explorer`);
+  const hide = page.getByRole('checkbox', { name: 'Hide timeline' });
+  await expect(hide).toBeChecked();
+  await expect(page.locator('#toggle-filters')).toBeChecked();
+  expect(await page.evaluate(() => [...(window as any).__tops])).toHaveLength(1);
+  await hide.uncheck();
+  await expect(page.locator('.timeline').first()).toBeVisible();
+});

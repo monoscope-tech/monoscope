@@ -13,12 +13,13 @@ test("lazy endpoint widgets forward filters before the web component bundle load
     await new Promise(resolve => setTimeout(resolve, 3_000));
     await route.continue();
   });
-  await page.route("**/widget?*", route => {
+  // Plain stats and tables fetch themselves with htmx; a sparkline stat's number comes with its chart's data.
+  await page.route(/\/(widget|chart_data\/stream)\?/, route => {
     widgetRequests.push(new URL(route.request().url()));
     return route.abort();
   });
   await page.goto(`/p/${DEMO_PROJECT}/endpoints/details?var-host=browser.example&var-endpointHash=e2e-browser-endpoint`);
-  await expect.poll(() => widgetRequests.length).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => [widgetRequests.some(url => url.pathname.endsWith("/widget")), widgetRequests.some(url => url.searchParams.get("chart_type") === "spark")], { timeout: 15_000 }).toEqual([true, true]);
   expect(widgetRequests.every(url =>
     url.searchParams.get("const-endpointFilter")?.includes("browser.example") &&
     url.searchParams.get("var-endpointHash") === "e2e-browser-endpoint"

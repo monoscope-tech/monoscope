@@ -7,7 +7,7 @@ import Models.Projects.DashboardTemplates (dashboardTemplatesCompiled)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
 import Pkg.Components.Widget qualified as Widget
-import Pkg.Parser (BinDensity (BarDensity), TemplateLang (..), browserKql, fillQueryTemplate, fixedUTCTime, kqlConstants, parseQueryToAST, requestKql, variablePresets)
+import Pkg.Parser (BinDensity (BarDensity), TemplateLang (..), fillQueryTemplate, fixedUTCTime, kqlConstants, parseQueryToAST, variablePresets)
 import Relude
 import System.Directory (listDirectory)
 import Test.Hspec (Spec, describe, expectationFailure, it, runIO, shouldBe, shouldSatisfy)

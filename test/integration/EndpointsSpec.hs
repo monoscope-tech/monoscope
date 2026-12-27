@@ -9,6 +9,7 @@ import Control.Lens ((.~), (^?))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Lens (key, _Array, _Object, _String)
+import Data.Effectful.LLM qualified as ELLM
 import Data.Effectful.Notify (EmailData (..), Notification (..))
 import Data.Generics.Product.Fields (field)
 import Data.HashMap.Strict qualified as HM
@@ -109,6 +110,27 @@ spec = around withTestResources do
     routesOf other `shouldReturn` ["GET /v1/own"]
 
   -- A "param" verdict deletes issues if wrong and nothing downstream checks it.
+  it "a residual group is reviewed one value per question, and code reaches the verdict and shape" \tr -> do
+    pid <- createTestProject tr "group-review"
+    insertEndpoints tr [endpoint pid "GET" host ("/v1/files/" <> f) | f <- ["k9f2", "q7x1", "z3m8"]]
+    asked <- newIORef []
+    let opaque d = modifyIORef asked (d :) $> answering (const 0.1) (== "token") d
+    runTestBg frozenTime tr $ deciding opaque $ BackgroundJobs.reviewResidualEndpointGroups pid
+    (map (length . (.questions)) <$> readIORef asked) `shouldReturn` [4]
+    dbQuery @_ @(Text, Text) tr [sql| SELECT verdict, shape FROM apis.endpoint_group_reviews WHERE project_id = ? |] (Only pid) `shouldReturn` [("param", "token")]
+
+  it "a new endpoint a decision model settles as a scanner probe is acknowledged, not announced" \tr -> do
+    pid <- createTestProject tr "scanned"
+    let paths = ["/.env", "/v1/orders"]
+        hashOf = Endpoints.hashEndpoint pid.toText host "GET"
+        probe = pure . answering (bool 0.1 0.95 . T.isInfixOf "/.env") (const True)
+    insertEndpoints tr [endpoint pid "GET" host p | p <- paths]
+    for_ paths \p -> dbExec tr [sql| INSERT INTO apis.issues (project_id, issue_type, endpoint_hash, target_hash, title) VALUES (?, 'api_change', ?, ?, 'test issue') |] (pid, hashOf p, hashOf p)
+    runTestBg frozenTime tr $ deciding probe $ BackgroundJobs.notifyDiscoveredEndpoints pid
+    sort
+      <$> dbQuery @_ @(Text, Bool, Bool) tr [sql| SELECT target_hash, acknowledged_at IS NOT NULL, last_notified_at IS NOT NULL FROM apis.issues WHERE project_id = ? |] (Only pid)
+      `shouldReturn` sort [(hashOf "/.env", True, False), (hashOf "/v1/orders", False, True)]
+
   it "merge evidence needs agreement across passes, a real population, and no route-word majority" \_ -> do
     let metrics = ["app.cart.get_cart.latency", "aspnetcore.routing.match_attempts", "k8s.container.cpu_limit", "app_recommendations_counter"]
     map
@@ -259,6 +281,21 @@ spec = around withTestResources do
     (.anomaliesEmitted) <$> observeFlush testPid [users [("id", AE.Number 42)]] `shouldReturn` 1
     anomalyCounts tr testPid `shouldReturn` (1, 3, 3, 3)
 
+    -- schemaFlush_everyServerAnnouncedTheSameField: each learns alone, so a field one server had announced was
+    -- recorded as added again by the next. One issue collected 1,728 additions of 292 fields.
+    let peer = UUIDId (UUID.fromWords 4 4 4 4)
+        seen names = observation peer "GET" "/users" 200 [("request.body.user." <> name, AE.String "x", Nothing, SchemaLearning.FCRequestBody) | name <- names]
+    resetSchemaLearning tr [peer]
+    [serverA, serverB] <- replicateM 2 $ newIORef SchemaLearning.emptySchemaShardState
+    let learn server names = SchemaLearning.observeSpans server SchemaLearning.defaultPolicy peer (V.singleton $ seen names) >> flush server
+    forM_ [serverA, serverB] (`learn` ["id"])
+    forM_ @[] [(serverA, "one" :: Text), (serverB, "two")] \(server, own) -> learn server ["id", "shared", own]
+    map fromOnly
+      <$> dbQuery @_ @(Only Text) tr [sql| SELECT f FROM apis.anomalies, unnest(new_fields) f WHERE project_id = ? ORDER BY f |] (Only peer)
+      `shouldReturn` map ("request.body.user." <>) ["one", "shared", "two"]
+    -- Knowing every added field already, the first server has nothing left to announce.
+    (.anomaliesEmitted) <$> learn serverA ["id", "two"] `shouldReturn` 0
+
     -- A 404 keeps its catalog row but announces no endpoint; a later matched response does,
     -- once. 201 observations pass the full-learning threshold so field sampling can't decide it.
     let matched = observation other "GET" "/users" 200 [("response.body.message", AE.String "missing", Nothing, SchemaLearning.FCResponseBody)]
@@ -327,6 +364,10 @@ spec = around withTestResources do
     let perHost t = sort [(vm.events.host, vm.events.eventCount) | vm <- V.toList t.rows]
     (perHost shell, shell.config.deferredUrl) `shouldBe` ([("172.31.29.11", 0), ("api.test.com", 0)], Just ("/p/" <> pid.toText <> "/api_catalog?sort=-events&period=24h&filter=Incoming&stats=true"))
     (perHost stats, stats.config.deferredUrl) `shouldBe` ([("172.31.29.11", 100), ("api.test.com", 100)], Nothing)
+    -- Once counted, every tab answers finished: a second shell flashed placeholders on each switch.
+    again <- hostsTable (Just "Incoming") Nothing Nothing
+    (perHost again, again.config.deferredUrl) `shouldBe` (perHost stats, Nothing)
+    (.config.deferredUrl) <$> hostsTable (Just "Outgoing") Nothing Nothing `shouldReturn` Nothing
     listed Nothing `shouldReturn` both
     listed (Just "") `shouldReturn` both
     listed (Just "172.31.29.11") `shouldReturn` take 1 both
@@ -347,6 +388,8 @@ spec = around withTestResources do
         directions = (,) <$> hostNames "Incoming" Nothing <*> hostNames "Outgoing" Nothing
     bulk ApiCatalog.BAArchive (Just "Incoming") ["172.31.29.11"] `shouldReturn` Right (ApiCatalog.CatalogBulkDone ApiCatalog.BAArchive 1 1)
     (,) <$> hostNames "Incoming" Nothing <*> hostNames "Incoming" (Just "Archived") `shouldReturn` (["api.test.com"], ["172.31.29.11"])
+    -- The refresh after archiving read a cached list, so the archived host came back for five minutes.
+    map (.events.host) . V.toList . (.rows) <$> hostsTable (Just "Incoming") Nothing (Just "true") `shouldReturn` ["api.test.com"]
     bulk ApiCatalog.BAArchive (Just "Incoming") ["172.31.29.11"] `shouldReturn` Left (ApiCatalog.NothingChanged ApiCatalog.BAArchive 1)
     void $ bulk ApiCatalog.BAUnarchive (Just "Incoming") ["172.31.29.11"]
     (,) <$> hostNames "Incoming" Nothing <*> hostNames "Incoming" (Just "Archived") `shouldReturn` (["172.31.29.11", "api.test.com"], [])
@@ -390,7 +433,9 @@ spec = around withTestResources do
     traffic beta (Just "catalog-scope-beta") 0
     (endpointRowsQ, endpointTotal) <- runTestBg frozenTime tr $ Endpoints.endpointRequestStatsPageByProject Endpoints.WithStats pid Endpoints.EndpointQuery{direction = Endpoints.Incoming, archived = False, host = Nothing, search = Nothing, sort = Endpoints.SortName, page = 0, perPage = 1, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     (map (.urlPath) (V.toList endpointRowsQ), endpointTotal) `shouldBe` (["/alpha"], 1)
-    hostRows <- runTestBg frozenTime tr $ Endpoints.dependenciesAndEventsCount Endpoints.WithStats pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
+    hostRows <- runTestBg frozenTime tr do
+      counted <- Endpoints.hostTraffic pid Endpoints.Since24h Endpoints.Window24h (Just "catalog-scope-alpha")
+      Endpoints.dependenciesAndEventsCount (Just counted) pid Endpoints.HostQuery{direction = Just Endpoints.Incoming, archived = False, sort = Endpoints.SortName, skip = 0, since = Endpoints.Since24h, period = Endpoints.Window24h, service = Just "catalog-scope-alpha"}
     map (.host) hostRows `shouldBe` ["scope-alpha.example"]
 
     -- "Alphabetical" was a silent no-op falling through to traffic order; /zebra has 9x the traffic.
@@ -423,6 +468,7 @@ spec = around withTestResources do
           ingestSpanReq tr $ mkSpanRequest (T.replicate 32 "a") spanId Nothing "GET /ping" [] Nothing [mkAttr "server.address" h, mkAttr "http.request.method" "GET", mkAttr "url.path" "/ping"] (mkResource apiKey []) (addUTCTime 120 now)
     runQueryEffect tr $ Endpoints.bulkInsertHosts $ V.fromList [(def :: Endpoints.Endpoint){Endpoints.projectId = pid, Endpoints.host = h, Endpoints.outgoing = False} | h <- [idle, manual]]
     dbExec tr [sql|UPDATE apis.hosts SET last_seen_at = ? WHERE project_id = ? AND host LIKE '%.retention.example'|] (addUTCTime (-40 * 86400) now, pid)
+    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{ops@example.com}' WHERE project_id = ? AND is_everyone|] (Only pid)
     users <- runTestBg now tr $ Projects.usersByProjectId pid
     runQueryEffect tr $ void $ Endpoints.setHostsArchived pid Nothing (Endpoints.ArchiveBy (maybe (error "project has no users") ((.id) . head) (nonEmpty users))) [manual]
     emails <$> sweep `shouldReturn` []

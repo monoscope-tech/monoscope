@@ -12,8 +12,13 @@ module Pkg.Metrics (
   gitWebhookRejections,
   reviewFailures,
   proofOutcomes,
+  reviewClaims,
   gitSyncHist,
   workspacePrepareHist,
+  reviewFirstRecordingHist,
+  reviewLearning,
+  reviewQueueWaitHist,
+  checkRestoreHist,
   bump,
   recordMs,
   timed,
@@ -41,6 +46,7 @@ module Pkg.Metrics (
   otlpDecodeBusyRejected,
   freeTierSampledOut,
   unkeyedProjectRefused,
+  anonymousResourceDropped,
   inactiveProjectDropped,
   pubsubCredentialMismatch,
   pubsubUnbound,
@@ -49,7 +55,10 @@ module Pkg.Metrics (
   apiKeyMissNotCached,
   apiKeysOverRequestLimit,
   apiKeyInvalidationListenerFailed,
+  mcpOAuthGrants,
+  mcpRelayCalls,
   drainFlushesCompleted,
+  drainFlushesDropped,
   drainSpansFlushed,
   drainPatternsPersisted,
 
@@ -183,6 +192,15 @@ proofOutcomes =
 {-# NOINLINE proofOutcomes #-}
 
 
+-- | Claims in finished impact reviews, by @status@ (matches, differs, blocked, skipped, unverified) and
+-- @project_id@: proven (matches and differs) against blocked is a repository's proof health.
+reviewClaims :: Counter Int64
+reviewClaims =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.claims" Nothing (Just "Claims in finished impact reviews, by status and project") defaultAdvisoryParameters
+{-# NOINLINE reviewClaims #-}
+
+
 -- | Wall-time of one dashboard sync pull, by @host@.
 gitSyncHist :: Histogram
 gitSyncHist =
@@ -198,6 +216,38 @@ workspacePrepareHist =
   unsafePerformIO
     $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.workspace.prepare.duration" (Just "ms") Nothing defaultAdvisoryParameters
 {-# NOINLINE workspacePrepareHist #-}
+
+
+-- | Seconds from a review's start to its first recorded proof, by @project_id@: how fast proofs begin.
+reviewFirstRecordingHist :: Histogram
+reviewFirstRecordingHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.first_recording.duration" (Just "s") Nothing defaultAdvisoryParameters
+{-# NOINLINE reviewFirstRecordingHist #-}
+
+
+-- | Seconds a review waited for admission (creation to its first agent attempt), by @project_id@.
+reviewQueueWaitHist :: Histogram
+reviewQueueWaitHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.queue_wait.duration" (Just "s") Nothing defaultAdvisoryParameters
+{-# NOINLINE reviewQueueWaitHist #-}
+
+
+-- | What a finished review reused or taught, by @kind@ (carried_claim, reused_script, guide_edit) and @project_id@.
+reviewLearning :: Counter Int64
+reviewLearning =
+  unsafePerformIO
+    $ meterCreateCounterInt64 monoscopeMeter "monoscope.impact_review.learning" Nothing (Just "Claims carried, scripts reused and proof-guide edits in finished impact reviews") defaultAdvisoryParameters
+{-# NOINLINE reviewLearning #-}
+
+
+-- | Wall-time of copying a prepared checkpoint for one check side, by @side@: what resuming in place would save.
+checkRestoreHist :: Histogram
+checkRestoreHist =
+  unsafePerformIO
+    $ meterCreateHistogram monoscopeMeter "monoscope.impact_review.check.restore.duration" (Just "ms") Nothing defaultAdvisoryParameters
+{-# NOINLINE checkRestoreHist #-}
 
 
 -- | Add one to a counter. Attributes must be bounded-cardinality; see 'gitApiErrors'.
@@ -354,7 +404,8 @@ otlpOversizeRejected = mkCounter "monoscope.ingest.otlp.oversize_rejected" Nothi
 {-# NOINLINE otlpOversizeRejected #-}
 
 
--- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit'.
+-- | Direct OTLP exports refused because the bytes decoding at once were at 'IngestBudget.ingestByteLimit', or
+-- (gRPC) because the export was not fully received in time.
 otlpDecodeBusyRejected :: Counter Int64
 otlpDecodeBusyRejected = mkCounter "monoscope.ingest.otlp.decode_busy_rejected" Nothing
 {-# NOINLINE otlpDecodeBusyRejected #-}
@@ -371,6 +422,12 @@ freeTierSampledOut = mkCounter "monoscope.ingest.free_tier.sampled_out" Nothing
 unkeyedProjectRefused :: Counter Int64
 unkeyedProjectRefused = mkCounter "monoscope.ingest.unkeyed_project.refused" Nothing
 {-# NOINLINE unkeyedProjectRefused #-}
+
+
+-- | OTLP resources carrying neither an API key nor a project id; dropped, as nothing says whose they are.
+anonymousResourceDropped :: Counter Int64
+anonymousResourceDropped = mkCounter "monoscope.ingest.anonymous_resource.dropped" Nothing
+{-# NOINLINE anonymousResourceDropped #-}
 
 
 -- | Pub/Sub messages whose body named a project that is unknown, deleted or deactivated.
@@ -391,8 +448,8 @@ pubsubUnbound = mkCounter "monoscope.ingest.pubsub.unbound" Nothing
 {-# NOINLINE pubsubUnbound #-}
 
 
--- | DLQ messages whose every API key re-read as unknown, revoked, or on a deleted project on
--- each retry tier; dropped instead of parked ('Pkg.Queue.retryDestination').
+-- | OTLP messages whose every API key is unknown, revoked, or on a deleted project per a fresh
+-- database read; acked without being stored.
 deadIdentityDropped :: Counter Int64
 deadIdentityDropped = mkCounter "monoscope.ingest.dead_identity.dropped" Nothing
 {-# NOINLINE deadIdentityDropped #-}
@@ -416,6 +473,18 @@ apiKeysOverRequestLimit = mkCounter "monoscope.ingest.api_keys.over_request_limi
 {-# NOINLINE apiKeysOverRequestLimit #-}
 
 
+-- | MCP OAuth grants members allowed, by @kind@: @project@ (a cloud project) or @relay@ (a self-hosted instance).
+mcpOAuthGrants :: Counter Int64
+mcpOAuthGrants = mkCounter "monoscope.mcp.oauth.grants" Nothing
+{-# NOINLINE mcpOAuthGrants #-}
+
+
+-- | MCP calls relayed to a self-hosted instance, by @outcome@: @relayed@, @unreachable@, @key_refused@ or @unsealable@.
+mcpRelayCalls :: Counter Int64
+mcpRelayCalls = mkCounter "monoscope.mcp.relay.calls" Nothing
+{-# NOINLINE mcpRelayCalls #-}
+
+
 -- | The API key invalidation listener lost its connection; until it reconnects, other
 -- processes' revocations reach this one only when cached entries expire.
 apiKeyInvalidationListenerFailed :: Counter Int64
@@ -426,6 +495,12 @@ apiKeyInvalidationListenerFailed = mkCounter "monoscope.api_key.invalidation_lis
 drainFlushesCompleted :: Counter Int64
 drainFlushesCompleted = mkCounter "monoscope.drain.flushes.completed" Nothing
 {-# NOINLINE drainFlushesCompleted #-}
+
+
+-- | Buffers refused by a full drain queue; their spans stay stored without a pattern.
+drainFlushesDropped :: Counter Int64
+drainFlushesDropped = mkCounter "monoscope.drain.flushes.dropped" Nothing
+{-# NOINLINE drainFlushesDropped #-}
 
 
 drainSpansFlushed :: Counter Int64

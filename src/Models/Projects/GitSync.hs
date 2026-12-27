@@ -54,9 +54,14 @@ module Models.Projects.GitSync (
   GitHubCredentialId,
   credentialCreds,
   getGitHubCredentials,
+  reusableInstallations,
+  GitHubConnection (..),
+  githubConnection,
   getGitHubCredential,
   upsertGitHubCredential,
   saveTokenCredential,
+  encryptToken,
+  decryptToken,
   buildSyncPlan,
   dashboardToYaml,
   yamlToDashboard,
@@ -68,6 +73,11 @@ module Models.Projects.GitSync (
   githubToken,
   generateAppJWT,
   getInstallationToken,
+  Installation (..),
+  getInstallation,
+  installationGaps,
+  reviewEvents,
+  appInstallations,
   installationSettingsUrl,
   InstallationToken (..),
   InstallDest (..),
@@ -130,8 +140,8 @@ import Jose.Jwt (Jwt (..))
 import Models.Projects.DashboardTemplates (Editable, askTemplates, editableIn)
 import Models.Projects.Dashboards (Dashboard, DashboardId)
 import Models.Projects.Dashboards qualified as Dashboards
-import Models.Projects.ProjectApiKeys (decryptAPIKey, decryptSecret, encryptSecret)
-import Models.Projects.Projects (PersistentSessionId, ProjectId)
+import Models.Projects.ProjectApiKeys (decryptSecret, encryptSecret)
+import Models.Projects.Projects (PersistentSessionId, ProjectId, UserId)
 import Network.HTTP.Client (Manager)
 import Network.Wreq qualified as Wreq
 import Pkg.DeriveUtils (DB, UUIDId (..), WrappedEnumSC (..), columnsAs, selectFrom)
@@ -248,8 +258,9 @@ removeRepository pid rid = do
       Hasql.executeTx [HI.sql| DELETE FROM projects.repositories WHERE project_id = #{pid} AND id = #{rid} |]
 
 
-enableRepositoryDashboardSync :: DB es => ProjectId -> RepositoryId -> GitHubCredentialId -> Text -> Text -> Maybe Text -> Eff es (Maybe GitHubSync)
-enableRepositoryDashboardSync pid rid cid branch prefix secret =
+-- | A token connection gets its own webhook secret; App deliveries are verified with the configured one.
+enableRepositoryDashboardSync :: DB es => ProjectId -> RepositoryId -> GitHubCredentialId -> Text -> Text -> Eff es (Maybe GitHubSync)
+enableRepositoryDashboardSync pid rid cid branch prefix =
   Hasql.interp
     [HI.sql| WITH connected AS (
                UPDATE projects.repositories r SET credential_id = c.id
@@ -259,7 +270,7 @@ enableRepositoryDashboardSync pid rid cid branch prefix secret =
                RETURNING r.*
              )
              INSERT INTO projects.git_sync (project_id, host, api_base, owner, repo, branch, installation_id, access_token, webhook_secret, path_prefix)
-             SELECT r.project_id, r.host, r.api_base, r.owner, r.repo, #{branch}, c.installation_id, c.access_token, #{secret}, #{prefix}
+             SELECT r.project_id, r.host, r.api_base, r.owner, r.repo, #{branch}, c.installation_id, c.access_token, CASE WHEN c.installation_id IS NULL THEN gen_random_uuid()::text END, #{prefix}
              FROM connected r JOIN projects.git_credentials c ON c.id = r.credential_id
              ON CONFLICT (project_id, host, api_base, owner, repo) DO NOTHING
              RETURNING ^{columnsAs @GitHubSync "git_sync"} |]
@@ -360,13 +371,10 @@ encryptToken encKey token = encryptSecret encKey (encodeUtf8 token) >>= either t
 
 
 -- | Decrypt an access token. Returns Left with error description if decryption fails.
--- SECURITY: Never falls back to plaintext - callers must handle Left appropriately.
+-- SECURITY: Never falls back to plaintext - callers must handle Left appropriately. Pre-v1
+-- ciphertexts are re-sealed at startup ('Models.Projects.ProjectApiKeys.retireLegacyCtr').
 decryptToken :: ByteString -> Text -> Either Text Text
-decryptToken encKey encryptedB64
-  | ":" `T.isInfixOf` encryptedB64 = decodeUtf8 <$> first show (decryptSecret encKey encryptedB64)
-  | otherwise =
-      bimap ("Base64 decode failed: " <>) (decodeUtf8 . decryptAPIKey encKey)
-        $ B64.decodeBase64Untyped (encodeUtf8 encryptedB64)
+decryptToken encKey = bimap show decodeUtf8 . decryptSecret encKey
 
 
 -- | Decrypt a row's stored PAT in place. A row with no token is a GitHub App installation
@@ -460,6 +468,36 @@ credentialCreds c = mkGitCreds c.installationId c.accessToken
 -- | A project's grants, most recently granted first.
 getGitHubCredentials :: DB es => ProjectId -> Eff es [GitHubCredential]
 getGitHubCredentials pid = Hasql.interp (selectFrom @GitHubCredential <> [HI.sql| WHERE project_id = #{pid} ORDER BY created_at DESC |])
+
+
+-- | App installations the user's other projects already use, as (account, installation), for a project that
+-- lacks them. GitHub's install page never returns from an account that already has the App.
+reusableInstallations :: DB es => UserId -> ProjectId -> Eff es [(Text, Int64)]
+reusableInstallations uid pid =
+  Hasql.interp
+    [HI.sql| SELECT DISTINCT ON (c.installation_id) c.account, c.installation_id
+             FROM projects.git_credentials c JOIN projects.project_members m ON m.project_id = c.project_id
+             WHERE m.user_id = #{uid} AND m.active AND m.deleted_at IS NULL
+               AND c.host = #{Git.GitHub} AND c.api_base IS NULL AND c.installation_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM projects.git_credentials own WHERE own.project_id = #{pid} AND own.installation_id = c.installation_id)
+             ORDER BY c.installation_id, c.created_at DESC |]
+
+
+data GitHubConnection = NoInstallation | Installed GitHubCredentialId | Linked
+  deriving stock (Eq, Show)
+
+
+githubConnection :: DB es => ProjectId -> Eff es GitHubConnection
+githubConnection pid = do
+  account <-
+    Hasql.interpOne
+      [HI.sql| SELECT c.id, EXISTS (SELECT 1 FROM projects.repositories r WHERE r.project_id = c.project_id AND r.credential_id = c.id) AS linked
+             FROM projects.git_credentials c WHERE c.project_id = #{pid} AND c.installation_id IS NOT NULL
+             ORDER BY linked DESC, c.created_at DESC LIMIT 1 |]
+  pure case account of
+    Nothing -> NoInstallation
+    Just (cid, False) -> Installed cid
+    Just (_, True) -> Linked
 
 
 -- | One credential, with its PAT decrypted.
@@ -885,11 +923,45 @@ generateAppJWT appId privateKey = do
 
 
 getInstallationToken :: (IOE :> es, W.HTTP :> es) => Text -> Text -> Int64 -> Eff es (Either Text InstallationToken)
-getInstallationToken appId privateKey installationId =
+getInstallationToken appId privateKey installationId = appRequest appId privateKey installationId "/access_tokens" \opts url -> W.postWith opts url ("" :: ByteString)
+
+
+-- | The events an App installation delivers and the permissions it granted.
+data Installation = Installation {events :: [Text], permissions :: Map Text Text}
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON)
+
+
+getInstallation :: (IOE :> es, W.HTTP :> es) => Text -> Text -> Int64 -> Eff es (Either Text Installation)
+getInstallation appId privateKey installationId = appRequest appId privateKey installationId "" W.getWith
+
+
+-- | What an installation lacks for pull request reviews and @\@monoscope@ asks: events it does not deliver, and write access to pull requests.
+--
+-- >>> installationGaps $ Installation ["pull_request", "issue_comment"] (fromList [("pull_requests", "read")])
+-- ["pull_request_review","pull_request_review_comment","pull_requests: write"]
+-- >>> installationGaps $ Installation ["pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"] (fromList [("pull_requests", "write")])
+-- []
+installationGaps :: Installation -> [Text]
+installationGaps i = filter (`notElem` i.events) reviewEvents <> ["pull_requests: write" | M.lookup "pull_requests" i.permissions /= Just "write"]
+
+
+-- | The GitHub webhook events pull request reviews and asks arrive by.
+reviewEvents :: [Text]
+reviewEvents = ["pull_request", "issue_comment", "pull_request_review", "pull_request_review_comment"]
+
+
+-- | The github.com App installations a project's credentials use.
+appInstallations :: [GitHubCredential] -> [Int64]
+appInstallations credentials = ordNub [i | c <- credentials, c.host == Git.GitHub, isNothing c.apiBase, Just i <- [c.installationId]]
+
+
+-- | A call as the App to @suffix@ under one installation.
+appRequest :: (AE.FromJSON a, IOE :> es) => Text -> Text -> Int64 -> Text -> (W.Options -> String -> Eff es (W.Response LByteString)) -> Eff es (Either Text a)
+appRequest appId privateKey installationId suffix call =
   liftIO (generateAppJWT appId privateKey) >>= either (pure . Left) \jwt -> do
-    let url = "https://api.github.com/app/installations/" <> show @Text installationId <> "/access_tokens"
-    Git.tryHttp (W.postWith (githubAppOpts jwt) (toString url) ("" :: ByteString))
-      <&> (>>= first (\err -> "Failed to parse token response: " <> toText err) . AE.eitherDecode . (^. W.responseBody))
+    Git.tryHttp (call (githubAppOpts jwt) $ toString $ "https://api.github.com/app/installations/" <> show @Text installationId <> suffix)
+      <&> (>>= first (\err -> "Failed to parse GitHub App response: " <> toText err) . AE.eitherDecode . (^. W.responseBody))
 
 
 data InstallDest = InstallCode | InstallSync | InstallOnboarding

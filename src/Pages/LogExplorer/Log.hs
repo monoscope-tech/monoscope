@@ -1,6 +1,7 @@
 module Pages.LogExplorer.Log (
   apiLogH,
   logExplorerDataH,
+  logExplorerHistoryPostH,
   LogQueries.LogDataQuery (..),
   logExplorerSchemaH,
   logExplorerValidateH,
@@ -74,8 +75,9 @@ import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Schema qualified as Schema
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, mkPageCtx, pageActions, pageTitle)
-import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, mergedAttrs, resetFormOnSuccessAttr_, resizer_)
+import Pages.Components (FieldCfg (..), FieldSize (..), explorerNavTabs_, formField_, keyboardActivateAttr_, lazyPanel_, localTimeFmt_, resetFormOnSuccessAttr_, resizer_)
 import Pages.LogExplorer.LogItem qualified as LogItem
+import Pages.LogExplorer.QueryLibrary (SaveQueryForm (..))
 import Pages.Monitors qualified as AlertUI
 import Pkg.Components.LogQueryBox (LogQueryBoxConfig (..), enrichSchemaWithFacets, logQueryBox_)
 import Pkg.Components.Table (FacetChoice (..), FacetContent (..), FacetLayout (..), FacetNode (..), FacetOverflow (..), FacetsConfig (..), facetHeadCount, facetNode_, facetTail_, sidebar_)
@@ -657,7 +659,7 @@ refuse =
   throwError . problem Servant.err400 . \case
     KqlInvalid err -> ApiProblem PInvalidQuery ("Invalid query: " <> err) Nothing Nothing Nothing
     KqlUnknownField col raw -> ApiProblem PUnknownField ("Unknown field \"" <> col <> "\"") (Just col) (Just $ "quote it as \"" <> col <> "\" to search text, or use 'field == value' for equality") (Just raw)
-    KqlFailed raw -> ApiProblem PQueryFailed (summary raw) Nothing Nothing (Just raw)
+    KqlFailed raw -> ApiProblem PQueryFailed (summary raw) Nothing ("narrow the time range or add a filter" <$ guard ("statement timeout" `T.isInfixOf` raw)) (Just raw)
     ExpandMissingKey -> ApiProblem PRequired "Missing key" (Just "key") Nothing Nothing
     ExpandUnknownKind -> ApiProblem PInvalidValue "kind must be session or pattern" (Just "kind") Nothing Nothing
   where
@@ -735,13 +737,13 @@ apiLogH pid queryM' cols' sinceM fromM toM sourceM targetSpansM targetEventM sho
   let dataEndpoint = case effectiveVizType of
         Widget.VizSessions -> LogQueries.Sessions
         Widget.VizPatterns -> LogQueries.Patterns
-        Widget.VizLogs -> LogQueries.Data
-        Widget.VizTimeseries -> LogQueries.Data
-        Widget.VizTimeseriesLine -> LogQueries.Data
-        Widget.VizTopList -> LogQueries.Data
-        Widget.VizHeatmap -> LogQueries.Data
-        Widget.VizFunnel -> LogQueries.Data
-        Widget.VizRetention -> LogQueries.Data
+        Widget.VizLogs
+        Widget.VizTimeseries
+        Widget.VizTimeseriesLine
+        Widget.VizTopList
+        Widget.VizHeatmap
+        Widget.VizFunnel
+        Widget.VizRetention
         Widget.VizSankey -> LogQueries.Data
       -- Chart viz types and trace deep links don't show the log list: its rows would be a
       -- query nobody sees, contending with the one they do.
@@ -889,13 +891,6 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
         $> (Just err, emptyTable)
     Right ast -> do
       let queryAST = withSortSection q.sort ast
-      -- Onboarding and query history are recorded by the rows request, not the page shell:
-      -- the body preloads links on hover, so the shell GET runs for pages nobody opened.
-      when (isNothing q.cursor) do
-        (sess, project) <- Projects.sessionAndProject pid
-        unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
-        -- History keeps what was typed, not the cohort members it expanded to.
-        forM_ (rightToMaybe typed) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
       resultE <-
         withDemoSlotEff pid $ LogQueries.selectLogTable pid queryAST (toQText queryAST) cursor (fromD, toD) addCols (parseMaybe pSource =<< q.source) q.targetSpans envM serviceM
       case resultE of
@@ -914,6 +909,19 @@ logExplorerDataH pid q = withSpan_ "log-explorer.data" [] do
       , resetLogsUrl = explorerUrl pid LogQueries.Data page{since = Nothing, from = Nothing, to = Nothing, layout = Nothing}
       , recentUrl = explorerUrl pid LogQueries.Data page{recent = True}
       }
+
+
+-- | What loading rows records: the onboarding step and the query history. The log list posts this
+-- once its rows arrive, because 'logExplorerDataH' is a GET and any site can make a browser send one.
+-- Not the page shell either: the body preloads links on hover, so it runs for pages nobody opened.
+-- Every anonymous demo visitor shares one guest user, so its history would be everyone's: it records nothing.
+logExplorerHistoryPostH :: Projects.ProjectId -> SaveQueryForm -> ATAuthCtx Servant.NoContent
+logExplorerHistoryPostH pid form =
+  Servant.NoContent <$ do
+    (sess, project) <- Projects.sessionAndProject pid
+    unless (Projects.isDemoGuest sess.user) do
+      unless (V.elem "explored_logs" project.onboardingStepsCompleted) $ void (Projects.completeOnboardingStep pid "explored_logs")
+      forM_ (rightToMaybe $ parseBoundedKql $ maybeToMonoid form.query) \t -> Projects.queryLibInsert Projects.QLTHistory pid sess.persistentSession.userId (toQText t) t Nothing
 
 
 -- | Lazy facet fragments for collapsed groups and per-field overflow values.
@@ -1032,15 +1040,16 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
 
 -- | Lazily-loaded alert configuration form (HTMX partial). Kept off the shell's
 -- hot path — the shell no longer forks a teams query or renders this every load.
-alertFormH :: Projects.ProjectId -> Maybe Text -> ATAuthCtx (RespHeaders AlertForm)
-alertFormH pid alertM = do
+-- @titleM@ names a new monitor that a link asked for: any result in the last hour alerts.
+alertFormH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders AlertForm)
+alertFormH pid alertM titleM = do
   (session, project) <- Projects.sessionAndProject pid
   alertDM <- lookupAlert pid alertM
   teams <- V.fromList <$> ManageMembers.getTeams pid
-  addRespHeaders $ AlertForm project session.environment alertDM teams
+  addRespHeaders $ AlertForm project session.environment titleM alertDM teams
 
 
-data AlertForm = AlertForm Projects.Project (Maybe Text) (Maybe Monitors.QueryMonitor) (V.Vector ManageMembers.Team)
+data AlertForm = AlertForm Projects.Project (Maybe Text) (Maybe Text) (Maybe Monitors.QueryMonitor) (V.Vector ManageMembers.Team)
 
 
 -- | Resolve an @?alert=<uuid>@ query param to its monitor, if it parses and exists.
@@ -1060,30 +1069,37 @@ fmtPct1 x = bool shown "<0.1%" (x > 0 && shown == "0.0%")
     shown = showFFloat' 1 x <> "%"
 
 
+-- | When the timeline is hidden. The last rule, which the filters panel shares, hides it at phone width until
+-- the toggle's script has ticked itself: painted first and hidden after, it made the list below jump.
+timelineHidden :: Text
+timelineHidden = "group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden max-md:group-has-[.toggle-chart:not([data-hyperscript-powered])]/pg:hidden "
+
+
 -- | Shimmer placeholder mirroring 'sessionsHeader_' (6-KPI grid + over-time bar
--- card) so the summary region keeps its height during the sessions-viz swap.
+-- card) so the summary region keeps its height when the summary arrives: 79px tiles, and 66px for
+-- the bars and their time labels.
 -- NB: the #page-summary-region wrapper classes are repeated verbatim at every
 -- use site (here, 'chartSummarySkeleton_', the two headers, 'apiLogsPage') —
 -- Tailwind's scanner and locality both want them written on the element.
 sessionsSummarySkeleton_ :: Html ()
 sessionsSummarySkeleton_ =
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2", role_ "status", Aria.label_ "Loading session summary"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2", role_ "status", Aria.label_ "Loading session summary"] do
     div_ [class_ "grid grid-cols-6 max-md:grid-cols-3 gap-2"]
       $ replicateM_ 6
-      $ div_ [class_ "surface-raised rounded-2xl px-3 py-2 flex flex-col gap-1"] do
-        div_ [class_ "h-3 w-16 rounded skeleton-shimmer"] ""
-        div_ [class_ "h-6 w-20 rounded skeleton-shimmer"] ""
-        div_ [class_ "h-3 w-14 rounded skeleton-shimmer"] ""
+      $ div_ [class_ "surface-raised rounded-2xl px-3 py-2 flex flex-col gap-0.5"] do
+        div_ [class_ "h-3 my-0.5 w-16 rounded skeleton-shimmer"] ""
+        div_ [class_ "h-6 mb-px w-20 rounded skeleton-shimmer"] ""
+        div_ [class_ "h-3 my-0.5 w-14 rounded skeleton-shimmer"] ""
     div_ [class_ "surface-raised rounded-2xl px-3 py-2"] do
-      div_ [class_ "h-3 w-28 rounded skeleton-shimmer mb-2"] ""
-      div_ [class_ "h-12 w-full rounded skeleton-shimmer"] ""
+      div_ [class_ "h-3 w-28 rounded skeleton-shimmer mt-0.5 mb-1.5"] ""
+      div_ [class_ "h-16.5 w-full rounded skeleton-shimmer"] ""
 
 
 -- | Shimmer placeholder mirroring the chart+latency widget strip (the non-sessions
 -- summary region) so its height is preserved during the swap back from sessions.
 chartSummarySkeleton_ :: Html ()
 chartSummarySkeleton_ =
-  div_ [class_ "timeline flex flex-row gap-4 mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col", role_ "status", Aria.label_ "Loading chart"] do
+  div_ [class_ $ timelineHidden <> "timeline flex flex-row gap-4 mt-3 w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col", role_ "status", Aria.label_ "Loading chart"] do
     div_ [class_ "flex-1 min-w-0 rounded-2xl skeleton-shimmer"] ""
     div_ [class_ "flex-1 min-w-0 max-md:hidden rounded-2xl skeleton-shimmer"] ""
 
@@ -1129,7 +1145,7 @@ summaryChartCard_ title noteM bucketStartEpoch bucketWidthSec axisM barEls =
         swatch "bg-fillBrand-strong/70" "Clean"
         swatch "bg-fillError-strong" "Errored"
     if null barEls
-      then div_ [class_ "h-12 flex items-center justify-center text-xs text-textWeak"] "No data in range"
+      then div_ [class_ "h-16.5 flex items-center justify-center text-xs text-textWeak"] "No data in range"
       else do
         div_ ([class_ "flex items-end gap-[2px] h-12", data_ "summary-chart" "", data_ "bucket-start" (T.show bucketStartEpoch), data_ "bucket-width" (T.show bucketWidthSec)] <> maybe [] (\n -> [data_ "note" n]) noteM) $ sequence_ barEls
         whenJust axisM \(axisStart, axisEnd) -> do
@@ -1193,7 +1209,7 @@ patternsHeader_ rowsV totalPatterns baseHourEpoch = do
         , ("Noisiest", fmtPct1 topShare, Just "of events")
         ]
 
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2"] do
     div_ [class_ "grid grid-cols-5 max-md:grid-cols-3 gap-2"] $ forM_ kpis kpiCard_
     -- Patterns volume is hourly (from the rollup), so a range under an hour
     -- resolves to a single full-width bar. Rather than hide the trend, the note
@@ -1241,7 +1257,7 @@ sessionsHeader_ summ = do
         , ("Services", prettyPrintCount $ fromIntegral summ.uniqueServices, Nothing)
         ]
 
-  div_ [class_ "mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full flex flex-col gap-2"] do
+  div_ [class_ $ timelineHidden <> "mt-3 w-full flex flex-col gap-2"] do
     div_ [class_ "grid grid-cols-6 max-md:grid-cols-3 gap-2"] $ forM_ kpis kpiCard_
     summaryChartCard_ "Sessions over time" Nothing summ.bucketStartEpoch summ.bucketWidthSec axisM barEls
 
@@ -1432,13 +1448,12 @@ apiLogsPage page = do
     suffixText = " events…"
 
     -- Show/hide-filters label.
-    filtersLabel_ :: [Attribute] -> Html () -> Html ()
-    filtersLabel_ attrs trailing = label_ (mergedAttrs $ [class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-strokeBrand-strong"] <> attrs) do
+    filtersLabel_ :: Html ()
+    filtersLabel_ = label_ [Lucid.for_ "toggle-filters", class_ "gap-1 flex items-center min-h-6 cursor-pointer text-textWeak rounded group-has-[.toggle-filters:focus-visible]/pg:ring-2 group-has-[.toggle-filters:focus-visible]/pg:ring-strokeBrand-strong"] do
       faSprite_ "side-chevron-left-in-box" "regular" "w-4 h-4 group-has-[.toggle-filters:checked]/pg:rotate-180 text-iconNeutral"
       span_ [class_ "hidden group-has-[.toggle-filters:checked]/pg:block"] "Show"
       span_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden"] "Hide"
       "filters"
-      trailing
 
     -- data-fullscreen=details|trace drives layout via tailwind.css; single-valued so
     -- "at most one fullscreen mode" holds by construction. Several elements (detail
@@ -1481,7 +1496,7 @@ apiLogsPage page = do
           , sessionSort = page.sessionSort
           , patternSelected = page.targetPattern
           , mobileExtra = Just do
-              filtersLabel_ [Lucid.for_ "toggle-filters"] pass
+              filtersLabel_
               span_ [class_ "text-strokeWeak text-xs", Aria.hidden_ "true"] "·"
               rowCountDisplay_ "mobile" countText suffixText
           , parseError = page.parseError
@@ -1495,11 +1510,12 @@ apiLogsPage page = do
       div_ [id_ "page-summary-region"]
         $ if page.vizType `elem` [Widget.VizSessions, Widget.VizPatterns]
           then sessionsSummarySkeleton_
-          else div_ [class_ "timeline flex flex-row gap-4 mt-3 group-has-[.no-chart:checked]/pg:hidden group-has-[.toggle-chart:checked]/pg:hidden w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col"] do
+          else div_ [class_ $ timelineHidden <> "timeline flex flex-row gap-4 mt-3 w-full min-h-36 max-md:min-h-28 aspect-[10/1] max-md:aspect-auto max-md:flex-col"] do
             -- One radio pair drives the swap; both latency headers carry labels for it at the same
             -- right-hand spot, so switching back never moves the pointer. Remembered per browser.
             input_ [type_ "radio", name_ "latency-view", id_ "latency-view-lines", class_ "sr-only", checked_, [__|on change set localStorage.latencyView to 'lines'|]]
-            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-heatmap", class_ "sr-only", [__|init if localStorage.latencyView is 'heatmap' set my.checked to true end on change set localStorage.latencyView to 'heatmap'|]]
+            input_ [type_ "radio", name_ "latency-view", id_ "latency-view-heatmap", class_ "sr-only", [__|on change set localStorage.latencyView to 'heatmap'|]]
+            script_ "if(localStorage.latencyView==='heatmap')document.getElementById('latency-view-heatmap').checked=true"
             let latencyToggle_ = div_ [class_ "flex items-center gap-0.5 rounded-md bg-fillWeak p-0.5", role_ "radiogroup", Aria.label_ "Latency view"] do
                   label_ [Lucid.for_ "latency-view-lines", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-lines:checked]/pg:bg-bgRaised group-has-[#latency-view-lines:checked]/pg:text-textBrand", data_ "tippy-content" "Percentiles", Aria.label_ "Percentiles"] $ faSprite_ "chart-line" "regular" "h-3.5 w-3.5"
                   label_ [Lucid.for_ "latency-view-heatmap", class_ "flex h-5.5 w-6 cursor-pointer items-center justify-center rounded text-iconNeutral hover:text-textStrong group-has-[#latency-view-heatmap:checked]/pg:bg-bgRaised group-has-[#latency-view-heatmap:checked]/pg:text-textBrand", data_ "tippy-content" "Heatmap", Aria.label_ "Heatmap"] $ faSprite_ "grid" "regular" "h-3.5 w-3.5"
@@ -1515,6 +1531,21 @@ apiLogsPage page = do
     -- Three-pane layout: facets sidebar, logs/viz/trace list, and the
     -- alert-form / log-details side panels (all resizable via `resizer_`).
     facetsAndLogListSection = div_ [class_ "flex max-md:flex-col h-full overflow-y-hidden max-md:overflow-y-auto", id_ "facets_and_loglist"] do
+      -- Ahead of the panel and set by a plain script, so no paint can come between the panel and its state.
+      uiToggle_
+        [ class_ "toggle-filters sr-only"
+        , id_ "toggle-filters"
+        , [__|
+            init
+              wait 300ms
+              js document.getElementById('filterElement')?.refreshLayout?.() end
+            on change
+              call localStorage.setItem('toggle-filter-checked', my.checked)
+              wait 200ms
+              js document.getElementById('filterElement')?.refreshLayout?.() end
+          |]
+        ]
+      script_ "document.getElementById('toggle-filters').checked=innerWidth<768||localStorage.getItem('toggle-filter-checked')==='true'"
       facetsPanel
       div_ [class_ "group-has-[.toggle-filters:checked]/pg:hidden max-md:hidden mr-3.5", id_ "resizer-facets_width-wrapper"] $ resizer_ "facets-container" "facets_width" True
       logsListPanel
@@ -1548,23 +1579,7 @@ apiLogsPage page = do
     -- copies would also give the screen reader two aria-live regions for one count.
     -- It overlays the widget's header row; a panel too narrow to clear the centred title stacks it instead.
     rowCountHeader = div_ [class_ "max-md:hidden flex gap-2 py-1 text-sm z-10 w-max bg-bgBase -mb-6 @max-[640px]:mb-0 group-has-[#viz-patterns:checked]/pg:mb-0"] do
-      filtersLabel_ []
-        $ uiToggle_
-          [ class_ "toggle-filters sr-only"
-          , id_ "toggle-filters"
-          , [__|
-              init
-                if window.innerWidth < 768 set my.checked to true
-                else set my.checked to (localStorage.getItem('toggle-filter-checked') is 'true')
-                end
-                wait 300ms
-                js document.getElementById('filterElement')?.refreshLayout?.() end
-              on change
-                call localStorage.setItem('toggle-filter-checked', my.checked)
-                wait 200ms
-                js document.getElementById('filterElement')?.refreshLayout?.() end
-            |]
-          ]
+      filtersLabel_
       span_ [class_ "text-strokeWeak", Aria.hidden_ "true"] "|"
       rowCountDisplay_ "" countText suffixText
 
@@ -1587,6 +1602,9 @@ apiLogsPage page = do
         , hxInclude_ "#visualizationTabs input:checked"
         , hxExt_ "json-enc,forward-page-params"
         , term "hx-sync" "this:replace"
+        , -- An empty container means the first load is still pending, so a failed one must not stay
+          -- empty: the tabs would never ask again.
+          [__|on htmx:response:error or htmx:error put "Couldn't load this chart. Pick a chart type to try again." into me|]
         ]
         $ when isChart (Widget.widget_ page.vizChart)
 
@@ -1598,11 +1616,12 @@ apiLogsPage page = do
       -- innerHTML, not morph: idiomorph mutates nodes in place, so hyperscript never
       -- processes `install FieldMenuDelegate` on morphed-in content.
       lazyPanel_
-        ((urls.logExplorer page.pid).alertFormGet $ (.id.toText) <$> page.alert)
+        ((urls.logExplorer page.pid).alertFormGet ((.id.toText) <$> page.alert) Nothing)
         "loadAlertForm once"
         "Loading alert form"
         [ [__|init if #create-alert-toggle.checked then trigger loadAlertForm on me end
               on change[#create-alert-toggle.checked] from #create-alert-toggle trigger loadAlertForm on me|]
+        , hxVals_ "js:{...(params().alert_title && {title: params().alert_title})}"
         ]
 
     detailsPanel = LogItem.detailsPanel_ page.pid page.targetEvent LogItem.ExplorerPanel
@@ -1675,9 +1694,10 @@ curateCols addCols removeCols = sortOn rank . filter keep
 -- | Render alert configuration form for creating log-based alerts
 instance ToHtml AlertForm where
   toHtmlRaw = toHtml
-  toHtml (AlertForm project selectedEnvironment alertM teams) = toHtml @(Html ()) do
+  toHtml (AlertForm project selectedEnvironment titleM alertM teams) = toHtml @(Html ()) do
     let pid = project.id
-        monitorEnvironment = maybe selectedEnvironment (.environment) alertM
+        -- An eval's results are Monoscope's own events, in no environment.
+        monitorEnvironment = maybe (selectedEnvironment <* guard (isNothing titleM)) (.environment) alertM
         monitorService = alertM >>= (.service)
     div_ [class_ "surface-raised h-full flex flex-col group/alt"] do
       div_ [class_ "flex items-center justify-between px-4 py-2.5"] do
@@ -1708,17 +1728,18 @@ instance ToHtml AlertForm where
           ]
           do
             input_ [type_ "hidden", name_ "alertId", value_ $ maybe "" (.id.toText) alertM]
-            let title = maybe "" (.alertConfig.title) alertM
+            let title = maybe (fold titleM) (.alertConfig.title) alertM
+                defaultMins = if isJust titleM then 60 else 5
             if maybe False (isJust . (.widgetId)) alertM
               then input_ [type_ "hidden", name_ "title", value_ title]
               else formField_ FieldSm def{value = title, placeholder = "e.g. High error rate on checkout API"} "Name" "title" True Nothing
 
             -- "Any results" is saved as a count of at least one ('AlertUI.alertFormInput').
             let anyResults m = m.alertThreshold == 1 && isNothing m.warningThreshold && isNothing m.alertRecoveryThreshold && not m.triggerLessThan
-                conditionType = bool "threshold_exceeded" "has_matches" $ any anyResults alertM
-            AlertUI.monitorScheduleSection_ project.paymentPlan (maybe 5 (.checkIntervalMins) alertM) (maybe 5 (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
+                conditionType = bool "threshold_exceeded" "has_matches" $ maybe (isJust titleM) anyResults alertM
+            AlertUI.monitorScheduleSection_ project.paymentPlan (maybe defaultMins (.checkIntervalMins) alertM) (maybe defaultMins (.timeWindowMins) alertM) (AlertUI.SelectCondition $ Just conditionType)
 
-            AlertUI.thresholdsSection_ (alertM >>= (.alertConfig.unit)) Nothing (fmap (.alertThreshold) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
+            AlertUI.thresholdsSection_ (conditionType == "threshold_exceeded") (alertM >>= (.alertConfig.unit)) Nothing (maybe (1 <$ titleM) (Just . (.alertThreshold)) alertM) ((.warningThreshold) =<< alertM) (maybe False (.triggerLessThan) alertM) ((.alertRecoveryThreshold) =<< alertM) ((.warningRecoveryThreshold) =<< alertM)
 
             div_ [class_ "border-y border-strokeWeak py-3"] do
               p_ [class_ "text-sm font-medium text-textStrong"] "Scope"

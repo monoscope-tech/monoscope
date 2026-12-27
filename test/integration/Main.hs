@@ -31,31 +31,37 @@ main = do
   clearFixedProjects
   hspecWith cfg Spec.spec
   where
-    -- Deterministic hash of the outermost group; keeps a spec's examples (and any
-    -- shared state) together in one shard. Per-example isolated heavy specs
-    -- (Pages.Bots, Pages.ImpactReviews — both use `around`, never `aroundAll`)
-    -- split across two shards so no single shard dominates wall clock.
+    -- Every example of a group lands in one shard, except the groups split into parts: their
+    -- examples are isolated (`around`, never `aroundAll`), so they hash by description.
     inShard :: Int -> Int -> ([String], String) -> Bool
-    inShard i n (groups, desc) = target == i
+    inShard i n (groups, desc) = i == fromMaybe (hashStr name `mod` n) (lookup (name, hashStr desc `mod` parts) plan)
       where
-        groupName = concat (take 1 groups)
-        hashStr s = foldl' (\a c -> a * 31 + ord c) 7 s
-        hashed = hashStr groupName `mod` n
-        target
-          | n == 12, Just shards <- lookup groupName splitGroups = fromMaybe hashed (shards !!? (hashStr desc `mod` length shards))
-          | n == 12 = fromMaybe hashed (lookup groupName balanced)
-          | otherwise = hashed
-        splitGroups =
-          [ ("Pages.Bots", [5, 3, 0])
-          , ("Pages.ImpactReviews", [10, 4])
-          ]
-        -- Measured overrides for the local CI default of 12 shards; other totals
-        -- use the stable hash so changing CI_SHARDS never drops a spec.
-        balanced =
-          [ ("Pages.LogExplorer.Log", 9)
-          , ("Pages.CodeContext", 1)
-          , ("Pages.Projects.Projects", 11)
-          , ("Billing", 4)
-          , ("Endpoints", 7)
-          , ("Opentelemetry.Ingestion", 6)
-          ]
+        name = concat (take 1 groups)
+        parts = maybe 1 snd (lookup name measured)
+        plan = snd $ foldl' place (replicate n 0, []) $ sortWith (Down . snd) [((g, p), secs `div` k) | (g, (secs, k)) <- measured, p <- [0 .. k - 1]]
+        -- Heaviest first, each onto the least loaded shard.
+        place (loads, placed) (part, secs) =
+          let shard = maybe 0 snd $ viaNonEmpty head $ sort $ zip loads [0 ..]
+           in ([if j == shard then l + secs else l | (j, l) <- zip [0 ..] loads], (part, shard) : placed)
+    hashStr = foldl' (\a c -> a * 31 + ord c) 7
+    -- (seconds, parts) for the slow groups, from the timestamps in CI's build-shard-*.log. A group missing
+    -- here still runs, in the shard its name hashes to.
+    measured :: [(String, (Int, Int))]
+    measured =
+      [ ("Pages.Bots", (372, 4))
+      , ("Pages.ImpactReviews", (299, 3))
+      , ("Opentelemetry.Ingestion", (96, 1))
+      , ("Pages.CodeContext", (83, 1))
+      , ("Monitoring", (59, 1))
+      , ("Billing", (57, 1))
+      , ("Pages.DashboardWidgets", (49, 1))
+      , ("Pages.LogExplorer.Log", (41, 1))
+      , ("Replay", (38, 1))
+      , ("Pages.Uptime", (36, 1))
+      , ("Web.DemoGuest", (34, 1))
+      , ("CLI.CLI", (31, 1))
+      , ("Pages.Infrastructure", (29, 1))
+      , ("Endpoints", (27, 1))
+      , ("BackgroundJobs", (25, 1))
+      , ("Pages.Issues", (22, 1))
+      ]

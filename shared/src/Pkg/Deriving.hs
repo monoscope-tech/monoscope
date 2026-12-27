@@ -155,12 +155,12 @@ instance (KnownSymbol prefix, Show a) => AE.ToJSON (WrappedEnumSC qualType prefi
   toJSON (WrappedEnumSC a) = AE.String . toText $ encodeEnumSC @prefix a
 
 
-instance (KnownSymbol prefix, Read a, Show a) => AE.FromJSON (WrappedEnumSC qualType prefix a) where
+instance (KnownSymbol prefix, Read a) => AE.FromJSON (WrappedEnumSC qualType prefix a) where
   parseJSON = AE.withText "WrappedEnumSC" \t ->
     maybe (fail $ "Invalid value: " <> toString t) (pure . WrappedEnumSC) $ decodeEnumSC @prefix (toString t)
 
 
-instance (KnownSymbol prefix, Read a, Show a) => FromHttpApiData (WrappedEnumSC qualType prefix a) where
+instance (KnownSymbol prefix, Read a) => FromHttpApiData (WrappedEnumSC qualType prefix a) where
   parseUrlPiece t = maybe (Left $ "Invalid value: " <> t) (Right . WrappedEnumSC) $ decodeEnumSC @prefix (toString @Text t)
 
 

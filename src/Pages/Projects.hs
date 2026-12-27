@@ -10,6 +10,9 @@ module Pages.Projects (
   PagerdutyConnectForm (..),
   pagerdutyConnectH,
   pagerdutyDisconnectH,
+  trackerConnectH,
+  trackerDisconnectH,
+  trackerSettingsH,
   slackDisconnectH,
   -- ManageMembers
   manageMembersGetH,
@@ -26,6 +29,8 @@ module Pages.Projects (
   createProjectPostH,
   CreateProjectFormError (..),
   pricingUpdateH,
+  startUnpaidPlan,
+  UnpaidPlan (..),
   PricingUpdateForm (..),
   projectSettingsGetH,
   projectOnboardingH,
@@ -93,25 +98,29 @@ import Lucid
 import Lucid.Aria qualified as Aria
 import Lucid.Htmx
 import Lucid.Hyperscript (__)
-import Models.Apis.Integrations (SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
+import Models.Apis.Integrations (DiscordChannelRefusal, SlackData, foreignDiscordChannels, getDiscordDataByProjectId, getProjectSlackData)
 import Models.Apis.Integrations qualified as Integrations
+import Models.Projects.GitSync qualified as GitSync
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.ProjectMembers (TeamMemberVM (..), TeamVM (..))
 import Models.Projects.ProjectMembers qualified as ProjectMembers
-import Models.Projects.Projects (OnboardingStep (Integration, Pricing))
+import Models.Projects.Projects (OnboardingStep (Integration, Pricing, QuickStart))
 import Models.Projects.Projects qualified as Projects
 import NeatInterpolation (text)
 import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx, settingsContentTarget, stepUrl)
 import Pages.Bots.Discord qualified as Discord
 import Pages.Bots.Slack qualified as SlackP
 import Pages.Bots.Utils qualified as BotUtils
-import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, swapTarget_, tagInput_, toggleRow_, tonePill_)
+import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..), FieldCfg (..), FieldSize (..), IconBadgeSize (..), PanelCfg (..), PanelStyle (..), brandLogo_, callout_, connectionBadge_, dangerAction_, dialogTrigger_, dirtyFormSaveAttr_, disclosure_, emptyState_, filterInputAttr_, formField_, formSelectField_, headerRow_, iconBadge_, nativeDialog_, options_, panel_, roleOptions_, searchInput_, sectionLabel_, settingsH2_, settingsSection_, signOutButton_, swapTarget_, tagInput_, toggleRow_, tonePill_)
 import Pages.Settings qualified as Settings
 import Pkg.Components.Table (Table (..))
 import Pkg.Components.Table qualified as Table
 import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
+import Pkg.Git qualified as Git
+import Pkg.OnboardingDiscovery qualified as Discovery
+import Pkg.Tickets qualified as Tickets
 import Relude hiding (ask, asks)
 import Servant (addHeader)
 import Servant.API (Header)
@@ -179,7 +188,7 @@ listProjectsBody sessM projects demoProject showDemoProject restrictedProjectTit
           span_ [class_ "swap-off"] $ faSprite_ "sun-bright" "regular" "h-5 w-5"
           span_ [class_ "swap-on"] $ faSprite_ "moon-stars" "regular" "h-5 w-5"
         a_ [class_ "btn btn-ghost btn-sm", href_ "https://monoscopehq.com/docs/", target_ "_blank"] "Docs"
-        a_ [class_ "btn btn-ghost btn-sm text-textError", href_ "/logout"] "Logout"
+        signOutButton_ [class_ "btn btn-ghost btn-sm text-textError"] "Logout"
 
   section_ [id_ "main-content", class_ "mx-auto max-md:px-2 px-4 py-6 pb-36 pt-20 overflow-y-auto h-full"] do
     headerRow_ [class_ "mb-8"] do
@@ -279,6 +288,8 @@ integrationsPage pid = do
   fetchedExtras <- maybe (pure []) (\d -> mapMaybeM (SlackP.getSlackChannelInfo d.botToken) missingIds) slackInfo
   projectM <- Projects.projectById pid
   includeUserIdentityInAlerts <- Projects.includeAlertUserIdentity pid
+  tracker <- Tickets.getTracker pid
+  repositories <- filter (\r -> r.host == Git.GitHub && isJust r.credentialId) <$> GitSync.getRepositories pid
   let extraSlackChannels = seededExtras <> fetchedExtras
   pure
     $ PageCtx
@@ -298,6 +309,8 @@ integrationsPage pid = do
         , slackChannelsError = leftToMaybe channelsE
         , alertsOff = maybe [] (\p -> [l | (l, enabled) <- [("Runtime error alerts", p.errorAlerts), ("New endpoint alerts", p.endpointAlerts)], not enabled]) projectM
         , includeUserIdentityInAlerts
+        , tracker
+        , repositories
         }
 
 
@@ -330,7 +343,7 @@ allChannels = map display [minBound .. maxBound :: ProjectMembers.NotificationCh
 data IntegrationsSaved = IntegrationsSaved IntegrationChange IntegrationsConfig
 
 
-data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected
+data IntegrationChange = ChannelsUpdated | PagerdutyConnected | PagerdutyDisconnected | SlackDisconnected | TrackerConnected | TrackerDisconnected | TrackerSettingsSaved
   deriving stock (Eq, Show)
 
 
@@ -351,6 +364,9 @@ instance Outcome IntegrationsSaved where
     PagerdutyConnected -> "PagerDuty connected"
     PagerdutyDisconnected -> "PagerDuty disconnected"
     SlackDisconnected -> "Slack disconnected"
+    TrackerConnected -> "Tickets connected"
+    TrackerDisconnected -> "Tickets disconnected"
+    TrackerSettingsSaved -> "Ticket settings saved"
 
 
 integrationsSaved :: Projects.ProjectId -> IntegrationChange -> ATAuthCtx IntegrationsSaved
@@ -455,13 +471,10 @@ validateNotificationChannels pid enabledChannels phones = do
 -- settings page reading "Connected" while every alert was rejected.
 resolveSlackChannels :: Maybe SlackData -> ATAuthCtx (Either Text [BotUtils.Channel])
 resolveSlackChannels = maybe (pure $ Right []) \d ->
-  if T.null d.botToken
-    then pure $ Left "not_authed"
-    else
-      SlackP.getSlackChannels d.botToken d.teamId <&> \case
-        Nothing -> Left "unreachable"
-        Just r | r.ok -> Right $ fromMaybe [] r.channels
-        Just r -> Left $ fromMaybe "unknown" r.error
+  SlackP.getSlackChannels d.botToken d.teamId <&> \case
+    Nothing -> Left "unreachable"
+    Just r | r.ok -> Right $ fromMaybe [] r.channels
+    Just r -> Left $ fromMaybe "unknown" r.error
 
 
 -- | Shared prologue for the team list and team detail pages: project members
@@ -471,7 +484,7 @@ teamPageData pid = do
   appCtx <- ask @AuthContext
   projMembers <- V.fromList <$> ProjectMembers.selectActiveProjectMembers pid
   channels <- fromRight [] <$> (getProjectSlackData pid >>= resolveSlackChannels)
-  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
+  discordChannels <- getDiscordDataByProjectId pid >>= maybe (pure []) (fmap (fromMaybe []) . Discord.getDiscordChannels appCtx.config.discordBotToken . (.guildId))
   pure (projMembers, channels, discordChannels)
 
 
@@ -508,10 +521,35 @@ pagerdutyConnectH pid form = act do
 
 pagerdutyDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
 pagerdutyDisconnectH pid = do
-  void $ ProjectMembers.sessionAndProjectAtLeast ProjectMembers.PEdit pid
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
   ProjectMembers.removePagerdutyServicesFromEveryoneTeam pid
   logIntegrationAudit pid Projects.AEIntegrationDisconnected "pagerduty"
   done =<< integrationsSaved pid PagerdutyDisconnected
+
+
+-- | Connect the tracker that @connect@ validates and saves.
+trackerConnectH :: Projects.ProjectId -> ATAuthCtx (Either Tickets.TicketError Tickets.Tracker) -> ATAuthCtx (ActionResult Tickets.TicketError IntegrationsSaved)
+trackerConnectH pid connect = act do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  connect >>= traverse \tracker -> do
+    logIntegrationAudit pid Projects.AEIntegrationConnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
+    integrationsSaved pid TrackerConnected
+
+
+trackerDisconnectH :: Projects.ProjectId -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
+trackerDisconnectH pid = do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  Tickets.getTracker pid >>= traverse_ \tracker -> do
+    Tickets.disconnectTracker pid
+    logIntegrationAudit pid Projects.AEIntegrationDisconnected $ Tickets.providerLabel $ Tickets.trackerProvider tracker
+  done =<< integrationsSaved pid TrackerDisconnected
+
+
+trackerSettingsH :: Projects.ProjectId -> Tickets.TrackerSettings -> ATAuthCtx (RespHeaders (Done IntegrationsSaved))
+trackerSettingsH pid settings = do
+  void $ ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
+  Tickets.saveTrackerSettings pid settings
+  done =<< integrationsSaved pid TrackerSettingsSaved
 
 
 slackDisconnectH :: Projects.ProjectId -> ATAuthCtx (ActionResult SlackNotInstalled IntegrationsSaved)
@@ -545,6 +583,8 @@ data IntegrationsConfig = IntegrationsConfig
     -- connected Slack with these off delivers nothing, which is invisible here otherwise.
     alertsOff :: [Text]
   , includeUserIdentityInAlerts :: Bool
+  , tracker :: Maybe Tickets.Tracker
+  , repositories :: [GitSync.Repository]
   }
 
 
@@ -603,6 +643,8 @@ integrationsBody IntegrationsConfig{..} = do
           $ toggleRow_ "include-user-identity-in-alerts" "Include affected user identity in alerts" "Includes the telemetry user name and email in Slack error alerts. Enabled by default; turn it off if alerts for this project must not contain PII. Tenant or project context is always included."
           $ name_ "includeUserIdentityInAlerts"
           : [checked_ | includeUserIdentityInAlerts]
+
+      renderTracker projectId tracker repositories
 
     -- Test History
     div_ [class_ "pt-6 border-t border-strokeWeak space-y-2"] do
@@ -715,6 +757,36 @@ renderDiscordIntegration pid =
   a_ [target_ "_blank", class_ "btn btn-xs gap-1.5", href_ $ Links.urls.discordInstallGet pid False] do
     faSprite_ "discord" "solid" "h-3.5 w-3.5"
     "Add to Discord"
+
+
+-- | Where the project's tickets go. One tracker at a time, so connecting is offered only while there is none.
+renderTracker :: Projects.ProjectId -> Maybe Tickets.Tracker -> [GitSync.Repository] -> Html ()
+renderTracker pid trackerM repositories = div_ [class_ "pt-6 space-y-2", id_ "tracker-integration"] do
+  sectionLabel_ "Tickets"
+  p_ [class_ "text-xs text-textWeak"] "Create a ticket from any issue. When Monoscope opens a fix pull request, it also creates the issue's ticket and links the two. Tickets get a comment when their issue is resolved, reopened or archived."
+  case trackerM of
+    Just tracker -> div_ [class_ "space-y-3 rounded-xl border border-strokeWeak p-3"] do
+      div_ [class_ "flex items-center gap-2"] do
+        span_ [class_ "text-sm font-medium text-textStrong"] $ toHtml $ Tickets.providerLabel (Tickets.trackerProvider tracker) <> ": " <> tracker.label
+        connectionBadge_ True
+        button_ ([class_ "btn btn-xs btn-ghost text-textError ml-auto", type_ "button", hxPost_ $ Links.urls.projects.trackerDisconnect pid] <> integrationsSwapAttrs_) "Disconnect"
+      form_ ([hxPost_ $ Links.urls.projects.trackerSettings pid, hxTrigger_ "change"] <> integrationsSwapAttrs_)
+        $ toggleRow_ "close-on-resolve" "Close tickets when their issue is resolved" "A ticket opens again if its issue is reopened or comes back."
+        $ [name_ "closeOnResolve", value_ "true"]
+        <> [checked_ | tracker.closeOnResolve]
+    Nothing -> div_ [class_ "divide-y divide-strokeWeak rounded-xl border border-strokeWeak"] do
+      form_ ([class_ "flex flex-col gap-2 p-3", hxPost_ $ Links.urls.projects.linearConnect pid] <> integrationsSwapAttrs_) do
+        p_ [class_ "text-sm font-medium text-textStrong"] "Linear"
+        formField_ FieldSm def{inputType = "password", hint = Just "Get from: Linear → Settings → Security & access → Personal API keys", extraAttrs = [autocomplete_ "off"]} "API key" "apiKey" True Nothing
+        formField_ FieldSm def{placeholder = "ENG", hint = Just "The letters before the number in your ticket IDs, like ENG in ENG-123"} "Team identifier" "team" True Nothing
+        button_ [class_ "btn btn-sm w-max", type_ "submit"] "Connect Linear"
+      form_ ([class_ "flex flex-col gap-2 p-3", hxPost_ $ Links.urls.projects.githubIssuesConnect pid] <> integrationsSwapAttrs_) do
+        p_ [class_ "text-sm font-medium text-textStrong"] "GitHub Issues"
+        if null repositories
+          then p_ [class_ "text-xs text-textWeak"] "Connect a GitHub repository to this project first."
+          else do
+            formSelectField_ FieldSm "Repository" "repositoryId" True $ options_ Nothing [(r.id.toText, r.owner <> "/" <> r.repo) | r <- repositories]
+            button_ [class_ "btn btn-sm w-max", type_ "submit"] "Connect GitHub Issues"
 
 
 renderPagerdutyIntegration :: Projects.ProjectId -> Bool -> Html ()
@@ -836,7 +908,7 @@ data TeamRejection
   | HandleInvalidChars
   | HandleNotLowercaseStart
   | InvalidTeamEmail Text
-  | ForeignDiscordChannels [Text]
+  | DiscordChannels DiscordChannelRefusal
   deriving stock (Eq, Show)
 
 
@@ -854,7 +926,7 @@ instance Refusal TeamRejection where
     HandleInvalidChars -> "Handle must be lowercase, no spaces, and hyphens only"
     HandleNotLowercaseStart -> "Handle must start with a lowercase letter"
     InvalidTeamEmail email -> "Invalid email format: " <> email
-    ForeignDiscordChannels ids -> "Not a channel of this project's Discord server: " <> T.intercalate ", " ids
+    DiscordChannels refusal -> refusalMessage refusal
 
 
 -- | The page a team save lands on: the team itself when edited from its own view.
@@ -916,7 +988,7 @@ manageTeamPostH pid form tmView = act do
   case (V.all (`V.elem` validMemberIds) form.teamMembers, validateTeamDetails form.teamName form.teamHandle form.notifEmails, form.teamId) of
     (False, _, _) -> pure $ Left NonMemberInTeam
     (_, Left e, _) -> pure $ Left e
-    _ | not (null unbound) -> pure $ Left $ ForeignDiscordChannels unbound
+    _ | Just refusal <- unbound -> pure $ Left $ DiscordChannels refusal
     (_, _, Just tid) -> do
       _ <- ProjectMembers.updateTeam pid tid teamDetails
       saved $ TeamUpdated pid (form.teamHandle <$ tmView)
@@ -1423,19 +1495,24 @@ projectOnboardingH = do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
   sess <- Projects.getSession
+  -- The shared demo guest owns nothing: its projects never resolve, so each visit would add another.
+  -- @/to_login@ drops the guest cookie first.
+  when (Projects.isDemoGuest sess.user) $ throwError err302{errHeaders = [("Location", "/to_login?redirect_to=/p/new")]}
   projects <- Projects.selectProjectsForUser sess.persistentSession.userId
   let bwconf = (def :: BWConfig){sessM = Just sess, currProject = Nothing, pageTitle = "New Project", config = appCtx.config}
   pid <- case find (\pr -> Projects.isOnboarding pr.paymentPlan) projects of
     Just p -> pure p.id
     Nothing -> do
       pid <- UUIDId <$> UUID.genUUID
-      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = "Onboarding Project", description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
+      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = Discovery.suggestProjectName (CI.original sess.user.email), description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
       projectKeyUUID <- UUID.genUUID
       encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
       pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeIngest encryptedKeyB64
       _ <- ProjectApiKeys.insertProjectApiKey pApiKey
       _ <- ProjectMembers.insertProjectMembers [ProjectMembers.CreateProjectMembers pid sess.user.id ProjectMembers.PAdmin]
       Projects.logAuditS pid Projects.AEProjectCreated sess Nothing
+      -- Name and region start inferred, so setup opens on connecting code; both stay editable a step back.
+      void $ Projects.completeOnboardingStep pid (show QuickStart)
       pure pid
   pure $ addHeader (Links.urls.projects.onboading pid Nothing) $ PageCtx bwconf ""
 
@@ -1597,24 +1674,8 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
   appCtx <- ask @AuthContext
   let envCfg = appCtx.config
       apiKey = envCfg.lemonSqueezyApiKey
-      updatePricing name sid fid oid = do
-        n <- Projects.updateProjectPricing pid (Projects.PlanName name) (Projects.SubId sid) (Projects.SubItemId fid) (Projects.OrderId oid)
-        n <$ Projects.completeOnboardingStep pid (show Pricing)
-      handleOnboarding = when (Projects.isOnboarding project.paymentPlan) do
-        let fullName = sess.user.firstName <> " " <> sess.user.lastName
-            foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
-        BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.SendDiscordData sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
-
-  let auditPlan name =
-        Projects.logAuditS pid Projects.AEPlanChanged sess
-          $ Just
-          $ AE.object ["plan" AE..= name]
   written <- case plan of
-    Just "Open Source" | envCfg.basicAuthEnabled -> do
-      _ <- updatePricing "Open Source" "" "" ""
-      auditPlan ("Open Source" :: Text)
-      handleOnboarding
-      Right () <$ ProjectMembers.activateAllMembers pid
+    Just "Open Source" | envCfg.basicAuthEnabled -> Right () <$ startUnpaidPlan OpenSource sess project
     _ -> case orderIdM of
       -- The order id comes from the form: it must be a number (it is spliced into the provider
       -- URL), its subscription must still be live (a cancelled, expired or refunded order kept its
@@ -1629,9 +1690,7 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
                 firstSubId = show target.attributes.firstSubscriptionItem.id
                 productName = target.attributes.productName
                 attach = do
-                  _ <- updatePricing productName subId firstSubId orderId
-                  auditPlan productName
-                  handleOnboarding
+                  setPlan sess project productName subId firstSubId orderId
                   void $ ProjectMembers.activateAllMembers pid
                   Right () <$ Settings.notifyPlanChange envCfg project (ET.planUpgradedEmail productName)
             if target.attributes.status `notElem` [LSActive, LSOnTrial, LSPastDue]
@@ -1642,18 +1701,44 @@ pricingUpdateH pid PricingUpdateForm{orderIdM, plan, isOnboarding} = act do
                   Projects.BoundHere -> attach
                   Projects.Unclaimed -> if target.attributes.userEmail == Just sess.user.email then attach else pure $ Left SubscriptionNotBound
           _ -> pure $ Left SubscriptionLookupFailed
-      Nothing -> do
-        -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
-        whenJustM (Projects.projectById pid) (Settings.cancelProjectSubscription envCfg)
-        _ <- updatePricing "Free" "" "" ""
-        auditPlan ("Free" :: Text)
-        handleOnboarding
-        void $ ProjectMembers.deactivateNonOwnerMembers pid
-        Right () <$ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+      Nothing -> Right () <$ startUnpaidPlan Free sess project
   forM written \() ->
     if Projects.isOnboarding project.paymentPlan || isOnboarding == Just True
       then pure $ PricingOnboarded pid
       else PricingSaved <$ addTriggerEvent "closeModal" ""
+
+
+-- | The plans a project has without paying: Open Source (self-hosted only) keeps every member;
+-- Free cancels any subscription and keeps only the owner.
+data UnpaidPlan = OpenSource | Free
+
+
+startUnpaidPlan :: UnpaidPlan -> Projects.Session -> Projects.Project -> ATAuthCtx ()
+startUnpaidPlan plan sess project = do
+  envCfg <- (.config) <$> ask @AuthContext
+  case plan of
+    OpenSource -> setPlan sess project "Open Source" "" "" "" >> void (ProjectMembers.activateAllMembers project.id)
+    Free -> do
+      -- Free clears sub_id below; cancel first, or the provider keeps billing a sub nothing points at.
+      whenJustM (Projects.projectById project.id) (Settings.cancelProjectSubscription envCfg)
+      setPlan sess project "Free" "" "" ""
+      void $ ProjectMembers.deactivateNonOwnerMembers project.id
+      unless (Projects.isOnboarding project.paymentPlan || Projects.isFreeTier project.paymentPlan)
+        $ Settings.notifyPlanChange envCfg project (ET.planDowngradedEmail "was cancelled")
+
+
+-- | Record the plan change; a project leaving onboarding is announced and synced.
+setPlan :: Projects.Session -> Projects.Project -> Text -> Text -> Text -> Text -> ATAuthCtx ()
+setPlan sess project name sid fid oid = do
+  let pid = project.id
+  appCtx <- ask @AuthContext
+  void $ Projects.updateProjectPricing pid (Projects.PlanName name) (Projects.SubId sid) (Projects.SubItemId fid) (Projects.OrderId oid)
+  void $ Projects.completeOnboardingStep pid (show Pricing)
+  Projects.logAuditS pid Projects.AEPlanChanged sess $ Just $ AE.object ["plan" AE..= name]
+  when (Projects.isOnboarding project.paymentPlan) do
+    let fullName = sess.user.firstName <> " " <> sess.user.lastName
+        foundUsFrom = fromMaybe "" $ project.questions >>= (`lookupValueText` "foundUsFrom")
+    BackgroundJobs.enqueueJobs appCtx [BackgroundJobs.AnnounceNewProject sess.user.id pid fullName [foundUsFrom] foundUsFrom, BackgroundJobs.SlackConnectSync pid True, BackgroundJobs.SyncProjectContacts pid]
 
 
 processProjectPostForm :: Bool -> Valor.Valid CreateProjectForm -> Projects.ProjectId -> ATAuthCtx (RespHeaders CreateProject)
@@ -1690,7 +1775,8 @@ createProjectBody pid isAdmin cp = do
         -- Project details
         div_ [class_ "space-y-4"] do
           formField_ FieldSm def{value = cp.title, placeholder = "My Project"} "Project Name" "title" True Nothing
-          formSelectField_ FieldSm "Timezone" "timeZone" False do
+          -- The browser fills this list once, so a morph must leave it alone.
+          div_ [id_ "timeZoneField", term "hx-morph-skip-children" ""] $ formSelectField_ FieldSm "Timezone" "timeZone" False do
             option_ [value_ cp.timeZone, [__|init repeat for tz in Intl.supportedValuesOf('timeZone') make an Option from tz, tz then call my parentElement.add(it) end|]] $ toHtml cp.timeZone
           formField_ FieldSm def{inputType = "textarea", value = cp.description, placeholder = "What is this project about?", extraAttrs = [rows_ "3"]} "Description" "description" False Nothing
 
@@ -1747,7 +1833,11 @@ teamModal pid team projMembers slackChans discordChans isInTeamView = do
       -- Tagify whitelists: members by user id and by email, channels by id.
       whiteList = encodeText $ (\x -> AE.object ["name" AE..= (x.first_name <> " " <> x.last_name), "email" AE..= x.email, "value" AE..= x.userId]) <$> projMembers
       emailWhiteList = encodeText $ (\x -> AE.object ["name" AE..= x.email, "value" AE..= x.email]) <$> projMembers
-      (channelWhiteList, discordWhiteList) = (encodeText $ map channelJSON slackChans, encodeText $ map channelJSON discordChans)
+      -- Saved ids stay in the whitelist under their raw id when the provider could not list them (rate
+      -- limit, lost access, deleted channel): resolving against a list without them empties the field,
+      -- and saving the modal would then erase the team's channels.
+      withSaved saved chans = encodeText $ map channelJSON chans <> [AE.object ["name" AE..= c, "value" AE..= c] | c <- maybe [] (toList . saved) team, c `notElem` map (.channelId) chans]
+      (channelWhiteList, discordWhiteList) = (withSaved (.slack_channels) slackChans, withSaved (.discord_channels) discordChans)
       name = maybe "" (.name) team
       handle = maybe "" (.handle) team
       description = maybe "" (.description) team

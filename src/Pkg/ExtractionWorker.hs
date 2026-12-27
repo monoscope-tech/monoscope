@@ -30,9 +30,9 @@ module Pkg.ExtractionWorker (
   allQueuesDrained,
 ) where
 
-import Control.Concurrent.STM (orElse, stateTVar)
+import Control.Concurrent.STM (stateTVar)
 import Control.Concurrent.STM qualified as STM
-import Control.Concurrent.STM.TBQueue (TBQueue, isEmptyTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
+import Control.Concurrent.STM.TBQueue (TBQueue, isEmptyTBQueue, lengthTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HashSet
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime)
@@ -42,6 +42,7 @@ import Effectful (Eff, IOE, type (:>))
 import Effectful.Time qualified as Time
 import Models.Projects.Projects qualified as Projects
 import Pkg.Drain qualified as Drain
+import Pkg.Metrics qualified as Metrics
 import Pkg.SchemaLearning qualified as SchemaLearning
 import Relude
 import System.Tracing (NotInstrumented)
@@ -109,8 +110,7 @@ runCircuitBreaker (CircuitBreaker cb) action = mask \restore -> do
                 CircuitOpen _ -> unchanged
                 CircuitHalfOpen -> case completion of
                   CircuitSuccess -> (False, (generation + 1, CircuitClosed 0))
-                  CircuitFailure -> opened
-                  CircuitCancelled -> opened
+                  CircuitFailure; CircuitCancelled -> opened
 
 
 -- | Intake opens after startup and closes before draining.
@@ -129,26 +129,26 @@ data WorkerState s = WorkerState
 
 
 -- | Dequeuing acquires the single writer until its callback finishes. An item naming a project
--- ('keyOf') is refused once that project holds @share@ queued items, so one tenant filling a
--- shard cannot refuse the tenants hashed beside it.
+-- ('keyOf') is admitted while that project holds fewer items than there are free slots: alone it
+-- reaches half the queue, and however many are busy, a project holding nothing finds a slot.
 data WorkQueue a = WorkQueue
   { queue :: !(TBQueue a)
   , available :: !(STM.TMVar ())
   , keyOf :: a -> Maybe Projects.ProjectId
-  , share :: !Int
+  , capacity :: !Int
   , held :: !(TVar (HashMap Projects.ProjectId Int))
   }
 
 
--- | Half the capacity per project.
 newWorkQueue :: (a -> Maybe Projects.ProjectId) -> Natural -> IO (WorkQueue a)
-newWorkQueue keyOf capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO () <*> pure keyOf <*> pure (max 1 (fromIntegral capacity `div` 2)) <*> newTVarIO HM.empty
+newWorkQueue keyOf capacity = WorkQueue <$> newTBQueueIO capacity <*> STM.newTMVarIO () <*> pure keyOf <*> pure (fromIntegral capacity) <*> newTVarIO HM.empty
 
 
 enqueueWork :: WorkQueue a -> a -> STM Bool
 enqueueWork q item = do
-  full <- maybe (pure False) (\pid -> (>= q.share) . HM.findWithDefault 0 pid <$> readTVar q.held) (q.keyOf item)
-  if full then pure False else (True <$ writeWork q item) `orElse` pure False
+  free <- (q.capacity -) . fromIntegral <$> lengthTBQueue q.queue
+  holding <- maybe (pure 0) (\pid -> HM.findWithDefault 0 pid <$> readTVar q.held) (q.keyOf item)
+  if holding < free then True <$ writeWork q item else pure False
 
 
 writeWork :: WorkQueue a -> a -> STM ()
@@ -196,6 +196,7 @@ data ExtractionBatch s = ExtractionBatch
 data ServiceBuffer = ServiceBuffer
   { pendingSpans :: ![BufferedSpan]
   , oldestAt :: !UTCTime
+  -- ^ when its first span arrived; a sender's own timestamps would let it stay buffered for as long as they lie ahead
   , spanCount :: !Int
   }
 
@@ -244,7 +245,7 @@ initWorkerState numShards queueCapacity = do
   pure WorkerState{shards, lifecycle, droppedBatches, droppedFlushTasks}
 
 
--- | Non-blocking hand-off. Returns False if disabled, full, or the project holds its share; nothing retries a refused batch.
+-- | Non-blocking hand-off. Returns False if disabled or refused by 'enqueueWork'; nothing retries a refused batch.
 submitBatch :: WorkerState s -> ExtractionBatch s -> STM Bool
 submitBatch st batch = do
   phase <- readTVar st.lifecycle
@@ -306,20 +307,14 @@ appendBufferedSpans shard pid flushBatchSize now droppedCounter incoming = do
         stepInsert (!bufs, !acc) (svcName, bs) =
           let key = (pid, svcName)
               merged = case HM.lookup key bufs of
-                Nothing -> ServiceBuffer{pendingSpans = [bs], oldestAt = bs.timestamp, spanCount = 1}
+                Nothing -> ServiceBuffer{pendingSpans = [bs], oldestAt = now, spanCount = 1}
                 Just sb ->
-                  sb
-                    { pendingSpans = bs : sb.pendingSpans
-                    , oldestAt = min sb.oldestAt bs.timestamp
-                    , spanCount = sb.spanCount + 1
-                    }
+                  sb{pendingSpans = bs : sb.pendingSpans, spanCount = sb.spanCount + 1}
            in if merged.spanCount >= flushBatchSize
                 then (HM.delete key bufs, (svcName, merged) : acc)
                 else (HM.insert key merged bufs, acc)
      in (buffers1, flushAcc)
-  for_ toFlush \(svcName, sb) -> do
-    ok <- enqueueFlush (enqueueWork shard.drainFlushQ) pid svcName sb now
-    unless ok $ atomicModifyIORef' droppedCounter \n -> (n + 1, ())
+  for_ toFlush \(svcName, sb) -> enqueueFlush droppedCounter (enqueueWork shard.drainFlushQ) pid svcName sb now
 
 
 -- | Evict every buffer matching `p` across all shards into their drainFlushQ.
@@ -328,9 +323,7 @@ flushBuffersWhere st admit p now =
   V.forM_ st.shards \shard -> do
     evicted <- atomicModifyIORef' shard.drainBuffers \bufs ->
       let hit = HM.filter p bufs in (HM.difference bufs hit, hit)
-    for_ (HM.toList evicted) \((pid, svcName), sb) -> do
-      ok <- enqueueFlush (admit shard.drainFlushQ) pid svcName sb now
-      unless ok $ atomicModifyIORef' st.droppedFlushTasks \n -> (n + 1, ())
+    for_ (HM.toList evicted) \((pid, svcName), sb) -> enqueueFlush st.droppedFlushTasks (admit shard.drainFlushQ) pid svcName sb now
 
 
 -- | Evict buffers older than `maxAgeSecs` into drainFlushQ.
@@ -339,31 +332,16 @@ collectAgedFlushes st maxAgeSecs now =
   flushBuffersWhere st enqueueWork (\sb -> diffUTCTime now sb.oldestAt >= fromIntegral @Int @NominalDiffTime maxAgeSecs) now
 
 
--- | Force-flush largest buffers until total spans are under `maxSpans`.
+-- | Evict the largest buffers until total spans are within `maxSpans`, whether or not their flush is admitted.
 enforceBufferBound :: WorkerState s -> Int -> UTCTime -> IO ()
-enforceBufferBound st maxSpans now = go
-  where
-    go = do
-      candidates <-
-        concat <$> V.forM st.shards \shard -> do
-          bufs <- readIORef shard.drainBuffers
-          pure [(shard, k, sb) | (k, sb) <- HM.toList bufs]
-      let totalSpans = sum [sb.spanCount | (_, _, sb) <- candidates]
-      when (totalSpans > maxSpans)
-        $ for_ (viaNonEmpty Relude.last $ sortOn (\(_, _, sb) -> sb.spanCount) candidates) \(shard, (pid, svcName), _) -> do
-          evicted <- atomicModifyIORef' shard.drainBuffers \bufs ->
-            let key = (pid, svcName)
-             in case HM.lookup key bufs of
-                  Nothing -> (bufs, Nothing)
-                  Just sb -> (HM.delete key bufs, Just sb)
-          for_ evicted \sb -> do
-            ok <- enqueueFlush (enqueueWork shard.drainFlushQ) pid svcName sb now
-            if ok
-              then go
-              else do
-                -- Put buffer back since the flush queue is full.
-                atomicModifyIORef' shard.drainBuffers \bufs -> (HM.insert (pid, svcName) sb bufs, ())
-                atomicModifyIORef' st.droppedFlushTasks \n -> (n + 1, ())
+enforceBufferBound st maxSpans now = do
+  buffers <- foldMapM (\shard -> map (shard,) . HM.toList <$> readIORef shard.drainBuffers) st.shards
+  let size (_, (_, sb)) = sb.spanCount
+      largestFirst = sortOn (Down . size) buffers
+      excess = scanl (-) (sum (map size buffers) - maxSpans) (map size largestFirst)
+  for_ (takeWhile ((> 0) . fst) $ zip excess largestFirst) \(_, (shard, (key@(pid, svcName), _))) -> do
+    evicted <- atomicModifyIORef' shard.drainBuffers \bufs -> (HM.delete key bufs, HM.lookup key bufs)
+    for_ evicted \sb -> enqueueFlush st.droppedFlushTasks (enqueueWork shard.drainFlushQ) pid svcName sb now
 
 
 -- | LRU eviction: remove drainTrees entries stale > 1 hour or exceeding cap.
@@ -388,9 +366,13 @@ forceFlushAllBuffers :: WorkerState s -> UTCTime -> IO ()
 forceFlushAllBuffers st = flushBuffersWhere st (\queue task -> True <$ writeWork queue task) (const True)
 
 
--- | Enqueue a buffer with the caller's backpressure policy.
-enqueueFlush :: (DrainFlushTask -> STM Bool) -> Projects.ProjectId -> Text -> ServiceBuffer -> UTCTime -> NotInstrumented (IO Bool)
-enqueueFlush send pid svcName sb now = atomically $ send DrainFlushTask{projectId = pid, serviceName = svcName, spans = reverse sb.pendingSpans, flushedAt = now}
+-- | Enqueue a buffer with the caller's backpressure policy. A refused one is counted: its spans are stored, but
+-- never tagged with a pattern.
+enqueueFlush :: IORef Int -> (DrainFlushTask -> STM Bool) -> Projects.ProjectId -> Text -> ServiceBuffer -> UTCTime -> NotInstrumented (IO ())
+enqueueFlush dropped send pid svcName sb now =
+  unlessM (atomically $ send DrainFlushTask{projectId = pid, serviceName = svcName, spans = reverse sb.pendingSpans, flushedAt = now}) do
+    Metrics.count Metrics.drainFlushesDropped 1 []
+    atomicModifyIORef' dropped \n -> (n + 1, ())
 
 
 -- | Every queue is empty and every claimed callback has finished.

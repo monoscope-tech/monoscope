@@ -10,7 +10,7 @@
 -- sides — the stripping, and the renderer's reaction to it.
 module Pkg.WidgetLazySpec (spec) where
 
-import Control.Lens ((&), (.~), (?~))
+import Control.Lens ((.~), (?~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Default (def)

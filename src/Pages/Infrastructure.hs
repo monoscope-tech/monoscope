@@ -36,8 +36,8 @@ import Models.Ids qualified as Projects
 import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.Containers (ContainerRow (..), Runtime (..), Scope (..), cpuPctOfLimit, memPctOfLimit, ratio, runtimeOf)
 import Pages.BodyWrapper (PageCtx (..), mkPageCtx, navTabAttrs)
-import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), RefreshingDeferred (..), callout_, detailSection_, emptyState_, entityDrawer_, entityHeader_, factGrid_, metaChip_, pivotLinks_, tableSkeleton_, timeRefreshListener_, tonePill_, withDeferredBody)
-import Pages.Containers (infraSnapshot, infrastructureBW, matchesAny, matchesFilter, mkWindow, pctText, utilizationClass, windowed)
+import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), RefreshingDeferred (..), callout_, detailSection_, emptyState_, entityDrawer_, entityHeader_, factGrid_, metaChip_, pivotLinks_, tableSkeleton_, timeRefreshListener_, tonePill_)
+import Pages.Containers (infraSnapshot, infrastructureBW, matchesAny, matchesFilter, mkWindow, pctText, snapshotBody, utilizationClass, windowed)
 import Pages.Containers qualified as Containers
 import Pages.LogExplorer.Log qualified as Log
 import Pkg.Components.Table (Features (..), SelectControl (..), Table (..), TableTabs (..), ZeroState (..), col, countedFilter, facetActions, facetsConfig, headerHint_, inventoryTable, selectControl_, sidebar_, withAttrs, withColHeaderExtra)
@@ -166,9 +166,9 @@ hostsGetH pid providerM regionM osM integrationM groupM fromParam toParam sinceP
   let filters = HostFilters providerM regionM osM integrationM
       grouping = parseParam GroupNone hostGroupParam groupM
       url = windowed window ((urls.traces pid).hostsGetH providerM regionM osM integrationM groupM) (Just "1")
-  body <- withDeferredBody deferredM "hostsContainer" url (tableSkeleton_ 8) do
-    allHosts <- hostsFromRows <$> infraSnapshot pid window
-    pure $ hostsTable pid window url filters grouping (applyHostFilters filters allHosts) allHosts
+  body <- snapshotBody pid window deferredM "hostsContainer" url (tableSkeleton_ 8) \snapshot ->
+    let allHosts = hostsFromRows snapshot
+     in hostsTable pid window url filters grouping (applyHostFilters filters allHosts) allHosts
   addRespHeaders $ HostsPage $ PageCtx (infrastructureBW pid "Hosts" window bw) body
 
 
@@ -389,10 +389,10 @@ imagesGetH pid runtimeM registryM fromParam toParam sinceParam deferredM = do
   (_, _, bw) <- mkPageCtx pid
   window <- mkWindow fromParam toParam sinceParam
   let url = windowed window ((urls.traces pid).imagesGetH runtimeM registryM) (Just "1")
-  body <- withDeferredBody deferredM "imagesContainer" url (tableSkeleton_ 8) do
-    allImages <- imagesFromRows <$> infraSnapshot pid window
-    let images = V.filter (\image -> matchesAny runtimeM (map Containers.runtimeLabel image.runtimes) && matchesFilter registryM (Just image.registry)) allImages
-    pure $ imagesTable pid window url runtimeM registryM images allImages
+  body <- snapshotBody pid window deferredM "imagesContainer" url (tableSkeleton_ 8) \snapshot ->
+    let allImages = imagesFromRows snapshot
+        images = V.filter (\image -> matchesAny runtimeM (map Containers.runtimeLabel image.runtimes) && matchesFilter registryM (Just image.registry)) allImages
+     in imagesTable pid window url runtimeM registryM images allImages
   addRespHeaders $ ImagesPage $ PageCtx (infrastructureBW pid "Images" window bw) body
 
 
@@ -557,11 +557,10 @@ kubernetesGetH pid resourceM clusterM namespaceM statusM fromParam toParam since
   window <- mkWindow fromParam toParam sinceParam
   let resource = parseParam KubePods display resourceM
       url = windowed window ((urls.traces pid).kubernetesGetH resourceM clusterM namespaceM statusM) (Just "1")
-  body <- withDeferredBody deferredM "kubernetesContainer" url (tableSkeleton_ 8) do
-    snapshot <- infraSnapshot pid window
+  body <- snapshotBody pid window deferredM "kubernetesContainer" url (tableSkeleton_ 8) \snapshot ->
     let allRows = kubeRowsFromRows resource snapshot
         rows = V.filter (\row -> matchesFilter clusterM row.cluster && matchesFilter statusM (Just $ kubeStatusLabel row.status)) $ kubeRowsFromRows resource $ V.filter (matchesFilter namespaceM . (.namespace)) snapshot
-    pure $ kubernetesTable pid window url resource clusterM namespaceM statusM rows allRows
+     in kubernetesTable pid window url resource clusterM namespaceM statusM rows allRows
   addRespHeaders $ KubernetesPage $ PageCtx (infrastructureBW pid "Kubernetes" window bw) body
 
 
@@ -698,13 +697,13 @@ hostMapGetH pid fillM groupM providerM regionM osM fromParam toParam sinceParam 
   let filters = HostFilters providerM regionM osM Nothing
       grouping = parseParam GroupNone hostGroupParam groupM
       url = windowed window ((urls.traces pid).hostMapGetH fillM groupM providerM regionM osM) (Just "1")
-  body <- withDeferredBody deferredM "hostMapContainer" url hostMapSkeleton_ do
-    allHosts <- hostsFromRows <$> infraSnapshot pid window
-    let groups = groupRows (Just . hostGroupLabel grouping) $ applyHostFilters filters allHosts
+  body <- snapshotBody pid window deferredM "hostMapContainer" url hostMapSkeleton_ \snapshot ->
+    let allHosts = hostsFromRows snapshot
+        groups = groupRows (Just . hostGroupLabel grouping) $ applyHostFilters filters allHosts
         -- Unpicked, the map colours by whichever signal the most hosts report: kubelet-only nodes have no CPU percentage.
         coverage f = V.length $ V.filter (isJust . fillValue f) allHosts
         bestFill = head $ NE.sortWith (Down . coverage) (FillCPU :| [FillMemory, FillStorage])
-    pure HostMapData{pid, window, fill = parseParam bestFill display fillM, grouping, filters, allHosts, groups}
+     in HostMapData{pid, window, fill = parseParam bestFill display fillM, grouping, filters, allHosts, groups}
   addRespHeaders $ HostMapPage $ PageCtx (infrastructureBW pid "Host Map" window bw) body
   where
     hostMapSkeleton_ = div_ [class_ "flex min-h-full flex-col bg-bgBase", role_ "status", Aria.label_ "Loading host map"] do

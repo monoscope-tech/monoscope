@@ -36,6 +36,7 @@ import Pkg.AI qualified as AI
 import Pkg.EmailTemplates (ReportItem (..))
 import Pkg.Mail qualified as Mail
 import Pkg.TestUtils
+import Pkg.Tickets qualified as Tickets
 import Servant (getResponse)
 import System.Config qualified as Config
 import System.Types (ATBackgroundCtx, Done (..))
@@ -92,7 +93,7 @@ spec = around withTestResources do
     -- Viewers change nothing; editors cannot delete; deletion is admin-only, and an explicit
     -- role binds sudo users too (sudo only stands in for a missing membership).
     setRole tr testPid PView
-    traverse (httpStatus tr) [void $ Pages.createProjectPostH testPid (form "Forbidden"), void $ Pages.updateNotificationsChannel testPid (Pages.NotifListForm [] [] [] [] Nothing), void $ Pages.deleteProjectGetH testPid, void $ Pages.pagerdutyConnectH testPid (Pages.PagerdutyConnectForm "viewer-key-0123456789abcdef"), void $ Pages.pagerdutyDisconnectH testPid, void $ Pages.slackDisconnectH testPid] `shouldReturn` [403, 403, 403, 403, 403, 403]
+    traverse (httpStatus tr) [void $ Pages.createProjectPostH testPid (form "Forbidden"), void $ Pages.updateNotificationsChannel testPid (Pages.NotifListForm [] [] [] [] Nothing), void $ Pages.deleteProjectGetH testPid, void $ Pages.pagerdutyConnectH testPid (Pages.PagerdutyConnectForm "viewer-key-0123456789abcdef"), void $ Pages.pagerdutyDisconnectH testPid, void $ Pages.slackDisconnectH testPid, void $ Pages.trackerConnectH testPid (pure $ Left Tickets.NoTracker), void $ Pages.trackerDisconnectH testPid] `shouldReturn` replicate 8 403
     setRole tr testPid PEdit
     traverse (httpStatus tr) [void $ Pages.deleteProjectGetH testPid, void $ Pages.manageSubGetH testPid, void $ Pages.manageTeamBulkActionH testPid "delete" (Pages.TBulkActionForm []) Nothing] `shouldReturn` [403, 403, 403]
     setRole tr ownPid PView
@@ -246,10 +247,15 @@ spec = around withTestResources do
     -- unchecked and alerts posted to them with the operator's bot token, reaching any guild it is in.
     let discordTeam ids = team{Pages.teamHandle = "discord-team", Pages.discordChannels = ids}
         saveDiscordTeam ids = call tr (Pages.manageTeamPostH testPid (discordTeam ids) Nothing)
-    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.ForeignDiscordChannels ["1111"])
+    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.DiscordChannels $ Integrations.ForeignDiscordChannels $ one "1111")
     dbExec tr [sql|INSERT INTO apis.discord (project_id, guild_id) VALUES (?, 'G_TEAM_GUILD')|] (Only testPid)
-    traverse saveDiscordTeam [["1111", "2222"], ["1111"]] `shouldReturn` [Left (Pages.ForeignDiscordChannels ["2222"]), Right (Pages.TeamCreated testPid)]
+    traverse saveDiscordTeam [["1111", "2222"], ["1111"]] `shouldReturn` [Left (Pages.DiscordChannels $ Integrations.ForeignDiscordChannels $ one "2222"), Right (Pages.TeamCreated testPid)]
     (toBaseServantResponse tr (ApiH.apiTeamCreate testPid $ ApiT.TeamInput "api" "api-discord" Nothing Nothing Nothing Nothing (Just ["2222"]) Nothing Nothing) >>= evaluateWHNF_) `shouldThrow` anyException
+    -- teamModal_discordRateLimited_keepsSavedChannels: with Discord's list unavailable the resolved field
+    -- rendered empty, so saving the modal erased the team's channels; an unconfirmable save is refused.
+    dbExec tr [sql|UPDATE apis.discord SET guild_id = 'G_RATE_LIMITED' WHERE project_id = ?|] (Only testPid)
+    renderT <$> call tr (Pages.teamGetH testPid "discord-team" Nothing) >>= (`shouldContainAll` ["&quot;name&quot;:&quot;1111&quot;,&quot;value&quot;:&quot;1111&quot;"])
+    saveDiscordTeam ["1111"] `shouldReturn` Left (Pages.DiscordChannels Integrations.DiscordUnverifiable)
 
     -- `INSERT … ON CONFLICT DO NOTHING RETURNING id` returns no row for an existing email, and
     -- the invite handler `error`ed on that: two people inviting one new address was a 500.

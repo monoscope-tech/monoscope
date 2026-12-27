@@ -283,7 +283,7 @@ logQueryBox_ config = do
         -- Explorer-only: the widget editor has no timeline, and its Monitors tab owns alerts.
         whenNothing_ config.targetWidgetPreview $ div_ [class_ "flex shrink-0 items-center justify-end gap-3 whitespace-nowrap max-md:w-full"] do
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong"] do
-            uiToggle_ [class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init if window.innerWidth < 768 set my.checked to true|]]
+            uiToggle_ [class_ "checkbox checkbox-sm rounded-sm toggle-chart", [__|init immediately if window.innerWidth < 768 set my.checked to true|]]
             span_ "Hide timeline"
           label_ [class_ "flex min-h-8 cursor-pointer items-center gap-1.5 text-xs text-textWeak hover:text-textStrong group-has-[#viz-patterns:checked]/pg:hidden group-has-[#viz-sessions:checked]/pg:hidden"] do
             uiToggle_
@@ -310,9 +310,10 @@ logQueryBox_ config = do
 
     -- Editable stand-in while the query-editor chunk loads. The component adopts
     -- its text, selection and focus when it upgrades, so early keystrokes are retained.
+    -- It grows with its text: one line tall, a long query pushed the page down as the editor arrived.
     queryEditorSkeleton_ =
       textarea_
-        [ class_ "w-full min-w-0 text-sm font-mono leading-5 bg-transparent resize-none py-1 outline-none no-focus-ring placeholder:opacity-60"
+        [ class_ "w-full min-w-0 field-sizing-content text-sm font-mono leading-5 bg-transparent resize-none py-1 outline-none no-focus-ring placeholder:opacity-60"
         , term "data-query-input" ""
         , Aria.label_ "Query"
         , rows_ "1"

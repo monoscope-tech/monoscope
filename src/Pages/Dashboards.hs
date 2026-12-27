@@ -121,7 +121,7 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
-import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTitle)
+import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, create, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTags, updateTitle, withCurrentTags)
 import Models.Projects.Dashboards (dashTitle)
 import Models.Projects.Dashboards qualified as Dashboards
 import Models.Projects.GitSync qualified as GitSync
@@ -145,7 +145,7 @@ import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), assetUrl)
 import Pkg.Metrics qualified as Metrics
-import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, binDensityFor, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
+import Pkg.Parser (QueryComponents (..), SqlQueryCfg (..), TemplateLang (..), applyScopedQuery, audienceFilters, audienceKql, browserKql, constantToKQLList, constantToSQLList, defSqlQueryCfg, fillQueryTemplate, kqlConstants, mkScopedQuery, pickedVar, queryASTToComponents, replacePlaceholders, variablePresetsKQL)
 import Pkg.Parser.Expr (sqlStringLit)
 import Pkg.Parser.Stats (parseQueryDiagnosed, queryErrorText)
 import Pkg.SchemaLearning qualified as SchemaLearning
@@ -180,7 +180,7 @@ apiDashboardData pid did tabM widgetM sinceM fromM toM allParams = do
   now <- Time.currentTime
   let timeParams = (sinceM, fromM, toM)
       allTabs = fold dash.tabs
-  (dash', params) <- resolveDashboardParams pid now timeParams allParams dash
+  (dash', params) <- resolveDashboardParams Nothing pid now timeParams allParams dash
   -- No `tabs:` key means the widgets live at the top level; with tabs, an
   -- unknown --tab is a 404 rather than a silently empty render.
   (tabName, tabWidgets) <- case (allTabs, tabM) of
@@ -398,26 +398,32 @@ instance ToHtml SavedViews where
 
 dashboardViewPostH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardViewForm -> ATAuthCtx (ActionResult InvalidViewName SavedViews)
 dashboardViewPostH pid did form = act do
-  _ <- Projects.sessionAndProject pid
   let name = T.strip form.name
   if T.null name || T.length name > 100
     then pure $ Left InvalidViewName
-    else Right <$> savedViewH pid did form.params \_ dash -> Dashboards.setSavedView pid did name $ Just $ variableValues dash form.params
+    else Right <$> savedViewH pid did form.params (ChangeViews \dash -> Dashboards.setSavedView pid did name $ Just $ variableValues dash form.params)
 
 
 dashboardViewDeleteH :: Projects.ProjectId -> Dashboards.DashboardId -> Text -> [(Text, Maybe Text)] -> ATAuthCtx (RespHeaders SavedViews)
-dashboardViewDeleteH pid did name params = addRespHeaders =<< savedViewH pid did params \_ _ -> Dashboards.setSavedView pid did name Nothing
+dashboardViewDeleteH pid did name params = addRespHeaders =<< savedViewH pid did params (ChangeViews \_ -> Dashboards.setSavedView pid did name Nothing)
 
 
 dashboardViewsGetH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> ATAuthCtx (RespHeaders SavedViews)
-dashboardViewsGetH pid did params = addRespHeaders =<< savedViewH pid did params \vm _ -> pure $ Just vm.savedViews
+dashboardViewsGetH pid did params = addRespHeaders =<< savedViewH pid did params ListViews
 
 
-savedViewH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> (Dashboards.DashboardVM -> Dashboards.Dashboard -> ATAuthCtx (Maybe (V.Vector Dashboards.DashboardView))) -> ATAuthCtx SavedViews
-savedViewH pid did params change = do
-  _ <- Projects.sessionAndProject pid
+-- | Listing is part of reading the page; changing views is shared state, so only an editor member writes it.
+data ViewsAccess = ListViews | ChangeViews (Dashboards.Dashboard -> ATAuthCtx (Maybe (V.Vector Dashboards.DashboardView)))
+
+
+savedViewH :: Projects.ProjectId -> Dashboards.DashboardId -> [(Text, Maybe Text)] -> ViewsAccess -> ATAuthCtx SavedViews
+savedViewH pid did params access = do
+  let (authorize, viewsAfter) = case access of
+        ListViews -> (void $ Projects.sessionAndProject pid, \vm _ -> pure $ Just vm.savedViews)
+        ChangeViews change -> (void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid, const change)
+  authorize
   (vm, dash) <- getDashAndVM pid did Nothing
-  savedViews <- change vm dash `whenNothingM` throwError err404{errBody = "Dashboard with ID not found. ID:" <> encodeUtf8 did.toText}
+  savedViews <- viewsAfter vm dash `whenNothingM` throwError err404{errBody = "Dashboard with ID not found. ID:" <> encodeUtf8 did.toText}
   pure $ SavedViews pid did dash vm{Dashboards.savedViews = savedViews} params
 
 
@@ -474,17 +480,21 @@ dashboardPage_ pid dashId dash dashVM allParams = do
       renderTab = renderTabSlug >>= findTabBySlug allTabs <&> snd
   let readOnly = dash.readOnly == Just True
   unless readOnly
-    $ actionPickerModal_ "pageTitleModalId" "Rename dashboard" [hxPatch_ (urls.dashboardRenamePatch pid dashId), hxSwap_ "innerHTML", hxTarget_ "#pageTitleText"]
+    $ actionPickerModal_ "pageTitleModalId" "Edit details" [hxPatch_ (urls.dashboardRenamePatch pid dashId), hxSwap_ "innerHTML", hxTarget_ "#pageTitleText"]
     $ div_ [class_ "flex flex-col gap-3 p-3"] do
       actionPickerField_ "Dashboard title" "title" "Insert new title" (dashTitle dashVM.title) [autofocus_]
       actionPickerField_ "Folder" "fileDir" "reports/" (folderFromPath dashVM.filePath) []
+      actionPickerField_ "Tags" "tags" "rum, checkout" (T.intercalate ", " $ V.toList dashVM.tags) [Aria.describedby_ "dashboard-tags-help"]
+      p_ [id_ "dashboard-tags-help", class_ "text-xs text-textWeak text-pretty"] do
+        "Separate tags with commas. These also highlight a product in the menu: "
+        toHtml $ T.intercalate ", " (map fst dashboardSectionTags) <> "."
 
   when (isJust dash.tabs && not readOnly)
     $ actionPickerModal_ "tabRenameModalId" "Rename tab" [hxPatch_ (urls.dashboardTabRenamePatch pid dashId (fromMaybe "" activeTabSlug)), hxSwap_ "none"]
     $ div_ [class_ "p-3"]
     $ actionPickerField_ "Tab name" "newName" "Enter tab name" (maybe "" ((.name) . snd) activeTabInfo) [autofocus_]
 
-  when (isJust dash.variables || isJust dash.tabs) $ div_ [class_ "flex bg-bgRaised backdrop-blur-xs max-md:px-2 px-4 py-1 max-md:py-0.5 gap-4 max-md:gap-2 items-center flex-wrap md:flex-nowrap sticky top-0 z-10"] do
+  when (isJust dash.variables || isJust dash.tabs) $ div_ [class_ "flex bg-bgRaised backdrop-blur-xs max-md:px-2 px-4 py-1 md:min-h-[49px] max-md:py-0.5 gap-4 max-md:gap-2 items-center flex-wrap md:flex-nowrap sticky top-0 z-10"] do
     -- Tabs section (on the left) - now using htmx for lazy loading
     whenJust dash.tabs \tabs -> dashboardTabStrip_ pid dashId activeTabIdx (fold dash.variables) tabs allParams []
 
@@ -519,8 +529,8 @@ dashboardPage_ pid dashId dash dashVM allParams = do
               -- the variable interpolated to '' and reported "no data in the selected
               -- time range" — a lie about the data rather than a prompt — and dismissing
               -- the modal left that as the whole page.
-              maybe (widgetCanvas_ pid ("tab-panel-" <> dashIdText <> "-" <> show activeTabIdx) activeTab.widgets) (variablePickerModal_ pid dashId renderTabSlug allParams) $ findVarToPrompt renderTab (fold dash.variables)
-        Nothing -> maybe (widgetCanvas_ pid "dashboard-canvas" (dash :: Dashboards.Dashboard).widgets) (variablePickerModal_ pid dashId activeTabSlug allParams) $ findVarToPrompt Nothing (fold dash.variables)
+              maybe (widgetCanvas_ pid dashId (Just (activeTabIdx, activeTab.slug)) activeTab.widgets) (variablePickerModal_ pid dashId renderTabSlug allParams) $ findVarToPrompt renderTab (fold dash.variables)
+        Nothing -> maybe (widgetCanvas_ pid dashId Nothing (dash :: Dashboards.Dashboard).widgets) (variablePickerModal_ pid dashId activeTabSlug allParams) $ findVarToPrompt Nothing (fold dash.variables)
 
     -- Hidden form for widget order PATCH via HTMX (tab slug hardcoded in URL)
     unless readOnly $ widgetOrderTriggerForm_ widgetOrderUrl
@@ -569,14 +579,13 @@ queryRowsToText = map (map valueToText . V.toList) . V.toList
       v -> encodeText v
 
 
--- Process a single dashboard variable recursively.
-processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
-processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
+-- | Resolve one variable. @asked@ says the page itself may have to offer its options.
+processVariable :: WidgetData es => Bool -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
+processVariable asked pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
-      paramsMap = Map.fromList allParams
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
-      variable = variable'{Dashboards.value = maybe variable'.value nonEmptyT $ Map.lookup ("var-" <> variable'.key) paramsMap}
+      variable = variable'{Dashboards.value = maybe variable'.value (const $ pickedVar allParams variable'.key) $ lookup ("var-" <> variable'.key) allParams}
       template = (.statement) <$> variableBase.sql
       withTemplateStatement v = v & #sql .~ variableBase.sql & #query .~ variableBase.query & #sqlSig .~ (Widget.sqlSignature secret pid allParams def{Widget.sql = template, Widget.dbSource = (.source) <$> variableBase.sql} <$ template)
 
@@ -600,13 +609,15 @@ processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
     -- DISTINCT scan at render time. The client fetches the whitelist on demand
     -- (dropdown open / update-query) via /chart_data, keeping the scoped query
     -- off the page's critical path.
-    _ | isJust variable.dependsOn -> pure variable
+    -- So is any list this render has no use for: it needs one only to ask for a value, or to
+    -- label the picked one. A month of Product's page lists held its page back for seconds.
+    _ | isJust variable.dependsOn || (not asked && all T.null variable.value) -> pure variable
     _ -> case variable._vType of
       Dashboards.VTQuery | Just sqlQuery <- variable.sql -> do
         -- SECURITY: Use secured query execution with project_id filtering
         -- Budgeted for the same reason as the facet/dependent short-circuits above:
         -- an option list is never worth blocking the shell on.
-        withRenderBudget ("variable:" <> variable.key) variable
+        withRenderBudget renderQueryBudgetMicros ("variable:" <> variable.key) variable
           $ LogQueries.executeSecuredQuery pid sqlQuery 1000
           <&> \case
             Right queryResults -> variable{Dashboards.options = Just $ queryRowsToText queryResults}
@@ -691,13 +702,19 @@ variablePickerModal_ pid dashId activeTabSlug allParams var = do
 --
 -- This is per query, and render runs three sequential phases (constants, then
 -- variables, then widgets), each internally concurrent — so a total TF stall bounds
--- the shell at ~3x this, not 1x. Healthy TF is unaffected: these queries return in
+-- the shell at ~2x this plus 'widgetPrefillBudgetMicros', not 1x. Healthy TF is unaffected: these queries return in
 -- milliseconds and the timeout never fires.
 renderQueryBudgetMicros :: Int
 renderQueryBudgetMicros = 4_000_000
 
 
--- | Run a render-time query under 'renderQueryBudgetMicros', falling back to
+-- | A tile can load itself, so it gets less: on 30 days six demo dashboards stayed blank for the
+-- whole four seconds, only to have the tiles fetch their own data after all.
+widgetPrefillBudgetMicros :: Int
+widgetPrefillBudgetMicros = 1_000_000
+
+
+-- | Run a render-time query under @budget@ microseconds, falling back to
 -- @fallback@ when the budget is blown.
 --
 -- Every caller's fallback leaves the widget/variable/constant in its *un-prefilled*
@@ -709,9 +726,9 @@ renderQueryBudgetMicros = 4_000_000
 --
 -- Abandoning the query is safe: resource-pool destroys a connection whose borrower
 -- died, so we drop the connection rather than return a half-read one to the pool.
-withRenderBudget :: (IOE :> es, Log :> es) => Text -> a -> Eff es a -> Eff es a
-withRenderBudget label fallback action =
-  UnliftIO.timeout renderQueryBudgetMicros action >>= \case
+withRenderBudget :: (IOE :> es, Log :> es) => Int -> Text -> a -> Eff es a -> Eff es a
+withRenderBudget budget label fallback action =
+  UnliftIO.timeout budget action >>= \case
     Just a -> pure a
     Nothing ->
       Log.logWarn "Dashboard render query exceeded budget; degrading to client-side fetch" label $> fallback
@@ -770,13 +787,14 @@ authorizeClientSql pid params w = when (isJust $ nonEmptyT w.sql <|> nonEmptyT w
 
 
 -- | A client-sent widget, once 'authorizeClientSql' passes it and every widget nested in it.
--- @html@ and @dataset@ are only ever the server's own (a render, a query result): html is
--- emitted raw, and a signed dataset reached widget.png's renderer as trusted options. Both
--- are dropped at every depth.
+-- @html@, @dataset@ and @awaitingInput@ are only ever the server's own (a render, a query result,
+-- 'markAwaiting'): html is emitted raw, a signed dataset reached widget.png's renderer as trusted
+-- options, and a client's awaiting flag would render a picker prompt nothing resolves. All are
+-- dropped at every depth.
 authorizeClientWidget :: Projects.ProjectId -> [(Text, Maybe Text)] -> Widget.Widget -> ATAuthCtx Widget.Widget
 authorizeClientWidget pid params w = do
   traverse_ (authorizeClientSql pid params) $ universeOf (#children . _Just . folded) w
-  pure $ transformOf (#children . _Just . traverse) ((#html .~ Nothing) . (#dataset .~ Nothing)) w
+  pure $ transformOf (#children . _Just . traverse) ((#html .~ Nothing) . (#dataset .~ Nothing) . (#awaitingInput .~ Nothing)) w
 
 
 -- | Stored SQL is signed for every reader on render ('processWidget', 'processVariable'), so a
@@ -825,7 +843,7 @@ processWidget prefill pid now timeRange allParams widgetBase = do
           -- Label by id, not title: untitled widgets would all log the same string.
           | widget.eager == Just True
           , prefill == PrefillWidgets ->
-              withRenderBudget ("widget:" <> maybeToMonoid widget.id) (lazyWidget widget)
+              withRenderBudget widgetPrefillBudgetMicros ("widget:" <> maybeToMonoid widget.id) (lazyWidget widget)
                 $ processEagerWidget pid now timeRange allParams widget
           | widget.eager == Just True -> pure $ lazyWidget widget
           | otherwise -> pure widget
@@ -861,7 +879,7 @@ widgetMetrics :: WidgetData es => Projects.ProjectId -> (Maybe Text, Maybe Text,
 widgetMetrics pid pageRange allParams widget =
   -- Bin at the density the widget renders at, so a server-prefilled chart and the
   -- browser's later /chart_data refetch agree on bucket width (and on cache key).
-  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ binDensityFor $ Just $ Widget.mapWidgetTypeToChartType widget.wType) allParams
+  Charts.queryMetrics widget.dbSource (Just dataType) (Just pid) query sql sinceStr fromDStr toDStr Nothing (Just $ Widget.widgetBinDensity widget.wType) allParams
   where
     (sinceStr, fromDStr, toDStr) = ownWindow widget pageRange
     (shapedQuery, dataType) = Widget.chartQuery widget
@@ -879,8 +897,7 @@ processEagerWidget pid now pageRange allParams widget = case widget.wType of
       & #html
         ?~ renderText
           (div_ [class_ "flex flex-col gap-3 h-full w-full overflow-hidden"] $ forM_ issues $ IssuesPage.issueCardCompact_ pid now)
-  Widget.WTTable -> tableWidget
-  Widget.WTTopList -> tableWidget
+  Widget.WTTable; Widget.WTTopList -> tableWidget
   Widget.WTServiceMap -> do
     let (fromM, toM, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
         endpointM = join $ lookup "var-endpointHash" allParams
@@ -904,7 +921,7 @@ processEagerWidget pid now pageRange allParams widget = case widget.wType of
     tableWidget = do
       let (query, sql) = Widget.tableQuery widget (join $ lookup "table-sort" allParams)
       tableData <- Charts.queryMetrics widget.dbSource (Just Charts.DTText) (Just pid) query sql sinceStr fromDStr toDStr Nothing Nothing allParams
-      pure $ widget & #html ?~ renderText (Widget.renderTableWithDataAndParams widget tableData.headers tableData.dataText allParams)
+      pure $ widget & #html ?~ renderText (maybe (Widget.renderTableWithDataAndParams widget tableData.headers tableData.dataText allParams) (Widget.tableError_ widget) tableData.error)
 
 
 -- | 'WidgetAdded' carries the dashboard it landed on (title, url), so the toast can name and open it.
@@ -964,6 +981,8 @@ dashboardWidgetPutH pid dashId widgetIdM tabSlugM widget = act do
                 }
         pure $ updated <$ guard (synced updated /= synced monitor)
     pure do
+      -- A monitor runs and notifies through operator accounts, which the demo guest never drives.
+      when (isJust monitorUpdateM) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
       -- The render-time tab slug comes back in the posted JSON; it must not be persisted.
       _ <- updateSchema ed (updateDashboardWidgets dash tabSlugM' normalizedWidgetIdM widgetUpdated{Widget._tabSlug = Nothing}) Nothing
       syncDashboardAndQueuePush pid dashId
@@ -1028,10 +1047,21 @@ dashboardWidgetReorderPatchH pid dashId tabSlugM widgetOrder = act do
       -- Safety: if patch has IDs but none match existing widgets, it's a stale/race request — skip
       when (null oldWidgets || Map.null widgetOrder || not (null reorderedWidgets)) do
         -- Delete alerts for removed widgets first (before updating dashboard to avoid orphaned monitors)
-        unless (null deletedWidgetIds) $ void $ Monitors.deleteMonitorsByWidgetIds pid (Just dashId) deletedWidgetIds
+        unless (null deletedWidgetIds) do
+          void $ monitorsNeedingMember pid \m -> m.dashboardId == Just dashId && any (`elem` deletedWidgetIds) m.widgetId
+          void $ Monitors.deleteMonitorsByWidgetIds pid (Just dashId) deletedWidgetIds
         _ <- updateSchema ed (overDashWidgets tabSlugM (const reorderedWidgets) dash) Nothing
         syncDashboardAndQueuePush pid dashId
       pure LayoutSaved
+
+
+-- | The project's monitors an edit would change or delete. Any at all takes a real member: the demo
+-- guest edits dashboards, never the monitors on them.
+monitorsNeedingMember :: Projects.ProjectId -> (Monitors.QueryMonitor -> Bool) -> ATAuthCtx [Monitors.QueryMonitor]
+monitorsNeedingMember pid affected = do
+  monitors <- filter affected <$> Monitors.queryMonitorsAll pid
+  unless (null monitors) $ void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+  pure monitors
 
 
 data LayoutSaved = LayoutSaved
@@ -1083,11 +1113,11 @@ loadDashWithAccess pid dashId fileM = do
   manager <- (.scrapeManager) <$> ask @AuthContext
   Dashboards.getDashboardByProjectId pid dashId >>= traverse \dashVM -> do
     dash <- maybe (pure $ fromMaybe def (loadDashboardFromVM (templateList templates) dashVM)) (Dashboards.readDashboardEndpoint manager) fileM
-    pure (editableIn templates dashVM, dashVM, dash)
+    pure (editableIn templates dashVM, withCurrentTags (templateList templates) dashVM, dash)
 
 
 -- | Every way a dashboard edit is refused; the edit routes declare it in their types.
-data EditRefusal = EditReadOnly | DashboardGone | TabGone Text | WidgetGone Text
+data EditRefusal = EditReadOnly | DashboardGone | TabGone Text | WidgetGone Text | AlertOverLimit Monitors.MonitorLimit
   deriving stock (Eq, Show)
 
 
@@ -1097,6 +1127,7 @@ instance Refusal EditRefusal where
     DashboardGone -> "This dashboard no longer exists. Reload to see the current list."
     TabGone _ -> "This tab no longer exists. Reload to see the current version."
     WidgetGone _ -> "This widget is no longer on the dashboard. Reload to see the current version."
+    AlertOverLimit l -> "The alert on this widget can't be copied. " <> Monitors.monitorLimitMessage l
 
 
 -- | Run a content edit; a missing or built-in read-only dashboard is refused.
@@ -1110,11 +1141,12 @@ withEditableDash pid dashId k =
 -- | Page shell shared by the dashboard and dashboard-tab handlers.
 -- @tabM@ is @Just (slug, name)@ on tab pages, enabling the tab breadcrumb + rename modal.
 -- A read-only dashboard offers a copy in place of every edit.
-dashboardBWConf :: BWConfig -> Projects.ProjectId -> Dashboards.DashboardId -> Text -> Maybe (Text, Maybe Text) -> Maybe (Text, Text) -> Bool -> FreeTierStatus -> BWConfig
-dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
+dashboardBWConf :: BWConfig -> Projects.ProjectId -> Dashboards.DashboardVM -> Dashboards.Dashboard -> Maybe (Text, Maybe Text) -> Maybe (Text, Text) -> FreeTierStatus -> BWConfig
+dashboardBWConf bw pid dashVM dash tabM currentRange freeTierStatus =
   bw
     { prePageTitle = Just "Dashboards"
-    , pageTitle = dashTitle title
+    , menuItem = dashboardSection $ V.toList dashVM.tags
+    , pageTitle = dashTitle dashVM.title
     , -- The title switches dashboards; renames live in the ⋯ menu, and the tab strip names the tab.
       pageTitleSwitcherUrl = Just $ urls.dashboardSwitcherGet pid dashId
     , freeTierStatus = freeTierStatus
@@ -1125,6 +1157,8 @@ dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
     , docsLink = Just "https://monoscopehq.com/docs/dashboard/dashboard-pages/dashboard/"
     }
   where
+    dashId = dashVM.id
+    readOnly = dash.readOnly == Just True
     tabSlugM = fst <$> tabM
     duplicate_ cls = button_ [class_ cls, hxPost_ (urls.dashboardDuplicatePost pid dashId), hxSwap_ "none", data_ "tippy-content" "Creates a copy of this dashboard"]
     dashboardActions_ = bool editActions_ readOnlyActions_ readOnly
@@ -1152,7 +1186,7 @@ dashboardBWConf bw pid dashId title tabM currentRange readOnly freeTierStatus =
           (faSprite_ "ellipsis" "regular" "w-4 h-4")
           [class_ "menu-md rounded-box p-2 w-52 leading-none"]
         $ do
-          li_ $ Components.dialogTrigger_ "pageTitleModalId" [class_ "p-2 w-full text-left"] "Rename dashboard"
+          li_ $ Components.dialogTrigger_ "pageTitleModalId" [class_ "p-2 w-full text-left"] "Edit details"
           when (isJust tabSlugM) $ li_ $ Components.dialogTrigger_ "tabRenameModalId" [class_ "p-2 w-full text-left"] "Rename tab"
           li_ $ duplicate_ "p-2 w-full text-left" "Duplicate dashboard"
           li_ $ label_ [Lucid.for_ "yaml-editor-drawer", class_ "p-2", data_ "tippy-content" "View and edit the dashboard schema as YAML"] "Edit YAML"
@@ -1211,13 +1245,13 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
         Nothing -> do
           -- No tabs - render the dashboard normally (existing behavior for non-tabbed dashboards)
           let timeParams = (sinceStr, fromDStr, toDStr)
-          (dash', allParamsWithConstants) <- resolveDashboardParams pid now timeParams scopedParams dash
+          (dash', allParamsWithConstants) <- resolveDashboardParams Nothing pid now timeParams scopedParams dash
           dash'' <-
             if isJust $ findVarToPrompt Nothing (fold dash'.variables)
               then pure dash'
               else forOf #widgets dash' $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants
 
-          bwconf <- dashboardBWConf bw pid dashId dashVM.title Nothing currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
+          bwconf <- dashboardBWConf bw pid dashVM dash Nothing currentRange <$> checkFreeTierStatus pid project.paymentPlan
           addRespHeaders $ PageCtx bwconf $ DashboardGet pid dashId dash'' dashVM allParamsWithConstants
 
 
@@ -1349,8 +1383,7 @@ instance ToHtml WidgetEditor where
     -- drawer width.
     let widgetTypeAttr = case widgetToUse.wType of
           Widget.WTTable -> "table"
-          Widget.WTStat -> "stat"
-          Widget.WTTimeseriesStat -> "stat"
+          Widget.WTStat; Widget.WTTimeseriesStat -> "stat"
           _ -> "chart"
     div_
       [class_ "widget-editor-header sticky top-0 z-20 -mx-8 border-b border-strokeWeak bg-bgRaised px-8 py-2.5 shadow-xs max-lg:-mx-6 max-lg:px-6 max-md:-mx-4 max-md:px-4 [@media(max-height:48rem)]:py-2"]
@@ -1613,7 +1646,7 @@ data WidgetAlertForm = WidgetAlertForm
 
 
 -- | Refusals shared by the widget save and the widget monitor form.
-data WidgetMonitorRejection = RawSqlWidget | MissingThreshold | InvalidWarningThreshold | MonitorNeedsThreshold | MonitorQueryInvalid Text | WidgetNotFound | ReadOnlyDashboard
+data WidgetMonitorRejection = RawSqlWidget | MissingThreshold | InvalidWarningThreshold | MonitorNeedsThreshold | MonitorQueryInvalid Text | MonitorOverLimit Monitors.MonitorLimit | WidgetNotFound | ReadOnlyDashboard
   deriving stock (Eq, Show)
 
 
@@ -1624,16 +1657,12 @@ instance Refusal WidgetMonitorRejection where
     InvalidWarningThreshold -> "Warning threshold must be a number"
     MonitorNeedsThreshold -> "Set an alert threshold or remove the monitor before saving"
     MonitorQueryInvalid _ -> "Monitor query is invalid"
+    MonitorOverLimit l -> Monitors.monitorLimitMessage l
     WidgetNotFound -> "This widget is no longer on the dashboard. Reload to see the current version."
     ReadOnlyDashboard -> refusalMessage ReadOnly
   refusalDetail = \case
     MonitorQueryInvalid err -> Just err
-    RawSqlWidget -> Nothing
-    MissingThreshold -> Nothing
-    InvalidWarningThreshold -> Nothing
-    MonitorNeedsThreshold -> Nothing
-    WidgetNotFound -> Nothing
-    ReadOnlyDashboard -> Nothing
+    RawSqlWidget; MissingThreshold; InvalidWarningThreshold; MonitorNeedsThreshold; MonitorOverLimit _; WidgetNotFound; ReadOnlyDashboard -> Nothing
 
 
 newtype WidgetMonitorSaved = WidgetMonitorSaved (Maybe Widget.Widget)
@@ -1707,7 +1736,7 @@ widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
                     , -- Scoped as its chart is: a dashboard widget ignores the session's service.
                       service = session.service <* guard (isNothing dashboardIdM)
                     }
-        pure do
+        pure $ (monitor,) do
           savedWidgetM <- case chartWidgetM of
             Just ((dashId, ed), _, dash, tabSlugM, widget) -> do
               let widgetWithThresholds = widget{Widget.query = Just form.query, Widget.alertThreshold = Just chartThreshold, Widget.warningThreshold = warningThreshold, Widget.unit = unitM}
@@ -1718,7 +1747,9 @@ widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
             Nothing -> pure Nothing
           _ <- Monitors.queryMonitorUpsert monitor
           WidgetMonitorSaved savedWidgetM <$ addTriggerEvent "closeModal" ""
-  sequence planE
+  case planE of
+    Left refused -> pure $ Left refused
+    Right (monitor, save) -> Monitors.monitorLimitBreach existingMonitor monitor >>= maybe (Right <$> save) (pure . Left . MonitorOverLimit)
 
 
 data WidgetMonitorRemoved = WidgetMonitorRemoved
@@ -1728,7 +1759,7 @@ data WidgetMonitorRemoved = WidgetMonitorRemoved
 
 widgetAlertDeleteH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done WidgetMonitorRemoved))
 widgetAlertDeleteH pid widgetId dashboardIdM = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   _ <- Monitors.deleteMonitorsByWidgetIds pid dashboardIdM [widgetId]
   addTriggerEvent "closeModal" ""
   done WidgetMonitorRemoved
@@ -1750,9 +1781,9 @@ instance Outcome WidgetMonitorStatus where
 
 widgetAlertToggleH :: Projects.ProjectId -> Text -> Maybe Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done WidgetMonitorStatus))
 widgetAlertToggleH pid widgetId dashboardIdM = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   monitor <- Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId `whenNothingM` throwError err404{errBody = "Widget monitor not found"}
-  void $ Monitors.monitorToggleActiveById pid monitor.id
+  Monitors.monitorToggleActiveById (Projects.ByUser sess.user.id) pid monitor.id
   done . WidgetMonitorStatus pid widgetId dashboardIdM =<< Monitors.queryMonitorByWidgetId pid dashboardIdM widgetId
 
 
@@ -1801,7 +1832,7 @@ starButton_ pid dashId isStarred =
     ]
     $ faSprite_ "star" (if isStarred then "solid" else "regular")
     $ "w-4 h-4 "
-    <> if isStarred then "text-iconWarning" else "text-iconNeutral"
+    <> if isStarred then "text-iconWarning" else "text-iconNeutral hover-only:opacity-0 hover-only:in-[.itemsListItem:hover]:opacity-100 in-focus-visible:opacity-100"
 
 
 data DashboardNew = DashboardNew
@@ -2013,9 +2044,18 @@ dashboardsGet_ dg
                 forM_ (V.toList dash.tags) $ span_ [class_ "badge badge-sm badge-neutral"] . toHtml
 
             renderModifiedCol dash = span_ [class_ "text-xs text-textWeak tabular-nums", data_ "tippy-content" "Last modified date"] $ Components.localTimeFmt_ "MMM d, h:mm aaa" dash.updatedAt
-            renderTeamsCol dash = forM_ (getTeams dash) \team -> span_ [class_ "badge badge-sm badge-neutral mr-1"] $ toHtml $ "@" <> team.handle
-            renderTagsCol dash = forM_ (V.toList dash.tags) \tag ->
-              a_ ([class_ "badge badge-sm badge-neutral mr-1 cursor-pointer hover:badge-primary"] <> Components.swapTarget_ "dashboardsTableContainer" (dashboardsListUrl dg.projectId <> "?tag=" <> toUriStr tag)) $ toHtml tag
+            renderTeamsCol dash = span_ [class_ "flex flex-wrap items-center gap-1"] $ forM_ (getTeams dash) \team ->
+              if team.is_everyone
+                then span_ [class_ "inline-flex items-center gap-1.5 text-xs text-textWeak"] $ faSprite_ "users" "regular" "h-3 w-3 text-iconNeutral" >> toHtml ("@" <> team.handle)
+                else span_ [class_ "badge badge-sm badge-neutral"] $ toHtml $ "@" <> team.handle
+            -- Two tags keep every row one line; the dot is the tag's hashed series colour, so a tag reads the same in every row.
+            renderTagsCol dash = span_ [class_ "flex items-center gap-1"] do
+              let (shown, rest) = splitAt 2 $ V.toList dash.tags
+              forM_ shown \tag ->
+                a_ ([class_ "badge badge-sm badge-neutral gap-1.5 cursor-pointer hover:border-strokeStrong whitespace-nowrap"] <> Components.swapTarget_ "dashboardsTableContainer" (dashboardsListUrl dg.projectId <> "?tag=" <> toUriStr tag)) do
+                  span_ [class_ $ "size-1.5 shrink-0 rounded-full " <> Utils.serviceFillColor tag, Aria.hidden_ "true"] ""
+                  toHtml tag
+              unless (null rest) $ span_ [class_ "text-xs text-textWeak tabular-nums", data_ "tippy-content" $ T.intercalate ", " rest] $ toHtml $ "+" <> show @Text (length rest)
 
             renderWidgetsCol dash = do
               let count = getWidgetCount dash
@@ -2132,7 +2172,8 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       -- Build URL with current state (sort + existing filters) for proper multi-select
       baseUrl = dashboardsListUrl pid <> "?sort=" <> toUriStr currentSort <> foldMap (\t -> "&tag=" <> toUriStr t) filters.tag
 
-  (dashboards', teams) <-
+  templates <- getDashboardTemplates bw.config
+  (rows, teams) <-
     concurrently
       ( case teamIdM of
           Just teamId -> V.fromList <$> Dashboards.selectDashboardsByTeam pid teamId
@@ -2140,7 +2181,8 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       )
       (V.fromList <$> ManageMembers.getTeams pid)
 
-  let availableTags = ordNub $ concatMap (V.toList . (.tags)) (V.toList dashboards')
+  let dashboards' = withCurrentTags templates <$> rows
+      availableTags = ordNub $ concatMap (V.toList . (.tags)) (V.toList dashboards')
 
   let dashboards = if null filters.tag then dashboards' else V.filter (\d -> any (`elem` filters.tag) (V.toList d.tags)) dashboards'
 
@@ -2150,7 +2192,6 @@ dashboardsGetH pid sortM embeddedM teamIdM copyWidgetIdM sourceDashIdM newM filt
       -- (an ad-hoc widget being added), not a reason to fall back to the plain list.
       copyMode = copyWidgetIdM <&> (,sourceDashIdM)
 
-  templates <- getDashboardTemplates bw.config
   if embedded || isTeamView
     then -- For embedded/team mode, use a minimal BWConfig that will still work with ToHtml instance
       addRespHeaders $ DashboardsGetSlim DashboardsGetD{dashboards, projectId = pid, embedded, hideActions = isTeamView, teams, tableActions = Nothing, filters, copyMode, dashTemplates = templates, showNew = False}
@@ -2230,8 +2271,7 @@ dashboardsPostH pid form = do
               , Dashboards.filePath = filePath
               }
       -- A read-only template is linked only by its entrypoint; created here it is the user's own copy.
-      _ <- Dashboards.insert $ maybe dbd (const $ detach templates dbd) (Dashboards.readOnlyTemplate templates dbd)
-      Projects.logAudit pid Projects.AEDashboardCreated sess (Just $ Projects.AuditTarget Projects.ATDashboard did.toText form.title) Nothing
+      _ <- create (Projects.ByUser sess.user.id) $ maybe dbd (const $ detach templates dbd) (Dashboards.readOnlyTemplate templates dbd)
       case (form.copyWidgetId, form.sourceDashboardId, widgetM) of
         (Just wid, Just src, _) -> void $ dashboardDuplicateWidgetPostH pid dbd.id wid (Just src)
         (_, _, Just w) -> void $ dashboardWidgetPutH pid dbd.id Nothing Nothing w
@@ -2275,10 +2315,8 @@ entrypointRedirectGetH baseTemplate pid qparams = do
 -- page (@/rum?tab=sessions&session=…@) land on the same view, narrowed to that session.
 rumRedirectH :: Projects.ProjectId -> [Text] -> [(Text, Maybe Text)] -> ATAuthCtx (Headers '[Header "Location" Text] NoContent)
 rumRedirectH pid segments params = case (filter (not . T.null) segments, param "tab") of
-  (["sessions"], _) -> sessions
-  ([], Just "sessions") -> sessions
-  ([], _) -> dashboard
-  (["dashboard"], _) -> dashboard
+  (["sessions"], _); ([], Just "sessions") -> sessions
+  ([], _); (["dashboard"], _) -> dashboard
   _ -> throwError err404
   where
     param k = join $ lookup k params
@@ -2291,40 +2329,41 @@ rumRedirectH pid segments params = case (filter (not . T.null) segments, param "
 data DashboardRenameForm = DashboardRenameForm
   { title :: Text
   , fileDir :: Maybe Text
+  , tags :: Maybe Text -- Comma separated; absent keeps the current ones.
   }
   deriving stock (Generic, Show)
   deriving anyclass (FromForm)
 
 
--- | Handler for renaming a dashboard.
--- It updates the title and optionally the git file path.
+-- | Handler for a dashboard's details: its title and, when given, its tags and git file path.
 dashboardRenamePatchH :: Projects.ProjectId -> Dashboards.DashboardId -> DashboardRenameForm -> ATAuthCtx (ActionResult EditRefusal DashboardRenamed)
 dashboardRenamePatchH pid dashId form = act do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  monitors <- monitorsNeedingMember pid $ (== Just dashId) . (.dashboardId)
   withEditableDash pid dashId \ed dashVM _ ->
     Right <$> do
-      _ <- updateTitle ed form.title
-      when (form.title /= dashVM.title) $ Projects.logAudit pid Projects.AEDashboardRenamed sess (Just $ Projects.AuditTarget Projects.ATDashboard dashId.toText form.title) (Just $ AE.object ["from" AE..= dashVM.title])
+      updateTitle (Projects.ByUser sess.user.id) ed form.title
       whenJust dashVM.schema \schema -> void $ updateSchema ed (schema & #title ?~ form.title) Nothing
-      when (form.title /= dashVM.title) do
-        monitors <- Monitors.queryMonitorsAll pid
-        forM_ monitors \monitor ->
-          when (monitor.dashboardId == Just dashId)
-            $ whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
-              void $ Monitors.queryMonitorUpsert monitor{Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle form.title widget.title}}
-      let newPath = dashFilePath (fromMaybe "" form.fileDir) form.title
+      when (form.title /= dashVM.title) $ forM_ monitors \monitor ->
+        whenJust (monitor.widgetId >>= \wid -> dashVM.schema >>= findWidgetInDashboard wid) \(_, widget) ->
+          void $ Monitors.queryMonitorUpsert monitor{Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle form.title widget.title}}
+      let oldTags = V.toList dashVM.tags
+          tags = maybe oldTags (ordNub . filter (not . T.null) . map T.strip . T.splitOn ",") form.tags
+          newPath = dashFilePath (fromMaybe "" form.fileDir) form.title
+      updateTags ed tags
       when (isNothing dashVM.gitSyncId && Just newPath /= dashVM.filePath) $ void $ GitSync.updateDashboardGitInfo [(dashId, newPath, "")]
       syncDashboardAndQueuePush pid dashId
       addTriggerEvent "closeModal" ""
-      pure $ DashboardRenamed form.title
+      pure DashboardRenamed{title = form.title, reloadUrl = dashboardUrl pid dashId Nothing [] <$ guard (dashboardSection tags /= dashboardSection oldTags)}
 
 
--- | The renamed title, swapped into the page heading.
-newtype DashboardRenamed = DashboardRenamed Text
+-- | The title is swapped into the page heading; a change of product reloads the page to move the menu highlight.
+data DashboardRenamed = DashboardRenamed {title :: Text, reloadUrl :: Maybe Text}
 
 
 instance Outcome DashboardRenamed where
-  outcomeBody (DashboardRenamed title) = toHtml $ dashTitle title
+  outcomeBody renamed = toHtml $ dashTitle renamed.title
+  outcomeRedirect = (.reloadUrl)
   outcomeToast _ = Just "Dashboard updated successfully"
 
 
@@ -2340,7 +2379,7 @@ dashboardDuplicatePostH pid dashId = do
       now <- Time.currentTime
       newDashId <- UUIDId <$> UUID.genUUID
 
-      _ <- Dashboards.insert =<< duplicate sess.user.id now newDashId dashVM
+      _ <- create (Projects.ByUser sess.user.id) =<< duplicate sess.user.id now newDashId dashVM
       syncDashboardAndQueuePush pid newDashId
 
       let redirectURI = dashboardUrl pid newDashId Nothing []
@@ -2364,7 +2403,7 @@ instance Outcome StarButton where
 
 dashboardStarPostH :: Projects.ProjectId -> Dashboards.DashboardId -> ATAuthCtx (RespHeaders (Done StarButton))
 dashboardStarPostH pid dashId = do
-  _ <- Projects.sessionAndProject pid
+  _ <- ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
   now <- Time.currentTime
   dashVM <- Dashboards.getDashboardByProjectId pid dashId `whenNothingM` throwError err404{errBody = "Dashboard not found"}
   let newStarredSince = if isJust dashVM.starredSince then Nothing else Just now
@@ -2379,6 +2418,7 @@ dashboardDeleteH :: Projects.ProjectId -> Dashboards.DashboardId -> ATAuthCtx (R
 dashboardDeleteH pid dashId = do
   (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   dashVM <- Dashboards.getDashboardByProjectId pid dashId `whenNothingM` throwError err404{errBody = "Dashboard not found or does not belong to this project"}
+  void $ monitorsNeedingMember pid $ (== Just dashId) . (.dashboardId)
   _ <- Dashboards.deleteDashboardsByIds pid (V.singleton dashId)
   Projects.logAudit pid Projects.AEDashboardDeleted sess (Just $ Projects.AuditTarget Projects.ATDashboard dashId.toText dashVM.title) Nothing
   redirectCS $ dashboardsListUrl pid
@@ -2396,10 +2436,11 @@ data DashboardBulkActionForm = DashboardBulkActionForm
 
 dashboardBulkActionPostH :: Projects.ProjectId -> DashboardBulkAction -> DashboardBulkActionForm -> ATAuthCtx (RespHeaders NoContent)
 dashboardBulkActionPostH pid action DashboardBulkActionForm{..} = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   case action of
     BADelete -> do
-      _ <- Dashboards.deleteDashboardsByIds pid $ V.fromList itemId
+      void $ monitorsNeedingMember pid $ any (`elem` itemId) . (.dashboardId)
+      _ <- Projects.auditedBulk (Projects.ByUser sess.user.id) pid Projects.AEDashboardDeleted itemId $ Dashboards.deleteDashboardsByIds pid $ V.fromList itemId
       addSuccessToast "Selected dashboards were deleted successfully" Nothing
       redirectCS $ dashboardsListUrl pid
     BAAddTeams -> updateTeams Dashboards.addTeamsToDashboards "Teams added to selected dashboards"
@@ -2435,32 +2476,33 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
   case (source, findWidgetInDashboard widgetId =<< source) of
     (Nothing, _) -> pure $ Left DashboardGone
     (_, Nothing) -> pure $ Left $ WidgetGone widgetId
-    (_, Just (tabSlugM, widgetToDuplicate)) -> withEditableDash pid targetDashId \targetEd targetVM targetDash ->
-      Right <$> do
-        newWidgetId <- UUID.genUUID <&> UUID.toText
-        now <- Time.currentTime
-        let titleSuffix = bool " (Copy)" "" isCrossDashboard
-            copiedTitle = (case maybeToMonoid widgetToDuplicate.title of "" -> "Widget"; t -> t) <> titleSuffix
+    (_, Just (tabSlugM, widgetToDuplicate)) -> withEditableDash pid targetDashId \targetEd targetVM targetDash -> do
+      newWidgetId <- UUID.genUUID <&> UUID.toText
+      now <- Time.currentTime
+      let titleSuffix = bool " (Copy)" "" isCrossDashboard
+          copiedTitle = (case maybeToMonoid widgetToDuplicate.title of "" -> "Widget"; t -> t) <> titleSuffix
 
-        -- Clone alert if original widget has one
-        existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
-        newAlertIdM <- forM existingMonitorM \monitor -> do
-          newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
-          let newMonitor =
-                monitor
-                  { Monitors.id = newMonitorId
-                  , Monitors.createdAt = now
-                  , Monitors.updatedAt = now
-                  , Monitors.widgetId = Just newWidgetId
-                  , Monitors.dashboardId = Just targetDashId
-                  , Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle targetVM.title (Just copiedTitle)}
-                  , Monitors.alertLastTriggered = Nothing
-                  , Monitors.warningLastTriggered = Nothing
-                  , Monitors.currentStatus = Monitors.MSNormal
-                  }
-          void $ Monitors.queryMonitorUpsert newMonitor
-          pure newMonitorId.toText
-
+      -- Clone alert if original widget has one
+      existingMonitorM <- Monitors.queryMonitorByWidgetId pid (Just sourceDashId) (normalizeWidgetId widgetId)
+      newMonitorM <- forM existingMonitorM \monitor -> do
+        -- Cloning a widget's monitor needs a real member; the demo guest may copy plain widgets.
+        void $ ManageMembers.sessionAndProjectAtLeastMember ManageMembers.PEdit pid
+        newMonitorId <- Monitors.QueryMonitorId <$> UUID.genUUID
+        pure
+          monitor
+            { Monitors.id = newMonitorId
+            , Monitors.createdAt = now
+            , Monitors.updatedAt = now
+            , Monitors.widgetId = Just newWidgetId
+            , Monitors.dashboardId = Just targetDashId
+            , Monitors.alertConfig = monitor.alertConfig{Monitors.title = widgetMonitorTitle targetVM.title (Just copiedTitle)}
+            , Monitors.alertLastTriggered = Nothing
+            , Monitors.warningLastTriggered = Nothing
+            , Monitors.currentStatus = Monitors.MSNormal
+            }
+      overLimit <- join <$> traverse (Monitors.monitorLimitBreach Nothing) newMonitorM
+      flip (`maybe` (pure . Left . AlertOverLimit)) overLimit $ Right <$> do
+        traverse_ Monitors.queryMonitorUpsert newMonitorM
         -- Target dashboard (might be the source); its title names the toast on a cross-dashboard copy
         let targetDashNameM = dashTitle targetVM.title <$ guard isCrossDashboard
             widgetCopy =
@@ -2469,7 +2511,7 @@ dashboardDuplicateWidgetPostH pid targetDashId widgetId sourceDashIdM = act do
                 , Widget.title = Just copiedTitle
                 , Widget._projectId = Just pid
                 , Widget._dashboardId = Just targetDashId.toText
-                , Widget.alertId = newAlertIdM
+                , Widget.alertId = (.id.toText) <$> newMonitorM
                 , Widget.alertStatus = Nothing
                 }
 
@@ -2511,7 +2553,7 @@ dashboardWidgetExpandGetH pid dashId widgetId editorTabM = do
   let timeParams = (Nothing, Nothing, Nothing)
   -- Through the same resolver as the page: calling the constants step directly skipped the
   -- endpoint filter, so endpoint-stats widgets sent a raw {{const-endpointFilter}} to the store.
-  (_, allParamsWithConstants) <- resolveDashboardParams pid now timeParams [] dash
+  (_, allParamsWithConstants) <- resolveDashboardParams Nothing pid now timeParams [] dash
   (tabSlugM, widgetToExpand) <- findWidgetInDashboard widgetId dash `whenNothing` throwError err404{errBody = "Widget not found in dashboard"}
   processedWidget <- processWidget PrefillWidgets pid now timeParams allParamsWithConstants widgetToExpand
   monitorM <- Monitors.queryMonitorByWidgetId pid (Just dashId) widgetId
@@ -2684,14 +2726,15 @@ processConstantsAndExtendParams pid now timeParams allParams haystack constants 
       -- A blown budget leaves the constant result-less, which renders as the same
       -- empty-sentinel params an unreferenced constant produces.
       | ("{{const-" <> c.key) `T.isInfixOf` haystack || ("{{" <> c.key <> "}}") `T.isInfixOf` haystack =
-          withRenderBudget ("constant:" <> c.key) c $ processConstant pid now timeParams allParams c
+          withRenderBudget renderQueryBudgetMicros ("constant:" <> c.key) c $ processConstant pid now timeParams allParams c
       | otherwise = pure c -- unreferenced: emit empty-sentinel params without running the query
 
 
 -- | Resolve a dashboard's constants then its variables, returning the enriched
--- dashboard and the params extended with variable defaults and constant results.
-resolveDashboardParams :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Dashboard -> Eff es (Dashboards.Dashboard, [(Text, Maybe Text)])
-resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid do
+-- dashboard and the params extended with variable defaults and constant results. The active tab
+-- decides which required variables this page may ask for.
+resolveDashboardParams :: WidgetData es => Maybe Dashboards.Tab -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Dashboard -> Eff es (Dashboards.Dashboard, [(Text, Maybe Text)])
+resolveDashboardParams activeTab pid now timeParams allParams dash = withDemoSlotEff pid do
   endpointParams <- case dash.file of
     Just "endpoint-stats.yaml" -> do
       let endpointHash = fromMaybe "" $ join $ lookup "var-endpointHash" allParams
@@ -2719,7 +2762,7 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
   -- const-* values are the server's: one the page URL carried would be signed as if it resolved it.
   let paramsWithEndpoint = endpointParams <> filter (not . ("const-" `T.isPrefixOf`) . fst) allParams
   (constants, params) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
-  dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently (processVariable pid now timeParams params)
+  dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently \v -> processVariable (v.required == Just True || Just v.key == (activeTab >>= (.requires))) pid now timeParams params v
   pure (dash', params)
 
 
@@ -2730,28 +2773,30 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
 -- >>> let vars = [var "step1" "Step 1", var "step2" "Step 2"]
 -- >>> let funnel = (def :: Widget.Widget){Widget.query = Just "funnel steps (url.path == \"{{var-step1}}\", url.path == \"{{var-step2}}\")"}
 -- >>> let group = (def :: Widget.Widget){Widget.wType = Widget.WTGroup, Widget.children = Just [funnel, def{Widget.query = Just "summarize count()"}]}
--- >>> map (.awaitingInput) . fold . (.children) $ markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "")] group
+-- >>> map (.awaitingInput) . fold . (.children) $ markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just " ")] group
 -- [Just (Awaiting (("step2","Step 2") :| [])),Nothing]
 -- >>> (markAwaiting vars [] funnel).awaitingInput
 -- Just (Awaiting (("step1","Step 1") :| [("step2","Step 2")]))
 -- >>> (markAwaiting vars [("var-step1", Just "/"), ("var-step2", Just "/pricing")] funnel).awaitingInput
 -- Nothing
+-- >>> (markAwaiting vars [] funnel{Widget.query = Just "\"{{var-step1}}\" == \"\" or name == \"{{var-step1}}\""}).awaitingInput
+-- Nothing
 markAwaiting :: [Dashboards.Variable] -> [(Text, Maybe Text)] -> Widget.Widget -> Widget.Widget
 markAwaiting vars params w =
   w
-    & #awaitingInput .~ (stillAwaiting params . Widget.Awaiting =<< nonEmpty [(v.key, fromMaybe v.key v.title) | v <- vars, ("{{var-" <> v.key <> "}}") `T.isInfixOf` queryText])
+    & #pickers .~ used
+    & #awaitingInput .~ (stillAwaiting params =<< used)
     & #children . _Just . traverse %~ markAwaiting vars params
   where
+    -- A variable the query tests against "" is optional: unpicked means all, so it never waits.
+    used = viaNonEmpty Widget.Awaiting [(v.key, fromMaybe v.key v.title) | v <- vars, let var = "{{var-" <> v.key <> "}}", var `T.isInfixOf` queryText, not $ ("\"" <> var <> "\" == \"\"") `T.isInfixOf` queryText]
     queryText = T.concat $ catMaybes $ [w.query, w.sql] <> concatMap (\q -> [q ^. #query, q ^. #sql]) (fold w.queries)
 
 
--- | The pickers among these that are still empty in @params@.
---
--- >>> import Data.List.NonEmpty (NonEmpty (..))
--- >>> stillAwaiting [("var-step1", Just "/"), ("var-step2", Just " ")] (Widget.Awaiting (("step1", "Step 1") :| [("step2", "Step 2")]))
--- Just (Awaiting (("step2","Step 2") :| []))
+-- | The pickers among these that @params@ leaves unpicked ('pickedVar'): a page render and a widget's own
+-- refetch ask the same question.
 stillAwaiting :: [(Text, Maybe Text)] -> Widget.Awaiting -> Maybe Widget.Awaiting
-stillAwaiting params (Widget.Awaiting ks) = viaNonEmpty Widget.Awaiting [kt | kt@(k, _) <- toList ks, isNothing (nonEmptyT . fmap T.strip =<< lookup ("var-" <> k) params)]
+stillAwaiting params (Widget.Awaiting ks) = viaNonEmpty Widget.Awaiting [kt | kt@(k, _) <- toList ks, isNothing (pickedVar params k)]
 
 
 -- | Full render pipeline for a set of widgets: concurrent processing (tagged with
@@ -2813,7 +2858,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
           activeTabName = fmap ((.name) . snd) activeTabInfo
           timeParams = (sinceStr, fromDStr, toDStr)
 
-      (dash', allParamsWithConstants) <- resolveDashboardParams pid now timeParams scopedParams dash
+      (dash', allParamsWithConstants) <- resolveDashboardParams (snd <$> activeTabInfo) pid now timeParams scopedParams dash
 
       -- Only process widgets for the ACTIVE tab (lazy loading - other tabs load via htmx).
       -- Note: We don't process dash.widgets here since this is a tab-based dashboard
@@ -2824,7 +2869,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
           else forOf (#tabs . _Just . ix activeTabIdx) dash' \tab ->
             forOf #widgets tab $ processDashWidgets prefill pid dashId now timeParams (fold dash'.variables) allParamsWithConstants . map (#_tabSlug ?~ tab.slug)
 
-      bwconf <- dashboardBWConf bw pid dashId dashVM.title (Just (tabSlug, activeTabName)) currentRange (dash.readOnly == Just True) <$> checkFreeTierStatus pid project.paymentPlan
+      bwconf <- dashboardBWConf bw pid dashVM dash (Just (tabSlug, activeTabName)) currentRange <$> checkFreeTierStatus pid project.paymentPlan
       -- Pass the active tab slug and computed constants in params for rendering
       -- Including constants allows HTMX tab switches to skip re-executing constant queries
       let paramsWithTab = (activeTabSlugKey, Just tabSlug) : allParamsWithConstants
@@ -2837,7 +2882,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
               $ case promptM of
                 Just v -> variablePickerModal_ pid dashId (Just tabSlug) paramsWithTab v
                 Nothing -> whenJust (dash''.tabs >>= (!!? activeTabIdx)) \activeTab ->
-                  widgetCanvas_ pid ("tab-panel-" <> dashId.toText <> "-" <> show activeTabIdx) activeTab.widgets
+                  widgetCanvas_ pid dashId (Just (activeTabIdx, tabSlug)) activeTab.widgets
       addRespHeaders $ navigationResponse tabTarget page fragment
   where
     tabTarget = mfilter ("#dashboard-tabs-content" `T.isSuffixOf`) hxTarget -- htmx 4 sends `tag#id`
@@ -2860,12 +2905,12 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
     ( [ role_ "tablist"
       , class_ "tabs tabs-box tabs-outline flex-nowrap overflow-x-auto scrollbar-none min-w-0 max-md:[mask-image:linear-gradient(to_right,black_85%,transparent)]"
       , id_ "dashboard-tabs-container"
-      , term "hx-preload:inherited" "mouseover"
+      , term "hx-preload:inherited" "mouseover delay:80ms"
       ]
         <> extraAttrs
     )
     $ forM_ [(idx, tab) | (idx, tab) <- zip [0 ..] tabs, idx == activeTabIdx || all (isJust . picked) tab.shownWhen] \(idx, tab) -> case tab.link of
-      Just link -> a_ [href_ $ T.replace "{{project_id}}" pid.toText link, class_ "tab flex items-center gap-2 whitespace-nowrap text-textWeak"] do
+      Just link -> a_ [href_ $ Widget.safeHref $ T.replace "{{project_id}}" pid.toText link, class_ "tab flex items-center gap-2 whitespace-nowrap text-textWeak"] do
         whenJust tab.icon \icon -> faSprite_ icon "regular" "w-4 h-4"
         toHtml tab.name
         faSprite_ "arrow-up-right" "regular" "w-3 h-3"
@@ -2886,22 +2931,40 @@ dashboardTabStrip_ pid dashId activeTabIdx vars tabs params extraAttrs =
             span_ [class_ "max-w-64 truncate", title_ title] $ toHtml title
   where
     tabParams = filter (\(k, _) -> k `notElem` [activeTabSlugKey, "expand"]) params
-    picked k = nonEmptyT $ join $ lookup ("var-" <> k) params
+    picked = pickedVar params
     -- The picked value's option label (a person's name, not their id), else the value itself.
     labelOf k = picked k <&> \v -> fromMaybe v $ find ((== k) . (.key)) vars >>= (.options) >>= find ((== Just v) . (!!? 0)) >>= (!!? 1)
 
 
 -- | A dashboard (or tab) canvas: its widgets on a grid, or an "Add a widget" tile when empty.
 -- The widget editor removes @#add_a_widget_label@ once the first widget lands. Each tab needs
--- its own @canvasId@: a tab switch morphs by id, and a reused grid keeps its stale gridstack.
-widgetCanvas_ :: Projects.ProjectId -> Text -> [Widget.Widget] -> Html ()
-widgetCanvas_ pid canvasId widgets = div_ ([class_ "grid-stack grid-stack-preloaded -m-2", id_ canvasId] <> Widget.gridStackAttrs ws) do
+-- its own canvas id: a tab switch morphs by id, and a reused grid keeps its stale gridstack.
+-- A picker sets its variable without a request, so once the pickers its widgets wait on
+-- ('markAwaiting') differ from the URL's unpicked ones (the trigger's JS mirrors 'pickedVar'),
+-- the canvas re-renders as a reload would;
+-- any other change is the widgets' own refetch.
+widgetCanvas_ :: Projects.ProjectId -> Dashboards.DashboardId -> Maybe (Int, Text) -> [Widget.Widget] -> Html ()
+widgetCanvas_ pid dashId tabM widgets = div_ ([class_ "grid-stack grid-stack-preloaded -m-2", id_ canvasId] <> Widget.gridStackAttrs ws <> rerender) do
   forM_ ws \w -> toHtml w{Widget._projectId = Just pid}
   when (null ws) $ label_ [id_ "add_a_widget_label", class_ "grid-stack-item pb-8 cursor-pointer bg-fillBrand-weak border-2 border-strokeBrand-strong border-dashed text-strokeSelected rounded-sm rounded-lg flex flex-col gap-3 items-center justify-center *:right-0! *:bottom-0!", term "gs-w" "3", term "gs-h" "2", style_ "--grid-preload-left:0%;--grid-preload-top:0rem;--grid-preload-width:25%;--grid-preload-height:10rem", Lucid.for_ "page-data-drawer"] do
     faSprite_ "plus" "regular" "h-8 w-8"
     span_ "Add a widget"
   where
     ws = Widget.normalizeWidgetLayouts widgets
+    canvasId = maybe "dashboard-canvas" (\(i, _) -> "tab-panel-" <> dashId.toText <> "-" <> show i) tabM
+    tree = universeOf (#children . _Just . folded) =<< ws
+    pickers = ordNub [k | Widget.Awaiting ks <- mapMaybe (.pickers) tree, (k, _) <- toList ks]
+    awaited = filter (`elem` [k | Widget.Awaiting ks <- mapMaybe (.awaitingInput) tree, (k, _) <- toList ks]) pickers
+    rerender =
+      guard (not $ null pickers)
+        *> [ data_ "pickers" $ encodeText pickers
+           , data_ "awaited" $ encodeText awaited
+           , hxGet_ $ dashboardUrl pid dashId (snd <$> tabM) []
+           , hxVals_ "js:{...Object.fromEntries(new URLSearchParams(location.search)), ...window.getTimeRange?.()}"
+           , hxTrigger_ "update-query[!event.detail?.source && JSON.stringify(JSON.parse(this.dataset.awaited)) !== JSON.stringify(JSON.parse(this.dataset.pickers).filter(k => !new URLSearchParams(location.search).get('var-' + k)?.trim()))] from:window"
+           , hxSwap_ "outerMorph"
+           ]
+        <> dashboardSwapTarget (maybe WholePage (const TabPanel) tabM)
 
 
 -- | Form for renaming a tab
@@ -3009,7 +3072,7 @@ instance ToHtml DashboardYaml where
 -- | Save dashboard schema from YAML (validates and saves)
 dashboardYamlPutH :: Projects.ProjectId -> Dashboards.DashboardId -> YamlForm -> ATAuthCtx (RespHeaders (Done YamlSave))
 dashboardYamlPutH pid dashId form = do
-  _ <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
+  (sess, _) <- ManageMembers.sessionAndProjectAtLeast ManageMembers.PEdit pid
   (access, _, _) <- getDashWithAccess pid dashId Nothing
   done =<< case (access, GitSync.yamlToDashboard (encodeUtf8 form.yaml)) of
     (Left ReadOnly, _) -> pure YamlReadOnly
@@ -3018,7 +3081,8 @@ dashboardYamlPutH pid dashId form = do
       authorizeStoredSql pid $ foldMap (\w -> [w.sql, w.rollupSql]) (Dashboards.allWidgets dashboard) <> [(.statement) <$> v.sql | v <- fold dashboard.variables] <> [(.statement) <$> c.sql | c <- fold dashboard.constants]
       now <- Time.currentTime
       _ <- updateSchema ed dashboard (Just now)
-      whenJust dashboard.title $ void . updateTitle ed
+      whenJust dashboard.title $ updateTitle (Projects.ByUser sess.user.id) ed
+      whenJust dashboard.tags $ updateTags ed
       syncDashboardAndQueuePush pid dashId
       addTriggerEvent "closeModal" ""
       pure $ YamlSaved pid dashId dashboard
@@ -3050,12 +3114,10 @@ instance Outcome YamlSave where
         whenJust dashboard.constants \cs -> li_ $ toHtml $ countNoun (length cs) "constant"
   outcomeRedirect = \case
     YamlSaved pid dashId _ -> Just $ dashboardUrl pid dashId Nothing []
-    YamlRejected _ -> Nothing
-    YamlReadOnly -> Nothing
+    YamlRejected _; YamlReadOnly -> Nothing
   outcomeToast = \case
     YamlSaved{} -> Just "Dashboard schema updated"
-    YamlRejected _ -> Nothing
-    YamlReadOnly -> Nothing
+    YamlRejected _; YamlReadOnly -> Nothing
 
 
 dashboardUrl :: Projects.ProjectId -> Dashboards.DashboardId -> Maybe Text -> [(Text, Maybe Text)] -> Text
