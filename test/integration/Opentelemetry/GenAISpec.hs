@@ -150,6 +150,26 @@ spec = around withTestResources do
       runTestBg (addUTCTime 1200 now) tr $ deciding (\d -> modifyIORef asked (d :) $> answeringAll 0.9 d) $ LLM.evaluateSignals pid
       map (\d -> T.isInfixOf "user: again\nassistant: first\nuser: again\nassistant: second\nuser: other\nassistant: third\n" $ d.state ^. key "conversation" . _String) <$> readIORef asked `shouldReturn` [True]
 
+    -- A reply carries a finish_reason its copy in the next call's history does not, so the page showed it twice.
+    it "transcript_resentReply_isShownOnce" \tr -> do
+      pid <- createTestProject tr "Resent reply"
+      apiKey <- createTestAPIKey tr pid "resent-reply"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let messageWith extra role text = AE.object $ extra <> ["role" AE..= (role :: Text), "parts" AE..= ([AE.object ["type" AE..= ("text" :: Text), "content" AE..= (text :: Text)]] :: [AE.Value])]
+          message = messageWith []
+          replied text = AE.toJSON @[AE.Value] [messageWith ["finish_reason" AE..= ("stop" :: Text)] "assistant" text]
+          turn n input output = ingestSpanLinked tr apiKey "ab14" ("e" <> show n) Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-resent-reply"), ("gen_ai.input.messages", jsonText $ AE.toJSON @[AE.Value] input), ("gen_ai.output.messages", jsonText $ replied output)] (addUTCTime (fromIntegral (n :: Int) - 60) now)
+          jsonText = decodeUtf8 . AE.encode
+          opening = message "user" "Any comets?"
+          again = message "user" "Please check again"
+      turn 1 [opening] "Halley is away"
+      turn 2 [opening, message "assistant" "Halley is away", again] "Still away"
+      turn 3 [opening, message "assistant" "Halley is away", again, message "assistant" "Still away", again] "Back in 2061"
+      page <- renderT <$> call tr (LLM.conversationGetH pid "conv-resent-reply" Nothing Nothing (Just "24H"))
+      -- The repeated request is in the transcript twice, and once in the test-case form.
+      map (`T.count` page) ["Halley is away", "Still away", "Please check again</"] `shouldBe` [1, 1, 3]
+
     -- Every message was searched for among all the messages before it.
     it "judgeHistory_manyDistinctMessages_finishes" \_ -> do
       let at n = addUTCTime (fromIntegral n) frozenTime
@@ -258,7 +278,7 @@ spec = around withTestResources do
       sort (map (second (show @Text)) $ results scoresBody) `shouldBe` sort (map (second (show @Text)) [(Just "conv-good", Evals.Passed), (Just "conv-long", Evals.Passed), (Just "conv-bad", Evals.Failed), (Just "conv-unclear", Evals.Labelled "unsure")])
       renderT scoresBody `shouldContainAll` ["67%", "Request resolved", "Is not true", "New eval"]
       -- evalForm_saysWhatRuns: it promised "every conversation" and results "in a minute", while a run skips live conversations and stops at 20.
-      renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"The assistant gave the user what they asked for.\""]
+      renderT scoresBody `shouldContainAll` ["quiet for 10 minutes, up to 20 per eval each hour", "Asks for a human", "Question left unanswered", "Redundant lookups", "Courteous", "data-placeholder=\"Every question the user asked had its answer.\""]
       -- runNow_outsideSummary: a button inside a summary is not a control of its own to assistive tech.
       (T.breakOn "</summary>" . snd . T.breakOn "<summary") (renderT scoresBody) `shouldSatisfy` \(summary, rest) -> not ("Run now" `T.isInfixOf` summary) && "Run now" `T.isInfixOf` renderT scoresBody && not (T.null rest)
       LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody convs))) <- view "conversations"
