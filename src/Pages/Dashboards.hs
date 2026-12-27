@@ -180,7 +180,7 @@ apiDashboardData pid did tabM widgetM sinceM fromM toM allParams = do
   now <- Time.currentTime
   let timeParams = (sinceM, fromM, toM)
       allTabs = fold dash.tabs
-  (dash', params) <- resolveDashboardParams pid now timeParams allParams dash
+  (dash', params) <- resolveDashboardParams Nothing pid now timeParams allParams dash
   -- No `tabs:` key means the widgets live at the top level; with tabs, an
   -- unknown --tab is a 404 rather than a silently empty render.
   (tabName, tabWidgets) <- case (allTabs, tabM) of
@@ -575,9 +575,9 @@ queryRowsToText = map (map valueToText . V.toList) . V.toList
       v -> encodeText v
 
 
--- Process a single dashboard variable recursively.
-processVariable :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
-processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
+-- | Resolve one variable. @asked@ says the page itself may have to offer its options.
+processVariable :: WidgetData es => Bool -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Variable -> Eff es Dashboards.Variable
+processVariable asked pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
   secret <- (.config.apiKeyEncryptionSecretKey) <$> ask @AuthContext
   let (fromD, toD, _) = TimePicker.parseTimeRange now (TimePicker.TimePicker sinceStr fromDStr toDStr)
       variable' = Dashboards.replaceDashboardVariables pid fromD toD allParams now variableBase
@@ -605,7 +605,9 @@ processVariable pid now (sinceStr, fromDStr, toDStr) allParams variableBase = do
     -- DISTINCT scan at render time. The client fetches the whitelist on demand
     -- (dropdown open / update-query) via /chart_data, keeping the scoped query
     -- off the page's critical path.
-    _ | isJust variable.dependsOn -> pure variable
+    -- So is any list this render has no use for: it needs one only to ask for a value, or to
+    -- label the picked one. A month of Product's page lists held its page back for seconds.
+    _ | isJust variable.dependsOn || (not asked && all T.null variable.value) -> pure variable
     _ -> case variable._vType of
       Dashboards.VTQuery | Just sqlQuery <- variable.sql -> do
         -- SECURITY: Use secured query execution with project_id filtering
@@ -1229,7 +1231,7 @@ dashboardGetH pid dashId fileM fromDStr toDStr sinceStr hxRequest allParams = do
         Nothing -> do
           -- No tabs - render the dashboard normally (existing behavior for non-tabbed dashboards)
           let timeParams = (sinceStr, fromDStr, toDStr)
-          (dash', allParamsWithConstants) <- resolveDashboardParams pid now timeParams scopedParams dash
+          (dash', allParamsWithConstants) <- resolveDashboardParams Nothing pid now timeParams scopedParams dash
           dash'' <-
             if isJust $ findVarToPrompt Nothing (fold dash'.variables)
               then pure dash'
@@ -2532,7 +2534,7 @@ dashboardWidgetExpandGetH pid dashId widgetId editorTabM = do
   let timeParams = (Nothing, Nothing, Nothing)
   -- Through the same resolver as the page: calling the constants step directly skipped the
   -- endpoint filter, so endpoint-stats widgets sent a raw {{const-endpointFilter}} to the store.
-  (_, allParamsWithConstants) <- resolveDashboardParams pid now timeParams [] dash
+  (_, allParamsWithConstants) <- resolveDashboardParams Nothing pid now timeParams [] dash
   (tabSlugM, widgetToExpand) <- findWidgetInDashboard widgetId dash `whenNothing` throwError err404{errBody = "Widget not found in dashboard"}
   processedWidget <- processWidget PrefillWidgets pid now timeParams allParamsWithConstants widgetToExpand
   monitorM <- Monitors.queryMonitorByWidgetId pid (Just dashId) widgetId
@@ -2710,9 +2712,10 @@ processConstantsAndExtendParams pid now timeParams allParams haystack constants 
 
 
 -- | Resolve a dashboard's constants then its variables, returning the enriched
--- dashboard and the params extended with variable defaults and constant results.
-resolveDashboardParams :: WidgetData es => Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Dashboard -> Eff es (Dashboards.Dashboard, [(Text, Maybe Text)])
-resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid do
+-- dashboard and the params extended with variable defaults and constant results. The active tab
+-- decides which required variables this page may ask for.
+resolveDashboardParams :: WidgetData es => Maybe Dashboards.Tab -> Projects.ProjectId -> UTCTime -> (Maybe Text, Maybe Text, Maybe Text) -> [(Text, Maybe Text)] -> Dashboards.Dashboard -> Eff es (Dashboards.Dashboard, [(Text, Maybe Text)])
+resolveDashboardParams activeTab pid now timeParams allParams dash = withDemoSlotEff pid do
   endpointParams <- case dash.file of
     Just "endpoint-stats.yaml" -> do
       let endpointHash = fromMaybe "" $ join $ lookup "var-endpointHash" allParams
@@ -2740,7 +2743,7 @@ resolveDashboardParams pid now timeParams allParams dash = withDemoSlotEff pid d
   -- const-* values are the server's: one the page URL carried would be signed as if it resolved it.
   let paramsWithEndpoint = endpointParams <> filter (not . ("const-" `T.isPrefixOf`) . fst) allParams
   (constants, params) <- processConstantsAndExtendParams pid now timeParams (addVariableDefaults paramsWithEndpoint dash.variables) (dashboardQueryText dash) (fold dash.constants)
-  dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently (processVariable pid now timeParams params)
+  dash' <- forOf (#variables . _Just) (dash & #constants ?~ constants) $ flip pooledForConcurrently \v -> processVariable (v.required == Just True || Just v.key == (activeTab >>= (.requires))) pid now timeParams params v
   pure (dash', params)
 
 
@@ -2836,7 +2839,7 @@ dashboardTabGetH pid dashId tabSlug fileM fromDStr toDStr sinceStr hxTarget allP
           activeTabName = fmap ((.name) . snd) activeTabInfo
           timeParams = (sinceStr, fromDStr, toDStr)
 
-      (dash', allParamsWithConstants) <- resolveDashboardParams pid now timeParams scopedParams dash
+      (dash', allParamsWithConstants) <- resolveDashboardParams (snd <$> activeTabInfo) pid now timeParams scopedParams dash
 
       -- Only process widgets for the ACTIVE tab (lazy loading - other tabs load via htmx).
       -- Note: We don't process dash.widgets here since this is a tab-based dashboard

@@ -350,3 +350,21 @@ test("the page keeps its place when the editor takes over a query that wraps", a
   await expect(page.locator("query-editor .cm-content").first()).toBeVisible();
   expect(Math.abs(await height() - before)).toBeLessThanOrEqual(4);
 });
+
+test("a dashboard picker without options fetches them when reached for, then opens", async ({ page }) => {
+  const asked: string[] = [];
+  await page.route(/\/chart_data\?.*query_sql=/, route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("data_type") !== "text") return route.continue();
+    asked.push(params.get("since") ?? "");
+    return route.fulfill({ json: { data_text: [["/checkout"], ["/cart"]] } });
+  });
+  await page.goto(`${project}/product?since=30D`);
+  await page.goto(page.url().replace("/tab/overview", "/tab/funnel"));
+  const picker = page.locator("fieldset.dash-variable", { hasText: "Step 1" });
+  await expect(picker.locator(".tagify")).toBeVisible();
+  expect(asked).toEqual([]);
+  await picker.locator(".tagify").click();
+  await page.locator(".tagify__dropdown").getByText("/cart", { exact: true }).click();
+  await expect(page).toHaveURL(/var-step1=%2Fcart/);
+});

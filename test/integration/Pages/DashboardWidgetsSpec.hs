@@ -929,8 +929,17 @@ spec = around withTestResources $ describe "Dashboard widgets" do
     isJust md.error `shouldBe` True
     Widget.sqlSignature secret testPid injected undeclared `shouldBe` Widget.sqlSignature secret testPid [] undeclared
     templateBindings [("const-f", Just "TRUE"), ("var-s", Just "x"), ("custom", Just "FALSE")] "WHERE {{const-f}} AND s = '{{var-s}}' {{time_filter}} {{custom}} {{const-f}}" `shouldBe` [("const-f", "TRUE")]
-    (_, resolved) <- runQueryEffect tr $ runConcurrent $ Dashboards.resolveDashboardParams testPid frozenTime (Just "24h", Nothing, Nothing) injected def
+    (_, resolved) <- runQueryEffect tr $ runConcurrent $ Dashboards.resolveDashboardParams Nothing testPid frozenTime (Just "24h", Nothing, Nothing) injected def
     lookup "const-zz" resolved `shouldBe` Nothing
+    -- productPage_waitedForUnusedOptions: a month of Product's four option lists held its page back for
+    -- seconds. Only a picked value (its label) and one a tab asks for are read while rendering.
+    product' <- maybe (fail "missing product-analytics.yaml") pure . find (\d -> d.file == Just "product-analytics.yaml") =<< DashboardModel.readDashboardsFromDisk "static/public/dashboards"
+    let optionsRead (slug :: Text) params = do
+          (resolved', _) <- runQueryEffect tr $ runConcurrent $ Dashboards.resolveDashboardParams (find ((== slug) . (.slug)) $ fold product'.tabs) testPid frozenTime (Just "24h", Nothing, Nothing) params product'
+          pure [v.key | v <- fold resolved'.variables, isJust v.options]
+    optionsRead "overview" [] `shouldReturn` []
+    optionsRead "funnel" [("var-step2", Just "/cart")] `shouldReturn` ["step2"]
+    optionsRead "profile" [] `shouldReturn` ["person"]
     -- tokenizeSql_quadraticTextLength: each token re-measured the rest of the input, so a 1 MiB
     -- widget statement cost minutes of CPU.
     let big = T.replicate 200_000 "a 'b' "

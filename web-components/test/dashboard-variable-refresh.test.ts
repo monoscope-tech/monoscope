@@ -69,6 +69,8 @@ test('initializing a selected variable without options immediately resolves its 
     settings: { whitelist: [], tagTextProp: 'name', mode: 'select', dropdown: {} },
     value: [{ value: 'api-endpoint' }],
     DOM: { scope: input },
+    state: {},
+    loading: vi.fn(),
     on: vi.fn(),
     loadOriginalValues: vi.fn(function (this: any, tags: any[]) { this.value = tags; }),
   };
