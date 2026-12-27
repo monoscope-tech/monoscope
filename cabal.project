@@ -18,12 +18,6 @@ allow-newer: all
 
 source-repository-package
   type: git
-  location: https://github.com/tonyalaribe/effectful-postgresql
-  tag: e149e57e1debda6cc4e16dd9e27fe51a5a1a6171
-  subdir: effectful-postgresql
-
-source-repository-package
-  type: git
   location: https://github.com/tonyalaribe/odd-jobs.git
   tag: ba88f995483a1103b5cbe7e77a2f1bc354438e52
   subdir: .
@@ -39,16 +33,6 @@ source-repository-package
   location: https://github.com/tonyalaribe/tmp-postgres
   tag: 893368e6010a87c3a2d33227af675b4fb8fe411f
   subdir: .
-
-source-repository-package
-  type: git
-  location: https://github.com/tonyalaribe/proto-lens
-  tag: 0199b421a2e5ae03285adcd59711f9fbca7c126e
-  subdir: proto-lens-setup
-  subdir: proto-lens-protoc
-  subdir: proto-lens-runtime
-  subdir: proto-lens
-  subdir: proto-lens-protobuf-types
 
 source-repository-package
   type: git
@@ -130,6 +114,7 @@ source-repository-package
   tag: 33807a3a5a507e99d92b26e245c0aed582fde581
   subdir: .
 
+-- Released as openai 2.5.4, but 2.5 moved the streaming types that our langchain-hs pin imports.
 source-repository-package
   type: git
   location: https://github.com/tonyalaribe/openai
