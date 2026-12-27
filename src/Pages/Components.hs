@@ -881,7 +881,7 @@ formCheckbox_ size lbl name extraAttrs =
 
 
 tagInput_ :: Monad m => Text -> Text -> [Attribute] -> HtmlT m ()
-tagInput_ inputId ph attrs = textarea_ (mergedAttrs $ [class_ "textarea w-full min-h-12 resize-none", id_ inputId, placeholder_ ph, data_ "tagify" ""] <> attrs) ""
+tagInput_ inputId ph attrs = textarea_ (mergedAttrs $ [class_ "textarea w-full min-h-12 resize-none", rows_ "1", id_ inputId, placeholder_ ph, data_ "tagify" ""] <> attrs) ""
 
 
 connectionBadge_ :: Monad m => Bool -> HtmlT m ()
