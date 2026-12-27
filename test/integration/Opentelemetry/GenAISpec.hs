@@ -136,7 +136,6 @@ spec = around withTestResources do
       [(trId, ts)] <- telemetryDbQuery tr [sql| SELECT context___trace_id, timestamp FROM otel_logs_and_spans WHERE project_id = ? AND name = 'openinference llm' |] (Only pid)
       renderT <$> call tr (TelemetryPage.traceH pid trId (Just ts) Nothing Nothing Nothing Nothing) >>= (`shouldContainAll` ["1K → 100 tok · $0.0035", "LLM cost", "$0.0036", "View conversation", "/llm/conversations/conv-1"])
 
-    -- Every message was searched for among all the messages before it.
     it "judgeHistory_repeatedHistory_isToldOnce" \tr -> do
       pid <- createTestProject tr "Repeated history"
       apiKey <- createTestAPIKey tr pid "repeated-history"
@@ -151,6 +150,7 @@ spec = around withTestResources do
       runTestBg (addUTCTime 1200 now) tr $ deciding (\d -> modifyIORef asked (d :) $> answeringAll 0.9 d) $ LLM.evaluateSignals pid
       map (\d -> T.isInfixOf "user: again\nassistant: first\nuser: again\nassistant: second\nuser: other\nassistant: third\n" $ d.state ^. key "conversation" . _String) <$> readIORef asked `shouldReturn` [True]
 
+    -- Every message was searched for among all the messages before it.
     it "judgeHistory_manyDistinctMessages_finishes" \_ -> do
       let at n = addUTCTime (fromIntegral n) frozenTime
           asked c = GenAIMessages.Call{id = show c, traceId = "t", timestamp = at c, duration = 1, failed = False, name = "chat", service = Nothing, operation = "chat", conversation = Nothing, agent = Nothing, model = Nothing, inputTokens = Nothing, outputTokens = Nothing, cost = Nothing, tool = Nothing, toolArgs = Nothing, preview = Nothing, finish = Nothing, user = Nothing, spanId = show c, parentId = Nothing, cacheRead = Nothing, attributes = Just $ AesonText $ one ("gen_ai", AE.object ["input" AE..= AE.object ["messages" AE..= [show @Text c <> "-" <> show m | m <- [1 .. 1000 :: Int]]]])}

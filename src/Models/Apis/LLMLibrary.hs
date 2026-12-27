@@ -30,7 +30,7 @@ import Data.Time (UTCTime)
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
 import Models.Ids qualified as Projects
-import Pkg.DeriveUtils (UUIDId)
+import Pkg.DeriveUtils (UUIDId, rawSql)
 import Relude
 import System.Types (DB)
 
@@ -91,15 +91,15 @@ saveCase pid dataset input expected conversation =
     <$> Hasql.interpExecute
       [HI.sql| WITH d AS (INSERT INTO apis.llm_datasets (project_id, name) VALUES (#{pid}, #{dataset})
           ON CONFLICT (project_id, name) DO UPDATE SET name = EXCLUDED.name RETURNING id)
-        INSERT INTO apis.llm_dataset_cases (dataset_id, input, expected, conversation_key) SELECT id, #{input}, #{expected}, #{conversation} FROM d,
-          LATERAL (SELECT count(*) AS cases, COALESCE(sum(size), 0) AS total, COALESCE(sum(size) FILTER (WHERE same), 0) AS replaced, COALESCE(bool_or(same), false) AS correcting
-            FROM (SELECT octet_length(c.input) + COALESCE(octet_length(c.expected), 0) + COALESCE(octet_length(c.conversation_key), 0) AS size, md5(c.input) = md5(#{input}) AS same
-              FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id) sized) held
-          WHERE (held.correcting OR held.cases < #{maxCases})
-            AND held.total - held.replaced + #{bytes} <= GREATEST(#{maxDatasetBytes}, held.total)
+        INSERT INTO apis.llm_dataset_cases (dataset_id, input, expected, conversation_key) SELECT d.id, #{input}, #{expected}, #{conversation} FROM d
+          CROSS JOIN LATERAL (SELECT count(*) AS cases, COALESCE(sum(^{size "c"}), 0) AS total FROM apis.llm_dataset_cases c WHERE c.dataset_id = d.id) held
+          LEFT JOIN apis.llm_dataset_cases same ON same.dataset_id = d.id AND md5(same.input) = md5(#{input})
+          WHERE (same.id IS NOT NULL OR held.cases < #{maxCases})
+            AND held.total - ^{size "same"} + #{bytes} <= GREATEST(#{maxDatasetBytes}, held.total)
         ON CONFLICT (dataset_id, md5(input)) DO UPDATE SET expected = EXCLUDED.expected, created_at = now(), conversation_key = COALESCE(EXCLUDED.conversation_key, llm_dataset_cases.conversation_key) |]
   where
     bytes = fromIntegral @Int @Int64 $ sum $ map (BS.length . encodeUtf8) $ input : catMaybes [expected, conversation]
+    size (rawSql -> t) = [HI.sql|(COALESCE(octet_length(^{t}.input), 0) + COALESCE(octet_length(^{t}.expected), 0) + COALESCE(octet_length(^{t}.conversation_key), 0))|]
 
 
 deleteCase :: DB es => Projects.ProjectId -> UUIDId "llm_dataset_case" -> Eff es Bool
