@@ -329,8 +329,9 @@ skipStringBody = do
 -- minute-cadence summary as wire/UTF-8 parse errors — no per-event log spam.
 -- Replay doesn't dual-write so it can't surface a 'Telemetry.WriteFailure'.
 -- Oversize + decode-failed messages are returned as 'PoisonMsg' so Pkg.Queue
--- can DLQ their raw bytes before committing offsets (no silent drop). S3/Minio
--- transport errors still propagate as exceptions through the outer tryAny.
+-- can DLQ their raw bytes before committing offsets (no silent drop), as are those
+-- a project's own bucket refuses. After any other storage failure a message is in
+-- neither list, so the batch is delivered again.
 processReplayEvents :: [(Text, ByteString)] -> HashMap Text Text -> ATBackgroundCtx (Either Telemetry.WriteFailure ([Text], [Telemetry.PoisonMsg]))
 processReplayEvents [] _ = pure (Right ([], []))
 processReplayEvents msgs _attrs = do
@@ -338,8 +339,8 @@ processReplayEvents msgs _attrs = do
   let (oversized, valid) = partition (\(_, b) -> BS.length b > maxReplayMessageBytes) msgs
       oversizePoison = [(ackId, body, "replay:oversize_message") | (ackId, body) <- oversized]
   replicateM_ (length oversized) $ Metrics.bumpErrorCounter "replay:oversize_message"
-  (acks, decodePoison) <- foldMapM (handleChunk ctx) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
-  pure $ Right (acks, oversizePoison <> decodePoison)
+  (acks, poison) <- evaluatingStateT mempty $ foldMapM (handleChunk ctx) (chunksByBytes replayBatchByteBudget (BS.length . snd) valid)
+  pure $ Right (acks, oversizePoison <> poison)
   where
     -- Returns @(acks, poison)@ for one chunk so the caller can DLQ poison and
     -- ack only the successfully-saved + DLQ'd ackIds.
@@ -348,8 +349,13 @@ processReplayEvents msgs _attrs = do
         Left err -> do
           Metrics.bumpErrorCounter "replay:decode_error"
           pure ([], [(ackId, body, "replay:decode_error: " <> toText err)])
-        Right payload ->
-          saveReplayMinio ctx ackId payload <&> (,[]) . maybeToList
+        Right payload -> do
+          failed <- gets $ HM.lookup payload.projectId
+          lift (saveReplayMinio ctx failed payload) >>= \case
+            Nothing -> pure ([ackId], [])
+            Just failure -> do
+              modify' $ HM.insert payload.projectId failure
+              pure ([], [(ackId, body, "replay:storage_refused") | failure == StorageRefused])
 
 
 -- | True if the Minio error represents a missing object (safe to treat as empty).
@@ -770,15 +776,23 @@ maxFilesPerMerge :: Int
 maxFilesPerMerge = 25
 
 
+-- | Why a replay was not stored: its project's own bucket refused it, or storage may yet recover.
+data StorageFailure = StorageRefused | StorageDown
+  deriving stock (Eq)
+
+
 -- | Upload the events for one replay message. Takes the events sub-tree as
 -- raw JSON bytes (already validated as a JSON value by the splitter) and
--- streams them straight into MinIO with no AE.encode round-trip.
-saveReplayMinio :: (DB es, IOE :> es, Log :> es, Time :> es) => AuthContext -> Text -> ReplayPayload -> Eff es (Maybe Text)
-saveReplayMinio ctx ackId payload =
+-- streams them straight into MinIO with no AE.encode round-trip. @failed@ is how the
+-- project's storage already failed in this batch: it is not tried again, as a stalled
+-- endpoint holds the worker, shared by every project, for its whole timeout.
+saveReplayMinio :: (DB es, IOE :> es, Log :> es, Time :> es) => AuthContext -> Maybe StorageFailure -> ReplayPayload -> Eff es (Maybe StorageFailure)
+saveReplayMinio ctx failed payload =
   Projects.projectById payload.projectId >>= \case
-    Nothing -> pure $ Just ackId
+    Nothing -> pure Nothing
     Just p
-      | payload.eventsEmpty -> pure $ Just ackId
+      | payload.eventsEmpty -> pure Nothing
+      | isJust failed -> pure failed
       | otherwise -> do
           now <- Time.currentTime
           let session = UUID.toText payload.sessionId
@@ -827,12 +841,13 @@ saveReplayMinio ctx ackId payload =
               -- event rates piled up dozens of duplicate merges per session).
               when (fileCount >= mergeFileCountThreshold && fileCount `mod` mergeFileCountThreshold == 0)
                 $ enqueueBgJob ctx.jobsPool "MergeReplaySession" [AE.toJSON payload.projectId, AE.toJSON payload.sessionId]
-              pure $ Just ackId
+              pure Nothing
             Left err -> do
               (if Storage.isTransientError err then Log.logWarn else Log.logAttention)
                 "Failed to save replay events to MinIO"
                 (Log.withError err $ HM.fromList [("session", session), ("projectId", payload.projectId.toText)])
-              pure Nothing
+              -- Ours refusing is our fault to fix, and would dead-letter every project's replays.
+              pure $ Just $ bool StorageDown StorageRefused (isJust p.s3Bucket && Storage.isRefusal err)
 
 
 replaySessionGetH :: Projects.ProjectId -> UUID.UUID -> ATAuthCtx (RespHeaders ReplaySessionResp)
