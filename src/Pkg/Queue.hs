@@ -10,6 +10,7 @@ module Pkg.Queue (
   decoupledLoop,
   pollKafkaBatch,
   parseKafkaFetchQueues,
+  watchPartitions,
   ConsumerEff,
   publishRawToKafka,
   publishToDeadLetterQueue,
@@ -65,7 +66,9 @@ import Gogol.Data.Base64 (_Base64)
 import Gogol.PubSub qualified as PubSub
 import Kafka.Consumer qualified as K
 import Kafka.Effectful qualified as KE
+import Kafka.Effectful.Consumer.Effect qualified as KEC
 import Kafka.Effectful.Producer.Effect qualified as KEP
+import Kafka.Metadata qualified as KM
 import Kafka.Producer qualified as KP
 import Log (LogLevel (..), Logger, runLogT)
 import Log qualified as LogBase
@@ -82,7 +85,7 @@ import System.Tracing (MessagingOp (Process), MessagingSystem (..), NotInstrumen
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, runBackground)
 import UnliftIO (throwIO)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (mask, onException, tryAny)
+import UnliftIO.Exception (handleAny, mask, onException, tryAny)
 import UnliftIO.MVar (modifyMVar, withMVar)
 import UnliftIO.STM (newTBQueueIO, readTBQueue, writeTBQueue)
 
@@ -587,9 +590,18 @@ kafkaService appLogger appCtx tp role label dlq kafkaTopics batchSize fn = check
         -- Left from runErrorNoCallStack and is rethrown to the supervisor.
         liftIO
           $ either throwIO pure
-          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (decoupledLoop appCtx role batchSize clientId dlq fn))))
+          =<< runBackground appLogger appCtx tp (runErrorNoCallStack @K.KafkaError (runSharedKafkaProducer appCtx (KE.runKafkaConsumer (consumerProps appCtx.config clientId) consumerSub (watched clientId (decoupledLoop appCtx role batchSize clientId dlq fn)))))
   where
     groupId = consumerGroupFor appCtx.config.kafkaGroupId role label
+
+    -- DLQ replay holds a partition back on purpose until its next record is due.
+    watched clientId loop = case role of
+      KafkaDlqReplay -> loop
+      KafkaPrimary -> Ki.scoped \scope -> do
+        Ki.fork_ scope $ watchPartitions 60_000_000 clientId \t p -> do
+          consumer <- KEC.askConsumerHandle
+          either throwIO (\w -> pure (w.woLowWatermark, w.woHighWatermark)) =<< KM.partitionWatermarkOffsets consumer (K.Timeout 5000) t p
+        loop
 
     consumerProps :: EnvConfig -> Text -> K.ConsumerProperties
     consumerProps cfg clientId =
@@ -747,6 +759,60 @@ pauseStep inflight paused
 -- (7,0)
 stallStep :: Bool -> Int -> (Int, Int) -> (Int, Int)
 stallStep committed inflight (prev, n) = (inflight, if not committed && inflight > 0 && inflight == prev then n + 1 else 0)
+
+
+-- | A held partition: its (position, committed offset), the records waiting past them, and for how
+-- many samples in a row records waited while neither moved.
+data PartitionWatch = PartitionWatch {progress :: (Maybe Int64, Maybe Int64), lag :: Int64, silentFor :: Int}
+  deriving stock (Eq, Show)
+
+
+-- | One sample, given the partition's (lowest, end) offsets on the broker. Records that expired unread are not waiting.
+--
+-- >>> let run = map (\w -> (w.lag, w.silentFor)) . drop 1 . scanl (\w (at, ends) -> watchStep at ends (Just w)) (PartitionWatch (Nothing, Nothing) 0 0)
+-- >>> run [((Just 5, Just 5), (0, 5)), ((Just 5, Just 5), (0, 9)), ((Just 5, Just 5), (0, 9)), ((Just 9, Just 5), (0, 12)), ((Just 9, Just 9), (0, 12))]
+-- [(0,0),(4,1),(4,2),(3,0),(3,0)]
+-- >>> run [((Nothing, Just 3), (9, 9)), ((Nothing, Just 3), (9, 9)), ((Nothing, Nothing), (2, 9)), ((Nothing, Nothing), (2, 9))]
+-- [(0,0),(0,0),(7,0),(7,1)]
+watchStep :: (Maybe Int64, Maybe Int64) -> (Int64, Int64) -> Maybe PartitionWatch -> PartitionWatch
+watchStep progress@(position, committed) (low, end) prev = PartitionWatch{progress, lag, silentFor}
+  where
+    lag = max 0 $ end - max low (fromMaybe low (position <|> committed))
+    silentFor = maybe 0 (\w -> if lag > 0 && w.progress == progress then w.silentFor + 1 else 0) prev
+
+
+-- | Every @interval@ microseconds, log where each held partition stands, and alert on one whose records
+-- wait while it does not move. 'stallStep' cannot see that: a silent partition puts nothing in flight. The
+-- end offset is asked of the broker, since librdkafka's statistics only learn it from the fetches a silent partition stopped making.
+watchPartitions :: Int -> Text -> (K.TopicName -> K.PartitionId -> ConsumerEff (K.Offset, K.Offset)) -> ConsumerEff Void
+watchPartitions interval clientId bounds = flip fix mempty \next seen -> do
+  threadDelay interval
+  -- A failed sample must not end the consumer it watches.
+  next =<< handleAny (\e -> seen <$ LogBase.logAttention "kafka.consumer.partition_watch_failed" (AE.object ["client_id" AE..= clientId, "error" AE..= show @Text e])) (sample seen)
+  where
+    offsetsOf tps = Map.fromList [((t.unTopicName, p), o) | K.TopicPartition t p (K.PartitionOffset o) <- tps]
+    sample :: Map PartKey PartitionWatch -> ConsumerEff (Map PartKey PartitionWatch)
+    sample seen = do
+      held <- KE.assignment <&> \m -> [(t, p) | (t, ps) <- Map.toList m, p <- ps]
+      if null held
+        then pure mempty
+        else do
+          positions <- offsetsOf <$> KE.position held
+          committed <- offsetsOf <$> KE.committed (K.Timeout 5000) held
+          Map.fromList <$> forM held \(t, p) -> do
+            (K.Offset low, K.Offset end) <- bounds t p
+            let key = (t.unTopicName, p)
+                w = watchStep (Map.lookup key positions, Map.lookup key committed) (low, end) (Map.lookup key seen)
+                fields = AE.object ["client_id" AE..= clientId, "topic" AE..= t.unTopicName, "partition" AE..= p.unPartitionId, "position" AE..= fst w.progress, "committed" AE..= snd w.progress, "end" AE..= end, "lag" AE..= w.lag, "silent_samples" AE..= w.silentFor]
+            LogBase.logInfo "kafka.consumer.partition" fields
+            -- Repeats while it lasts.
+            when (w.silentFor >= silentSamples && w.silentFor `mod` silentSamples == 0) $ LogBase.logAttention "kafka.consumer.partition_silent" fields
+            pure (key, w)
+
+
+-- | Samples a partition may sit still with records waiting: five minutes at production's one a minute.
+silentSamples :: Int
+silentSamples = 5
 
 
 -- | The Kafka consumer loop (primary ingest + DLQ replay) over 'KE.KafkaConsumer'. Ki threads
