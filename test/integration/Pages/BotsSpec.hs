@@ -45,7 +45,7 @@ import Effectful.Error.Static (Error, catchError)
 import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
-import Langchain.LLM.Core qualified as Chat
+import Pkg.ChatMessage qualified as Chat
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Investigations qualified as Investigations
@@ -2181,7 +2181,7 @@ spec = around withTestResources do
       let full = T.replicate 100_000 "x" <> "retained-evidence-end"
           envelope = AE.object ["isError" .= False, "content" .= ([AE.object ["type" .= ("text" :: Text), "text" .= full]] :: [AE.Value]), "structuredContent" .= AE.object ["evidence" .= full]]
           bulky = AI.ProjectTools{AI.catalog = Map.singleton "get_project" $ MCP.Tool "get_project" "Read project" (AE.object []) (Just $ MCP.ReadOnly PM.PView) (MCP.ViaComposite GET "/" \_ _ -> pure AE.Null), AI.invoke = \_ _ _ _ -> pure envelope}
-      bounded <- run (agentConfig testPid){AI.projectTools = Just bulky, AI.limits = AI.defaultLimits{AI.maxTokenBuffer = 1_000_000}} "Read project" [fn "get_project" []]
+      bounded <- run (agentConfig testPid){AI.projectTools = Just bulky} "Read project" [fn "get_project" []]
       map (.rawData) . (.toolCalls) <$> bounded `shouldBe` Right [Just envelope]
       readIORef seen >>= (`shouldSatisfy` \case [r] -> T.length r <= 8192 && T.take 64 full `T.isPrefixOf` r && "retained-evidence-end" `T.isSuffixOf` r && "truncated" `T.isInfixOf` r; _ -> False)
       -- A legacy viewer catalog keeps project reads but no administrative capability.

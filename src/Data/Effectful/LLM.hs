@@ -8,7 +8,9 @@ module Data.Effectful.LLM (
   Question (..),
   NoulCriteria (..),
   Answer (..),
+  EmbeddingConfig (..),
   openAIEmbeddings,
+  requestEmbeddings,
   embedDocumentsBounded,
   embedDocumentsWithProgress,
   modelAndEffort,
@@ -25,14 +27,17 @@ module Data.Effectful.LLM (
 import Control.Lens ((^?))
 import Control.Monad (foldM)
 import Control.Monad.Except (throwError)
+import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
-import Data.Aeson.Lens (key)
+import Data.Aeson.Lens (key, _String)
+import Data.Aeson.Types qualified as AET
 import Data.ByteString qualified as BS
 import Data.Default (Default (..))
 import Data.Digest.XXHash (xxHash)
 import Data.Effectful.Wreq (withGoldenCache)
 import Data.HashMap.Strict qualified as HM
 import Data.IntMap.Strict qualified as IntMap
+import Data.List (lookup)
 import Data.Text qualified as T
 import Data.Text.Foreign qualified as TextForeign
 import Data.Vector qualified as V
@@ -41,11 +46,6 @@ import Deriving.Aeson qualified as DAE
 import Effectful
 import Effectful.Dispatch.Dynamic
 import Effectful.TH
-import Langchain.DocumentLoader.Core qualified as DocLoader
-import Langchain.Embeddings.Core qualified as EmbCore
-import Langchain.Embeddings.OpenAI qualified as EmbOAI
-import Langchain.LLM.Core qualified as LLMCore
-import Langchain.LLM.OpenAICompatible ()
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Types.Status (statusCode)
 import Numeric (showHex)
@@ -55,27 +55,23 @@ import OpenAI.V1.Models qualified as Models
 import OpenAI.V1.Usage qualified as Usage
 import OpenTelemetry.Attributes qualified as OA
 import OpenTelemetry.Trace.Core qualified as Trace
+import Pkg.ChatMessage qualified as Chat
 import Pkg.GenAI qualified as GenAI
 import Relude
-import Relude.Extra.Bifunctor (firstF)
 import Servant.Client qualified as Client
 import System.Envy (Var (..))
 import UnliftIO.Exception (tryAny)
 
 
--- Generic-derived JSON for LLMCore.Message (record field names match the prior
--- hand-written keys, so this is byte-identical to the old manual instances).
-deriving stock instance Generic LLMCore.Message
-deriving anyclass instance AE.ToJSON LLMCore.Message
-deriving anyclass instance AE.FromJSON LLMCore.Message
+data EmbeddingConfig = EmbeddingConfig {apiKey :: Text, baseUrl :: Text, model :: Text}
 
 
 -- Cache entry for agentic chat calls
 data AgenticChatCache = AgenticChatCache
-  { accHistory :: [LLMCore.Message]
+  { accHistory :: [Chat.Message]
   , accModel :: Text
   , accHasTools :: Bool
-  , accResponse :: Either Text LLMCore.Message -- Left = error, Right = success
+  , accResponse :: Either Text Chat.Message -- Left = error, Right = success
   }
   deriving stock (Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
@@ -147,8 +143,8 @@ data DecisionUsage = DecisionUsage {inputTokens :: Int, outputTokens :: Int}
 type role LLM phantom nominal
 data LLM :: Effect where
   CallLLM :: Text -> Text -> Text -> LLM m (Either Text Text)
-  CallAgenticChat :: LLMCore.ChatHistory -> OpenAIV1.CreateChatCompletion -> Text -> LLM m (Either Text (Reply LLMCore.Message))
-  EmbedDocuments :: EmbOAI.OpenAIEmbeddings -> [DocLoader.Document] -> LLM m (Either Text [[Float]])
+  CallAgenticChat :: Chat.ChatHistory -> OpenAIV1.CreateChatCompletion -> Text -> LLM m (Either Text (Reply Chat.Message))
+  EmbedDocuments :: EmbeddingConfig -> [Text] -> LLM m (Either Text [[Float]])
   Decide :: Text -> Decision -> LLM m (Either Text (Reply (Map Text Answer)))
 
 
@@ -158,24 +154,50 @@ type instance DispatchOf LLM = 'Dynamic
 makeEffect ''LLM
 
 
--- | Configure the embedding client from the application settings. Langchain
--- appends /embeddings verbatim, so the base must have no trailing slash.
--- Accept the official host root as its versioned API base; custom proxy paths
+-- | Accept the official host root as its versioned API base; custom proxy paths
 -- are already API bases and must retain their path.
 --
--- >>> import Langchain.Embeddings.OpenAI qualified as EmbOAI
 -- >>> import Relude
--- >>> let check (url, expected) = let c = openAIEmbeddings "test-key" url in EmbOAI.baseUrl c == Just expected && EmbOAI.apiKey c == "test-key"
--- >>> all check ([("", "https://api.openai.com/v1"), ("https://api.openai.com/", "https://api.openai.com/v1"), ("https://api.openai.com", "https://api.openai.com/v1"), ("https://api.openai.com/v1/", "https://api.openai.com/v1"), ("https://api.openai.com/v1", "https://api.openai.com/v1"), ("https://proxy.example/openai/v1/", "https://proxy.example/openai/v1"), ("https://proxy.example/api", "https://proxy.example/api")] :: [(Text, String)])
+-- >>> let check (url, expected) = (openAIEmbeddings "test-key" url).baseUrl == expected
+-- >>> all check ([("", "https://api.openai.com/v1"), ("https://api.openai.com/", "https://api.openai.com/v1"), ("https://api.openai.com", "https://api.openai.com/v1"), ("https://api.openai.com/v1/", "https://api.openai.com/v1"), ("https://api.openai.com/v1", "https://api.openai.com/v1"), ("https://proxy.example/openai/v1/", "https://proxy.example/openai/v1"), ("https://proxy.example/api", "https://proxy.example/api")] :: [(Text, Text)])
 -- True
-openAIEmbeddings :: Text -> Text -> EmbOAI.OpenAIEmbeddings
-openAIEmbeddings apiKey baseUrl =
-  EmbOAI.defaultOpenAIEmbeddings
-    { EmbOAI.apiKey = apiKey
-    , EmbOAI.baseUrl = Just $ if T.null baseUrl || normalized == "https://api.openai.com" then "https://api.openai.com/v1" else toString normalized
-    }
+openAIEmbeddings :: Text -> Text -> EmbeddingConfig
+openAIEmbeddings apiKey url = EmbeddingConfig{apiKey, baseUrl, model = "text-embedding-3-small"}
   where
-    normalized = T.dropWhileEnd (== '/') baseUrl
+    baseUrl = if T.null url || normalized == "https://api.openai.com" then "https://api.openai.com/v1" else normalized
+    normalized = T.dropWhileEnd (== '/') url
+
+
+-- | One batched request (the openai package's call takes a single text). A temporary rate limit is retried
+-- twice while the waits stay within 30 s; an exhausted quota is also a 429, but waiting cannot fix it.
+requestEmbeddings :: HC.Manager -> EmbeddingConfig -> [Text] -> IO (Either Text [[Float]])
+requestEmbeddings mgr config texts = do
+  base <- HC.parseRequest $ toString $ config.baseUrl <> "/embeddings"
+  let request =
+        base
+          { HC.method = "POST"
+          , HC.requestHeaders = [("Content-Type", "application/json"), ("Authorization", "Bearer " <> encodeUtf8 config.apiKey)]
+          , HC.requestBody = HC.RequestBodyLBS $ AE.encode $ AE.object ["input" AE..= texts, "model" AE..= config.model]
+          , HC.responseTimeout = HC.responseTimeoutMicro 60_000_000
+          }
+  response <- Retry.retryingDynamic (Retry.exponentialBackoff 1_000_000 <> Retry.limitRetries 2) (\status -> pure . retryAction status) \_ -> HC.httpLbs request mgr
+  let body = HC.responseBody response
+      status = statusCode $ HC.responseStatus response
+  pure
+    $ if status >= 200 && status < 300
+      then bimap (("Embedding response: " <>) . toText) (map snd . sortOn fst) $ AE.eitherDecode body >>= AET.parseEither vectors
+      else Left $ "Embedding API error: " <> show status <> " " <> decodeUtf8 body
+  where
+    vectors = AE.withObject "embeddings" \o -> o AE..: "data" >>= traverse \e -> (,) <$> (e AE..:? "index" :: AET.Parser (Maybe Int)) <*> e AE..: "embedding"
+    retryAction status response
+      | statusCode (HC.responseStatus response) /= 429 || maybe True (`notElem` (["rate_limit_exceeded", "slow_down"] :: [Text])) code = Retry.DontRetry
+      | otherwise = case readMaybe @Double . decodeUtf8 =<< lookup "Retry-After" (HC.responseHeaders response) of
+          Nothing -> Retry.ConsultPolicy
+          Just wait
+            | wait >= 0 && wait * 1e6 + fromIntegral status.rsCumulativeDelay <= 30e6 -> Retry.ConsultPolicyOverrideDelay $ ceiling $ wait * 1e6
+            | otherwise -> Retry.DontRetry
+      where
+        code = HC.responseBody response ^? key "error" . key "code" . _String
 
 
 -- | Apply the embedding provider's per-input and batch limits without losing text.
@@ -183,9 +205,9 @@ openAIEmbeddings apiKey baseUrl =
 -- under 8192 bytes, preserving UTF-8 boundaries when splitting chunks.
 -- A batch of at most 36 such chunks stays below the 300,000-token request limit.
 -- Long documents use a byte-length-weighted mean, normalized for cosine search.
-embedDocumentsBounded :: Monad m => ([DocLoader.Document] -> m (Either Text [[Float]])) -> [DocLoader.Document] -> m (Either Text [[Float]])
+embedDocumentsBounded :: Monad m => ([Text] -> m (Either Text [[Float]])) -> [Text] -> m (Either Text [[Float]])
 embedDocumentsBounded request docs
-  | any (T.null . toStrict . DocLoader.pageContent) docs = pure $ Left "Cannot embed an empty document"
+  | any T.null docs = pure $ Left "Cannot embed an empty document"
   | otherwise = runExceptT do
       means <- go mempty chunks
       traverse (finish means) [0 .. length docs - 1]
@@ -198,9 +220,8 @@ embedDocumentsBounded request docs
       | otherwise = TextForeign.takeWord8 chunkBytes txt : splitText (TextForeign.dropWord8 chunkBytes txt)
     chunks = concat $ zipWith splitDocument [0 :: Int ..] docs
     splitDocument docId doc =
-      let txt = toStrict $ DocLoader.pageContent doc
-          parts = if byteLength txt <= maxInputBytes then [txt] else splitText txt
-       in map (\part -> (docId, byteLength part, doc{DocLoader.pageContent = toLazy part})) parts
+      let parts = if byteLength doc <= maxInputBytes then [doc] else splitText doc
+       in map (\part -> (docId, byteLength part, part)) parts
     byteLength = BS.length . encodeUtf8
     go means [] = pure means
     go means remaining = do
@@ -243,14 +264,14 @@ maxBatchChunks = 300000 `div` maxInputBytes
 -- must never be persisted as that document's embedding.
 embedDocumentsWithProgress
   :: Monad m
-  => ([DocLoader.Document] -> m (Either Text [[Float]]))
+  => ([Text] -> m (Either Text [[Float]]))
   -> ([(a, [Float])] -> m ())
-  -> [(a, DocLoader.Document)]
+  -> [(a, Text)]
   -> m (Either Text [(a, [Float])])
 embedDocumentsWithProgress request save docs = runExceptT $ concat . reverse <$> foldM store [] (groups docs)
   where
     chunks (_, doc) =
-      let bytes = BS.length $ encodeUtf8 $ toStrict $ DocLoader.pageContent doc
+      let bytes = BS.length $ encodeUtf8 doc
        in if bytes <= maxInputBytes then 1 else 1 + (bytes - 1) `div` (maxInputBytes - 3)
     groups [] = []
     groups (doc : rest) =
@@ -300,8 +321,8 @@ data LLMTelemetry = LLMTelemetry {tracerProvider :: Trace.TracerProvider, captur
 runLLMReal :: IOE :> es => LLMTelemetry -> Eff (LLM ': es) a -> Eff es a
 runLLMReal t = interpret $ \_ -> \case
   CallLLM model prompt apiKey -> liftIO $ fmap (replyText . (.content)) <$> completeChat t apiKey (promptParams model prompt)
-  CallAgenticChat history params apiKey -> liftIO $ fmap (fmap LLMCore.from) <$> completeChat t apiKey (withHistory history params)
-  EmbedDocuments config docs -> liftIO $ genAISpan t "embeddings" config.model [] (const []) $ embedDocumentsBounded (firstF show . EmbCore.embedDocuments config) docs
+  CallAgenticChat history params apiKey -> liftIO $ fmap (fmap Chat.fromOpenAI) <$> completeChat t apiKey (withHistory history params)
+  EmbedDocuments config docs -> liftIO $ genAISpan t "embeddings" config.model [] (const []) $ embedDocumentsBounded (requestEmbeddings t.manager config) docs
   Decide apiKey decision -> liftIO $ decisionSpan t decision $ requestDecision t.manager apiKey decision
 
 
@@ -309,8 +330,8 @@ runLLMReal t = interpret $ \_ -> \case
 runLLMGolden :: IOE :> es => LLMTelemetry -> FilePath -> Eff (LLM ': es) a -> Eff es a
 runLLMGolden t goldenDir = interpret $ \_ -> \case
   CallLLM model prompt apiKey -> liftIO $ inference t (promptParams model prompt) (\r -> contentAttr t "gen_ai.output.messages" ([AE.object ["role" AE..= ("assistant" :: Text), "content" AE..= r]] :: [AE.Value])) $ getOrCreateGoldenResponse t.manager goldenDir model prompt apiKey
-  CallAgenticChat history params apiKey -> liftIO $ fmap unmetered <$> inference t (withHistory history params) (contentAttr t "gen_ai.output.messages" . pure @[] . LLMCore.to @(OpenAIV1.Message (V.Vector OpenAIV1.Content))) (getOrCreateAgenticGoldenResponse t.manager goldenDir history params apiKey)
-  EmbedDocuments config docs -> liftIO $ getOrCreateEmbeddingGoldenResponse goldenDir config docs
+  CallAgenticChat history params apiKey -> liftIO $ fmap unmetered <$> inference t (withHistory history params) (contentAttr t "gen_ai.output.messages" . pure @[] . Chat.toOpenAI) (getOrCreateAgenticGoldenResponse t.manager goldenDir history params apiKey)
+  EmbedDocuments config docs -> liftIO $ getOrCreateEmbeddingGoldenResponse t.manager goldenDir config docs
   Decide apiKey decision ->
     liftIO
       $ decisionSpan t decision
@@ -319,8 +340,8 @@ runLLMGolden t goldenDir = interpret $ \_ -> \case
       <$> requestDecision t.manager apiKey decision
 
 
-withHistory :: LLMCore.ChatHistory -> OpenAIV1.CreateChatCompletion -> OpenAIV1.CreateChatCompletion
-withHistory history params = params{OpenAIV1.messages = V.fromList $ map LLMCore.to $ toList history}
+withHistory :: Chat.ChatHistory -> OpenAIV1.CreateChatCompletion -> OpenAIV1.CreateChatCompletion
+withHistory history params = params{OpenAIV1.messages = V.fromList $ map Chat.toOpenAI $ toList history}
 
 
 -- | A GenAI client span (semconv-genai) around one model call. It writes to the
@@ -404,7 +425,7 @@ firstMessage OpenAIV1.ChatCompletionObject{OpenAIV1.choices} = maybe (Left "LLM 
 
 
 replyText :: OpenAIV1.Message Text -> Text
-replyText = LLMCore.content . LLMCore.from
+replyText = Chat.content . Chat.fromOpenAI
 
 
 -- | Sanitize text for use in filenames (replaces special chars with underscores)
@@ -471,15 +492,15 @@ promptParams model prompt =
 
 
 -- | Create deterministic cache key from user query and iteration
-cacheKeyFromQuery :: [LLMCore.Message] -> Bool -> String
+cacheKeyFromQuery :: [Chat.Message] -> Bool -> String
 cacheKeyFromQuery messages hasTools =
   let
     -- Extract original user query from first user message
-    isUserMessage m = case AE.toJSON (LLMCore.role m) of
+    isUserMessage m = case AE.toJSON (Chat.role m) of
       AE.String role -> role == "User"
       _ -> False
     userQuery = case find isUserMessage messages of
-      Just msg -> sanitizeForFilename $ snd $ T.breakOnEnd "</project_data>\n\n" $ LLMCore.content msg -- the question, without the data sent beside it
+      Just msg -> sanitizeForFilename $ snd $ T.breakOnEnd "</project_data>\n\n" $ Chat.content msg -- the question, without the data sent beside it
       Nothing -> "unknown_query"
     -- Count messages to determine iteration (2=initial, 4=after tools, etc)
     iterNum = length messages
@@ -494,11 +515,11 @@ hasToolsInParams p = isJust $ AE.toJSON p ^? key "tools"
 
 
 -- | Get or create a golden response for an agentic chat call
-getOrCreateAgenticGoldenResponse :: HC.Manager -> FilePath -> LLMCore.ChatHistory -> OpenAIV1.CreateChatCompletion -> Text -> IO (Either Text LLMCore.Message)
+getOrCreateAgenticGoldenResponse :: HC.Manager -> FilePath -> Chat.ChatHistory -> OpenAIV1.CreateChatCompletion -> Text -> IO (Either Text Chat.Message)
 getOrCreateAgenticGoldenResponse mgr goldenDir history params apiKey =
   withGoldenCache goldenDir (cacheKeyFromQuery historyMessages hasTools <> ".json") ("Failed to decode agentic chat cache from: " <>) (.accResponse) $ do
     let Models.Model modelName = params.model
-    response <- fmap LLMCore.from . (>>= firstMessage) <$> requestChat mgr apiKey (withHistory history params)
+    response <- fmap Chat.fromOpenAI . (>>= firstMessage) <$> requestChat mgr apiKey (withHistory history params)
     pure (AgenticChatCache{accHistory = historyMessages, accModel = modelName, accHasTools = hasTools, accResponse = response}, response)
   where
     historyMessages = toList history
@@ -514,14 +535,13 @@ data EmbeddingCache = EmbeddingCache
   deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
-getOrCreateEmbeddingGoldenResponse :: FilePath -> EmbOAI.OpenAIEmbeddings -> [DocLoader.Document] -> IO (Either Text [[Float]])
-getOrCreateEmbeddingGoldenResponse goldenDir config docs =
+getOrCreateEmbeddingGoldenResponse :: HC.Manager -> FilePath -> EmbeddingConfig -> [Text] -> IO (Either Text [[Float]])
+getOrCreateEmbeddingGoldenResponse mgr goldenDir config texts =
   withGoldenCache goldenDir (cacheKey <> ".json") ("Failed to decode embedding cache from: " <>) (.result) $ do
-    result <- embedDocumentsBounded (firstF show . EmbCore.embedDocuments config) docs
+    result <- embedDocumentsBounded (requestEmbeddings mgr config) texts
     pure (EmbeddingCache{texts, result}, result)
   where
-    texts = map (toStrict . DocLoader.pageContent) docs
-    cacheKey = "emb_" <> sanitizeForFilename (T.intercalate "__" $ take 3 texts) <> "_n" <> show (length docs)
+    cacheKey = "emb_" <> sanitizeForFilename (T.intercalate "__" $ take 3 texts) <> "_n" <> show (length texts)
 
 
 -- | Strip markdown code blocks from LLM responses

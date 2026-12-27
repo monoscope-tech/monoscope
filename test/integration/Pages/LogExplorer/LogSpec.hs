@@ -27,7 +27,6 @@ import Effectful.Dispatch.Dynamic (interpose, send)
 import GHC.Clock (getMonotonicTimeNSec)
 import Hasql.Interpolate qualified as HI
 import Ki qualified
-import Langchain.LLM.Core qualified as Chat
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.SchemaCatalog qualified as SC
 import Models.Apis.ShareEvents qualified as ShareEvents
@@ -45,6 +44,7 @@ import Pages.LogExplorer.QueryLibrary qualified as QueryLibrary
 import Pages.Share qualified as Share
 import Pages.Telemetry qualified as TelemetryPage
 import Pkg.AI qualified as AI
+import Pkg.ChatMessage qualified as Chat
 import Pkg.Components.LogQueryBox qualified as LogQueryBox
 import Pkg.Components.Widget (VizType (..))
 import Pkg.DeriveUtils (AesonText (..))

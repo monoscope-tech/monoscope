@@ -121,7 +121,7 @@ import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Hash qualified as Crypto
+import "crypton" Crypto.Hash qualified as Crypto
 
 
 type APItoolkitAuthContext = AuthHandler Request (Headers '[Header "Set-Cookie" SetCookie] Projects.Session)

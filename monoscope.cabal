@@ -547,6 +547,7 @@ library
       Pkg.AgentCatalog
       Pkg.AI
       Pkg.AssetManifestFingerprint
+      Pkg.ChatMessage
       Pkg.Components.LogQueryBox
       Pkg.Components.ServiceMap
       Pkg.Components.Table
@@ -652,10 +653,10 @@ library
     , containers
     , cookie
     , cryptohash-md5
+    , crypton
     , crypton-connection
     , crypton-x509
     , crypton-x509-store
-    , cryptonite
     , data-default
     , deriving-aeson
     , directory
@@ -705,7 +706,6 @@ library
     , kafka-effectful
     , ki
     , ki-effectful
-    , langchain-hs
     , lens
     , lens-aeson
     , log-base
@@ -716,7 +716,6 @@ library
     , lucid-hyperscript >=0.1.0.2
     , lucid-svg >=0.7.1.1
     , megaparsec
-    , memory
     , mime-mail
     , minio-hs
     , mmark
@@ -740,6 +739,7 @@ library
     , postgresql-simple
     , pretty-relative-time
     , proto-lens
+    , ram
     , random
     , refined
     , regex
@@ -955,7 +955,7 @@ test-suite integration-tests
     , conduit
     , containers
     , cookie
-    , cryptonite
+    , crypton
     , data-default
     , directory
     , dotenv
@@ -989,14 +989,12 @@ test-suite integration-tests
     , kafka-effectful
     , ki
     , ki-effectful
-    , langchain-hs
     , lens
     , lens-aeson
     , log-base
     , log-effectful
     , lucid
     , megaparsec
-    , memory
     , minio-hs
     , monad-time-effectful
     , monoscope
@@ -1012,6 +1010,7 @@ test-suite integration-tests
     , postgresql-simple
     , process
     , proto-lens
+    , ram
     , regex
     , relude >=1.2.0.0
     , resource-pool
@@ -1151,6 +1150,7 @@ test-suite test-dev
       Pkg.AgentCatalog
       Pkg.AI
       Pkg.AssetManifestFingerprint
+      Pkg.ChatMessage
       Pkg.Components.LogQueryBox
       Pkg.Components.ServiceMap
       Pkg.Components.Table
@@ -1296,10 +1296,10 @@ test-suite test-dev
     , containers
     , cookie
     , cryptohash-md5
+    , crypton
     , crypton-connection
     , crypton-x509
     , crypton-x509-store
-    , cryptonite
     , data-default
     , deriving-aeson
     , directory
@@ -1349,7 +1349,6 @@ test-suite test-dev
     , kafka-effectful
     , ki
     , ki-effectful
-    , langchain-hs
     , lens
     , lens-aeson
     , log-base
@@ -1360,7 +1359,6 @@ test-suite test-dev
     , lucid-hyperscript >=0.1.0.2
     , lucid-svg >=0.7.1.1
     , megaparsec
-    , memory
     , mime-mail
     , minio-hs
     , mmark
@@ -1384,6 +1382,7 @@ test-suite test-dev
     , postgresql-simple
     , pretty-relative-time
     , proto-lens
+    , ram
     , random
     , refined
     , regex
@@ -1513,8 +1512,8 @@ test-suite unit-tests
     , hasql
     , hasql-pool
     , hspec
+    , http-client
     , http-types
-    , langchain-hs
     , lens
     , lucid
     , monoscope
@@ -1527,6 +1526,7 @@ test-suite unit-tests
     , uuid-quasi
     , vector
     , wai
+    , warp
   default-language: GHC2024
 
 benchmark utils-bench

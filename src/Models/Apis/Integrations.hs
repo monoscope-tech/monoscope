@@ -121,7 +121,7 @@ import System.Config (EnvConfig (..))
 import System.Types (DB, Refusal (..))
 import Text.Slugify (slugify)
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
-import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
+import "crypton" Crypto.Hash (Digest, SHA256, hash)
 
 
 data SlackChannel = SlackChannel Text Text

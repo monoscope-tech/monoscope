@@ -79,7 +79,7 @@ import Web.Cookie (SetCookie)
 import Web.FormUrlEncoded (fromForm, urlDecodeAsForm)
 import Web.I18n qualified as I18n
 import Web.Routes qualified as Routes
-import "cryptonite" Crypto.Hash qualified as Crypto
+import "crypton" Crypto.Hash qualified as Crypto
 
 
 -- Flattened: the eager widgets on these templates are children of a group.

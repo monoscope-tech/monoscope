@@ -30,8 +30,8 @@ import Utils (constEqText, hostPath, toUriStr)
 import Web.Internal.FormUrlEncoded
 import "base64" Data.Base64.Types qualified as B64
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Hash (SHA1)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.Hash (SHA1)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
 
 
 joiner :: Text

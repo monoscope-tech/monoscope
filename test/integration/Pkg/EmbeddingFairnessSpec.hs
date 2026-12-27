@@ -7,7 +7,6 @@ import Data.Pool (withResource)
 import Data.Text qualified as T
 import Database.PostgreSQL.Simple qualified as PG
 import Effectful.Dispatch.Dynamic (interpose)
-import Langchain.DocumentLoader.Core qualified as Doc
 import Pkg.TestUtils
 import System.Timeout (timeout)
 import UnliftIO.Async (cancel, waitCatch, withAsync)
@@ -37,7 +36,7 @@ spec = aroundAll withTestResources do
       releaseError <- newEmptyMVar
       let provider = interpose @LLM.LLM \_ -> \case
             LLM.EmbedDocuments _ docs
-              | any (T.isInfixOf "EmbeddingStageBlockedError" . toStrict . Doc.pageContent) docs ->
+              | any (T.isInfixOf "EmbeddingStageBlockedError") docs ->
                   liftIO $ putMVar errorStarted () >> takeMVar releaseError
               | otherwise -> do
                   readMVar errorStarted

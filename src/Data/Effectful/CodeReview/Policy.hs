@@ -2,7 +2,7 @@ module Data.Effectful.CodeReview.Policy (Role (..), ToolName (..), Tool (..), In
 
 import Control.Lens ((%~), (.~), (?~))
 import Data.Aeson qualified as AE
-import Data.HashMap.Strict.InsOrd qualified as InsOrd
+import Data.HashMap.Strict.InsOrd.Compat qualified as InsOrd
 import Data.OpenApi qualified as O
 import Data.Text qualified as T
 import Pkg.Deriving (WrappedEnumSC (..))

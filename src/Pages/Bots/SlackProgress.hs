@@ -5,10 +5,10 @@ import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector qualified as V
-import Langchain.LLM.Core qualified as LLM
 import Models.Apis.Investigations (Task (..), TaskStatus (..))
 import Models.Apis.Investigations qualified as Investigations
 import Models.Ids qualified as Projects
+import Pkg.ChatMessage qualified as LLM
 import Pkg.DeriveUtils (UUIDId, encodeEnumSC)
 import Relude
 import Utils (fmtDate, hostPath, truncateText)

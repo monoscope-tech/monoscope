@@ -120,7 +120,7 @@ import Data.Effectful.Notify qualified as Notify
 import Data.Effectful.UUID qualified as UUID
 import Data.Generics.Labels ()
 import Data.Generics.Product.Subtype (upcast)
-import Data.HashMap.Strict.InsOrd qualified as IOH
+import Data.HashMap.Strict.InsOrd.Compat qualified as IOH
 import Data.List qualified as List
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (OpenApi, SecurityDefinitions (..), SecurityScheme (..), SecuritySchemeType (..), ToSchema (..))

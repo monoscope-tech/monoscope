@@ -32,7 +32,7 @@ import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout qualified as Timeout
 import Utils (countNoun, fmtDate)
 import Web.HttpApiData (FromHttpApiData, ToHttpApiData (..))
-import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
+import "crypton" Crypto.Hash (Digest, SHA256, hashlazy)
 
 
 data Asset = Video | Diagram | Captions | Before | Cause | Change | After

@@ -82,8 +82,8 @@ import Utils (usageSettleTime)
 import Web.Auth qualified as Auth
 import Web.I18n qualified as I18n
 import Web.Links (CookieProtectedRoutes (..), urls)
-import "cryptonite" Crypto.Hash (SHA256)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.Hash (SHA256)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
 
 
 spec :: Spec

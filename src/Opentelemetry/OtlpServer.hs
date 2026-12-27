@@ -1890,7 +1890,7 @@ otlpServerParams receiveSeconds budget =
     oversize = refusing GrpcResourceExhausted "OTLP export exceeds the 16 MiB limit"
     capInflate c = c{Compr.decompress = \bs -> let out = Compr.decompress c bs in bool out (impureThrow oversize) (LBS.length (LBS.take (maxOtlpBytes + 1) out) > maxOtlpBytes)}
     -- A handler's own UNAVAILABLE is already answered; only the body's is ours to send.
-    refusal e unavailable = find ((`elem` (GrpcResourceExhausted : [GrpcUnavailable | unavailable])) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (.clientDisconnectedException) (fromException @ClientDisconnected e)]
+    refusal e unavailable = find ((`elem` (GrpcResourceExhausted : [GrpcUnavailable | unavailable])) . (.grpcError)) $ mapMaybe (fromException @GrpcException) [e, maybe e (toException . (.clientDisconnectedException)) (fromException @ClientDisconnected e)]
     capStream :: RequestHandler () -> RequestHandler ()
     capStream h unmask (Request o) respond = do
       seen <- newIORef 0

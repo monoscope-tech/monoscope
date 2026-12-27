@@ -44,8 +44,8 @@ import Web.Auth (standaloneSession)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
 import Web.Links (CookieProtectedRoutes (..), urls)
 import "base16-bytestring" Data.ByteString.Base16 qualified as Base16
-import "cryptonite" Crypto.Error qualified as Crypto
-import "cryptonite" Crypto.PubKey.Ed25519 qualified as Ed25519
+import "crypton" Crypto.Error qualified as Crypto
+import "crypton" Crypto.PubKey.Ed25519 qualified as Ed25519
 
 
 -- | An editor starts the install here: a fresh nonce rides in the OAuth @state@ and in a cookie

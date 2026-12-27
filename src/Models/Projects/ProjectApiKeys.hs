@@ -69,9 +69,9 @@ import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Cipher.AES (AES256)
-import "cryptonite" Crypto.Cipher.Types qualified as Cipher
-import "cryptonite" Crypto.Error (eitherCryptoError, throwCryptoError)
+import "crypton" Crypto.Cipher.AES (AES256)
+import "crypton" Crypto.Cipher.Types qualified as Cipher
+import "crypton" Crypto.Error (eitherCryptoError, throwCryptoError)
 
 
 type ProjectApiKeyId = UUIDId "project_api_key"

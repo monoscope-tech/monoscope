@@ -32,7 +32,7 @@ import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
 import Lucid qualified as H
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
-import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
+import "crypton" Crypto.Hash (Digest, SHA256, hashlazy)
 
 import Control.Exception (ErrorCall (..))
 import Data.Vector qualified as V

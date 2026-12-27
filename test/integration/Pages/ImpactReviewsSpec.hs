@@ -116,9 +116,9 @@ import Web.ApiHandlers qualified as ApiH
 import Web.HttpApiData (parseUrlPiece)
 import Web.Links (proofRatingPath)
 import Web.Routes qualified as Routes
-import "cryptonite" Crypto.Hash (Digest, hash)
-import "cryptonite" Crypto.Hash.Algorithms (SHA256, SHA512)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.Hash (Digest, hash)
+import "crypton" Crypto.Hash.Algorithms (SHA256, SHA512)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
 
 
 -- | A complete merge-risk grading, which every accepted review draft carries.

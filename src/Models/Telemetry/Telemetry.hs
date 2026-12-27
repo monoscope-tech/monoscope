@@ -192,7 +192,7 @@ import Relude.Extra.Foldable1 (maximum1, minimum1)
 import System.Logging qualified as Log
 import Utils (classifyUserAgent, encodeText, extractMessageFromLog, formatBytes, getDurationNSMS, jsonToMap, lookupValueText, nonEmptyT, retentionHorizon, scrubNulText, storableJson, tokenFlow)
 import Web.HttpApiData (FromHttpApiData (..), ToHttpApiData (..))
-import "cryptonite" Crypto.Hash qualified as Crypto
+import "crypton" Crypto.Hash qualified as Crypto
 
 
 -- $setup

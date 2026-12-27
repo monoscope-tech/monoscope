@@ -54,7 +54,7 @@ import Data.Map.Strict qualified as M
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Vector qualified as V
-import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
+import "crypton" Crypto.Hash (Digest, SHA256, hash)
 
 -- Merge, not Intro: the sort MUST be stable. 'mergeTimeseriesData' dedupes keeping the last
 -- occurrence, and the delta is appended after the cached rows, so stability is

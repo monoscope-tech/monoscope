@@ -30,7 +30,7 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Logging
 import UnliftIO.Exception (tryAny)
 import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, renderSetCookieBS, sameSiteLax)
-import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
+import "crypton" Crypto.Hash (Digest, SHA256, hash)
 
 
 attributionCookie :: ByteString

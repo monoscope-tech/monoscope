@@ -198,8 +198,6 @@ tests:
       - hs-opentelemetry-exporter-otlp
       - envy
       - regex
-      # EmbeddingFairnessSpec inspects documents passed to the LLM effect.
-      - langchain-hs
       # BotsSpec stubs the LLM effect, whose requests are OpenAI chat completions.
       - openai
       # AuthSpec builds a Set-Cookie header the way a browser round-trips it.
@@ -273,11 +271,11 @@ tests:
       - bytestring
       - containers
       - text
-      - cryptonite
+      - crypton
       - aeson-pretty
       # EndpointsSpec re-parses the openapi.yaml route to prove it matches the JSON one.
       - yaml
-      - memory
+      - ram
       - base16-bytestring
       - directory
       - filepath
@@ -317,7 +315,6 @@ tests:
       - monoscope-shared
       - base # System.ServerSpec imports Control.Concurrent/Exception directly (not via relude)
       - hspec
-      - langchain-hs
       - relude >= 1.2.0.0
       - aeson
       # Pkg.WidgetLazySpec builds a Widget and renders it
@@ -341,6 +338,9 @@ tests:
       # System.ServerSpec drives hashedAssetMiddleware with a bare Request
       - wai
       - http-types
+      # Data.Effectful.LLMSpec serves embedding replies on a local port
+      - warp
+      - http-client
   # test-dev: lib + integration tests as ONE GHCi target (Jade's cabal test-dev trick).
   # Use via `make live-test-dev`. Library deps come from hpack-includes/lib-deps.yaml
   # (shared with `library`); integration-only extras listed inline. Not run by `make test` / CI.

@@ -176,8 +176,8 @@ import Web.FormUrlEncoded (Form (..), FromForm (..), defaultFormOptions, generic
 import Web.Internal.FormUrlEncoded (GFromForm)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Hash (SHA256)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.Hash (SHA256)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
 
 
 escapedQueryPartial :: Text -> Text
