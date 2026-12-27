@@ -697,6 +697,7 @@ data PullRequest = PullRequest
   , merged :: Maybe Bool
   , mergeCommitSha :: Maybe Text
   , mergedAt :: Maybe UTCTime
+  , user :: Maybe CommentAuthor
   }
   deriving stock (Generic, Show)
   deriving (AE.FromJSON) via DAE.Snake PullRequest
@@ -706,9 +707,10 @@ data PullRequestFile = PullRequestFile
   { filename :: Text
   , status :: Text
   , patch :: Maybe Text
+  , previousFilename :: Maybe Text
   }
   deriving stock (Generic, Show)
-  deriving anyclass (AE.FromJSON, AE.ToJSON)
+  deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake PullRequestFile
 
 
 data PullRequestComment = PullRequestComment
@@ -942,7 +944,8 @@ data CheckConclusion = CheckSuccess | CheckFailure | CheckNeutral
   deriving (AE.ToJSON) via WrappedEnumSC 'Nothing "Check" CheckConclusion
 
 
-data CheckStatus = CheckRunning | CheckDone CheckConclusion | StopPending CheckConclusion
+-- | 'StopPending' ends only a check still running; 'Reopen' restarts only one already concluded.
+data CheckStatus = CheckRunning | CheckDone CheckConclusion | StopPending CheckConclusion | Reopen
   deriving stock (Eq, Show)
 
 
@@ -954,10 +957,12 @@ data CheckRun = CheckRun {name :: Text, externalId :: Text, detailsUrl :: Maybe 
 publishCheckRun :: W.HTTP :> es => GitConn -> RepoRef -> Int64 -> CheckRun -> Eff es (Either Text ())
 publishCheckRun conn repo appId check = runExceptT do
   found <- ExceptT $ githubJson @AE.Value conn repo ("/commits/" <> enc repo.ref <> "/check-runs?per_page=100&filter=all&app_id=" <> show appId <> "&check_name=" <> enc check.name)
-  let (stop, fields) = case check.status of
-        CheckRunning -> (False, ["status" AE..= ("in_progress" :: Text)])
-        CheckDone conclusion -> (False, completed conclusion)
-        StopPending conclusion -> (True, completed conclusion)
+  let (applies, fields) = case check.status of
+        CheckRunning -> (const True, running)
+        CheckDone conclusion -> (const True, completed conclusion)
+        StopPending conclusion -> ((== Just "in_progress"), completed conclusion)
+        Reopen -> ((== Just "completed"), running)
+      running = ["status" AE..= ("in_progress" :: Text)]
       completed conclusion = ["status" AE..= ("completed" :: Text), "conclusion" AE..= conclusion]
       payload extra =
         AE.object
@@ -966,8 +971,8 @@ publishCheckRun conn repo appId check = runExceptT do
           <> fields
           <> extra
   ExceptT $ tryHttp case [(i, c ^? key "status" . _String) | c <- found ^.. key "check_runs" . values, c ^? key "external_id" . _String == Just check.externalId, Just i <- [c ^? key "id" . _Integer]] of
-    (existing, remoteStatus) : _ -> when (not stop || remoteStatus == Just "in_progress") $ void $ W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/check-runs/" <> show existing)) (payload [])
-    [] -> unless stop $ void $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/check-runs") (payload ["head_sha" AE..= repo.ref])
+    (existing, remoteStatus) : _ -> when (applies remoteStatus) $ void $ W.patchWith (gitOpts conn) (toString $ repoUrl conn repo ("/check-runs/" <> show existing)) (payload [])
+    [] -> when (applies Nothing) $ void $ W.postWith (gitOpts conn) (toString $ repoUrl conn repo "/check-runs") (payload ["head_sha" AE..= repo.ref])
 
 
 newtype CollaboratorPermission = CollaboratorPermission {permission :: Text}

@@ -20,6 +20,7 @@ import Network.Minio qualified as Minio
 import Network.URI (URI (..), URIAuth (..), parseURI)
 import Numeric (showFFloat)
 import Pkg.DeriveUtils (WrappedEnumSC (..))
+import Pkg.Git (Visibility (..))
 import Pkg.Minio qualified as Storage
 import Relude
 import System.Config (AuthContext (..), EnvConfig (..))
@@ -140,7 +141,8 @@ runAgentArtifactsReal ctx = interpret_ \case
 
     publicationFiles :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure [(FilePath, LBS.ByteString)]
     publicationFiles issue result explanation origin = do
-      description <- publicationDescription issue result explanation origin
+      -- The package cannot know who will read the pull request its description goes on.
+      description <- publicationDescription Public issue result explanation origin
       pure
         [ ("description.md", encodeUtf8 description)
         , ("evidence.json", AE.encode $ AE.object ["result" AE..= result, "explanation" AE..= explanation])
@@ -157,8 +159,10 @@ benchmarkSummary result =
     ms ns = toText (showFFloat (Just 2) (fromIntegral ns / 1e6 :: Double) "") <> " ms"
 
 
-publicationDescription :: FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure Text
-publicationDescription issue result explanation origin = do
+-- | A fix's pull request body. Anyone can read a public repository's, and the issue, cause and summary all come
+-- from production, so there it only links to the issue.
+publicationDescription :: Visibility -> FixedIssue -> Agent.FixResult -> Agent.Explanation -> Text -> Either ArtifactFailure Text
+publicationDescription visibility issue result explanation origin = do
   unless ((result.projectId, result.runId, result.issueId, result.candidateId, result.head, result.checkId, result.regressionSha256) == (explanation.projectId, explanation.runId, explanation.issueId, explanation.candidateId, explanation.head, explanation.checkId, explanation.regressionSha256)) $ Left InvalidArtifact
   case parseURI $ toString origin of
     Just uri | uri.uriScheme `elem` ["http:", "https:"], Just authority <- uri.uriAuthority, null authority.uriUserInfo, not (null authority.uriRegName), null uri.uriQuery, null uri.uriFragment -> pass
@@ -166,9 +170,11 @@ publicationDescription issue result explanation origin = do
   let project = T.dropWhileEnd (== '/') origin <> "/p/" <> result.projectId.toText
       -- Bare short SHAs, so GitHub links them to their commits.
       short = T.take 7 . revisionText
-  pure
-    $ unlines
-      [ "### Fixes [" <> plain issue.title <> "](<" <> project <> "/issues/" <> result.issueId.toText <> ">)"
+      issueUrl = "(<" <> project <> "/issues/" <> result.issueId.toText <> ">)"
+  pure $ unlines case visibility of
+    Public -> ["Fixes an [issue in Monoscope]" <> issueUrl <> ", which holds its cause and verification.", "", fixMarker result explanation]
+    (Private; Internal) ->
+      [ "### Fixes [" <> plain issue.title <> "]" <> issueUrl
       , T.intercalate " · " $ ["**" <> plain issue.severity <> "**"] <> ["`" <> clean service <> "`" | Just service <- [issue.service]] <> [countNoun issue.affected "affected request" | issue.affected > 0] <> ["first seen " <> fmtDate "%b %-e, %Y" issue.firstSeen]
       , ""
       , "**Likely cause:** " <> plain result.rootCause
@@ -185,15 +191,16 @@ publicationDescription issue result explanation origin = do
       ]
 
 
--- | A conventional-commit title scoped to the issue's service. The subject's first word is lowercased unless it
+-- | A conventional-commit title scoped to the issue's service; on a public repository it names neither. The subject's first word is lowercased unless it
 -- is a name, such as an acronym or a camel-cased identifier.
 --
--- >>> publicationTitle (Just "Talstack API") "Handle WorkOS email_not_available as non-fatal."
--- "fix(talstack-api): handle WorkOS email_not_available as non-fatal"
--- >>> map (publicationTitle Nothing) ["WorkOS errors no longer fail invites", "  "]
+-- >>> map (\v -> publicationTitle v (Just "Talstack API") "Handle WorkOS email_not_available as non-fatal.") [Private, Public]
+-- ["fix(talstack-api): handle WorkOS email_not_available as non-fatal","fix: resolve an issue found by Monoscope"]
+-- >>> map (publicationTitle Private Nothing) ["WorkOS errors no longer fail invites", "  "]
 -- ["fix: WorkOS errors no longer fail invites","fix: "]
-publicationTitle :: Maybe Text -> Text -> Text
-publicationTitle service summary = "fix" <> foldMap (\s -> "(" <> s <> ")") scope <> ": " <> T.take 72 subject
+publicationTitle :: Visibility -> Maybe Text -> Text -> Text
+publicationTitle Public _ _ = "fix: resolve an issue found by Monoscope"
+publicationTitle (Private; Internal) service summary = "fix" <> foldMap (\s -> "(" <> s <> ")") scope <> ": " <> T.take 72 subject
   where
     scope = guarded (not . T.null) . slugify =<< service
     trimmed = T.dropWhileEnd (== '.') $ unwords $ words summary

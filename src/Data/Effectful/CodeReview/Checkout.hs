@@ -215,12 +215,12 @@ testFile path = conventionalTestFile path && T.all (>= ' ') path
 
 
 -- Only suggest a unique new test name. The agent still has to request the pinned file explicitly.
--- >>> let file path = Git.PullRequestFile path "modified" (Just "+def test_saves_peer():")
+-- >>> let file path = Git.PullRequestFile path "modified" (Just "+def test_saves_peer():") Nothing
 -- >>> map (selectedTest "pytest -k test_saves_peer") [[file "test_peer.py"], [file "app.py"], [file "test_peer.py", file "test_other.py"]]
 -- [Just "test_peer.py",Nothing,Nothing]
--- >>> map (flip selectedTest [Git.PullRequestFile "peer.test.ts" "modified" (Just "+test('saves peer on deadline', fn)")]) ["jest -t 'saves peer on deadline'", "jest -t 'saves peer'"]
+-- >>> map (flip selectedTest [Git.PullRequestFile "peer.test.ts" "modified" (Just "+test('saves peer on deadline', fn)") Nothing]) ["jest -t 'saves peer on deadline'", "jest -t 'saves peer'"]
 -- [Just "peer.test.ts",Nothing]
--- >>> selectedTest "go test -run TestSavePeer" [Git.PullRequestFile "peer_test.go" "modified" (Just "-func TestSavePeer(t *testing.T) {\n+func TestSavePeer(t *testing.T) {")]
+-- >>> selectedTest "go test -run TestSavePeer" [Git.PullRequestFile "peer_test.go" "modified" (Just "-func TestSavePeer(t *testing.T) {\n+func TestSavePeer(t *testing.T) {") Nothing]
 -- Nothing
 selectedTest :: Text -> [Git.PullRequestFile] -> Maybe Text
 selectedTest command files = do

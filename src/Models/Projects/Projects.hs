@@ -1325,7 +1325,7 @@ recordAIUsage pid model source usage = do
 -- counts against the cap without being billed; a reply's priced @usage@ then replaces them.
 meteredAI :: (DB es, Time :> es) => ProjectId -> Text -> AIUsageSource -> Int -> (a -> AIUsageTotals) -> Eff es (Either e a) -> Eff es (Maybe (Either e a))
 meteredAI pid model source estimate usage call =
-  withinAIBudget pid >>= bool (pure Nothing) (maybe (Just <$> record) recordWithin $ hourlyCallCap source) >>= traverse \reserved -> do
+  withinAIBudget 0 pid >>= bool (pure Nothing) (maybe (Just <$> record) recordWithin $ hourlyCallCap source) >>= traverse \reserved -> do
     result <- call
     for_ (usage <$> result) \u ->
       EHasql.interpExecute_ [HI.sql|UPDATE projects.ai_usage SET input_tokens = #{u.inputTokens}, output_tokens = #{u.outputTokens}, cost_microusd = #{u.costMicrousd} WHERE id = #{reserved}|]
@@ -1365,8 +1365,9 @@ aiDailyTokenCap pid plan trialing = 10_000_000 <$ guard (pid == demoProjectId ||
 
 -- | Whether @pid@ may make another operator-key LLM call. An unpaid project shares its cap with every
 -- other unpaid project its admins administer or did, deleted or demoted or not, so creating more does not multiply it.
-withinAIBudget :: (DB es, Time :> es) => ProjectId -> Eff es Bool
-withinAIBudget pid = do
+-- @elsewhere@ is spend to count that is not billable AI usage.
+withinAIBudget :: (DB es, Time :> es) => Int -> ProjectId -> Eff es Bool
+withinAIBudget elsewhere pid = do
   now <- currentTime
   let since = addUTCTime (-nominalDay) now
   projects <-
@@ -1376,7 +1377,7 @@ withinAIBudget pid = do
         WHERE p.id = #{pid} OR (#{pid} <> #{demoProjectId} AND p.id <> #{demoProjectId} AND p.id IN (
           SELECT sibling.project_id FROM projects.project_members own JOIN projects.project_members sibling USING (user_id)
           WHERE own.project_id = #{pid} AND own.administered AND sibling.administered)) |]
-  let used = sum [spent | (p, plan, trialing, spent) <- projects, p == pid || isJust (aiDailyTokenCap p (parsePlan plan) trialing)]
+  let used = elsewhere + sum [spent | (p, plan, trialing, spent) <- projects, p == pid || isJust (aiDailyTokenCap p (parsePlan plan) trialing)]
   pure $ any (\(p, plan, trialing, _) -> p == pid && all (used <) (aiDailyTokenCap pid (parsePlan plan) trialing)) projects
 
 

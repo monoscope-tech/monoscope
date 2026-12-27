@@ -1,9 +1,10 @@
-module Models.Projects.AgentUsage (Run (..), Scope (..), startAttempt, hasModelCalls, ownsAttempt, recordCall, recordUsage, recordAllocation, recordCheck, hasCheck, UsageCost (..), ResourceUsage (..), UsageTotals (..), ProjectUsage (..), usageTotals, customerUsage) where
+module Models.Projects.AgentUsage (Run (..), Scope (..), startAttempt, hasModelCalls, ownsAttempt, recordCall, recordUsage, recordAllocation, recordCheck, hasCheck, tokensSince, UsageCost (..), ResourceUsage (..), UsageTotals (..), ProjectUsage (..), usageTotals, customerUsage) where
 
 import Data.Aeson qualified as AE
 import Data.Effectful.CodeReview.Types qualified as Agent
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Scientific (Scientific)
+import Data.Time (UTCTime)
 import Database.PostgreSQL.Simple.Newtypes (Aeson (..))
 import Effectful (Eff)
 import Hasql.Interpolate qualified as HI
@@ -103,6 +104,14 @@ recordUsage pid target usage = do
         AND pr_review_usage.project_id = EXCLUDED.project_id AND ('{"callId":null}'::jsonb || pr_review_usage.receipt) = EXCLUDED.receipt
     RETURNING TRUE
   |]
+
+
+-- | Tokens a project's reviews and fixes used since @since@.
+tokensSince :: DB es => ProjectId -> UTCTime -> Eff es Int
+tokensSince pid since =
+  maybe 0 (fromIntegral @Int64)
+    <$> Hasql.interpScalar
+      [HI.sql| SELECT coalesce(sum((receipt->>'inputTokens')::bigint + (receipt->>'outputTokens')::bigint), 0)::bigint FROM projects.pr_review_usage WHERE project_id = #{pid} AND created_at > #{since} |]
 
 
 recordAllocation :: DB es => ProjectId -> Run kind -> Agent.AllocationReceipt -> Eff es Bool

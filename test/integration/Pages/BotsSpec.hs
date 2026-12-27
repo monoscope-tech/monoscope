@@ -2014,7 +2014,7 @@ spec = around withTestResources do
       dbExec tr [sql|UPDATE projects.project_members SET user_id = '00000000-0000-0000-0000-000000000000' WHERE project_id = ?|] (Only stranger)
       for_ unpaid \pid -> dbExec tr [sql|INSERT INTO projects.ai_usage (project_id, model, source, input_tokens, output_tokens, cost_microusd, created_at) VALUES (?, 'model', 'interactive', 3400000, 0, 0, ?)|] (pid, frozenTime)
       -- Each unpaid project spent a third of the allowance; together they spent it all, so no new unpaid project starts afresh.
-      traverse (\pid -> runQueryEffect tr $ Projects.withinAIBudget pid) (unpaid <> [paidPid, stranger]) `shouldReturn` [False, False, False, True, True]
+      traverse (\pid -> runQueryEffect tr $ Projects.withinAIBudget 0 pid) (unpaid <> [paidPid, stranger]) `shouldReturn` [False, False, False, True, True]
       -- aiBudget_softDeletedProjectUsage_stillCountsTowardPool: deleting a spent project, or leaving its
       -- admin seat, and starting a new one does not hand back the spend.
       deleted : left : _ <- pure unpaid
@@ -2022,7 +2022,7 @@ spec = around withTestResources do
       dbExec tr [sql|UPDATE projects.project_members SET deleted_at = now() WHERE project_id = ?|] (Only left)
       recreated <- createTestProject tr "Recreated onboarding"
       dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?|] (Only recreated)
-      runQueryEffect tr (Projects.withinAIBudget recreated) `shouldReturn` False
+      runQueryEffect tr (Projects.withinAIBudget 0 recreated) `shouldReturn` False
 
     it "aiBudget_selfDemotedSpentProject_stillCountsTowardPool" \tr -> do
       spent <- createTestProject tr "Spent then demoted"
@@ -2031,7 +2031,7 @@ spec = around withTestResources do
       dbExec tr [sql|UPDATE projects.project_members SET permission = 'edit' WHERE project_id = ?|] (Only spent)
       recreated <- createTestProject tr "Recreated onboarding"
       dbExec tr [sql|UPDATE projects.projects SET payment_plan = 'ONBOARDING' WHERE id = ?|] (Only recreated)
-      runQueryEffect tr (Projects.withinAIBudget recreated) `shouldReturn` False
+      runQueryEffect tr (Projects.withinAIBudget 0 recreated) `shouldReturn` False
 
     it "mcpLlmTimeout_escapesAiBudget_cancelledCallStillCounts" \tr -> do
       let unanswered = interpose @ELLM.LLM \_ -> \case
@@ -2076,12 +2076,15 @@ spec = around withTestResources do
       void $ seedIssue tr (issueSeed Issues.RuntimeException "Checkout NullPointerException"){service = Just "checkout", environment = Just "production"}
       systems <- newIORef []
       let config = tr.trATCtx.config{typesafeApiKey = "ts-test-key-not-real"}
-          run refers = runTestBg frozenTime tr $ agent (\h _ -> modifyIORef systems (foldMap Chat.content h :) $> said "{\"explanation\":\"Looked.\"}") $ deciding (pure . answering (const refers) (== "Checkout NullPointerException")) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) config AI.ServiceAccess testPid "why is checkout throwing?" (pure Nothing)
-      -- Only a settled reference swaps in the issue's context; an unsettled one keeps the general prompt.
+          run refers = runTestBg frozenTime tr $ agent (\h _ -> modifyIORef systems (map (\m -> (Chat.role m == Chat.System, Chat.content m)) (toList h) <>) $> said "{\"explanation\":\"Looked.\"}") $ deciding (pure . answering (const refers) (== "Checkout NullPointerException")) $ Bot.runBotQueryWithTools Nothing AI.InteractiveReadOnly Bot.Slack (const pass) config AI.ServiceAccess testPid "why is checkout throwing?" (pure Nothing)
+      -- Only a settled reference brings in the issue's context, which senders wrote: it is data beside the question,
+      -- never part of the system message. An unsettled one keeps the general prompt.
       for_ [(0.5, False), (0.9, True)] \(refers, grounded) -> do
         writeIORef systems []
         void $ run refers
-        readIORef systems >>= (`shouldBe` grounded) . any ("--- ISSUE CONTEXT ---" `T.isInfixOf`)
+        messages <- readIORef systems
+        [system | (system, content) <- messages, "Checkout NullPointerException" `T.isInfixOf` content] `shouldBe` [False | grounded]
+        [system | (system, content) <- messages, "<project_data>" `T.isInfixOf` content] `shouldBe` [False | grounded]
 
     it "catalog: tools are discovered, described and dispatched only within role, policy and durable-run bounds" \tr -> do
       seen <- newIORef ([] :: [Text])
@@ -3524,8 +3527,8 @@ spec = around withTestResources do
             agent
               ( \h _ -> do
                   modifyIORef' issueCalls (+ 1)
-                  let context = unlines [m.content | m <- toList h, m.role == Chat.System]
-                  liftIO $ (T.isInfixOf "Queued issue evidence" context, T.count "You are Monoscope's issue-investigation assistant" context) `shouldBe` (True, 1)
+                  let from role = unlines [m.content | m <- toList h, m.role == role]
+                  liftIO $ (T.isInfixOf "Queued issue evidence" (from Chat.User), T.count "You are Monoscope's issue-investigation assistant" (from Chat.System)) `shouldBe` (True, 1)
                   pure $ said "The issue context was retained."
               )
               . titled "Queued issue"
@@ -3571,7 +3574,7 @@ spec = around withTestResources do
                 }
             model :: Stub
             model = agent \h _ -> do
-              when isIssue $ liftIO $ unlines [m.content | m <- toList h, m.role == Chat.System] `shouldSatisfy` T.isInfixOf "Checkout checkpoint context"
+              when isIssue $ liftIO $ unlines [m.content | m <- toList h, m.role == Chat.User] `shouldSatisfy` T.isInfixOf "Checkout checkpoint context"
               modifyIORef' models (+ 1)
               pure $ case toolResults h of [] -> invoking [fn "get_project" [], fn "get_schema" []]; _ -> said "The project evidence is retained."
             issueSubmit changed = IssuePage.aiChatPostHWithTools (Just backend) testPid issueId $ (formOf @IssuePage.AIChatForm $ "query=Inspect+the+project&requestId=" <> request.toText){IssuePage.query = changed.query}

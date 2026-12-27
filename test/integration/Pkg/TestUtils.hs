@@ -1453,7 +1453,7 @@ githubApp :: TestResources -> IO EnvConfig
 githubApp tr = do
   -- Throwaway RSA fixture generated only for these JWT tests; never registered with a GitHub App.
   pem <- readFileBS "test/fixtures/github-app-test.pem"
-  pure tr.trATCtx.config{githubAppId = "123", githubAppPrivateKey = extractBase64 $ B64.encodeBase64 pem}
+  pure tr.trATCtx.config{githubAppId = "123", githubAppName = "monoscope-bot", githubAppPrivateKey = extractBase64 $ B64.encodeBase64 pem}
 
 
 -- | Override the bodies of the responses @fixture@ answers; every request is still recorded.

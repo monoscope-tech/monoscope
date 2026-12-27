@@ -123,6 +123,7 @@ gitWebhookPostH Git.GitHub delivery req | req.event `elem` map Just GitSync.revi
               ImpactReviews.receiveEvent Nothing event >>= \reception -> do
                 when (reception == ImpactReviews.Unmapped) $ Log.logAttention "Pull request not reviewed: its connected repository has no code mapping" (event.owner, event.repo, event.number)
                 when (req.body ^? key "action" . _String == Just "synchronize") $ ImpactReview.outdateReviewLabels event $ req.body ^.. key "pull_request" . key "labels" . values . key "name" . _String
+                when event.retargeted $ ImpactReview.reopenChecks event
                 status "ok" <$ outcome (show reception)
   where
     attr :: Otel.ToAttribute a => Text -> Maybe a -> Maybe (Text, Otel.Attribute)

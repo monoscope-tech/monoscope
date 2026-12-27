@@ -2149,18 +2149,18 @@ aiChatPostHWithTools projectTools pid issueId form = do
   admit Nothing pid convId sess.user.id requestId form.query Issues.Observe (Issues.WebIssue issueId) >>= \case
     Issues.ConflictingRequest -> throwError err409{errBody = "Request ID already belongs to another request"}
     Issues.AcceptedRequest _ -> pass
-  fullSystemPrompt <- Bots.buildIssuePrompt pid issue now
+  (guide, context) <- Bots.buildIssuePrompt pid issue now
   when browserOnly do
     mode <- fmap AI.DurableRun $ AI.requireRunContext pid $ Issues.InteractiveClaim sess.user.id convId requestId
     let access = AI.MemberAccess AI.WebSession sess.user.id
-        config = (AI.defaultAgenticConfig pid){AI.facetContext = Nothing, AI.customContext = Nothing, AI.conversationId = Just convId, AI.conversationType = Just Issues.CTAnomaly, AI.systemPromptOverride = Just fullSystemPrompt, AI.sourceConfig = Just appCtx.config, AI.access = access, AI.projectTools = projectTools, AI.invocationMode = mode}
+        config = (AI.defaultAgenticConfig pid){AI.facetContext = Nothing, AI.customContext = Nothing, AI.conversationId = Just convId, AI.conversationType = Just Issues.CTAnomaly, AI.systemPromptOverride = Just guide, AI.projectData = Just context, AI.sourceConfig = Just appCtx.config, AI.access = access, AI.projectTools = projectTools, AI.invocationMode = mode}
     answer <- AI.runAgenticChatWithHistory config form.query appCtx.config.openaiModel appCtx.config.openaiApiKey >>= either (\err -> throwError err502{errBody = encodeUtf8 err}) pure
     void $ AI.completeAgenticResponse config form.query appCtx.config.openaiModel appCtx.config.openaiApiKey answer
   messages <- Issues.selectChatHistory pid convId
   runs <- Issues.listConversationRuns pid convId 10
   nextRequestId <- UUIDId <$> UUIDEff.genUUID
   addRespHeaders do
-    issueChatHistory_ pid issueId (any ((== Issues.RunRunning) . (.status)) runs) fullSystemPrompt messages
+    issueChatHistory_ pid issueId (any ((== Issues.RunRunning) . (.status)) runs) (guide <> "\n\n" <> context) messages
     aiChatForm_ pid issueId nextRequestId [term "hx-swap-oob" "outerHTML"]
 
 
@@ -2185,10 +2185,10 @@ aiChatHistoryGetH pid issueId = do
   Issues.selectIssueById pid issueId >>= \case
     Nothing -> addRespHeaders $ IssueChatMissing pid
     Just issue -> do
-      systemPrompt <- Bots.buildIssuePrompt pid issue now
+      (guide, context) <- Bots.buildIssuePrompt pid issue now
       messages <- Issues.selectChatHistory pid (UUIDId issueId.unUUIDId :: UUIDId "conversation")
       runs <- Issues.listConversationRuns pid (UUIDId issueId.unUUIDId) 10
-      addRespHeaders $ IssueChatHistory pid issueId (any ((== Issues.RunRunning) . (.status)) runs) systemPrompt messages
+      addRespHeaders $ IssueChatHistory pid issueId (any ((== Issues.RunRunning) . (.status)) runs) (guide <> "\n\n" <> context) messages
 
 
 issueChatHistory_ :: Projects.ProjectId -> Issues.IssueId -> Bool -> Text -> [Issues.AIChatMessage] -> Html ()
