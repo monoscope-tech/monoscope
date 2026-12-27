@@ -46,7 +46,7 @@ cleanup() { [ -z "$tmpdir" ] || rm -rf "$tmpdir"; }
 trap cleanup EXIT
 
 main() {
-  local platform version="" current_version archive_name download_url checksum_url force=0
+  local platform version="" current_version archive_name download_url checksum_url api_url commit force=0
 
   for arg in "$@"; do
     case "$arg" in
@@ -87,13 +87,19 @@ main() {
   curl -fsSL -o "${tmpdir}/checksums.txt" "$checksum_url" \
     || error "Failed to download checksums"
 
-  # The checksums are signed keylessly by this repository's release workflow for this exact tag.
+  # The checksums are signed keylessly by this repository's release workflow for this exact tag. The tag's own copy
+  # of that workflow signs, so the commit it ran at must also be on master.
   if command -v cosign >/dev/null 2>&1; then
     info "Verifying signature..."
+    api_url="https://api.github.com/repos/${REPO}"
+    { commit="$(curl -fsSL -H 'Accept: application/vnd.github.sha' "${api_url}/commits/refs/tags/${version}")" &&
+      curl -fsSL "${api_url}/compare/refs/heads/master...${commit}" | grep '"ahead_by": *0,' >/dev/null; } \
+      || error "Could not confirm with GitHub that ${version} is on master"
     { curl -fsSL -o "${tmpdir}/checksums.txt.sigstore.json" "${checksum_url}.sigstore.json" &&
       cosign verify-blob --bundle "${tmpdir}/checksums.txt.sigstore.json" \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         --certificate-identity "https://github.com/${REPO}/.github/workflows/cli-release.yml@refs/tags/${version}" \
+        --certificate-github-workflow-sha "$commit" \
         "${tmpdir}/checksums.txt" >/dev/null 2>&1; } \
       || error "Signature verification failed: ${version}'s checksums were not signed by its release workflow"
   else

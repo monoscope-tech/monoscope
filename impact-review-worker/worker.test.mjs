@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { jsonLines } from './jsonl.mjs';
 import { wake } from './standby.mjs';
-import { documentCache } from './egress.mjs';
+import { documentCache, readOnly } from './egress.mjs';
 import { hostTools, parseSubmission, runPi } from './pi-host.mjs';
 import { runToolCall } from '@earendil-works/pi-agent-core';
 import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -460,6 +460,69 @@ test('config documents survive a failing upstream: retried, then the last good c
   assert.equal(await hook(get('https://www.stackage.org/never.json')), undefined);
   assert.equal(fetched.length, 3);
   await rm(dir, { recursive: true, force: true });
+});
+
+test('only anonymous, publicly cacheable config documents are kept or answered from the last good copy', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-')), upstream = [];
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const hook = documentCache(dir, () => true, { retries: [], fetcher: async () => upstream.shift() ?? new Response('', { status: 502 }) });
+  const url = 'https://registry.npmjs.org/pkg/config.json', get = (headers) => new Request(url, { headers });
+  for (const name of ['authorization', 'cookie', 'proxy-authorization', 'private-token', 'x-api-key']) {
+    upstream.push(new Response('private'));
+    assert.equal(await hook(get({ [name]: 'x' })), undefined, name);
+    assert.equal(upstream.splice(0).length, 1, `${name}: the proxy streams it`);
+  }
+  for (const control of ['private, max-age=60', 'No-Store']) {
+    upstream.push(new Response('private', { headers: { 'cache-control': control } }));
+    assert.equal(await (await hook(get())).text(), 'private');
+    assert.equal(await hook(get()), undefined, control);
+  }
+  upstream.push(new Response('public', { headers: { 'cache-control': 'public, max-age=300', vary: 'Authorization' } }));
+  await hook(get());
+  assert.equal(await (await hook(get())).text(), 'public');
+  assert.equal(await hook(get({ authorization: 'x' })), undefined);
+});
+
+test('a document over the limit is left to the proxy after reading no more than the limit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let pulled = 0, cancelled = false, fetches = 0;
+  const body = new ReadableStream({ pull: (c) => { if (++pulled > 100) c.close(); else c.enqueue(new Uint8Array(8)); }, cancel: () => { cancelled = true; } });
+  const hook = documentCache(dir, () => true, { limit: 16, retries: [0], fetcher: async () => { fetches++; return new Response(body); } });
+  assert.equal(await hook(new Request('https://conda.anaconda.org/repodata.json')), undefined);
+  assert.ok(pulled <= 4, `${pulled} chunks read`);
+  assert.deepEqual([cancelled, fetches], [true, 1]);
+});
+
+test('the document cache drops its oldest entries beyond a total size, files of an earlier format included', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'egress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const block = 4096, body = 'x'.repeat(block - 100);
+  const legacy = join(dir, 'legacy');
+  await writeFile(legacy, body);
+  await utimes(legacy, 1, 1);
+  let online = true;
+  const hook = documentCache(dir, () => true, { total: 3 * block, retries: [], fetcher: async () => online ? new Response(body) : new Response('', { status: 502 }) });
+  const get = (n) => hook(new Request(`https://www.stackage.org/a.json?${n}`));
+  for (const n of [1, 2, 3, 4]) {
+    await get(n);
+    const names = await readdir(dir);
+    for (const name of names) if (name !== 'legacy') await utimes(join(dir, name), ...Array(2).fill((await stat(join(dir, name))).mtimeMs / 1000 - 10));
+  }
+  assert.ok(!existsSync(legacy));
+  assert.equal((await readdir(dir)).length, 3);
+  online = false;
+  assert.deepEqual(await Promise.all([1, 2, 3, 4].map(async (n) => (await (await get(n))?.text())?.length)), [undefined, body.length, body.length, body.length]);
+});
+
+test('guests read only the ghcup metadata from raw.githubusercontent.com, on any port', () => {
+  const allowed = (url, method = 'GET') => readOnly(new Request(url, { method }));
+  for (const port of ['', ':8443']) {
+    assert.ok(allowed(`https://raw.githubusercontent.com${port}/haskell/ghcup-metadata/master/ghcup-0.0.9.yaml`));
+    assert.ok(!allowed(`https://raw.githubusercontent.com${port}/someone/else/main/file`));
+  }
+  assert.ok(allowed('https://github.com/a/b.git/git-upload-pack', 'POST'));
+  assert.ok(!allowed('https://github.com/a/b.git/git-receive-pack', 'POST'));
 });
 
 const prepare = root => exec('bash', [fileURLToPath(new URL('./prepare.sh', import.meta.url))], {

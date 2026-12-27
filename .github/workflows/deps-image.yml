@@ -76,8 +76,8 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GH_TOKEN }}
 
-      # Not a registry cache, which any GH_TOKEN holder (PR code included) can write: the Actions cache
-      # is scoped by ref, so only runs on master fill the scope master reads.
+      # Built cold, as production-image.yml is: master signs the result, any GH_TOKEN holder can write a registry
+      # cache, and any job in master's cache scope can write an Actions cache.
       - name: Build and push platform image
         id: build
         uses: docker/build-push-action@v7
@@ -87,8 +87,6 @@ jobs:
           push: true
           tags: ghcr.io/monoscope-tech/monoscope-deps:${{ github.sha }}-${{ matrix.arch }}
           platforms: ${{ matrix.platform }}
-          cache-from: type=gha,scope=deps-${{ matrix.arch }}
-          cache-to: type=gha,scope=deps-${{ matrix.arch }}
           provenance: false
 
       # The merge signs exactly this digest; the arch tag stays writable until then.
