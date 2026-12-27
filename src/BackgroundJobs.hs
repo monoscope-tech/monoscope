@@ -5138,9 +5138,6 @@ groupsInOrder groupOf = map (fmap snd) . sortOn (fst . head) . NE.groupAllWith (
 
 
 -- | Items dealt out a group at a time, so a group is whole in one lane.
---
--- >>> lanesOf 2 fst [('a', 1), ('b', 2), ('a', 3), ('c', 4)]
--- [[('a',1),('a',3),('c',4)],[('b',2)]]
 lanesOf :: Ord k => Int -> (a -> k) -> [a] -> [[a]]
 lanesOf n groupOf = map concat . transpose . chunksOf n . map toList . groupsInOrder groupOf
 
@@ -5220,10 +5217,13 @@ evaluateCronMonitors = do
   due <- Monitors.claimDueCronMonitors cronClaimLimit
   when (length due >= cronClaimLimit) $ Log.logAttention "Cron monitor claim is full; the rest stay due for a later tick" cronClaimLimit
   -- In a new order each run, so the ones time ran out on are not the same every time.
-  leftover <- fairLanes runBudgetNs (.projectId) (tryStep "cron-monitor" . evaluateCronMonitor now) $ sortOn (\m -> Hashable.hash (m.id, show @Text now)) due
+  leftover <- fairLanes runBudgetNs (.projectId) (evaluate now) $ sortOn (\m -> Hashable.hash (m.id, show @Text now)) due
   logLeftover "Cron monitor run ran out of time; the rest are due again in a minute" $ map (.projectId) leftover
   where
     cronClaimLimit = 200
+    evaluate now m =
+      evaluateCronMonitor now m `catch` \(e :: SomeException) ->
+        (if Hasql.isTransientException e then Log.logWarn else Log.logAttention) "Cron monitor evaluation failed; it is due again in a minute" (m.id, show @Text e)
 
 
 -- | How many of each project's monitors a run left for a later one.
