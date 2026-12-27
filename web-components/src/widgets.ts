@@ -903,8 +903,16 @@ const enableDragZoom = (chart: any, el: HTMLElement, isTimeChart: () => boolean,
 // page once for it (1.8s over eight screens of metrics), and most are never hovered.
 const heldTooltips = new WeakMap<object, unknown>();
 const liveTooltips = new WeakSet<object>();
-const withTooltipOnHover = (chart: any, el: HTMLElement | null, option: any) => {
-  if (!el || !option.tooltip || liveTooltips.has(chart)) return option;
+// Past about 15 series a tooltip outgrows the screen (80 are 1,950px), so it scrolls and takes the pointer.
+// Shorter ones stay click-through: one under the cursor would swallow a click or a drag to zoom.
+const fitTooltip = (option: any) => {
+  const tall = option.series?.length > 15;
+  return { ...option.tooltip, enterable: tall, confine: tall, extraCssText: tall ? 'max-height: min(24rem, 60vh); overflow-y: auto; overscroll-behavior: contain' : '' };
+};
+const withTooltipOnHover = (chart: any, el: HTMLElement | null, drawn: any) => {
+  if (!drawn.tooltip) return drawn;
+  const option = { ...drawn, tooltip: fitTooltip(drawn) };
+  if (!el || liveTooltips.has(chart)) return option;
   if (!heldTooltips.has(chart)) el.addEventListener('pointerenter', () => {
     liveTooltips.add(chart);
     if (!chart.isDisposed()) chart.setOption({ tooltip: heldTooltips.get(chart) });
