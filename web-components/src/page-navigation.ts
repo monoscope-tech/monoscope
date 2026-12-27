@@ -60,12 +60,13 @@ document.addEventListener('htmx:before:history:restore', (e) => {
 
 // Every plain link to a page of this project swaps that page in, so it needs no attributes to avoid
 // a reload. Listening here rather than boosting from <body> keeps the body's hover preload off long
-// lists of links, and runs after a link's own handlers have changed or stopped the click.
+// lists of links, and runs after a link's own handlers have changed or stopped the click. A click htmx
+// takes is stopped by then; its data-htmx-powered mark says less, as hx-live alone earns a link that.
 document.addEventListener('click', (e) => {
   if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   const link = (e.target as Element | null)?.closest?.<HTMLAnchorElement>('a[href]');
   if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
-  if (link.hasAttribute('data-htmx-powered') || !URL.canParse(link.href)) return;
+  if (!URL.canParse(link.href)) return;
   const url = new URL(link.href);
   if (!inShell(url) || (url.hash && url.pathname + url.search === location.pathname + location.search)) return;
   e.preventDefault();
