@@ -338,6 +338,9 @@ CABAL_OPTS="--ghc-options=-O0 -j$CI_CORES +RTS -A64m -n2m -RTS"
 # 'fast'; adding the flag stops it.)
 CABAL_FLAGS='-f-devtest'
 
+# npm can trip over its own download cache (EEXIST on rename) or the network; once more finds the cache filled.
+npm_ci() { npm ci "$@" || { echo "── npm ci failed; trying once more" >&2; npm ci "$@"; }; }
+
 npm_ci_if_stale() { # <dir> <npm-ci-args...>
   local dir=$1; shift
   if [ "${CI_ROOT:-}" = /build ] && [ -f "$dir/package-lock.json" ]; then
@@ -346,9 +349,9 @@ npm_ci_if_stale() { # <dir> <npm-ci-args...>
     if [ -d "$dir/node_modules" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$sha" ]; then
       return 0
     fi
-    (cd "$dir" && npm ci "$@") && printf '%s\n' "$sha" > "$stamp"
+    (cd "$dir" && npm_ci "$@") && printf '%s\n' "$sha" > "$stamp"
   else
-    (cd "$dir" && npm ci "$@")
+    (cd "$dir" && npm_ci "$@")
   fi
 }
 
