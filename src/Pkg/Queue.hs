@@ -15,6 +15,7 @@ module Pkg.Queue (
   runSharedProducer,
   runKafkaProducerWith,
   runParkingReplayWith,
+  singlePoll,
   closeSharedKafkaProducer,
   -- exposed for unit tests: the pure consumer logic
   chunksByBytes,
@@ -218,7 +219,7 @@ runKafkaProducerWith getProducer action = do
 -- connection properties and owns the producer's lifetime.
 runParkingReplayWith :: (Error K.KafkaError :> es, IOE :> es) => IO KP.KafkaProducer -> K.ConsumerProperties -> Text -> Int -> Eff es Int
 runParkingReplayWith getProducer props dlq cap =
-  runKafkaProducerWith getProducer $ KE.runKafkaConsumer props (K.topics [K.TopicName $ parkingTopicFor dlq] <> K.offsetReset K.Earliest) do
+  runKafkaProducerWith getProducer $ KE.runKafkaConsumer (props <> singlePoll) (K.topics [K.TopicName $ parkingTopicFor dlq] <> K.offsetReset K.Earliest) do
     -- Delivery reports, not an empty producer queue, authorize advancing offsets.
     let commit = KE.flushProducer >> KE.commitAllOffsets K.OffsetCommit
         dropHdrs = ["monoscope-attempt-count", "monoscope-next-due-at", "monoscope-poison-reason"]
@@ -237,6 +238,14 @@ runParkingReplayWith getProducer props dlq cap =
     moved <- go 0 0 0
     when (moved > 0) commit
     pure moved
+
+
+-- | For a consumer that only ever polls. The default mode pauses a partition right after assigning it, to
+-- move it to another queue; when that crosses librdkafka starting the fetch, the start is dropped and the
+-- partition never delivers (7 of 800 joins against the mock broker, 0 of 800 in this mode). Goes last: the
+-- rightmost properties decide the mode, and every other property carries the default.
+singlePoll :: K.ConsumerProperties
+singlePoll = K.callbackPollMode K.CallbackPollModeSync
 
 
 -- | One-shot producer for callers not already in a producer scope (web
