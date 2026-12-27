@@ -554,8 +554,9 @@ function initTagifyElement(el: HTMLElement) {
 
     // Lazy dashboard variables: options aren't server-rendered (scoped/dependent
     // vars skip the render-time scan). Resolve a selected raw value immediately;
-    // otherwise defer the query until the dropdown opens. Coalesce the first request,
-    // retain a populated result, and let an empty or failed result retry on open.
+    // otherwise defer the query until the reader reaches for the picker. Tagify never says
+    // `dropdown:show` for an empty list, so focus has to ask, and open it once it is filled.
+    // Coalesce the first request, retain a populated result, and let an empty or failed one retry.
     if (
       el.classList.contains('dash-variable-input') &&
       !options.whitelist?.length &&
@@ -565,12 +566,16 @@ function initTagifyElement(el: HTMLElement) {
       const fetchOptions = () => {
         if (fetched) return;
         fetched = true;
-        (window as any).reloadVarWhitelist(el).finally(() => {
+        tagify.loading(true);
+        reloadVarWhitelist(el).finally(() => {
+          tagify.loading(false);
           if (!tagify.settings.whitelist?.length) fetched = false;
+          else if (tagify.state.hasFocus) tagify.dropdown.show();
         });
       };
       if (hasInitialValue) fetchOptions();
-      tagify.on('dropdown:show', fetchOptions);
+      tagify.on('focus', fetchOptions);
+      el.closest('fieldset')?.addEventListener('pointerenter', fetchOptions);
     }
 
     // Dashboard variable: sync tagify changes to URL params and fire update-query

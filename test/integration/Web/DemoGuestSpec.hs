@@ -359,7 +359,7 @@ spec = around withTestResources $ describe "Shared demo guest" do
     -- its own, and a dashboard's constant and variable SQL ran unslotted for signed-in visitors.
     fetch [] ("/chart_data?pid=" <> UUID.toASCIIBytes testPid.unUUIDId <> "&since=1H&query=attributes.user.id%20in%20cohort(%22active-7d%22)%20and%20attributes.user.id%20in%20cohort(%22zz-unknown%22)") `shouldReturn` Nothing
     let dash = def{DashboardsM.constants = Just [DashboardsM.Constant "c" (Just $ Hasql.SecuredSql Hasql.SqlTimefusion $ "SELECT name FROM otel_logs_and_spans WHERE project_id = '" <> testPid.toText <> "' LIMIT 1") Nothing Nothing Nothing], DashboardsM.widgets = [def{Widget.query = Just "{{const-c}}"}]}
-    timeout 1_000_000 (runQueryEffect starved $ runConcurrent $ Dashboards.resolveDashboardParams testPid frozenTime (Just "24h", Nothing, Nothing) [] dash) >>= (`shouldSatisfy` isNothing)
+    timeout 1_000_000 (runQueryEffect starved $ runConcurrent $ Dashboards.resolveDashboardParams Nothing testPid frozenTime (Just "24h", Nothing, Nothing) [] dash) >>= (`shouldSatisfy` isNothing)
 
   it "eventsQuery_kqlTake_staysWithinTheDemoRowCap" \tr -> do
     apiKey <- createTestAPIKey tr testPid "take-cap"
