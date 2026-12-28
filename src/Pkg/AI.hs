@@ -123,7 +123,7 @@ import Models.Apis.Investigations (AgenticChatResult (..), ToolCallInfo (..), To
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
-import Models.Apis.LogQueries (PeriodSort (..), SecuredSql (..), SessionRow (..), SessionSort (..), SessionSummary (..), SessionsRead (..), SqlSource (..), comparePeriods, executeSecuredQuery, fetchSessions, reportComparison, selectLogTable)
+import Models.Apis.LogQueries (PeriodCounts (..), PeriodSort (..), SecuredSql (..), SessionRow (..), SessionSort (..), SessionSummary (..), SessionsRead (..), SqlSource (..), comparePeriods, executeSecuredQuery, fetchSessions, reportComparison, selectLogTable)
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -382,6 +382,8 @@ data ReportChange = ReportChange {unit :: Maybe Text, previous :: Scientific, cu
 -- >>> let titles hs = map (.title) . (.highlights) <$> parseReportDigest Projects.demoProjectId ("{\"headline\":\"h\",\"highlights\":" <> hs <> "}")
 -- >>> titles "[{\"title\":\"noise\",\"previous\":1,\"current\":3,\"unit\":\"events\"},{\"title\":\"flat\",\"previous\":100,\"current\":105,\"unit\":\"ms\"},{\"title\":\"real\",\"previous\":1777,\"current\":835,\"unit\":\"events\"},{\"title\":\"same events again\",\"previous\":1777,\"current\":835,\"unit\":\"events\"}]"
 -- Just ["real"]
+-- >>> titles "[{\"title\":\"flood\",\"ongoing\":true,\"previous\":1500,\"current\":1490,\"unit\":\"events\"},{\"title\":\"five declined cards\",\"ongoing\":true,\"previous\":4,\"current\":5,\"unit\":\"events\"}]"
+-- Just ["flood"]
 -- >>> isNothing $ parseReportDigest Projects.demoProjectId "{\"explanation\":\"plain\"}"
 -- True
 parseReportDigest :: Projects.ProjectId -> Text -> Maybe ReportDigest
@@ -391,7 +393,7 @@ parseReportDigest pid response = do
   let highlight h = do
         title <- nonEmptyT $ T.strip <$> h ^? key "title" . _String
         let change = ReportChange (h ^? key "unit" . _String) <$> h ^? key "previous" . _Number <*> h ^? key "current" . _Number
-        guard $ h ^? key "ongoing" . _Bool == Just True || all material change
+        guard $ all (material $ h ^? key "ongoing" . _Bool == Just True) change
         pure
           ( maybeToRight title $ change <&> \c -> (c.previous, c.current)
           , ReportHighlight
@@ -405,8 +407,8 @@ parseReportDigest pid response = do
   pure $ ReportDigest headline (take 5 $ map snd $ nubOrdOn fst $ mapMaybe highlight $ val ^.. key "highlights" . values) 0
   where
     -- The prompt's materiality rules, enforced: under 20% is no change, and event counts under 50 are noise.
-    -- An ongoing problem is worth telling without having changed.
-    material c = abs (c.current - c.previous) >= 0.2 * max (abs c.previous) 1 && (c.unit /= Just "events" || max c.previous c.current >= 50)
+    -- An ongoing problem is worth telling without having changed, but not one of a few events.
+    material ongoing c = (ongoing || abs (c.current - c.previous) >= 0.2 * max (abs c.previous) 1) && (c.unit /= Just "events" || max c.previous c.current >= 50)
     -- The agent writes project-relative paths; anything leaving the project is dropped, and what could
     -- close the Slack/Discord link markup it is rendered into (| < > ( ) [ ] spaces) is percent-encoded;
     -- '%' stays, as the path usually arrives encoded.
@@ -2021,7 +2023,8 @@ executeToolAt cursor config tc = do
         comparePeriods config.projectId ast window by ordering <&> \case
           Nothing -> failed ("Unknown field '" <> by <> "'")
           Just ((previous, current), groups) ->
-            structured $ AE.object ["events" AE..= versus previous current, "period_start" AE..= fst window, "groups" AE..= length groups, "rows" AE..= take (limit 40 20) groups]
+            let uncounted = previous + current - sum (map (\g -> g.previous + g.current) groups)
+             in structured $ AE.object $ ["uncounted_events" AE..= uncounted | uncounted > 0] <> ["events" AE..= versus previous current, "period_start" AE..= fst window, "groups" AE..= length groups, "rows" AE..= take (limit 40 20) groups]
       ListSessions -> EffectfulOperation $ overPeriods SortErrors \ordering window@(from, _) ast -> do
         let sessionsIn skip range = fetchSessions config.projectId ast (bimap Just Just range) Nothing Nothing (Just ordering) skip WithHeader
         -- Only the totals of the period before are used, so its page is skipped along with the reads that fill one.

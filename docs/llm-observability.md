@@ -239,6 +239,16 @@ Each report also records two evals, targeted at `weekly-report v8` and the like:
 
 They hold counts only, never a finding's text, which quotes the customer's telemetry.
 
+To try a changed prompt before shipping it, run it over the "Weekly report" dataset of our self-telemetry project.
+`Pkg.ReportExperiment` answers as the report agent: a case's input is a made-up project's telemetry, ingested into a new
+test project, and the output is what its team would be sent. The model, tools and stores are real. In the test watcher:
+```bash
+printf '%s\n' '--match "__none__"' 'Pkg.ReportExperiment.serve 8096' > .test-args
+monoscope llm-datasets run "Weekly report" --name "v9 draft" --judge --timeout 400 --url http://localhost:8096
+```
+Each line of an input is a kind of event with its count in the week before and in the report's week: a request when it has a
+`path`, else a log. Never copy a customer's telemetry into a case.
+
 ### Content capture
 Our own spans record prompts and completions only when
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` is `SPAN_ONLY`/`SPAN_AND_EVENT` (the GenAI

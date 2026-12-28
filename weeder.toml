@@ -6,6 +6,7 @@ roots = [
   "^Start\\.startApp$",
   "^Spec\\.main$",
   "^Spec\\.spec$",
+  "^Pkg\\.ReportExperiment\\.serve$", # started by hand, from the test watcher
   # Weeder cannot see doctest and Template Haskell references.
   "^Pkg\\.AssetManifestFingerprint\\.assetManifestFingerprint$",
   "^Pkg\\.ViteAsset\\.viteAssetFile$",

@@ -2098,6 +2098,14 @@ spec = around withTestResources do
       (sessions.rawData ^? _Just . key "sessions" . key "previous" . _Integer, sessions.rawData ^? _Just . key "sessions" . key "current" . _Integer) `shouldBe` (Just 1, Just 2)
       sessions.formatted `shouldContainAll` ["sess-1", "checkout broke"]
       sessions.formatted `shouldNotSatisfy` T.isInfixOf "ada@example.com"
+    -- comparePeriods_pastTheRowCap: the rarest groups were cut whatever the sort, and nothing said counts were short.
+    it "comparePeriods_pastTheRowCap_keepsTheErrorAndSaysWhatItLeftOut" \tr -> do
+      pid <- createTestProject tr "Many groups"
+      apiKey <- createTestAPIKey tr pid "many-groups"
+      ingestSpanReq tr $ mergeSpanRequests [mkSpanRequest (show i) (show i) Nothing ("op-" <> show (i `mod` 5001)) [] Nothing [] (mkResource apiKey []) (addUTCTime (-3600) frozenTime) | i <- [1 .. 10002 :: Int]]
+      ingestSessionEvent tr apiKey "checkout" [] (Just "card service down") (addUTCTime (-3600) frozenTime)
+      compared <- runTestBg frozenTime tr $ AI.executeToolCall (AI.defaultAgenticConfig pid) $ toolCall "compare_periods" [("by", AE.String "name"), ("sort", AE.String "error_count")]
+      (compared.rawData ^? _Just . key "rows" . values . key "group" . _String, compared.rawData ^? _Just . key "uncounted_events" . _Integer) `shouldBe` (Just "checkout", Just 4)
     -- The same report quoted nanoseconds as microseconds: p95 "177.5 ms → 122,349 ms" was 177 → 121.
     it "reportHighlight_withNumbersNoToolReturned_isDropped" \_ -> do
       let measured = AI.ToolCallInfo "run_query" mempty "" $ Just $ AE.object ["data" AE..= ([[AE.String "previous", AE.Number 177507600], [AE.String "current", AE.Number 122349210]] :: [[AE.Value]]), "rows" AE..= ([AE.object ["previous" AE..= (5486 :: Int), "current" AE..= (30735 :: Int)]] :: [AE.Value])]
