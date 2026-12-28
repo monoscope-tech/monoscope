@@ -446,7 +446,7 @@ datasetDetail_ d = page_ do
     $ disclosure_ [class_ "group/run rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" (div_ [class_ "flex min-w-0 flex-col"] $ "Test your agent" >> span_ [class_ "text-xs font-normal text-textWeak"] (toHtml purpose))
     $ div_ [class_ "mt-3"] do
       segmented_ "flex w-max max-w-full gap-0.5 rounded-lg bg-fillWeak p-0.5 text-xs" "Language" "run-with" "run-" [(lang, label) | (lang, _, label, _, _) <- runSnippets d]
-      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (bool lang "plaintext" $ lang == "other") setup code
+      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (case lang of "cli" -> "bash"; "other" -> "plaintext"; _ -> lang) setup code
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
