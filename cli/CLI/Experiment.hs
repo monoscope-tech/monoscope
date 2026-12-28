@@ -169,7 +169,7 @@ runExperiment cfg opts mode = do
 
 
 clip :: Text -> Text
-clip = T.take 300 . T.unwords . words
+clip = T.take 300 . unwords . words
 
 
 -- | The agent's answer, or why there is none. @traceparent@ lets its own spans join the case's, so its model calls
