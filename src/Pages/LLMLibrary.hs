@@ -116,7 +116,7 @@ datasetColumns =
   [ col "Dataset" (span_ [class_ "font-medium text-textStrong"] . toHtml . (.name)) & fillCol
   , col "Cases" (\d -> maybe dash_ number_ $ (prettyPrintCount . fromIntegral . (.cases) <$> d.saved) <|> (prettyPrintCount . round <$> (listToMaybe d.runs >>= (.cases)))) & withAttrs [class_ "w-20 text-right"]
   , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "sm:min-w-44"]
-  , col "Change" (Evals.change_ . join . viaNonEmpty head . Evals.passChanges . (.runs)) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
+  , col "Change" (Evals.change_ . join . listToMaybe . Evals.passChanges . (.runs)) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
   , col "Runs" (maybe dash_ (number_ . prettyPrintCount . fromIntegral) . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Last activity" (maybe dash_ (localTimeFmt_ "MMM dd, HH:mm") . (\d -> max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs))) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
