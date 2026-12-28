@@ -45,6 +45,7 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Timeout (timeout)
 import UnliftIO.Async (mapConcurrently)
 import Web.ApiHandlers qualified as Api
+import Web.Wire qualified as Wire
 import Web.ApiTypes qualified as ApiT
 
 
@@ -627,6 +628,15 @@ spec = around withTestResources do
       save "large" "Where is order 12?" "It ships Friday." >>= (`shouldSatisfy` isRight)
       call tr (LLMLibrary.datasetDeleteH pid "large") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
+
+    it "judges an answer against the expected one, and says when it cannot" \tr -> do
+      let ask answer = runAsBaseRecordingHTTP tr $ Api.apiAnswerJudge testPid $ Wire.AnswerToJudge "Where is order 12?" answer "Gives a delivery date"
+          judged p = snd <$> runAsBaseRecordingHTTP tr (deciding (pure . answeringAll p) $ Api.apiAnswerJudge testPid $ Wire.AnswerToJudge "Where is order 12?" "It ships Monday." "Gives a delivery date")
+          refusedWith code (e :: SomeException) = code `T.isInfixOf` show e
+      traverse judged [0.95, 0.05, 0.5] `shouldReturn` [Wire.AnswerVerdict (Just True) 0.95, Wire.AnswerVerdict (Just False) 0.05, Wire.AnswerVerdict Nothing 0.5]
+      ask " " `shouldThrow` refusedWith "400"
+      -- No decision model is configured in tests: an outage must not read as a failed answer.
+      ask "It ships Monday." `shouldThrow` refusedWith "503"
 
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
       pid <- createTestProject tr "LLM prompts"

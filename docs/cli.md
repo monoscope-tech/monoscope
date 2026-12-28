@@ -617,6 +617,36 @@ The repository must be connected to the project, and your role or API key must a
 
 ---
 
+## Test an AI agent with a dataset
+
+Ask your agent every question in an LLM dataset and record the answers as an experiment, which you can compare with earlier runs under **LLM & Agents**. The agent can be written in any language: give its URL, or a command that runs it.
+
+```bash
+# POST {"input": question}; the answer is the response's "output", or its whole body
+monoscope llm-datasets run "support-questions" --name "prompt v2" --judge --url http://localhost:3000/chat
+
+# The question on stdin, the answer on stdout
+monoscope llm-datasets run "support-questions" --name "prompt v2" --judge -- ./ask-agent
+
+# In CI: your own check, and a failing job when fewer than 90% pass
+monoscope llm-datasets run "support-questions" --name "$GIT_SHA" --check ./check.sh --fail-under 90 -- ./ask-agent
+```
+
+| Flag | What it does |
+| --- | --- |
+| `--judge` | A model compares each answer with the expected one. It uses the project's AI allowance and needs a role or key that can write. Cases without an expected answer are not checked. |
+| `--check COMMAND` | A shell command gets `{"input", "output", "expected_output"}` as JSON on stdin. Exit 0 passes and 1 fails; what it prints is the reason. Any other exit leaves the case unchecked. |
+| `--fail-under PERCENT` | Exit 1 when fewer answers pass, or when any case crashed or was not checked. |
+| `--timeout SECONDS` | How long to wait for each answer (default 120). |
+
+Without `--judge` or `--check`, the answers are recorded but not checked. If the agent returns an error, that case is recorded as crashed and the run goes on.
+
+Sign in with `monoscope auth login` as a member who can edit, or use a Full access API key: the command reads the dataset and sends the results.
+
+Each question carries its case's trace context: a `traceparent` header for a URL, `TRACEPARENT` for a command. An agent that continues that trace has its model calls and their cost shown with the case.
+
+---
+
 ## API Catalog (Endpoints)
 
 ```bash

@@ -67,6 +67,7 @@ module Web.ApiHandlers (
   apiEndpointGet,
   apiDatasetsList,
   apiDatasetGet,
+  apiAnswerJudge,
   apiPromptsList,
   apiPromptGet,
   apiLogPatternsList,
@@ -330,6 +331,7 @@ data ApiV1Routes mode = ApiV1Routes
   , endpointGet :: mode :- Description "Get one API endpoint Monoscope discovered from traffic, including the path parameters detected in its URL. Use list_endpoints to find ids, then search_events with its url_path to see the requests behind it. An unknown id returns not found." :> Refuses 404 :> "endpoints" :> Capture' '[Description "Which endpoint: copy the id field of a list_endpoints result."] "endpoint_id" Endpoints.EndpointId :> Get '[JSON] EndpointFull
   , datasetsList :: mode :- Description "List the datasets of LLM test cases the team saved from production conversations, most recently added to first. Open one with get_llm_dataset." :> "llm_datasets" :> Get '[JSON] [DatasetSummary]
   , datasetGet :: mode :- Description "Get a dataset's test cases, to run through your agent: each case's inputs, expected output and source conversation. An unknown name returns not found." :> Refuses 404 :> "llm_datasets" :> Capture' '[Description "Which dataset: copy the name field of a list_llm_datasets result."] "dataset" Text :> Get '[JSON] DatasetExport
+  , answerJudge :: mode :- Description "Have a model judge whether an agent's answer to a test case is right, given the expected answer or a description of one. Uses the project's AI allowance. Returns {passed, likelihood}; passed is missing when the model could not tell. Read the cases with get_llm_dataset." :> Refuses 400 :> Refuses 429 :> Refuses 503 :> "llm_datasets" :> "judge" :> ReqBody '[JSON] Wire.AnswerToJudge :> Post '[JSON] Wire.AnswerVerdict
   , promptsList :: mode :- Description "List the project's managed LLM prompts with their live and latest versions, most recently changed first. Read a template with get_llm_prompt." :> "llm_prompts" :> Get '[JSON] [PromptSummary]
   , promptGet :: mode :- Description "Get a prompt's template: the live version, or the one named by version. Fill in its {{variables}} yourself, and record the returned name and version on the model call as gen_ai.prompt.name and gen_ai.prompt.version so its usage is counted. An unknown name or version returns not found." :> Refuses 404 :> "llm_prompts" :> Capture' '[Description "Which prompt: copy the name field of a list_llm_prompts result."] "prompt" Text :> QueryParam' '[Optional, Strict, Description "Version number to read. Omit for the live version."] "version" Int32 :> Get '[JSON] PromptTemplate
   , logPatternsList
@@ -492,6 +494,7 @@ apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
     , endpointGet = apiEndpointGet pid
     , datasetsList = apiDatasetsList pid
     , datasetGet = apiDatasetGet pid
+    , answerJudge = apiAnswerJudge pid
     , promptsList = apiPromptsList pid
     , promptGet = apiPromptGet pid
     , logPatternsList = apiLogPatternsList pid
@@ -1110,6 +1113,21 @@ apiDatasetGet :: Projects.ProjectId -> Text -> ATBaseCtx DatasetExport
 apiDatasetGet pid name = do
   dataset <- notFoundOr RDataset =<< Library.datasetByName pid name
   exportDataset name <$> Library.datasetCases Nothing dataset.id
+
+
+apiAnswerJudge :: Projects.ProjectId -> Wire.AnswerToJudge -> ATBaseCtx Wire.AnswerVerdict
+apiAnswerJudge pid a = do
+  ctx <- ask @AuthContext
+  for_ ([("question", a.question), ("answer", a.answer), ("expected", a.expected)] :: [(Text, Text)]) \(field, t) -> do
+    when (T.null $ T.strip t) $ refuse $ Required field
+    when (T.length t > 100_000) $ refuse $ InvalidRequest $ field <> " can hold up to 100,000 characters"
+  let facts = AE.object ["question" AE..= a.question, "answer" AE..= a.answer, "expected_answer" AE..= a.expected]
+  Decisions.decide ctx.config pid Projects.UsageSignal facts Decisions.rightAnswer >>= \case
+    Right p -> pure $ Wire.AnswerVerdict (case Decisions.settle p of Decisions.Yes -> Just True; Decisions.No -> Just False; Decisions.Unsettled -> Nothing) p
+    Left failure ->
+      Decisions.logFailure "LLM answer not judged" failure >> refuse case failure of
+        Decisions.Refused _ -> AIAllowanceSpent
+        Decisions.NotConfigured; Decisions.MissingAnswers; Decisions.RequestFailed _ -> ModelUnavailable
 
 
 apiPromptsList :: Projects.ProjectId -> ATBaseCtx [PromptSummary]
