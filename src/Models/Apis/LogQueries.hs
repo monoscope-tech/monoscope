@@ -5,6 +5,7 @@ module Models.Apis.LogQueries (
   cursorEpsilon,
   nudgeCursorBy,
   SDKTypes (..),
+  sdkTypeNamed,
   ATError (..),
   PatternRow (..),
   SessionRow (..),
@@ -121,10 +122,19 @@ data SDKTypes
   | JavaApacheOutgoing
   | JavaVertx
   | SDKUnknown
-  deriving stock (Eq, Generic, Read, Show)
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving anyclass (NFData)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake SDKTypes
   deriving (FromField, ToField) via WrappedEnumShow SDKTypes
+
+
+-- | The inverse of 'show', as a table: every ingested record is looked up, and the derived 'Read'
+-- parser allocated over 100 KB for each.
+--
+-- >>> (all (\t -> sdkTypeNamed (show t) == Just t) universe, sdkTypeNamed "unknown")
+-- (True,Nothing)
+sdkTypeNamed :: Text -> Maybe SDKTypes
+sdkTypeNamed = inverseMap show
 
 
 -- normalize URLPatg based off the SDKTypes. Should allow us have custom logic to parse and transform url paths into a form we are happy with, per library

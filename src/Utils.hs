@@ -61,6 +61,7 @@ module Utils (
   -- Hex color mapping for ECharts server-side rendering
   getSeriesColorHex,
   nestedJsonFromDotNotation,
+  mergeDotNotation,
   prettyPrintCount,
   tokenFlow,
   fmtInt,
@@ -842,9 +843,23 @@ toXXHash = T.justifyRight 8 '0' . T.take 8 . fromString . flip showHex "" . xxHa
 
 -- | Succinct “dot‑notation → nested JSON”: lodash‑merge each singleton path into an empty object.
 nestedJsonFromDotNotation :: [(Text, AE.Value)] -> AE.Value
-nestedJsonFromDotNotation = foldl' (\acc (k, v) -> lodashMerge acc $ nest (T.splitOn "." k) v) (AE.object [])
+nestedJsonFromDotNotation = mergeDotNotation (AE.object [])
+
+
+-- | 'lodashMerge' each dotted path into a value, rebuilding only the objects on that path: merging
+-- a singleton object per path rebuilt the whole accumulator for every attribute of every record.
+--
+-- >>> let viaMerge = foldl' (\acc (k, v) -> lodashMerge acc $ foldr (\p x -> AE.object [AEK.fromText p AE..= x]) v (T.splitOn "." k))
+-- >>> let pairs = [("a.b", AE.Number 1), ("a", AE.object ["c" AE..= AE.Array [AE.Number 1, AE.Number 2]]), ("a.c", AE.Array [AE.Number 3]), ("a.b.d", AE.Null), ("e", "x"), ("e.f", AE.Bool True), ("a.b", AE.object ["g" AE..= True])] :: [(Text, AE.Value)]
+-- >>> [mergeDotNotation base pairs == viaMerge base pairs | base <- [AE.object [], AE.Null, AE.object ["a" AE..= AE.object ["z" AE..= True], "e" AE..= True]]]
+-- [True,True,True]
+mergeDotNotation :: AE.Value -> [(Text, AE.Value)] -> AE.Value
+mergeDotNotation = foldl' (\acc (k, v) -> go v (AEK.fromText <$> T.splitOn "." k) acc)
   where
-    nest ks v = foldr (\k acc -> AE.Object $ AEKM.singleton (AEK.fromText k) acc) v ks
+    go v [] old = lodashMerge old v
+    go v (k : ks) (AE.Object o) = AE.Object $ AEKM.insert k (maybe (nest v ks) (go v ks) (AEKM.lookup k o)) o
+    go v ks _ = nest v ks
+    nest = foldr (\k -> AE.Object . AEKM.singleton k)
 
 
 isDemoAndNotSudo :: Projects.ProjectId -> Bool -> Bool
