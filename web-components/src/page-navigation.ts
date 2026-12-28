@@ -94,7 +94,9 @@ document.addEventListener('htmx:before:history:update', (e) => {
   // An element that renders its own children reads the page's query as it connects. Morphed onto the
   // next page's empty copy it would stay connected and end up blank, so let that copy connect instead.
   htmx_before_swap(_elt: Element, { ctx }: any) {
-    if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => (el as any).renderRoot === el && el.remove());
+    // A ticked or unticked box likewise ignores the next page's `checked`: Explorer's details panel stayed docked
+    // under every page opened from it, as a blank screen below the content.
+    if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => ((el as any).renderRoot === el || el.id === 'details-drawer-mode') && el.remove());
   },
   // An error page, a download, text or a page with another shell cannot be swapped in; go there instead.
   htmx_after_request(_elt: Element, { ctx }: any) {
