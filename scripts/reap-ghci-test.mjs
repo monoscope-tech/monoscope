@@ -31,8 +31,8 @@ test('an orphaned GHCi is reaped and, flags in a response file, counted against 
   writeFileSync(join(root, 'ghci1-0.rsp'), '-package-env=-\n--interactive\n');
   const pids = [];
   try {
-    const ghci = await orphan(pids, cwd, `${root}/ghc-9.12.2`, `@${root}/ghci1-0.rsp`);
-    const watcher = await orphan(pids, cwd, `${root}/ghcid`, '--with-compiler=ghc-9.12.2');
+    const ghci = await orphan(pids, cwd, `${root}/ghc-9.14.2`, `@${root}/ghci1-0.rsp`);
+    const watcher = await orphan(pids, cwd, `${root}/ghcid`, '--with-compiler=ghc-9.14.2');
     const { stdout } = await run('bash', [script, root], { env: { ...process.env, DRY_RUN: '1' } });
     assert.match(stdout, new RegExp(`in ${cwd}: ${ghci} `));
     assert.doesNotMatch(stdout, new RegExp(`: ${watcher} `));
