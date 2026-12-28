@@ -446,10 +446,10 @@ reportRunAnswer pid window answer =
       _ -> [1]
 
 
--- | Charts span the window 'reportRunAnswer' pinned each widget to.
-reportItems :: Log.Log :> es => Text -> Text -> Projects.ProjectId -> ReportDigest -> Eff es [ET.ReportItem]
-reportItems secret host pid digest = forM digest.highlights \h ->
-  traverse (\w -> Widget.widgetPngUrl secret host pid w{Widget.pngProfile = Just Widget.PngEmail} Nothing w.timeFrom w.timeTo) h.widget
+-- | Charts span the window 'reportRunAnswer' pinned each widget to; the profile fits them to where they are read.
+reportItems :: Log.Log :> es => Widget.PngProfile -> Text -> Text -> Projects.ProjectId -> ReportDigest -> Eff es [ET.ReportItem]
+reportItems profile secret host pid digest = forM digest.highlights \h ->
+  traverse (\w -> Widget.widgetPngUrl secret host pid w{Widget.pngProfile = Just profile} Nothing w.timeFrom w.timeTo) h.widget
     <&> \chart -> ET.ReportItem h.title h.detail (join chart) (hostPath host <$> h.link)
 
 

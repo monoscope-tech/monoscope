@@ -989,15 +989,16 @@ comparePeriods pid queryAST (from, to) by ordering = forM (groupFieldSql by) \fi
   let window = bimap Just Just $ reportComparison (from, to)
       isCurrent = [HI.sql|timestamp >= #{from}|]
       isPrevious = [HI.sql|timestamp < #{from}|]
-      count' period = [HI.sql|, COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)::BIGINT|]
+      countOf condition = [HI.sql|COUNT(*) FILTER (WHERE |] <> condition <> [HI.sql|)|]
+      count' condition = [HI.sql|, |] <> countOf condition <> [HI.sql|::BIGINT|]
       errors period = count' $ period <> [HI.sql| AND |] <> rawSql isErrorSql
       p95 period = [HI.sql|, (approx_percentile_cont(duration, 0.95) FILTER (WHERE |] <> period <> [HI.sql|))::float8 / 1e6|]
       -- Ranked as asked before the cap too, or a rare new error is cut as noise.
       rankSql = case ordering of
         SortVolume -> mempty
-        SortErrorCount -> [HI.sql|COUNT(*) FILTER (WHERE |] <> rawSql isErrorSql <> [HI.sql|) DESC,|]
-        SortChange -> [HI.sql|ABS(COUNT(*) FILTER (WHERE |] <> isCurrent <> [HI.sql|) - COUNT(*) FILTER (WHERE |] <> isPrevious <> [HI.sql|)) DESC,|]
-      total period = [HI.sql|, (SUM(COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)) OVER ())::BIGINT|]
+        SortErrorCount -> countOf (rawSql isErrorSql) <> [HI.sql| DESC,|]
+        SortChange -> [HI.sql|ABS(|] <> countOf isCurrent <> [HI.sql| - |] <> countOf isPrevious <> [HI.sql|) DESC,|]
+      total period = [HI.sql|, (SUM(|] <> countOf period <> [HI.sql|) OVER ())::BIGINT|]
   rows <-
     Hasql.withHasqlTimefusion
       $ Hasql.interp

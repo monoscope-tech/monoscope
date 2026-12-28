@@ -61,7 +61,7 @@ import Pages.BodyWrapper (BWConfig, PageCtx (..), bodyWrapper, pageTitle, sessM)
 import Pages.Bots.SlackProgress qualified as Progress
 import Pages.Bots.Utils (BotEmoji (..), BotResponse (..), BotType (..), Channel, authHeader, botEmoji, botReplyPayload, contentTypeHeader, installedResponse, runBotQueryWithTools, slackResponse, withBotThread)
 import Pkg.AI qualified as AI
-import Pkg.Components.Widget (Widget (..), widgetPngUrl)
+import Pkg.Components.Widget (PngProfile (..), Widget (..), widgetPngUrl)
 import Pkg.DeriveUtils (UUIDId (..), idFromText, pgSpan, withPgHeartbeat)
 import Pkg.Mail (arr, mrkdwn, slackContext, slackHeader, slackImage, slackSection)
 import Pkg.Slack qualified as Slack
@@ -596,7 +596,7 @@ slackActionsH action = do
             widget <- maybe (refuse WidgetChanged) pure $ find ((== selected) . widgetSelectionId) dashboard.widgets
             let title = fromMaybe "Untitled" widget.title
             requireAccess
-            chartUrl <- widgetPngUrl envCfg.apiKeyEncryptionSecretKey envCfg.hostUrl context.projectId widget Nothing Nothing Nothing
+            chartUrl <- widgetPngUrl envCfg.apiKeyEncryptionSecretKey envCfg.hostUrl context.projectId widget{pngProfile = Just PngSlack} Nothing Nothing Nothing
             perform did dashboard title chartUrl
       case slackAction.type_ of
         "block_actions" -> case slackAction.actions >>= viaNonEmpty head of
