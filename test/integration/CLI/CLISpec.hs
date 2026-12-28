@@ -474,9 +474,11 @@ spec = around withCliResources $ describe "CLI" do
     other <- UUID4.nextRandom
     dbExec tr [sql|INSERT INTO users.users (id, first_name, last_name, active, email) VALUES (?, 'O', 'A', true, 'other-login@example.test')|] (Only other)
     dbExec tr [sql|UPDATE projects.project_members SET user_id = ? WHERE project_id = ?|] (other, theirs)
-    tokens <- forM [(Servant.getResponse tr.trSessAndHeader).user.id, Projects.UserId other] \uid -> do
-      token <- UUID4.nextRandom
-      UUID.toString token <$ runQueryEffect tr (Projects.insertSession (Projects.PersistentSessionId token) uid (Projects.SessionData mempty))
+    let session uid = do
+          token <- UUID4.nextRandom
+          UUID.toString token <$ runQueryEffect tr (Projects.insertSession (Projects.PersistentSessionId token) uid (Projects.SessionData mempty))
+        login = session >=> \token -> pure ["auth", "login", "--token", token]
+        me = (Servant.getResponse tr.trSessAndHeader).user.id
     withLiveServer tr \port -> do
       inherited <- getEnvironment
       let env = [("XDG_CONFIG_HOME", dir), ("MONOSCOPE_API_URL", "http://127.0.0.1:" <> show port)] <> filter (\(k, _) -> k /= "XDG_CONFIG_HOME" && not ("MONOSCOPE_" `isPrefixOf` k)) inherited
@@ -486,7 +488,7 @@ spec = around withCliResources $ describe "CLI" do
             (args, ec, bool "" err (ec /= ExitSuccess)) `shouldBe` (args, ExitSuccess, "")
             pure out
           meIn args = (^? key "project_id" . _String) <$> (ok (args <> ["me"]) >>= jsonOut)
-      for_ tokens \token -> ok ["auth", "login", "--token", token]
+      for_ [me, Projects.UserId other] $ login >=> ok
       listed <- ok ["projects", "list"] >>= jsonOut
       [(n, a) | p <- listed ^.. values, Just n <- [p ^? key "name" . _String], n `elem` ["Past-3", "Talstack"], Just a <- [p ^? key "account" . _String]] `shouldSatisfy` \ps -> length ps == 2 && ("Talstack", "other-login@example.test") `elem` ps
       traverse meIn [["-p", "past3"], ["-p", "talstack"], ["-p", toString theirs.toText]] `shouldReturn` map (Just . (.toText)) [mine, theirs, theirs]
@@ -499,9 +501,10 @@ spec = around withCliResources $ describe "CLI" do
       (goneEc, _, _) <- run ["-p", "talstack", "me"]
       goneEc `shouldBe` ExitFailure 1
       -- Releases before several accounts saved one bare token, which must survive the upgrade and take a second login.
-      for_ [([], "past3", mine), (["auth", "login", "--token"] <> drop 1 tokens, "past3", mine), ([], "talstack", theirs)] \(before, name, pid) -> do
-        if null before then when (pid == mine) (writeFile (dir <> "/monoscope/tokens.json") $ "token: " <> fold (take 1 tokens)) else void $ ok before
-        meIn ["-p", name] `shouldReturn` Just pid.toText
+      session me >>= writeFile (dir <> "/monoscope/tokens.json") . ("token: " <>)
+      meIn ["-p", "past3"] `shouldReturn` Just mine.toText
+      _ <- login (Projects.UserId other) >>= ok
+      traverse meIn [["-p", "past3"], ["-p", "talstack"]] `shouldReturn` map (Just . (.toText)) [mine, theirs]
       -- A key reaches its own project only, so naming another must fail rather than answer for the key's.
       apiKey <- createTestAPIKey tr mine "accounts-key"
       (keyEc, _, _) <- runBin (Proc.proc bin ["--json", "-p", "talstack", "me"]){Proc.cwd = Just dir, Proc.env = Just $ ("MONOSCOPE_API_KEY", toString apiKey) : env}
