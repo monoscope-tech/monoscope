@@ -31,6 +31,7 @@ where
 
 import Control.Lens ((.~))
 import Data.Aeson qualified as AE
+import Data.CaseInsensitive qualified as CI
 import Data.Default (def)
 import Data.Effectful.UUID qualified as UUIDEff
 import Data.Generics.Labels ()
@@ -52,7 +53,7 @@ import Lucid.Htmx
 import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogQueries qualified as LogQueries
-import Models.Apis.MonitorDefinitions (MonitorInput (..), monitorFromInput)
+import Models.Apis.MonitorDefinitions (MonitorInput (..), keepOwnEmails, monitorFromInput)
 import Models.Apis.Monitors (MonitorBulkAction (..))
 import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.ProjectMembers (Team (discord_channels, slack_channels))
@@ -204,7 +205,7 @@ alertUpsertPostH pid form = do
   -- A widget-tied monitor's query, scope and title follow its widget, not this form.
   let input = alertFormInput form{recipientEmailAll = Just emailAll}
       widgetTied e = input & #query .~ e.logQuery & #environment .~ e.environment & #service .~ e.service & #title .~ e.alertConfig.title
-  case monitorFromInput pid now queryMonitorId existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
+  case monitorFromInput pid now queryMonitorId existingMonitor $ keepOwnEmails existingMonitor $ maybe input widgetTied $ mfilter (isJust . (.widgetId)) existingMonitor of
     Left err -> addToast "error" "Monitor query is invalid" (Just err) Nothing >> addRespHeaders (AlertNoContent "")
     Right queryMonitor ->
       Monitors.monitorLimitBreach existingMonitor queryMonitor >>= \case
@@ -353,6 +354,7 @@ notificationSettingsSection_ allTeams selectedTeamIds monitorM = do
       stopVal = maybe "5" show $ monitorM >>= (.stopAfterCount)
   panel_ (Collapsible False) def{icon = Just "envelope"} "Notification Settings" do
     teamPicker_ (V.toList allTeams) (V.toList selectedTeamIds)
+    whenJust monitorM $ ownEmailsNote_ . (.alertConfig)
     disclosure_ [class_ "mt-4 border-t border-strokeWeak pt-3"] "text-sm font-medium text-textStrong" "Advanced notification settings"
       $ div_ [class_ "space-y-3 pt-3"] do
         div_ [class_ "flex flex-col sm:flex-row sm:items-center w-full gap-2"] do
@@ -664,7 +666,7 @@ unifiedMonitorOverviewH pid monitorId = do
     Just alert -> do
       (teams, (slackDataM, discordDataM)) <-
         concurrently
-          (ManageMembers.teamsOrEveryone pid alert.teams)
+          (Monitors.recipientTeams alert.alertConfig <$> ManageMembers.teamsOrEveryone pid alert.teams)
           (concurrently (Slack.getProjectSlackData pid) (Slack.getDiscordDataByProjectId pid))
       (channels, discordChannels) <-
         concurrently
@@ -817,6 +819,17 @@ alertSidebar_ display alert currTime = do
       val
 
 
+-- | Says who is mailed when a monitor lists its own addresses, as its teams then are not.
+ownEmailsNote_ :: Monitors.MonitorAlertConfig -> Html ()
+ownEmailsNote_ config =
+  unless (V.null config.emails)
+    $ p_ [class_ "text-xs text-textWeak break-normal [overflow-wrap:anywhere]"]
+    $ toHtml
+    $ "Email goes to "
+    <> T.intercalate ", " (CI.original <$> toList config.emails)
+    <> bool " instead of the teams' addresses. Other channels still follow the teams." " as well as the teams' addresses." config.emailAll
+
+
 alertNotificationsTab_ :: Monitors.QueryMonitor -> V.Vector ManageMembers.Team -> Html ()
 alertNotificationsTab_ alert teams =
   div_ [class_ "py-6 grid grid-cols-1 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)] gap-6 items-start max-w-6xl"] do
@@ -824,6 +837,7 @@ alertNotificationsTab_ alert teams =
       h3_ [id_ "monitor-recipients-heading", class_ "text-base font-medium text-textStrong flex items-center gap-2"] do
         faSprite_ "users" "regular" "h-4 w-4"
         "Recipients"
+      ownEmailsNote_ alert.alertConfig
       if V.null teams
         then div_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised p-4 space-y-2"] do
           p_ [class_ "text-sm text-textWeak"] "No teams configured for this monitor. Project notification integrations will be used."

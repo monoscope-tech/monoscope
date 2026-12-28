@@ -447,8 +447,10 @@ The required fields are `title`, `condition.query`, `condition.alert_threshold`,
 Keep `severity`, `active`, `environment`, `service`, and `visualization_type` at the top level.
 Put `unit` inside `condition`.
 
-Without `notify`, the monitor has no notification recipients. Omitted recipient
-lists default to empty. The other defaults match the flat configuration:
+Without `notify`, alerts go to the monitor's teams, or to @everyone when it has none.
+Addresses in `emails` are mailed instead of the teams' addresses, or as well as them
+with `email_all: true`. Omitted recipient lists default to empty. The other defaults
+match the flat configuration:
 `severity: error`, `active: true`, `visualization_type: timeseries`,
 `threshold_sustained_for_mins: 0`, `email_all: false`, the title as the subject,
 and an empty message. Recovery thresholds and notification repeat limits are unset.

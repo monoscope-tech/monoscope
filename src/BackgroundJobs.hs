@@ -3285,7 +3285,7 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
   case project of
     Nothing -> Hasql.transaction TxS.ReadCommitted TxS.Write commitStatus
     Just p -> do
-      targetTeams <- ProjectMembers.teamsOrEveryone monitor.projectId monitor.teams
+      targetTeams <- Monitors.recipientTeams monitor.alertConfig <$> ProjectMembers.teamsOrEveryone monitor.projectId monitor.teams
       installation <- Integrations.getProjectSlackData monitor.projectId
       let widgetUrlM = widgetMonitorUrl appCtx.config.hostUrl monitor
           monitorUrl = fromMaybe (hostPath appCtx.config.hostUrl $ (urls.monitors monitor.projectId).overviewGet monitor.id.toText) widgetUrlM
@@ -3338,8 +3338,8 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
                 update = Incidents.IncidentUpdate{projectId = monitor.projectId, source, observedAt, change, delivery, issueId, rootPayload, replyPayload, destinations}
             result <- Incidents.recordIncidentEventTx update
             let conflict = Tx.condemn $> Left result
-                -- The digest reaches the project's recipients, so a chosen team is still mailed.
-                digestMail = refired && all (.is_everyone) targetTeams
+                -- The digest reaches the project's recipients, so a chosen team or the monitor's own addresses are still mailed.
+                digestMail = refired && null monitor.alertConfig.emails && all (.is_everyone) targetTeams
             when (delivery == Incidents.PublishIncident && not (isRecovery || flapping || digestMail))
               $ Tx.statement ()
               $ HI.interp

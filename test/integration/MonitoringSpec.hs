@@ -353,13 +353,20 @@ spec = describe "Monitoring" do
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Widget Monitor Lifecycle"
       void $ call tr $ Dashboards.dashboardRenamePatchH testPid dashboardId Dashboards.DashboardRenameForm{Dashboards.title = "Renamed Dashboard", Dashboards.fileDir = Nothing, Dashboards.tags = Nothing}
       monitorId <- widgetMonitor testPid >>= maybe (fail "the widget monitor was not saved") (\m -> m.id <$ (m.alertConfig.title `shouldBe` "Checkout failures · Renamed Dashboard"))
+      -- monitorForm_wipedOwnEmails: neither form has a field for the monitor's own addresses, so saving one cleared them.
+      dbExec tr [sql|UPDATE monitors.query_monitors SET alert_config = alert_config || '{"emails": ["listed@example.com"], "email_all": false}' WHERE id = ?|] (Only monitorId)
+      let ownEmails = fmap (\m -> (map CI.original $ toList m.alertConfig.emails, m.alertConfig.emailAll)) <$> widgetMonitor testPid
       -- monitorOverview_discordRateLimit_stillRenders: a 429 on Discord's channel list escaped and 500'd the page (2026-12-17).
       setupDiscordData tr testPid "G_RATE_LIMITED"
-      renderT <$> call tr (Alerts.unifiedMonitorOverviewH testPid monitorId.toText) >>= (`shouldSatisfy` T.isInfixOf "Checkout failures")
+      renderT <$> call tr (Alerts.unifiedMonitorOverviewH testPid monitorId.toText) >>= (`shouldSatisfy` \html -> all (`T.isInfixOf` html) ["Checkout failures", "listed@example.com"] && not ("alerts@example.com" `T.isInfixOf` html))
       setupDiscordData tr testPid "G_MONITOR_SIM"
       -- An explorer edit of a widget monitor keeps the derived title, not the form's stale hidden one.
       void $ testServant tr $ Alerts.alertUpsertPostH testPid alertForm{Alerts.unit = Just "events", Alerts.alertId = Just monitorId.toText, Alerts.recipientEmails = [], Alerts.recipientEmailAll = Nothing, Alerts.title = "Stale hidden title", Alerts.severity = "Error", Alerts.subject = "Checkout errors", Alerts.message = "A checkout request failed", Alerts.query = "name == \"checkout\"", Alerts.since = "1h", Alerts.from = "", Alerts.to = "", Alerts.frequency = Just "1m", Alerts.timeWindow = Just "1h", Alerts.source = Just "widget", Alerts.vizType = Just "timeseries", Alerts.widgetId = Just widgetId, Alerts.dashboardId = Just dashboardId.toText, Alerts.environment = Nothing, Alerts.service = Nothing}
       fmap (.alertConfig.title) <$> widgetMonitor testPid `shouldReturn` Just "Checkout failures · Renamed Dashboard"
+      ownEmails `shouldReturn` Just (["listed@example.com"], False)
+      upsertAlert alertForm' `shouldReturn` Right ()
+      ownEmails `shouldReturn` Just (["listed@example.com"], False)
+      dbExec tr [sql|UPDATE monitors.query_monitors SET alert_config = alert_config || '{"emails": [], "email_all": true}' WHERE id = ?|] (Only monitorId)
       savedDash <- runTestBgNoReset tr $ DashboardModel.getDashboardByProjectId testPid dashboardId
       (savedDash >>= (.schema) >>= find ((== Just widgetId) . (.id)) . DashboardModel.allWidgets >>= (.alertThreshold)) `shouldBe` Just 1
       isNothing <$> widgetMonitor otherPid `shouldReturn` True
@@ -817,6 +824,17 @@ spec = describe "Monitoring" do
       dbExec tr [sql|UPDATE monitors.query_monitors SET teams = ARRAY[?]::uuid[] WHERE id = ?|] (ops, free)
       void $ evalMonitorValueWithNotifs (addUTCTime (25 * 3600 + 60) t0) tr free 50
       emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (27 * 3600) t0) tr free 150 `shouldReturn` ["ops@example.com"]
+      -- monitorEmails_ignored: a monitor's own list was stored but its teams were mailed instead. The list replaces the teams'
+      -- recipients, and with email_all joins them. Its repeats are mailed too, as the digest would reach the whole project.
+      let hoursIn h = addUTCTime (h * 3600) t0
+      dbExec tr [sql|UPDATE monitors.query_monitors SET alert_config = alert_config || '{"emails": ["listed@example.com"], "email_all": false}' WHERE id = ?|] (Only free)
+      emailsTo <$> evalMonitorValueWithNotifs (hoursIn 27.5) tr free 50 `shouldReturn` ["listed@example.com"]
+      dbExec tr [sql|UPDATE monitors.query_monitors SET teams = '{}' WHERE id = ?|] (Only free)
+      dbExec tr [sql|UPDATE projects.teams SET disabled_channels = '{email}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+      emailsTo <$> evalMonitorValueWithNotifs (hoursIn 29) tr free 150 `shouldReturn` ["listed@example.com"]
+      dbExec tr [sql|UPDATE projects.teams SET disabled_channels = '{}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+      dbExec tr [sql|UPDATE monitors.query_monitors SET alert_config = alert_config || '{"emails": ["listed@example.com", "NonOwner@example.com"], "email_all": true}' WHERE id = ?|] (Only free)
+      emailsTo <$> evalMonitorValueWithNotifs (hoursIn 29.5) tr free 50 >>= (`shouldMatchList` ["listed@example.com", "NonOwner@example.com", ownerEmail])
       -- worseRefire_waitedForDigest: a warning in the morning held back that afternoon's alert. A repeat worse than what was mailed
       -- is mailed, and so is its recovery; after that a repeat waits again.
       let worse = Monitors.QueryMonitorId $ UUID.fromWords 0 0 0 905
