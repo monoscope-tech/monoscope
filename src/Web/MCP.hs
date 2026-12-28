@@ -121,7 +121,7 @@ data ToolHost = ToolHost {refusal :: Wai.Request -> Maybe Servant.ServerError, r
 -- | A connection to all of a member's projects, across the accounts they added: every tool call names one of them and is authorized
 -- again there ('Nothing' if the member has since left), so it runs with the member's role in that project.
 -- 'addAccount' yields the code, and the page to type it on, that joins another account's projects.
-data ProjectChoice = ProjectChoice {projects :: [Wire.ProjectInfo], addAccount :: ATBaseCtx (Text, Text), enter :: Projects.ProjectId -> ATBaseCtx (Maybe ToolHost)}
+data ProjectChoice = ProjectChoice {projects :: ATBaseCtx [Wire.ProjectInfo], addAccount :: ATBaseCtx (Text, Text), enter :: Projects.ProjectId -> ATBaseCtx (Maybe ToolHost)}
 
 
 -- | Everything we need to forward an MCP @tools/call@ into the inner sub-app.
@@ -823,7 +823,7 @@ serve reg host pid choiceM env = do
     -- About the connection rather than a project, so any role may call them.
     connectionTools choice =
       [ Tool "list_projects" "List the projects this connection reaches, with their ids and names. Pass either as the project argument of every other tool." (schemaObject KM.empty []) (Just $ ReadOnly PM.PView)
-          $ ViaComposite H.GET "/me" \_ _ -> pure $ okResult $ AE.object ["projects" AE..= choice.projects]
+          $ ViaComposite H.GET "/me" \_ _ -> choice.projects <&> \projects -> okResult $ AE.object ["projects" AE..= projects]
       , Tool "add_account" "Start adding another Monoscope account, so this connection also reaches its projects. Use it when the user wants a project that list_projects lacks and that belongs to a different login. Returns a page and a code: give the user both; nothing changes until they sign in there with the other account and approve. Then call list_projects." (schemaObject KM.empty []) (Just ConversationWrite)
           $ ViaComposite H.GET "/me" \_ _ ->
             choice.addAccount <&> \(code, url) -> okResult $ AE.object ["url" AE..= url, "code" AE..= code, "expires_in_minutes" AE..= (15 :: Int), "next" AE..= ("Open the url, use \"Use a different account\" to sign in with the account to add, then enter the code." :: Text)]
@@ -837,11 +837,13 @@ serve reg host pid choiceM env = do
         }
     call t args = case (choiceM, textArg "project" args) of
       (Nothing, Just _) -> pure $ toolError "This connection reaches one project only, so nothing was run. To choose a project per call, reconnect Monoscope and pick \"All my projects\"."
-      (Just choice, wanted) | t.name `notElem` map (.name) (connectionTools choice) -> case (`Wire.projectNamed` choice.projects) =<< maybeToRight "project is required: pass a project's name, or call list_projects" wanted of
-        Left why -> pure $ toolError $ why <> ". A project of another Monoscope account can be reached after add_account"
-        Right p -> do
-          entered <- forM (ProjectsM.projectIdFromText p.id) \chosen -> fmap (chosen,) <$> choice.enter chosen
-          maybe (pure $ toolError $ "You no longer have access to " <> p.name) (\(chosen, there) -> runTool there chosen t $ KM.delete "project" args) $ join entered
+      (Just choice, wanted)
+        | t.name `notElem` map (.name) (connectionTools choice) ->
+            maybe (pure $ Left "project is required: pass a project's name, or call list_projects") (\name -> Wire.projectNamed name <$> choice.projects) wanted >>= \case
+              Left why -> pure $ toolError $ why <> ". A project of another Monoscope account can be reached after add_account"
+              Right p -> do
+                entered <- forM (ProjectsM.projectIdFromText p.id) \chosen -> fmap (chosen,) <$> choice.enter chosen
+                maybe (pure $ toolError $ "You no longer have access to " <> p.name) (\(chosen, there) -> runTool there chosen t $ KM.delete "project" args) $ join entered
       _ -> runTool host pid t args
     capabilities = AE.object ["tools" AE..= AE.object ["listChanged" AE..= True]]
     describeTool t =

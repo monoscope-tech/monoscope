@@ -537,7 +537,7 @@ tokenH req = do
   case rotated of
     Just (projectM, allProjects) -> do
       -- A relay grant has no cloud project to record.
-      reached <- if allProjects then foldMap (mapMaybe (\(p :: Wire.ProjectInfo) -> Projects.projectIdFromText p.id)) <$> bearerProjects access else pure $ maybeToList projectM
+      reached <- if allProjects then mapMaybe (\(p :: Wire.ProjectInfo) -> Projects.projectIdFromText p.id) <$> bearerProjects access else pure $ maybeToList projectM
       void $ Activation.recordActivationMilestones Activation.McpConnected Nothing $ V.fromList reached
       answer (access, refresh) accessTtlSeconds
     Nothing ->

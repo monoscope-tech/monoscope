@@ -18,6 +18,7 @@ module Web.Auth (
   ApiKeyAuthContext,
   resolveApiPrincipal,
   bearerProjects,
+  choosesProject,
   APItoolkitAuthContext,
   authorizeUserAndPersist,
   basicCredential,
@@ -37,6 +38,7 @@ module Web.Auth (
   deviceCodeH,
   deviceTokenH,
   deviceApproveH,
+  deviceUnlinkH,
   deviceLogoutH,
   deviceAccountH,
   accountCode,
@@ -423,12 +425,13 @@ bearerSessions token = do
   pure (own :| others, pinned)
 
 
--- | The projects a token leaves each request to choose from; 'Nothing' if it is held to one, or invalid.
-bearerProjects :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es) => Text -> Eff es (Maybe [ProjectInfo])
-bearerProjects bearerToken = runMaybeT do
-  (sessions, pinned) <- bearerSessions $ stripBearer bearerToken
-  guard $ isNothing pinned
-  pure $ ordNubOn (.id) $ foldMap projectInfos sessions
+-- | Whether an OAuth token leaves each request to choose its project: 'bearerProjects' lists which.
+choosesProject :: DB es => Text -> Eff es Bool
+choosesProject bearerToken = maybe False HI.getOneColumn <$> EHasql.interpOne [HI.sql| SELECT all_projects FROM users.oauth_grants WHERE access_hash = #{tokenDigest $ stripBearer bearerToken} |]
+
+
+bearerProjects :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es) => Text -> Eff es [ProjectInfo]
+bearerProjects bearerToken = foldMap (ordNubOn (.id) . foldMap projectInfos . fst) <$> runMaybeT (bearerSessions $ stripBearer bearerToken)
 
 
 projectInfos :: Projects.PersistentSession -> [ProjectInfo]
@@ -1013,6 +1016,19 @@ data DeviceCodeForm = DeviceCodeForm {code :: Text, confirm :: Maybe Bool}
 data ApprovalRequester = FromCLI (Maybe Text) (Maybe Text) (Maybe UTCTime) | FromConnection Text Text
 
 
+-- | Take the signed-in account back out of someone's MCP connection; its other accounts stay.
+deviceUnlinkH :: UUID.UUID -> ATAuthCtx (RespHeaders (Html ()))
+deviceUnlinkH grantId = do
+  sess <- Projects.getSession
+  unlinkAccount sess.user.id grantId
+  deviceApproveH Nothing
+
+
+unlinkAccount :: DB es => Projects.UserId -> UUID.UUID -> Eff es ()
+unlinkAccount uid grantId =
+  EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE user_id = #{uid} AND id IN (SELECT session_id FROM users.oauth_grant_accounts WHERE grant_id = #{grantId}) |]
+
+
 -- | GET asks for the code; only the POST approves. A GET that approved let any link bind an
 -- attacker's CLI device code to whoever clicked it, and a link carrying the code still made
 -- approval one click, so the approver now types the code their own terminal shows. The first
@@ -1053,10 +1069,16 @@ deviceApproveH formM = do
         when (updated == 0) gone
         whenJust grantM \grantId -> lift do
           -- Adding an account again replaces its session.
-          EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE user_id = #{sess.user.id} AND id IN (SELECT session_id FROM users.oauth_grant_accounts WHERE grant_id = #{grantId}) |]
+          unlinkAccount sess.user.id grantId
           EHasql.interpExecute_ [HI.sql| INSERT INTO users.oauth_grant_accounts (session_id, grant_id) VALUES (#{sessUuid}, #{grantId}) |]
         pure Nothing
   cfg <- asks @AuthContext (.config)
+  linked :: [(UUID.UUID, Text, Text, UTCTime)] <-
+    EHasql.interp
+      [HI.sql| SELECT g.id, c.client_name, u.email::text, mine.created_at FROM users.oauth_grant_accounts a
+               JOIN users.persistent_sessions mine ON mine.id = a.session_id JOIN users.oauth_grants g ON g.id = a.grant_id
+               JOIN users.oauth_clients c ON c.client_id = g.client_id JOIN users.persistent_sessions ps ON ps.id = g.session_id JOIN users.users u ON u.id = ps.user_id
+               WHERE mine.user_id = #{sess.user.id} ORDER BY mine.created_at DESC |]
   addRespHeaders $ plainPage_ "Device Authorization" do
     let email = span_ [class_ "font-medium text-textStrong"] $ toHtml $ CI.original sess.user.email
         switchAccount = unless cfg.basicAuthEnabled $ a_ [href_ "/login/start?redirect_to=/device&prompt=login", class_ "link mt-4 inline-block text-sm"] "Use a different account"
@@ -1066,7 +1088,7 @@ deviceApproveH formM = do
     h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect to Monoscope"
     case result of
       Left err -> p_ [class_ "mt-2 text-sm text-textError"] (toHtml err) >> switchAccount
-      Right (Just Nothing) -> p_ [class_ "mt-2 text-sm text-textSuccess"] "Approved. You can close this tab."
+      Right (Just Nothing) -> p_ [class_ "mt-2 text-sm text-textSuccess"] "Approved. You can close this tab. Accounts added to an assistant can be removed under Linked assistants in your user menu."
       Right (Just (Just (userCode, requester))) -> do
         let details (rows :: [(Html (), Maybe Text)]) = dl_ [class_ "mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-xl p-4 text-sm ring-1 ring-strokeWeak"] $ forM_ rows \(k, v) ->
               dt_ [class_ "text-textWeak"] k >> dd_ [class_ "break-all text-textStrong"] (toHtml $ fromMaybe "unknown" v)
@@ -1094,3 +1116,13 @@ deviceApproveH formM = do
             "Code from your terminal or assistant"
             input_ [name_ "code", required_ "", autocomplete_ "off", class_ "input mt-2 w-full text-center font-mono text-lg uppercase tracking-[0.2em]"]
           button_ [type_ "submit", class_ "btn btn-primary mt-4 w-full"] "Continue"
+        section_ [class_ "mt-8 border-t border-strokeWeak pt-6"] do
+          h2_ [class_ "text-sm font-semibold text-textStrong"] "Linked assistants"
+          p_ [class_ "mt-1 text-sm text-textWeak"] if null linked then "This account has not been added to anyone's AI assistant." else "You added this account to these connections. Removing one ends its access to your projects at once."
+          unless (null linked) $ ul_ [class_ "mt-3 divide-y divide-strokeWeak rounded-xl ring-1 ring-strokeWeak"] $ forM_ linked \(grantId, client, owner, since) ->
+            li_ [class_ "flex items-center gap-3 px-3 py-2.5"] do
+              div_ [class_ "min-w-0 flex-1 text-sm"] do
+                p_ [class_ "truncate font-medium text-textStrong"] $ toHtml client
+                p_ [class_ "break-words text-xs text-textWeak"] $ toHtml $ "Connected by " <> owner <> ", added " <> toText (formatTime defaultTimeLocale "%-d %b %Y" since)
+              form_ [method_ "POST", action_ $ "/device/connections/" <> UUID.toText grantId <> "/remove"]
+                $ button_ [type_ "submit", class_ "btn btn-sm btn-ghost text-textError", Aria.label_ $ "Remove " <> client <> ", connected by " <> owner] "Remove"
