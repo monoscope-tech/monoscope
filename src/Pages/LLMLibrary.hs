@@ -303,12 +303,14 @@ shownRuns = 10
 runSnippets :: DatasetDetail -> [(Text, Text, Text, Html (), Text)]
 runSnippets d =
   [ ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
-  , ("typescript", "group-has-[#run-typescript:checked]/run:block", "TypeScript", setup "npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@2 @opentelemetry/exporter-trace-otlp-proto@0.223", typescript)
-  , ("other", "group-has-[#run-other:checked]/run:block", "Other language", "Paste this into your coding assistant. It works for any language with an OpenTelemetry SDK.", other)
+  , ("typescript", "group-has-[#run-typescript:checked]/run:block", "TypeScript", "Save as run.mts, then " >> setup "npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@2 @opentelemetry/exporter-trace-otlp-proto@0.223", typescript)
+  , ("other", "group-has-[#run-other:checked]/run:block", "Other language", "Paste this into your coding assistant. The script needs a " >> key_ >> ".", other)
   ]
   where
     -- npm versions are named because the newest exporter and SDK need different versions of the API.
-    setup install = code_ (toHtml @Text install) >> ". Set MONOSCOPE_API_KEY to a key from " >> a_ [class_ "text-textBrand hover:underline", href_ $ urls.apiGet d.pid] "API keys" >> "."
+    -- One key reads the dataset and sends the spans, which only full access allows; new keys default to ingest only.
+    setup install = code_ (toHtml @Text install) >> ". Set MONOSCOPE_API_KEY to a " >> key_ >> "."
+    key_ = a_ [class_ "text-textBrand hover:underline", href_ $ urls.apiGet d.pid] "Full access API key"
     url = d.host <> "api/v1/llm_datasets/" <> toUriStr d.name
     traces = d.host <> "v1/traces"
     dataset = decodeUtf8 @Text $ AE.encode d.name
@@ -407,7 +409,7 @@ runSnippets d =
       |]
     other =
       [text|
-        Write a script, in this repository's language, that tests our AI agent with a Monoscope dataset and sends the result as OpenTelemetry spans. Read the API key from MONOSCOPE_API_KEY.
+        Write a script, in this repository's language, that tests our AI agent with a Monoscope dataset and sends the result as OpenTelemetry spans. Read the API key, which needs full access, from MONOSCOPE_API_KEY.
 
         1. GET $url with the header "Authorization: Bearer <key>". It returns {"cases": [{"name", "inputs", "expected_output"}]}; expected_output can be null.
         2. Start a root span "experiment" with these attributes: gen_ai.operation.name = "experiment", name = a label for the version under test (take it as an argument), dataset_name = $dataset, n_cases = the number of cases (integer).
