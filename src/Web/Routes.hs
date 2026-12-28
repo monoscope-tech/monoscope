@@ -343,9 +343,9 @@ apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1R
 apiV1ServerAs actor principal =
   hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData ImpactReview.requestProjectReview \bearerM origin protocolVersion method name (ApiT.McpBody body) -> do
     let grant = mfilter ((Auth.oauthTokenPrefix `T.isPrefixOf`) . Auth.stripBearer) bearerM
-    reachable <- (\bearer -> fmap (bearer,) <$> Auth.bearerProjects bearer) `foldMapM` grant
+    chooser <- filterM Auth.choosesProject $ maybeToList grant
     withRunInIO \run -> do
-      let choice = reachable <&> \(bearer, projects) -> MCP.ProjectChoice{projects, addAccount = Reader.asks @AuthContext (.config) >>= (`Auth.accountCode` bearer), enter = \pid -> apiV1ToolHost run actor <<$>> Auth.resolveApiPrincipal bearer (Just pid)}
+      let choice = listToMaybe chooser <&> \bearer -> MCP.ProjectChoice{projects = Auth.bearerProjects bearer, addAccount = Reader.asks @AuthContext (.config) >>= (`Auth.accountCode` bearer), enter = \pid -> apiV1ToolHost run actor <<$>> Auth.resolveApiPrincipal bearer (Just pid)}
       run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId choice MCP.Envelope{..} >>= \case
         MCP.Ok v -> Servant.respond (Servant.WithStatus @200 v)
         MCP.Accepted -> Servant.respond (Servant.WithStatus @202 NoContent)
@@ -556,6 +556,7 @@ cookieProtectedServer projectTools runNow =
     , -- Device auth
       deviceApprove = Auth.deviceApproveH Nothing
     , deviceApprovePost = Auth.deviceApproveH . Just
+    , deviceUnlink = Auth.deviceUnlinkH
     , oauthAuthorize = \responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource -> OAuth.authorizeH (OAuth.AuthorizeRequest responseType clientId redirectUri st codeChallenge codeChallengeMethod scope resource)
     , oauthAuthorizePost = OAuth.authorizePostH
     , -- Sub-route handlers

@@ -949,6 +949,17 @@ spec = describe "API v1" do
       whoami "past3" `shouldReturn` Right (Just own.toText)
       let mute p = callAs allAccess "create_api_key" (named p <> ["body" AE..= AE.object ["title" AE..= ("k" :: Text)]]) <&> \(failed, _, _) -> failed
       traverse mute ["talstack", "past3"] `shouldReturn` [True, False]
+      -- The added account's owner sees the link and ends it alone; no one else can, and the rest of the connection stays.
+      grantId <- dbOne @_ @UUID.UUID tr [sql|SELECT grant_id FROM users.oauth_grant_accounts LIMIT 1|] ()
+      let linksOf sess = renderT . getResponse <$> runAuthHandler sess (Auth.deviceApproveH Nothing)
+          unlink sess = renderT . getResponse <$> runAuthHandler sess (Auth.deviceUnlinkH grantId)
+      linksOf (asUser otherSession) >>= (`shouldContainAll` ["Linked assistants", "Claude", "/device/connections/" <> UUID.toText grantId <> "/remove"])
+      unlink tr >>= (`shouldContainAll` ["has not been added"])
+      whoami "talstack" `shouldReturn` Right (Just theirs.toText)
+      unlink (asUser otherSession) >>= (`shouldContainAll` ["has not been added"])
+      reached >>= (`shouldSatisfy` \ps -> "Past-3" `elem` ps && "Talstack" `notElem` ps)
+      (_, _, again) <- callAs allAccess "add_account" []
+      _ <- runAuthHandler (asUser otherSession) $ Auth.deviceApproveH $ Just $ Auth.DeviceCodeForm (again ^. _Just . key "code" . _String) (Just True)
       -- Leaving a project ends its reach at once; ending the connection ends every session minted for it.
       dbExec tr [sql|UPDATE projects.project_members SET user_id = ? WHERE project_id = ?|] (stranger, theirs)
       whoami "talstack" >>= (`shouldSatisfy` isLeft)

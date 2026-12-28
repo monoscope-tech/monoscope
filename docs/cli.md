@@ -44,6 +44,15 @@ curl https://monoscopehq.com/install.sh | sh -s -- --force
 monoscope auth login
 ```
 
+Run it once per account to use projects from several logins. `-p`, `MONOSCOPE_PROJECT` and the
+`project` setting take a project's name or UUID, and the login that has the project is used:
+
+```bash
+monoscope projects list                  # every project, with its account
+monoscope -p checkout-prod issues list
+monoscope projects use checkout-prod     # set the default
+```
+
 **Token login** (non-interactive / CI):
 
 ```bash
@@ -59,7 +68,8 @@ monoscope auth status
 **Log out:**
 
 ```bash
-monoscope auth logout
+monoscope auth logout EMAIL   # end one account's login
+monoscope auth logout         # end every login
 ```
 
 ## Configuration
@@ -69,7 +79,7 @@ monoscope auth logout
 | Variable | Description |
 |---|---|
 | `MONOSCOPE_API_KEY` | API key — takes precedence over stored token |
-| `MONOSCOPE_PROJECT` | Default project UUID |
+| `MONOSCOPE_PROJECT` | Default project, by name or UUID |
 | `MONOSCOPE_API_URL` | API base URL (default: `https://api.monoscope.tech`) |
 | `MONOSCOPE_FORCE_COLOR` | Set to `1` to keep colored table output when stdout is piped (otherwise auto-detect switches to JSON) |
 | `MONOSCOPE_DEBUG` | Set to `1` to print every outgoing request to stderr (same as `--debug`) |
@@ -91,7 +101,7 @@ monoscope config init
 **Set/get individual values:**
 
 ```bash
-monoscope config set project <uuid>
+monoscope config set project <name-or-uuid>
 monoscope config set api_url https://your-instance.example.com
 monoscope config get            # show all
 monoscope config get project    # show one value
@@ -107,7 +117,7 @@ Every command accepts these flags:
 
 | Flag | Description |
 |---|---|
-| `--project/-p <uuid>` | Override the project for this invocation |
+| `--project/-p <name-or-uuid>` | Override the project for this invocation |
 | `--json` | Emit JSON (forced anyway when stdout is piped) |
 | `--yaml` | Emit YAML |
 | `--table` | Force pretty-printed table (overrides pipe → JSON auto-detect) |
