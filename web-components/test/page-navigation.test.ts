@@ -129,7 +129,7 @@ test('a page that cannot be fetched, such as one that redirects to another site,
   expect(assign.mock.calls).toEqual([[`${P}/monitors`]]);
 });
 
-test('Back says which page is asking, so the server answers with what it holds instead of a skeleton', async () => {
+test('Back says which page it leaves, so the server can answer with what it holds instead of a skeleton', async () => {
   const fetch = answer();
   mount('');
   Element.prototype.scrollTo = () => {};

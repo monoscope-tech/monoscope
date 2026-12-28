@@ -11,6 +11,7 @@ module Pkg.QueryCache (
   withSharedCache,
   sharedCached,
   shareCached,
+  tolerant,
   sharedCacheKey,
   cachedRawQuery,
   lookupRawCache,
@@ -62,6 +63,8 @@ import "crypton" Crypto.Hash (Digest, SHA256, hash)
 -- what makes "fresh data wins on an overlapping bin" true rather than arbitrary.
 import Data.Vector.Algorithms.Merge qualified as VA
 import Effectful (Eff, IOE, type (:>))
+import Effectful.Log (Log)
+import Effectful.Log qualified as Log
 import Effectful.Time (Time)
 import Effectful.Time qualified as Time
 import GHC.Clock (getMonotonicTime)
@@ -77,8 +80,8 @@ import Pkg.Parser.Expr (ToQueryText (..), display, kqlTimespanToTimeBucket, reso
 import Pkg.Parser.Stats (BinFunction (..), ByClauseItem (..), Section (..), Sources (..), SummarizeByClause (..), defaultBinSize)
 import Relude
 import UnliftIO (withRunInIO)
-import UnliftIO.Exception (onException)
-import Utils (encodeText, jsonToMap, nestedJsonFromDotNotation, toXXHash)
+import UnliftIO.Exception (onException, tryAny)
+import Utils (encodeText, jsonToMap, nestedJsonFromDotNotation, storableJson, toXXHash)
 
 
 -- $setup
@@ -655,9 +658,14 @@ shareCached :: (AE.ToJSON a, DB es) => Text -> Int64 -> a -> Eff es ()
 shareCached rawKey ttl fresh = do
   Hasql.interpExecute_
     [HI.sql|INSERT INTO rum_panel_cache (cache_key, payload, expires_at)
-          VALUES (#{sharedCacheKey rawKey}, #{AesonText fresh}, now() + make_interval(secs => #{ttl}::double precision))
+          VALUES (#{sharedCacheKey rawKey}, #{AesonText $ storableJson $ AE.toJSON fresh}, now() + make_interval(secs => #{ttl}::double precision))
           ON CONFLICT (cache_key) DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at|]
   Hasql.interpExecute_ [HI.sql|DELETE FROM rum_panel_cache WHERE expires_at < now() - interval '12 hours'|]
+
+
+-- | For a cache a caller can do without: a failure to read or write it is logged, not thrown.
+tolerant :: (IOE :> es, Log :> es) => Text -> Eff es a -> Eff es (Maybe a)
+tolerant what = tryAny >=> either (\e -> Nothing <$ Log.logAttention what (displayException e)) (pure . Just)
 
 
 -- | What 'withSharedCache' holds for this key now, without computing it.

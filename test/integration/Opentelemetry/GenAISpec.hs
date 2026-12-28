@@ -215,28 +215,40 @@ spec = around withTestResources do
       pid <- createTestProject tr "LLM held range"
       apiKey <- createTestAPIKey tr pid "held"
       now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
       let (from, to) = around' now
           chat trId conv = ingestSpanLinked tr apiKey trId ("d" <> trId) Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] now
-          open target deferred currentUrl = call tr $ LLM.llmGetH pid target Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing deferred currentUrl
+          open target view signal deferred currentUrl = call tr $ LLM.llmGetH pid target view Nothing Nothing signal Nothing Nothing Nothing Nothing from to Nothing deferred currentUrl
+          conversation = Just $ "https://monoscope.test/p/" <> pid.toText <> "/llm/conversations/conv-1"
           keys = \case
             DeferredBody (LLM.ConversationsBody t) -> Just $ sort $ map (.key) $ toList t.rows
             _ -> Nothing
           -- A filter or page click swaps the list, so it gets the list without the page around it.
-          click = open (Just "div#llmContainer") Nothing (Just "https://monoscope.test/log_explorer") >>= \case
+          click signal = open (Just "div#llmContainer") Nothing signal Nothing conversation >>= \case
             LLM.LLMList body -> pure $ keys body
             LLM.LLMPage{} -> fail "a list swap was sent the whole page"
-          visit deferred currentUrl = open Nothing deferred currentUrl >>= \case
+          visit deferred currentUrl = open Nothing Nothing Nothing deferred currentUrl >>= \case
             LLM.LLMPage _ (PageCtx _ body) -> pure $ keys body
             LLM.LLMList _ -> fail "a page visit was sent only the list"
+          rate rating = call tr (Evals.conversationRatePostH pid Evals.RatingForm{conversation = Just "conv-1", trace = "", rating, comment = Nothing}) >>= (`shouldSatisfy` isRight)
       chat "e1" "conv-1"
-      visit (Just "1") Nothing `shouldReturn` Just ["conv-1"]
+      -- heldWindow_toolCallWithNul_isStillHeld: jsonb refuses a NUL, and a tool call's arguments can carry one.
+      ingestSpanLinked tr apiKey "e3" "de3" Nothing "execute_tool sh" [("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", "sh"), ("gen_ai.conversation.id", "conv-3"), ("gen_ai.tool.call.arguments", "{\"command\":\"printf 'a\\u0000b'\"}")] now
+      rate "bad"
+      visit (Just "1") Nothing `shouldReturn` Just ["conv-1", "conv-3"]
       chat "e2" "conv-2"
-      click `shouldReturn` Just ["conv-1"]
-      visit Nothing (Just "https://monoscope.test/log_explorer") `shouldReturn` Just ["conv-1"]
+      click Nothing `shouldReturn` Just ["conv-1", "conv-3"]
+      -- The rating comes back out of what is held, on the filter and on another tab.
+      click (Just "Rated bad") `shouldReturn` Just ["conv-1"]
+      open Nothing (Just "evals") Nothing Nothing conversation >>= \case
+        LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody t))) -> [r.flagged | r <- toList t.rows, r.name == "User rating"] `shouldBe` [1]
+        _ -> fail "Evals did not open from what is held"
+      visit Nothing conversation `shouldReturn` Just ["conv-1", "conv-3"]
       visit Nothing Nothing `shouldReturn` Nothing
-      visit (Just "1") Nothing `shouldReturn` Just ["conv-1", "conv-2"]
-      call tr (Evals.conversationRatePostH pid Evals.RatingForm{conversation = Just "conv-1", trace = "", rating = "bad", comment = Nothing}) >>= (`shouldSatisfy` isRight)
-      visit Nothing (Just "https://monoscope.test/log_explorer") `shouldReturn` Nothing
+      visit (Just "1") Nothing `shouldReturn` Just ["conv-1", "conv-2", "conv-3"]
+      setTestTime tr.trTestClock (addUTCTime 1 now)
+      rate "good"
+      visit Nothing conversation `shouldReturn` Nothing
 
     it "lists a trace spread over hours as one conversation, on both read paths" \tr -> do
       pid <- createTestProject tr "LLM hours"

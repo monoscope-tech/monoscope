@@ -14,7 +14,10 @@ for (const method of ['pushState', 'replaceState'] as const) {
 // #main-content outlives the page in it, so its scroll offset is ours to reset and restore.
 const scrollTops = new Map<string, number>();
 const entryKey = () => (window as any).navigation?.currentEntry?.key as string | undefined;
+// htmx restores a page once the address bar already names it, so the page being left is noted here.
+let leaving = '';
 (window as any).navigation?.addEventListener('navigate', () => {
+  leaving = location.href;
   const key = entryKey();
   if (key) scrollTops.set(key, main()?.scrollTop ?? 0);
 });
@@ -53,7 +56,7 @@ export const visit = (url: string | URL) => {
 document.addEventListener('htmx:before:history:restore', (e) => {
   if (!inShell(new URL(location.href))) return;
   e.preventDefault();
-  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true', 'HX-Current-URL': location.href }).then((current) => {
+  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true', 'HX-Current-URL': leaving || location.href }).then((current) => {
     if (current) main()?.scrollTo({ top: scrollTops.get(entryKey() ?? '') ?? 0 });
   });
 });

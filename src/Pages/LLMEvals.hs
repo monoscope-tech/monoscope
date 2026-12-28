@@ -41,7 +41,7 @@ module Pages.LLMEvals (
   ExperimentGet (..),
   ExperimentDetail (..),
   recordEvaluations,
-  ratedKey,
+  resultsKey,
   conversationRatePostH,
   RatingForm (..),
   Rated (..),
@@ -53,7 +53,6 @@ import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Sleep (Sleep)
-import Data.Effectful.UUID qualified as UUID
 import Data.Foldable1 qualified as F1
 import Data.List (partition)
 import Data.Map.Strict qualified as M
@@ -85,11 +84,12 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Decisions (SignalKind (..))
-import Pkg.DeriveUtils (AesonText, rawSql, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText, DB, rawSql, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
 import Pkg.QueryCache qualified as QueryCache
 import Relude hiding (ask)
+import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
@@ -171,9 +171,17 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       Errored -> (Nothing, Nothing :: Maybe Double)
 
 
-recordEvaluations :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
-recordEvaluations ctx pid evals =
-  Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
+-- | Holds the time results were last recorded, so a held window ('Pages.LLM.windowKey') is never older than them.
+resultsKey :: Projects.ProjectId -> Text
+resultsKey pid = "llmResults:" <> pid.toText
+
+
+recordEvaluations :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
+recordEvaluations ctx pid evals = do
+  recorded <- Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
+  -- Outlives every held window ('TimePicker.cacheTtl' is at most 300 seconds).
+  whenRight_ recorded \_ -> void $ QueryCache.tolerant "New LLM results not marked" $ QueryCache.shareCached (resultsKey pid) 600 =<< Time.currentTime
+  pure recorded
 
 
 evaluationCap, runCap, caseCap :: Int64
@@ -363,11 +371,6 @@ humanScore :: Text
 humanScore = "User rating"
 
 
--- | Holds a new value after each rating, so a held window ('Pages.LLM.windowKey') is never older than one.
-ratedKey :: Projects.ProjectId -> Text
-ratedKey pid = "llmRated:" <> pid.toText
-
-
 conversationRatePostH :: Projects.ProjectId -> RatingForm -> ATAuthCtx (ActionResult RatingRejection Rated)
 conversationRatePostH pid form = act do
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
@@ -378,9 +381,9 @@ conversationRatePostH pid form = act do
     | maybe False ((> 2000) . T.length) reason -> pure $ Left RatingCommentTooLong
     | Just verdict <- M.lookup form.rating $ M.fromList [("good", Passed), ("bad", Failed)] -> do
         let score = Score humanScore verdict reason
-        saved <- recordEvaluations ctx pid $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, giver = Member sess.user.id.toText}
-        whenRight_ saved \_ -> QueryCache.shareCached (ratedKey pid) 600 =<< UUID.genUUID
-        pure $ bimap (const RatingNotSaved) (const $ Rated score) saved
+        bimapF (const RatingNotSaved) (const $ Rated score)
+          $ recordEvaluations ctx pid
+          $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, giver = Member sess.user.id.toText}
     | otherwise -> pure $ Left RatingUnknown
 
 
