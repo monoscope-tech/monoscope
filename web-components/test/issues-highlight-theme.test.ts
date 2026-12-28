@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-const source = readFileSync(join(__dirname, '../../src/Pages/Issues.hs'), 'utf8');
+const source = readFileSync(join(__dirname, '../../src/Pages/BodyWrapper.hs'), 'utf8');
 const then = source.match(/loadDeps \[HighlightJs\]\n\s*<> """\n([\s\S]*?)\n\s*"""/)?.[1];
 
 if (!then) throw new Error('could not find the Issues highlight.js script');
