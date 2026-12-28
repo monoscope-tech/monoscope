@@ -926,6 +926,8 @@ spec = describe "API v1" do
       tools <- mcpAs allAccess (rpc "tools/list" []) <&> (^.. key "result" . key "tools" . _Array . traverse)
       [n | t <- tools, let { n = t ^. key "name" . _String }, n `notElem` ["list_projects", "add_account"], AE.String "project" `notElem` (t ^.. key "inputSchema" . key "required" . _Array . traverse)] `shouldBe` []
       [t.name | t <- Map.elems $ MCP.allTools apiV1OpenApiSpec (\_ _ _ -> pure $ Left ""), isJust $ t.inputSchema ^? key "properties" . key "project"] `shouldBe` []
+      -- Its audience is the MCP endpoint (RFC 8707), so it is no CLI login.
+      WT.simpleStatus <$> request app H.methodGet "/api/device/account" [bearer allAccess] "" `shouldReturn` H.status401
       whoami "past3" `shouldReturn` Right (Just own.toText)
       whoami own.toText `shouldReturn` Right (Just own.toText)
       (\(failed, message, _) -> (failed, "project is required" `T.isInfixOf` message)) <$> callAs allAccess "whoami" [] `shouldReturn` (True, True)
