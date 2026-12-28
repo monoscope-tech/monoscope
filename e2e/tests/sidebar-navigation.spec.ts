@@ -70,12 +70,14 @@ test('command palette asks the assistant by default and keeps logs one step down
   await input.pressSequentially('ake a dashboard');
   const active = page.locator('#cmd-palette-results [role=option].active');
   await expect(active).toContainText('Ask AI');
-  // The lazily loaded items re-run the filter when they land, which re-selects the first row.
+  // The lazily loaded items re-run the filter when they land, which re-selects the first row; between ↓ and ↑ that wrapped to the last one.
+  await expect(page.locator('#cmd-palette-dynamic')).not.toContainText('Loading');
   await expect(async () => {
     await input.press('ArrowDown');
     await expect(active).toContainText('Search logs for', { timeout: 500 });
   }).toPass();
   await input.press('ArrowUp');
+  await expect(active).toContainText('Ask AI');
   await input.press('Enter');
   await expect(page.locator('#ai-dock-open')).toBeChecked();
   const form = new URLSearchParams(posted);
