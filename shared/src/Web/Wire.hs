@@ -12,11 +12,15 @@ module Web.Wire (
   FacetValue (..),
   Paged (..),
   ProjectInfo (..),
+  AccountInfo (..),
+  projectNamed,
   IngestionKey (..),
 ) where
 
 import Data.Aeson qualified as AE
+import Data.Char (isAlphaNum)
 import Data.OpenApi (ToSchema)
+import Data.Text qualified as T
 import Deriving.Aeson qualified as DAE
 import Deriving.Aeson.Stock qualified as DAES
 import Pkg.Deriving (CamelSchema (..), SnakeSchema (..), WrappedEnumSC (..))
@@ -124,6 +128,32 @@ data DeviceCodeResponse = DeviceCodeResponse
 data ProjectInfo = ProjectInfo {id :: Text, name :: Text}
   deriving stock (Generic, Show)
   deriving (AE.FromJSON, AE.ToJSON) via DAE.CustomJSON '[DAE.OmitNothingFields] ProjectInfo
+
+
+-- | A signed-in account and the projects it reaches.
+data AccountInfo = AccountInfo {email :: Text, projects :: [ProjectInfo]}
+  deriving stock (Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAES.Snake AccountInfo
+
+
+-- | The project a person means: its id, its name ignoring case and punctuation, or a part of
+-- only one project's name.
+--
+-- >>> import Relude
+-- >>> let ps = [ProjectInfo "id-1" "Past-3", ProjectInfo "id-2" "Talstack", ProjectInfo "id-3" "Talstack Staging", ProjectInfo "id-4" "Acme"]
+-- >>> map (fmap (.id) . (`projectNamed` ps)) ["id-4", "past3", "talstack", "staging"]
+-- [Right "id-4",Right "id-1",Right "id-2",Right "id-3"]
+-- >>> map (fmap (.id) . (`projectNamed` ps)) ["tal", "nope", " - "]
+-- [Left "\"tal\" matches several projects: Talstack (id-2), Talstack Staging (id-3)",Left "No project matches \"nope\". Yours: Past-3 (id-1), Talstack (id-2), Talstack Staging (id-3), Acme (id-4)",Left "No project matches \" - \". Yours: Past-3 (id-1), Talstack (id-2), Talstack Staging (id-3), Acme (id-4)"]
+projectNamed :: Text -> [ProjectInfo] -> Either Text ProjectInfo
+projectNamed wanted projects = case find (not . null) [filter ((== T.toLower (T.strip wanted)) . T.toLower . (.id)) projects, named (==), named T.isInfixOf] of
+  Just [p] -> Right p
+  Just ps -> Left $ show wanted <> " matches several projects: " <> listed ps
+  Nothing -> Left $ "No project matches " <> show wanted <> ". Yours: " <> listed projects
+  where
+    letters = T.toLower . T.filter isAlphaNum
+    named match = [p | not (T.null (letters wanted)), p <- projects, letters wanted `match` letters p.name]
+    listed ps = T.intercalate ", " [p.name <> " (" <> p.id <> ")" | p <- take 20 ps] <> bool "" ", …" (length ps > 20)
 
 
 data DeviceTokenResponse = DeviceTokenResponse

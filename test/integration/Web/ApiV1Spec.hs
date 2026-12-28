@@ -134,7 +134,7 @@ open = MCP.ToolHost (const Nothing)
 -- | One JSON-RPC exchange as a client sending no MCP headers, i.e. in the legacy session era.
 handleJsonRpc :: Map Text (MCP.Tool MCP.Dispatch) -> MCP.ToolHost -> Projects.ProjectId -> AE.Value -> ATBaseCtx AE.Value
 handleJsonRpc reg host pid =
-  fmap (\case MCP.Ok v -> v; MCP.Accepted -> AE.Null; MCP.BadRequest v -> v; MCP.Forbidden v -> v; MCP.NotFound v -> v) . MCP.serve reg host pid . MCP.Envelope Nothing Nothing Nothing Nothing . toStrict . AE.encode
+  fmap (\case MCP.Ok v -> v; MCP.Accepted -> AE.Null; MCP.BadRequest v -> v; MCP.Forbidden v -> v; MCP.NotFound v -> v) . MCP.serve reg host pid Nothing . MCP.Envelope Nothing Nothing Nothing Nothing . toStrict . AE.encode
 
 
 liveSchemaFields :: Maybe AE.Value -> Either String [Text]
@@ -831,7 +831,7 @@ spec = describe "API v1" do
               Header l -> l
               _ -> ""
           param k url = join $ List.lookup k $ H.parseQueryText $ encodeUtf8 $ T.drop 1 $ T.dropWhile (/= '?') url
-      consentPage callback >>= (`shouldContainAll` ["Claude", "https://claude.ai.", "name=\"project_id\"", testPid.toText, "Use self-hosted", "name=\"instance_url\""])
+      consentPage callback >>= (`shouldContainAll` ["Claude", "https://claude.ai.", "name=\"project_id\"", testPid.toText, "All my projects", "Use self-hosted", "name=\"instance_url\""])
       -- An unregistered redirect is an error page, never a redirect: no open redirect.
       consentPage "https://evil.test/cb" >>= (`shouldContainAll` ["does not match"])
       -- consentDestination_namesTheScheme: an app's own scheme read like a website's host.
@@ -899,6 +899,61 @@ spec = describe "API v1" do
       -- Revoking either token ends the grant's session.
       fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 $ tokenField "refresh_token" rotated)] `shouldReturn` 200
       mcpList [bearer rotatedAccess] `shouldReturn` 401
+
+      -- One connection, many projects and accounts: past3 and talstack belong to different logins, and a
+      -- connection reached only the project picked at consent.
+      let otherEmail = "other-account@example.test" :: Text
+      (coUser, stranger) <- (,) <$> UUIDV4.nextRandom <*> UUIDV4.nextRandom
+      own <- createTestProject tr "Past-3"
+      theirs <- createTestProject tr "Talstack"
+      dbExec tr [sql|INSERT INTO users.users (id, first_name, last_name, active, email) VALUES (?, 'O', 'A', true, ?), (?, 'S', 'T', true, 'stranger@example.test')|] (coUser, otherEmail, stranger)
+      dbExec tr [sql|UPDATE projects.project_members SET user_id = ?, permission = 'view' WHERE project_id = ?|] (coUser, theirs)
+      otherSession <- do
+        sid <- Projects.PersistentSessionId <$> UUIDV4.nextRandom
+        runQueryEffect tr (Projects.insertSession sid (Projects.UserId coUser) (Projects.SessionData mempty) >> Projects.getPersistentSession sid) >>= maybe (fail "no session") pure
+      allCode <-
+        runAuthHandler tr (OAuth.authorizePostH $ Form.toForm (authReq callback challenge) <> Form.toForm ([("project_id", "all"), ("decision", "allow")] :: [(Text, Text)])) >>= \h -> case lookupResponseHeader @"Location" h of
+          Header l | Just c <- param "code" l -> pure c
+          _ -> fail "no code for all projects"
+      (_, allTokens) <- formPost "/oauth/token" [("grant_type", "authorization_code"), ("code", encodeUtf8 allCode), ("redirect_uri", encodeUtf8 callback), ("client_id", encodeUtf8 cid), ("code_verifier", verifier)]
+      let allAccess = tokenField "access_token" allTokens
+          mcpAs token body = fromMaybe AE.Null . AE.decode @AE.Value . WT.simpleBody <$> request app H.methodPost "/api/v1/mcp" [json, bearer token] (AE.encode body)
+          callAs token name args = mcpAs token (toolCall name args) <&> \v -> (v ^? key "result" . key "isError" == Just (AE.Bool True), v ^. key "result" . key "content" . nth 0 . key "text" . _String, v ^? key "result" . key "structuredContent")
+          named p = ["project" AE..= (p :: Text)]
+          whoami p = callAs allAccess "whoami" (named p) <&> \(failed, message, v) -> if failed then Left message else Right (v ^? _Just . key "project_id" . _String)
+          reached = callAs allAccess "list_projects" [] <&> \(_, _, v) -> v ^.. _Just . key "projects" . _Array . traverse . key "name" . _String
+      -- Every tool requires the project, and none already used that argument for something else.
+      tools <- mcpAs allAccess (rpc "tools/list" []) <&> (^.. key "result" . key "tools" . _Array . traverse)
+      [n | t <- tools, let { n = t ^. key "name" . _String }, n `notElem` ["list_projects", "add_account"], AE.String "project" `notElem` (t ^.. key "inputSchema" . key "required" . _Array . traverse)] `shouldBe` []
+      [t.name | t <- Map.elems $ MCP.allTools apiV1OpenApiSpec (\_ _ _ -> pure $ Left ""), isJust $ t.inputSchema ^? key "properties" . key "project"] `shouldBe` []
+      whoami "past3" `shouldReturn` Right (Just own.toText)
+      whoami own.toText `shouldReturn` Right (Just own.toText)
+      (\(failed, message, _) -> (failed, "project is required" `T.isInfixOf` message)) <$> callAs allAccess "whoami" [] `shouldReturn` (True, True)
+      whoami "talstack" >>= (`shouldSatisfy` either ("add_account" `T.isInfixOf`) (const False))
+      -- A connection to one project refuses to be pointed at another rather than answering for its own.
+      pinned <- connect <&> tokenField "access_token"
+      (\(failed, message, _) -> (failed, "one project only" `T.isInfixOf` message)) <$> callAs pinned "whoami" (named "past3") `shouldReturn` (True, True)
+      -- Adding the other account: refused for the one it has, shown to and approved by the other, then reached with that account's role.
+      (_, _, offered) <- callAs allAccess "add_account" []
+      let userCode = offered ^. _Just . key "code" . _String
+          approveAs sess confirm = renderT . getResponse <$> runAuthHandler sess (Auth.deviceApproveH $ Just $ Auth.DeviceCodeForm userCode confirm)
+          asUser sess = tr{trSessAndHeader = (\s -> (s :: Projects.Session){Projects.persistentSession = sess, Projects.sessionId = sess.id, Projects.user = sess.user.getUser}) <$> tr.trSessAndHeader}
+      approveAs tr (Just True) >>= (`shouldContainAll` ["already has", "Use a different account"])
+      approveAs (asUser otherSession) Nothing >>= (`shouldContainAll` ["Claude", otherEmail, "Connected by"])
+      reached >>= (`shouldNotContain` ["Talstack"])
+      approveAs (asUser otherSession) (Just True) >>= (`shouldContainAll` ["Approved"])
+      reached >>= (`shouldSatisfy` \ps -> all (`elem` ps) ["Past-3", "Talstack"])
+      whoami "talstack" `shouldReturn` Right (Just theirs.toText)
+      whoami "past3" `shouldReturn` Right (Just own.toText)
+      let mute p = callAs allAccess "create_api_key" (named p <> ["body" AE..= AE.object ["title" AE..= ("k" :: Text)]]) <&> \(failed, _, _) -> failed
+      traverse mute ["talstack", "past3"] `shouldReturn` [True, False]
+      -- Leaving a project ends its reach at once; ending the connection ends every session minted for it.
+      dbExec tr [sql|UPDATE projects.project_members SET user_id = ? WHERE project_id = ?|] (stranger, theirs)
+      whoami "talstack" >>= (`shouldSatisfy` isLeft)
+      let linked = dbOne @_ @Int tr [sql|SELECT count(*) FROM users.persistent_sessions WHERE user_id = ? AND id <> ?|] (coUser, otherSession.id.getPersistentSessionId)
+      linked `shouldReturn` 1
+      fst <$> formPost "/oauth/revoke" [("token", encodeUtf8 allAccess)] `shouldReturn` 200
+      linked `shouldReturn` 0
 
       -- Self-hosted (#1337): the instance must be a public https origin answering /api/v1/me to the key
       -- (test/golden serves selfhosted.example.com 200 and stale.example.com 404); a refusal re-renders

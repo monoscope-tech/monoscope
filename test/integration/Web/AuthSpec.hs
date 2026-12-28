@@ -104,7 +104,7 @@ spec = around withTestResources do
     toStrict (Lucid.renderText $ Lucid.toHtml page.content) `shouldContainAll` ["value=\"invitee@example.com\"", "/login/start?redirect_to=%2Fp%2Fsome-project&amp;connection=github&amp;screen_hint=signup"]
     -- Without hints neither parameter is sent; a connection skips Auth0's chooser for that provider.
     let authorizeUrl hint email conn =
-          toBaseServantResponse tr (Auth.loginH (Just "/p/some-project") hint email conn) >>= \h -> case lookupResponseHeader @"Location" h of
+          toBaseServantResponse tr (Auth.loginH (Just "/p/some-project") hint email conn Nothing) >>= \h -> case lookupResponseHeader @"Location" h of
             Header location -> pure location
             _ -> fail "loginH sent no Location"
     authorizeUrl (Just "signup") (Just "invitee@example.com") (Just "github") >>= (`shouldContainAll` ["/authorize?", "&screen_hint=signup", "&login_hint=invitee%40example.com", "&connection=github"])

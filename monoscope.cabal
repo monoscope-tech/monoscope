@@ -382,6 +382,7 @@ extra-source-files:
     static/migrations/0376_session_basic_credential.sql
     static/migrations/0377_plan_retention_grace.sql
     static/migrations/0378_fork_review_attempts.sql
+    static/migrations/0379_mcp_oauth_accounts.sql
     test/fixtures/fix-review-agent.mjs
     test/fixtures/GeoIP2-City-Test.mmdb
     test/fixtures/github-app-test.pem

@@ -37,7 +37,7 @@ main = hspec do
       setEnv "OTEL_EXPORTER_OTLP_HEADERS" "authorization=dummy-secret"
       traverse_ unsetEnv ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"]
       conf <- OTLP.loadExporterEnvironmentVariables
-      let repo = CLIConfig{apiUrl = "http://127.0.0.1:9", credential = Nothing, projectId = Nothing, untrustedBy = Just ".monoscope.yaml"}
+      let repo = CLIConfig{apiUrl = "http://127.0.0.1:9", credential = Nothing, projectId = Nothing, logins = [], untrustedBy = Just ".monoscope.yaml"}
           headers c = (OTLP.otlpHeaders c, OTLP.otlpTracesHeaders c)
       headers (cliExporterConfig repo "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k")])
       headers (cliExporterConfig repo{untrustedBy = Nothing} "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])

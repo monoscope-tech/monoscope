@@ -44,6 +44,7 @@ data GlobalOpts = GlobalOpts
 
 data Command
   = AuthCmd AuthCommand
+  | ProjectsCmd ProjectsCommand
   | EventsCmd (Maybe Text) EventsCommand
   | MetricsCmd MetricsCommand
   | ServicesCmd ServicesCommand
@@ -128,7 +129,7 @@ globalOpts =
     <*> switch (long "yaml" <> help "Emit YAML")
     <*> switch (long "table" <> help "Force pretty-printed table (overrides pipe auto-detect)")
     <*> switch (long "debug" <> help "Print outgoing requests to stderr (also: MONOSCOPE_DEBUG=1)")
-    <*> optional (strOption (long "project" <> short 'p' <> metavar "PID" <> help "Project UUID override"))
+    <*> optional (strOption (long "project" <> short 'p' <> metavar "PROJECT" <> help "Project name or UUID, in any account you are logged in to (e.g. -p talstack)"))
 
 
 -- | Multi-line examples in @--help@. Plain 'footer' reflows its string into a
@@ -153,6 +154,7 @@ commandParser =
       ( mconcat
           [ cmd "workspace" workspaceParser (progDesc "Prepare or verify a private agent build cache")
           , cmd "auth" (AuthCmd <$> authParser) (progDesc "Manage authentication")
+          , cmd "projects" (ProjectsCmd <$> projectsParser) (progDesc "List your projects across accounts, or set the default")
           , cmd "events" (EventsCmd Nothing <$> eventsParser) (progDesc "Search and inspect events")
           , cmd "logs" (EventsCmd (Just "log") <$> eventsParser) (progDesc "Search logs")
           , cmd "traces" (EventsCmd (Just "trace") <$> eventsParser) (progDesc "Search traces")
@@ -207,9 +209,18 @@ authParser :: Parser AuthCommand
 authParser =
   subparser
     $ mconcat
-      [ cmd "login" (AuthLogin <$> optional (strOption (long "token" <> metavar "TOKEN" <> help "API token"))) (progDesc "Authenticate")
+      [ cmd "login" (AuthLogin <$> optional (strOption (long "token" <> metavar "TOKEN" <> help "API token"))) (progDesc "Log in; again with another account to add it")
       , cmd "status" (pure AuthStatus) (progDesc "Show auth state")
-      , cmd "logout" (pure AuthLogout) (progDesc "Remove credentials")
+      , cmd "logout" (AuthLogout <$> optional (strArgument (metavar "EMAIL" <> help "Log out of this account only (default: all)"))) (progDesc "Remove credentials")
+      ]
+
+
+projectsParser :: Parser ProjectsCommand
+projectsParser =
+  subparser
+    $ mconcat
+      [ cmd "list" (pure ProjectsList) (progDesc "List every project your logins reach")
+      , cmd "use" (ProjectsUse <$> strArgument (metavar "PROJECT" <> help "Project name or UUID")) (progDesc "Set the default project")
       ]
 
 
@@ -665,12 +676,12 @@ cliMain v = do
 -- them to a subcommand handler. Factors out the preamble every resource
 -- branch repeats.
 withCfgMode
-  :: (Environment :> es, FileSystem :> es, IOE :> es)
+  :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es)
   => GlobalOpts -> (CLIConfig -> OutputMode -> Eff es ()) -> Eff es ()
 withCfgMode global k = do
-  cfg <- resolveConfig
   mode <- resolveMode global
-  k cfg{projectId = global.projectFlag <|> cfg.projectId} mode
+  cfg <- resolveConfig >>= chooseProject global.projectFlag
+  k cfg mode
 
 
 run :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es, Ingestion :> es, Picker :> es, Workspace.Workspace :> es) => Version -> GlobalOpts -> Command -> Eff es ()
@@ -678,6 +689,7 @@ run version global = \case
   -- C7: resolve the output mode before auth too — 'runAuth' relies on
   -- 'isJsonOutput' to refuse the interactive device flow when piped.
   AuthCmd c -> void (resolveMode global) >> runAuth c
+  ProjectsCmd c -> resolveMode global >>= runProjects c
   EventsCmd kindOverride evCmd -> withCfgMode global $ \cfg mode -> case evCmd of
     EvSearch opts ->
       let finalOpts = opts{kind = opts.kind <|> kindOverride, idOnly = opts.idOnly}

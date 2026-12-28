@@ -112,6 +112,7 @@ import Web.FormUrlEncoded (Form)
 import Web.Links
 import Web.MCP qualified as MCP
 import Web.OAuth qualified as OAuth
+import Web.Wire (AccountInfo)
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
 import "cryptohash-md5" Crypto.Hash.MD5 qualified as MD5
 
@@ -164,7 +165,7 @@ data Routes mode = Routes
   , favicon :: mode :- "favicon.ico" :> Servant.Raw
   , status :: mode :- "status" :> Get '[JSON] Status
   , login :: mode :- "login" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QueryFlag "auth0_callback_failure" :> Header "Cookie" ByteString :> Get '[HTML] (PageCtx Auth.AuthPage)
-  , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
+  , loginStart :: mode :- "login" :> "start" :> QPT "redirect_to" :> QPT "screen_hint" :> QPT "login_hint" :> QPT "connection" :> QPT "prompt" :> GetRedirect '[HTML] (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
   , toLogin :: mode :- "to_login" :> QPT "redirect_to" :> SessionRedirect NoContent
   , logout :: mode :- "logout" :> Get '[HTML] (Html ())
   , setLanguage :: mode :- "set_language" :> Capture "lang" Text :> QPT "redirect_to" :> SessionRedirect NoContent
@@ -216,6 +217,7 @@ data Routes mode = Routes
   , deviceCode :: mode :- "api" :> "device" :> "code" :> Header "X-Real-IP" Text :> RemoteHost :> Header "User-Agent" Text :> Post '[JSON] Auth.DeviceCodeResponse
   , deviceToken :: mode :- "api" :> "device" :> "token" :> QPT "device_code" :> Post '[JSON] Auth.DeviceTokenResponse
   , deviceLogout :: mode :- "api" :> "device" :> "session" :> Header "Authorization" Text :> DeleteNoContent
+  , deviceAccount :: mode :- "api" :> "device" :> "account" :> Header "Authorization" Text :> Get '[JSON] AccountInfo
   , emailPreviewList :: mode :- "dev" :> RemoteHost :> "emails" :> Get '[HTML] (Html ())
   , emailPreview :: mode :- "dev" :> RemoteHost :> "emails" :> Capture "template" Text :> Get '[HTML] (Html ())
   , reportPreview :: mode :- "dev" :> RemoteHost :> "reports" :> Capture "project_id" Projects.ProjectId :> QPT "template" :> Get '[HTML] (Html ())
@@ -303,6 +305,7 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , deviceCode = \realIp -> Auth.deviceCodeH . sender realIp
         , deviceToken = Auth.deviceTokenH
         , deviceLogout = Auth.deviceLogoutH
+        , deviceAccount = Auth.deviceAccountH
         , emailPreviewList = \peer -> guardDevOnly peer *> emailPreviewListH
         , emailPreview = \peer -> (guardDevOnly peer *>) . emailPreviewH
         , reportPreview = \peer pid -> (guardDevOnly peer *>) . reportPreviewH projectTools pid
@@ -338,9 +341,12 @@ apiV1Server = apiV1ServerAs ApiKeyPrincipal
 
 apiV1ServerAs :: ApiActor -> ApiPrincipal -> Servant.ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1ServerAs actor principal =
-  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData ImpactReview.requestProjectReview \origin protocolVersion method name (ApiT.McpBody body) ->
-    withRunInIO \run ->
-      run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId MCP.Envelope{..} >>= \case
+  hoistServer (Proxy @(NamedRoutes ApiV1Routes)) (withDemoSlotEff principal.projectId) $ ApiH.apiV1Server actor principal Log.queryEvents Dashboards.apiDashboardData ImpactReview.requestProjectReview \bearerM origin protocolVersion method name (ApiT.McpBody body) -> do
+    let grant = mfilter ((Auth.oauthTokenPrefix `T.isPrefixOf`) . Auth.stripBearer) bearerM
+    reachable <- (\bearer -> fmap (bearer,) <$> Auth.bearerProjects bearer) `foldMapM` grant
+    withRunInIO \run -> do
+      let choice = reachable <&> \(bearer, projects) -> MCP.ProjectChoice{projects, addAccount = Reader.asks @AuthContext (.config) >>= (`Auth.accountCode` bearer), enter = \pid -> apiV1ToolHost run actor <<$>> Auth.resolveApiPrincipal bearer (Just pid)}
+      run $ MCP.serve mcpToolRegistry (apiV1ToolHost run actor principal) principal.projectId choice MCP.Envelope{..} >>= \case
         MCP.Ok v -> Servant.respond (Servant.WithStatus @200 v)
         MCP.Accepted -> Servant.respond (Servant.WithStatus @202 NoContent)
         MCP.BadRequest v -> Servant.respond (Servant.WithStatus @400 v)

@@ -377,7 +377,7 @@ data ApiV1Routes mode = ApiV1Routes
   , memberPatch :: mode :- Description "Change a project member's role, which takes effect on their next request. Returns the member (user_id, email, name) with the new permission." :> Refuses 404 :> "members" :> Capture' '[Description "Which member: copy the user_id field of a list_members result."] "user_id" Projects.UserId :> ReqBody' '[Required, Strict, Description "{permission: view, edit or admin}."] '[JSON] MemberPatch :> Patch '[JSON] MemberSummary
   , memberRemove :: mode :- Description "Remove a member from the project; they lose access immediately. Re-add with add_member." :> Refuses 404 :> "members" :> Capture' '[Description "Which member: copy the user_id field of a list_members result."] "user_id" Projects.UserId :> Delete '[JSON] NoContent
   , -- Model Context Protocol endpoint (JSON-RPC; tools derived from this OpenAPI spec)
-    mcp :: mode :- "mcp" :> Header "Origin" Text :> Header "MCP-Protocol-Version" Text :> Header "Mcp-Method" Text :> Header "Mcp-Name" Text :> ReqBody '[RawJSON] McpBody :> UVerb 'POST '[JSON] McpResponses
+    mcp :: mode :- "mcp" :> Header "Authorization" Text :> Header "Origin" Text :> Header "MCP-Protocol-Version" Text :> Header "Mcp-Method" Text :> Header "Mcp-Name" Text :> ReqBody '[RawJSON] McpBody :> UVerb 'POST '[JSON] McpResponses
   }
   deriving stock (Generic)
 
@@ -423,7 +423,7 @@ type ReviewHandler = Projects.ProjectId -> (Text, Text, Int) -> ATBaseCtx (Eithe
 
 
 -- API v1 server
-apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> ReviewHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
+apiV1Server :: ApiActor -> ApiPrincipal -> EventsSearchHandler -> DashboardDataHandler -> ReviewHandler -> (Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> McpBody -> ATBaseCtx (Union McpResponses)) -> ServerT (NamedRoutes ApiV1Routes) ATBaseCtx
 apiV1Server actor principal queryEvents dashboardRenderer askReview mcpHandler =
   ApiV1Routes
     { ingestionKey = apiIngestionKey principal
