@@ -801,11 +801,10 @@ experimentColumns change =
 -- >>> passChanges [run (Just 0.83) 0, run (Just 0.17) 0, run (Just 0.5) 1, run (Just 0.5) 0]
 -- [Just 66,Nothing,Nothing,Nothing]
 passChanges :: [Experiment] -> [Maybe Int]
-passChanges runs = zipWith moved runs (map Just (drop 1 runs) <> [Nothing])
+passChanges runs = zipWith moved runs (drop 1 runs) <> [Nothing]
   where
-    moved :: Experiment -> Maybe Experiment -> Maybe Int
-    moved now beforeM = do
-      before <- beforeM
+    moved :: Experiment -> Experiment -> Maybe Int
+    moved now before = do
       guard $ all (\(r :: Experiment) -> r.crashed == 0 && not r.failed) [now, before]
       (\a b -> round $ 100 * (a - b)) <$> now.passRate <*> before.passRate
 

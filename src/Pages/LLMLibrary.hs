@@ -116,7 +116,7 @@ datasetColumns =
   [ col "Dataset" (span_ [class_ "font-medium text-textStrong"] . toHtml . (.name)) & fillCol
   , col "Cases" (\d -> maybe dash_ number_ $ (prettyPrintCount . fromIntegral . (.cases) <$> d.saved) <|> (prettyPrintCount . round <$> (listToMaybe d.runs >>= (.cases)))) & withAttrs [class_ "w-20 text-right"]
   , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "sm:min-w-44"]
-  , col "Change" (Evals.change_ . join . viaNonEmpty head . Evals.passChanges . (.runs)) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
+  , col "Change" (Evals.change_ . join . listToMaybe . Evals.passChanges . (.runs)) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
   , col "Runs" (maybe dash_ (number_ . prettyPrintCount . fromIntegral) . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Last activity" (maybe dash_ (localTimeFmt_ "MMM dd, HH:mm") . (\d -> max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs))) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
@@ -302,7 +302,8 @@ shownRuns = 10
 -- alone, so any language will do; "Other language" says so to a coding assistant.
 runSnippets :: DatasetDetail -> [(Text, Text, Text, Html (), Text)]
 runSnippets d =
-  [ ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
+  [ ("cli", "group-has-[#run-cli:checked]/run:block", "Command line", "Works with an agent in any language. Needs the " >> a_ [class_ "text-textBrand hover:underline", href_ "https://github.com/monoscope-tech/monoscope/blob/master/docs/cli.md#test-an-ai-agent-with-a-dataset", target_ "_blank", rel_ "noopener"] "Monoscope CLI" >> " 0.6.34 or later.", cli)
+  , ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
   , ("typescript", "group-has-[#run-typescript:checked]/run:block", "TypeScript", "Save as run.mts, then " >> setup "npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@2 @opentelemetry/exporter-trace-otlp-proto@0.223", typescript)
   , ("other", "group-has-[#run-other:checked]/run:block", "Other language", "Paste this into your coding assistant. The script needs a " >> key_ >> ".", other)
   ]
@@ -314,6 +315,18 @@ runSnippets d =
     url = d.host <> "api/v1/llm_datasets/" <> toUriStr d.name
     traces = d.host <> "v1/traces"
     dataset = decodeUtf8 @Text $ AE.encode d.name
+    quoted = "'" <> T.replace "'" "'\\''" d.name <> "'"
+    cli =
+      [text|
+        # Your agent has a URL: it gets {"input": question}, and answers with {"output": answer} or plain text
+        monoscope llm-datasets run $quoted --name "prompt v2" --judge --url http://localhost:3000/chat
+
+        # Or a command: it reads the question on stdin, and prints the answer
+        monoscope llm-datasets run $quoted --name "prompt v2" --judge -- ./ask-agent
+
+        # --judge has a model compare each answer with the expected one. For your own check, use --check COMMAND.
+        # In CI, add --fail-under 90 to fail the job when fewer than 90% pass.
+      |]
     python =
       [text|
         import json, os, httpx
@@ -433,7 +446,7 @@ datasetDetail_ d = page_ do
     $ disclosure_ [class_ "group/run rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" (div_ [class_ "flex min-w-0 flex-col"] $ "Test your agent" >> span_ [class_ "text-xs font-normal text-textWeak"] (toHtml purpose))
     $ div_ [class_ "mt-3"] do
       segmented_ "flex w-max max-w-full gap-0.5 rounded-lg bg-fillWeak p-0.5 text-xs" "Language" "run-with" "run-" [(lang, label) | (lang, _, label, _, _) <- runSnippets d]
-      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (bool lang "plaintext" $ lang == "other") setup code
+      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (case lang of "cli" -> "bash"; "other" -> "plaintext"; _ -> lang) setup code
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
