@@ -8,23 +8,34 @@ import Brick qualified as B
 import Brick.Widgets.List qualified as BL
 import CLI.Chart
 import CLI.Commands (cliExporterConfig)
-import CLI.Config (CLIConfig (..))
-import CLI.Core (APIError (..), renderAPIError)
+import CLI.Config (CLIConfig (..), Credential (..))
+import CLI.Core (APIError (..), OutputMode (..), renderAPIError, runIngestionStatic)
 import CLI.Dashboard qualified as Dash
+import CLI.Experiment (Agent (..), Check (..), ExperimentOpts (..), runExperiment)
 import CLI.LogView
 import CLI.UI (drawList)
+import Control.Concurrent (threadDelay)
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ.Simple (aesonQQ)
 import Data.ByteString qualified as BS
 import Data.Char (isControl)
+import Data.Effectful.Wreq (runHTTPWreq)
 import Data.String.UTF8 qualified as UTF8
 import Data.Text qualified as T
 import Data.Vector qualified as V
+import Effectful (runEff)
+import Effectful.Environment (runEnvironment)
 import Graphics.Vty.Output qualified as VO
 import Graphics.Vty.Output.Mock (mockTerminal)
+import Network.HTTP.Types (status200, status400, status500)
+import Network.Wai qualified as Wai
+import Network.Wai.Handler.Warp (testWithApplication)
 import OpenTelemetry.Exporter.OTLP.Span qualified as OTLP
 import Relude
+import System.Directory (listDirectory)
 import System.Environment (setEnv, unsetEnv)
+import System.Exit (ExitCode (..))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
 
@@ -42,6 +53,49 @@ main = hspec do
       headers (cliExporterConfig repo "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k")])
       headers (cliExporterConfig repo{untrustedBy = Nothing} "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])
       headers (cliExporterConfig repo "k" conf{OTLP.otlpEndpoint = Just "https://collector.example"}) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])
+
+  describe "CLI.Experiment.runExperiment" do
+    it "asks an agent every question, whatever becomes of the others, and exports each answer" do
+      requests <- newIORef []
+      let app req respond = do
+            body <- toStrict <$> Wai.strictRequestBody req
+            modifyIORef' requests ((Wai.rawPathInfo req, body, any ((== "traceparent") . fst) (Wai.requestHeaders req)) :)
+            respond $ uncurry (`Wai.responseLBS` []) case Wai.rawPathInfo req of
+              "/api/v1/me" -> (status200, AE.encode [aesonQQ|{"project_id": "p1", "host_url": "https://app.example/"}|])
+              "/api/v1/llm_datasets/a%20b" -> (status200, AE.encode [aesonQQ|{"name": "a b", "cases": [{"name": "good", "inputs": "good", "expected_output": "x"}, {"name": "down", "inputs": "down", "expected_output": null}, {"name": "wrong", "inputs": "wrong", "expected_output": "y"}]}|])
+              "/chat" | "down" `BS.isInfixOf` body -> (status500, "agent down")
+              "/chat" -> (status200, toLazy body)
+              "/api/v1/llm_datasets/judge" -> (status200, bool "{\"passed\": false, \"likelihood\": 0.1}" "{\"passed\": true, \"likelihood\": 0.9}" $ "good" `BS.isInfixOf` body)
+              "/v1/traces" | "reject-this" `BS.isInfixOf` body && "wrong" `BS.isInfixOf` body -> (status400, "")
+              _ -> (status200, "")
+      testWithApplication (pure app) \port -> do
+        let host = "http://127.0.0.1:" <> show port
+            cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing}
+            asking = ExperimentOpts{dataset = "a b", name = "v2", agent = Endpoint $ host <> "/chat", check = ByModel, failUnder = Nothing, timeoutSeconds = 10}
+            run o = runEff $ runHTTPWreq $ runEnvironment $ runIngestionStatic "k" $ runExperiment cfg o OutputJSON
+            sent path = reverse . filter (\(p, _, _) -> p == path) <$> readIORef requests
+        traverse_ unsetEnv ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]
+        run asking
+        map (\(_, _, traced) -> traced) <$> sent "/chat" `shouldReturn` [True, True, True]
+        length <$> sent "/api/v1/llm_datasets/judge" `shouldReturn` 2
+        exported <- map (\(_, body, _) -> body) <$> sent "/v1/traces"
+        [[t | t <- ["good", "agent down", "wrong", "assertion_pass_rate"], t `BS.isInfixOf` body] | body <- exported] `shouldBe` [["good"], ["agent down"], ["wrong"], ["assertion_pass_rate"]]
+        -- A crashed case is no evidence of a pass, so it fails a gate the answered cases would clear.
+        run asking{agent = Program "sh" ["-c", "read -r q; [ \"$q\" = down ] && exit 3; echo \"$q $TRACEPARENT\""], check = ByCommand "grep -q 00-", failUnder = Just 0} `shouldThrow` (== ExitFailure 1)
+        run asking{agent = Program "sh" ["-c", "cat; echo $TRACEPARENT"], check = ByCommand "grep -q 00-", failUnder = Just 100}
+        -- blankAnswers_leftThePassRate: the judge refuses an empty answer, so half blank and half right read as 100%.
+        writeIORef requests []
+        run asking{agent = Program "true" []}
+        length <$> sent "/api/v1/llm_datasets/judge" `shouldReturn` 0
+        -- timedOutAgent_leftItsChildrenRunning: only the shell was stopped, and what it started went on.
+        withSystemTempDirectory "agent" \dir -> do
+          run asking{agent = Program "sh" ["-c", "sh -c 'sleep 3; touch " <> dir <> "/late'; echo late"], check = Unchecked, timeoutSeconds = 1}
+          threadDelay 3_000_000
+          listDirectory dir `shouldReturn` []
+        -- failedExport_lostTheRun: the run's own span goes last, and a failure before it hid every case.
+        writeIORef requests []
+        run asking{agent = Program "echo" ["reject-this"], check = Unchecked} `shouldThrow` (== ExitFailure 1)
+        length <$> sent "/v1/traces" `shouldReturn` 4
 
   describe "CLI.Chart" do
     it "sizes the plot to the requested rows and columns" do

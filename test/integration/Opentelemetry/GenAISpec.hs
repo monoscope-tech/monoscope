@@ -17,6 +17,7 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful.Dispatch.Dynamic (interpose)
+import Effectful.Error.Static (catchError)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -41,10 +42,12 @@ import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
+import Servant.Server (ServerError (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Timeout (timeout)
 import UnliftIO.Async (mapConcurrently)
 import Web.ApiHandlers qualified as Api
+import Web.Wire qualified as Wire
 import Web.ApiTypes qualified as ApiT
 
 
@@ -667,6 +670,14 @@ spec = around withTestResources do
       save "large" "Where is order 12?" "It ships Friday." >>= (`shouldSatisfy` isRight)
       call tr (LLMLibrary.datasetDeleteH pid "large") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
+
+    it "judges an answer against the expected one, and says when it cannot" \tr -> do
+      let refusal answer = snd <$> runAsBaseRecordingHTTP tr (catchError @ServerError (Api.apiAnswerJudge testPid (Wire.AnswerToJudge "Where is order 12?" answer "Gives a delivery date") $> 200) (\_ err -> pure err.errHTTPCode))
+          judged p = snd <$> runAsBaseRecordingHTTP tr (deciding (pure . answeringAll p) $ Api.apiAnswerJudge testPid $ Wire.AnswerToJudge "Where is order 12?" "It ships Monday." "Gives a delivery date")
+      traverse judged [0.95, 0.05, 0.5] `shouldReturn` [Wire.AnswerVerdict (Just True) 0.95, Wire.AnswerVerdict (Just False) 0.05, Wire.AnswerVerdict Nothing 0.5]
+      refusal " " `shouldReturn` 400
+      -- No decision model is configured in tests: an outage must not read as a failed answer.
+      refusal "It ships Monday." `shouldReturn` 503
 
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
       pid <- createTestProject tr "LLM prompts"

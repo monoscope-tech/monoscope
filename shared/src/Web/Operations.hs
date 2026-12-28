@@ -159,6 +159,7 @@ operations =
   , -- LLM datasets and prompts
     op "list_llm_datasets" GET "/llm_datasets" (Just View) "List LLM test-case datasets" [list "llm-datasets list" [] "name" [col "cases" "cases" Numeric, col "updated" "updated_at" Muted]]
   , op "get_llm_dataset" GET "/llm_datasets/{dataset}" (Just View) "Get a dataset's test cases, to run through your agent" [at "llm-datasets get" []]
+  , op "judge_llm_answer" (Write POST) "/llm_datasets/judge" (Just Edit) "Have a model judge an answer against the expected one" []
   , op "list_llm_prompts" GET "/llm_prompts" (Just View) "List managed LLM prompts" [list "llm-prompts list" [] "name" [col "live" "live_version" Numeric, col "latest" "latest_version" Numeric, col "updated" "updated_at" Muted]]
   , op "get_llm_prompt" GET "/llm_prompts/{prompt}" (Just View) "Get a prompt's live template, or another version" [at "llm-prompts get" [flag "version" "N" "Version to read (default: the live one)" (Query "version") Int]]
   , -- Log patterns

@@ -26,6 +26,7 @@ module Pkg.Decisions (
   SignalKind (..),
   signals,
   signalReason,
+  rightAnswer,
 
   -- * Issue triage
   IssueJudgement (..),
@@ -349,6 +350,16 @@ signalReason kind p = case kind of
   KindJudge -> likely <> " to meet the requirement, judged by a decision model"
   where
     likely = show @Text (round @Double @Int (p * 100)) <> "% likely"
+
+
+-- | The probability that `answer` is right, over @{question, answer, expected_answer}@.
+rightAnswer :: Ask Double
+rightAnswer =
+  probability "right"
+    $ noul
+      "Does `answer` give the user what `expected_answer` calls for? `expected_answer` is either the right answer to `question` or a description of what a right answer says."
+      "`answer` says or does everything `expected_answer` calls for, in any wording, and nothing that contradicts it"
+      "`answer` leaves out or contradicts something `expected_answer` calls for, or says it could not help"
 
 
 data IssueJudgement = IssueJudgement {complexity :: Text, critical :: Maybe Bool, category :: Maybe Text}
