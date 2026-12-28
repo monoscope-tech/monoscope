@@ -59,7 +59,8 @@ test('Explorer stays highlighted through tab navigation and browser history', as
 test('command palette asks the assistant by default and keeps logs one step down', async ({ page }) => {
   let posted = '';
   await page.route('**/ai/dock', async (route) => {
-    if (route.request().method() !== 'POST') return route.continue();
+    // The dock's own first load comes last: asked before it, the palette used to leave the dock shut.
+    if (route.request().method() !== 'POST') return void setTimeout(() => route.continue().catch(() => {}), 4000);
     posted = route.request().postData() ?? '';
     await route.fulfill({ contentType: 'text/html', body: '<div id="ai-dock"><input type="checkbox" id="ai-dock-open" hx-morph-skip></div>' });
   });
