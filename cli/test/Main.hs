@@ -69,7 +69,7 @@ main = hspec do
             cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing}
             asking = ExperimentOpts{dataset = "a b", name = "v2", agent = Endpoint $ host <> "/chat", check = ByModel, failUnder = Nothing, timeoutSeconds = 10}
             run o = runEff $ runHTTPWreq $ runEnvironment $ runIngestionStatic "k" $ runExperiment cfg o OutputJSON
-            sent path = filter (\(p, _, _) -> p == path) . reverse <$> readIORef requests
+            sent path = reverse . filter (\(p, _, _) -> p == path) <$> readIORef requests
         traverse_ unsetEnv ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]
         run asking
         map (\(_, _, traced) -> traced) <$> sent "/chat" `shouldReturn` [True, True, True]

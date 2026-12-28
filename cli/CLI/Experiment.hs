@@ -7,7 +7,7 @@ import Relude
 import CLI.Commands (MeInfo (..), withCliTracer)
 import CLI.Config (CLIConfig (..))
 import CLI.Core (Ingestion, OutputMode, apiGetJson, apiPostJson, dieWith, renderAPIError, renderWith, urlEncode)
-import Control.Exception (IOException, evaluate, try)
+import Control.Exception (IOException, try)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Effectful.Wreq (HTTP)
@@ -206,7 +206,7 @@ checkWith command facts =
 
 ran :: CreateProcess -> Text -> IO (Either Text (ExitCode, Text, Text))
 ran process input =
-  try @IOException (readCreateProcessWithExitCode process (toString input) >>= \(code, out, err) -> (code,,) <$> evaluate (toText out) <*> evaluate (toText err))
+  try @IOException (readCreateProcessWithExitCode process (toString input) >>= \(code, out, err) -> (code,,) <$> evaluateWHNF (toText out) <*> evaluateWHNF (toText err))
     <&> first (toText . displayException)
 
 
