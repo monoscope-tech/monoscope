@@ -157,6 +157,7 @@ test-suite cli-tests
     , http-types
     , monoscope-cli
     , monoscope-shared
+    , process
     , relude  >=1.2.0.0
     , text
     , utf8-string

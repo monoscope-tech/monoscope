@@ -26,13 +26,14 @@ import Effectful (runEff)
 import Effectful.Environment (runEnvironment)
 import Graphics.Vty.Output qualified as VO
 import Graphics.Vty.Output.Mock (mockTerminal)
-import Network.HTTP.Types (status200, status500)
+import Network.HTTP.Types (status200, status400, status500)
 import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp (testWithApplication)
 import OpenTelemetry.Exporter.OTLP.Span qualified as OTLP
 import Relude
 import System.Environment (setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
+import System.Process (readProcessWithExitCode)
 import Test.Hspec
 
 
@@ -63,6 +64,7 @@ main = hspec do
               "/chat" | "down" `BS.isInfixOf` body -> (status500, "agent down")
               "/chat" -> (status200, toLazy body)
               "/api/v1/llm_datasets/judge" -> (status200, bool "{\"passed\": false, \"likelihood\": 0.1}" "{\"passed\": true, \"likelihood\": 0.9}" $ "good" `BS.isInfixOf` body)
+              "/v1/traces" | "reject-this" `BS.isInfixOf` body && "wrong" `BS.isInfixOf` body -> (status400, "")
               _ -> (status200, "")
       testWithApplication (pure app) \port -> do
         let host = "http://127.0.0.1:" <> show port
@@ -79,7 +81,17 @@ main = hspec do
         -- A crashed case is no evidence of a pass, so it fails a gate the answered cases would clear.
         run asking{agent = Program "sh" ["-c", "read -r q; [ \"$q\" = down ] && exit 3; echo \"$q $TRACEPARENT\""], check = ByCommand "grep -q 00-", failUnder = Just 0} `shouldThrow` (== ExitFailure 1)
         run asking{agent = Program "sh" ["-c", "cat; echo $TRACEPARENT"], check = ByCommand "grep -q 00-", failUnder = Just 100}
-        run asking{agent = Program "sleep" ["20"], check = Unchecked, timeoutSeconds = 1}
+        -- blankAnswers_leftThePassRate: the judge refuses an empty answer, so half blank and half right read as 100%.
+        writeIORef requests []
+        run asking{agent = Program "true" []}
+        length <$> sent "/api/v1/llm_datasets/judge" `shouldReturn` 0
+        -- timedOutAgent_leftItsChildrenRunning: only the shell was stopped, and what it started went on.
+        run asking{agent = Program "sh" ["-c", "sleep 47.31; echo late"], check = Unchecked, timeoutSeconds = 1}
+        readProcessWithExitCode "pgrep" ["-f", "sleep 47.31"] "" >>= (`shouldBe` ExitFailure 1) . (\(code, _, _) -> code)
+        -- failedExport_lostTheRun: the run's own span goes last, and a failure before it hid every case.
+        writeIORef requests []
+        run asking{agent = Program "echo" ["reject-this"], check = Unchecked} `shouldThrow` (== ExitFailure 1)
+        length <$> sent "/v1/traces" `shouldReturn` 4
 
   describe "CLI.Chart" do
     it "sizes the plot to the requested rows and columns" do

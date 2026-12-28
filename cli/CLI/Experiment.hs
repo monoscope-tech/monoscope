@@ -7,12 +7,14 @@ import Relude
 import CLI.Commands (MeInfo (..), withCliTracer)
 import CLI.Config (CLIConfig (..))
 import CLI.Core (Ingestion, OutputMode, apiGetJson, apiPostJson, dieWith, renderAPIError, renderWith, urlEncode)
-import Control.Exception (IOException, try)
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, throwIO, try)
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Effectful.Wreq (HTTP)
 import Data.HashMap.Strict qualified as HM
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Deriving.Aeson.Stock qualified as DAES
 import Effectful
 import Effectful.Environment (Environment)
@@ -28,9 +30,11 @@ import OpenTelemetry.Trace.Core (getSpanContext)
 import OpenTelemetry.Trace.Id (Base (Base16), spanIdBaseEncodedText, traceIdBaseEncodedText)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.IO (hPutStrLn)
-import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode, shell)
+import System.IO (hClose, hPutStrLn)
+import System.Posix.Signals (sigKILL, sigTERM, signalProcessGroup)
+import System.Process (CreateProcess (..), StdStream (CreatePipe), getPid, proc, shell, waitForProcess, withCreateProcess)
 import System.Timeout (timeout)
+import UnliftIO (concurrently, onException)
 import Web.Wire (AnswerToJudge (..), AnswerVerdict (..))
 
 
@@ -104,9 +108,17 @@ runExperiment cfg opts mode = do
   -- Questions and answers are UTF-8 whatever the locale of a CI machine.
   liftIO $ setLocaleEncoding utf8
   manager <- liftIO $ HC.newManager tlsManagerSettings
+  unsent <- newIORef (0 :: Int)
   (runId, outcomes) <- withRunInIO \inIO -> inIO $ withCliTracer cfg "llm-experiments" [] \tracer send -> do
     let begin parent spanName attrs = Trace.createSpan tracer parent spanName defaultSpanArguments{Trace.attributes = HM.fromList attrs}
         say = hPutStrLn stderr . toString
+        -- When nothing has arrived yet the key or endpoint is wrong, so stop before asking the agent more. Later,
+        -- one lost result must not cost the rest: a run is found by its own span, which goes last.
+        deliver isFirst sp =
+          try @ExitCode (send sp) >>= \case
+            Left e | isFirst -> throwIO e
+            Left _ -> modifyIORef' unsent (+ 1)
+            Right () -> pass
     run <-
       begin
         Context.empty
@@ -116,12 +128,13 @@ runExperiment cfg opts mode = do
         , ("dataset_name", OA.toAttribute dataset.name)
         , ("n_cases", OA.toAttribute $ length dataset.cases)
         ]
-    outcomes <- forM dataset.cases \c -> do
+    outcomes <- forM (zip (True : repeat False) dataset.cases) \(isFirst, c) -> do
       sp <- begin (Context.insertSpan run Context.empty) "case" [("case_name", OA.toAttribute c.name), ("inputs", OA.toAttribute c.inputs), ("expected_output", OA.toAttribute $ fromMaybe "" c.expectedOutput)]
       ctx <- getSpanContext sp
       let traceparent = "00-" <> traceIdBaseEncodedText Base16 ctx.traceId <> "-" <> spanIdBaseEncodedText Base16 ctx.spanId <> "-01"
           judge answer = case (opts.check, c.expectedOutput) of
             (Unchecked, _) -> pure $ NotChecked Nothing
+            (ByModel, _) | T.null (T.strip answer) -> pure $ Checked Failed $ Just "the answer is empty"
             (ByModel, Nothing) -> pure $ NotChecked $ Just "it has no expected answer"
             (ByModel, Just expected) ->
               inIO (apiPostJson @_ @AnswerToJudge @AnswerVerdict cfg "/api/v1/llm_datasets/judge" [] $ AnswerToJudge c.inputs answer expected) <&> \case
@@ -138,11 +151,11 @@ runExperiment cfg opts mode = do
             Checked v reason -> Trace.addAttribute sp "assertions" $ decodeUtf8 @Text $ AE.encode $ AE.object ["right answer" AE..= AE.object ["value" AE..= case v of Passed -> AE.Bool True; Failed -> AE.Bool False; Unsure -> AE.String "unsure", "reason" AE..= reason]]
             Crashed _; NotChecked _ -> pass
           pure outcome
-      send sp
+      deliver isFirst sp
       say $ line c outcome
       pure outcome
     whenJust (passRate outcomes) $ Trace.addAttribute run "assertion_pass_rate"
-    send run
+    deliver False run
     (,outcomes) . spanIdBaseEncodedText Base16 . (.spanId) <$> getSpanContext run
   let count p = length $ filter p outcomes
       crashed = count \case Crashed _ -> True; NotChecked _; Checked _ _ -> False
@@ -156,8 +169,11 @@ runExperiment cfg opts mode = do
     putTextLn tally
     traverse_ putTextLn url
     when (opts.check == Unchecked) $ putTextLn "Answers were recorded but not checked. Add --judge, or --check COMMAND."
-  -- A case that crashed or was never judged is no evidence of a pass.
-  whenJust opts.failUnder \least -> when (crashed + unjudged > 0 || maybe True ((< least) . (* 100)) rate) $ liftIO exitFailure
+  lost <- readIORef unsent
+  when (lost > 0) $ dieWith $ show lost <> " results could not be sent, so the experiment is incomplete"
+  -- A case that crashed or was never judged is no evidence of a pass. Counts, since 100 * 0.58 is less than 58.
+  whenJust opts.failUnder \least ->
+    when (crashed + unjudged > 0 || 100 * fromIntegral passed < least * fromIntegral (length outcomes)) $ liftIO exitFailure
   where
     line c = \case
       Crashed e -> "crashed  " <> title c <> ": " <> clip e
@@ -178,7 +194,8 @@ askAgent :: HC.Manager -> ExperimentOpts -> Text -> Text -> IO (Either Text Text
 askAgent manager opts traceparent question = within opts.timeoutSeconds case opts.agent of
   Endpoint url ->
     try @HC.HttpException (HC.parseRequest (toString url) >>= \r -> HC.httpLbs (request r) manager) <&> \case
-      Left (HC.HttpExceptionRequest _ why) -> Left $ "Could not reach " <> url <> ": " <> T.take 200 (show why)
+      -- Not the URL as typed, which can hold a password or key.
+      Left (HC.HttpExceptionRequest r why) -> Left $ "Could not reach " <> decodeUtf8 (HC.host r <> HC.path r) <> ": " <> T.take 200 (show why)
       Left (HC.InvalidUrlException _ why) -> Left $ "Invalid --url: " <> toText why
       Right res | statusCode (HC.responseStatus res) `div` 100 /= 2 -> Left $ "HTTP " <> show (statusCode $ HC.responseStatus res) <> ": " <> clip (decodeUtf8 $ HC.responseBody res)
       Right res -> Right $ answerIn $ HC.responseBody res
@@ -204,10 +221,17 @@ checkWith command facts =
     reason out = clip out <$ guard (not $ T.null $ T.strip out)
 
 
+-- | In a process group of its own, so that a timeout also stops what the command started.
 ran :: CreateProcess -> Text -> IO (Either Text (ExitCode, Text, Text))
 ran process input =
-  try @IOException (readCreateProcessWithExitCode process (toString input) >>= \(code, out, err) -> (code,,) <$> evaluateWHNF (toText out) <*> evaluateWHNF (toText err))
-    <&> first (toText . displayException)
+  first (toText . displayException @IOException) <$> try do
+    withCreateProcess process{std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe, create_group = True} \inM outM errM handle -> do
+      let contents = maybe (pure "") TIO.hGetContents
+          -- A command may exit, or answer, without reading the question.
+          feed = whenJust inM \h -> void $ try @IOException $ TIO.hPutStr h input >> hClose h
+          stop = whenJustM (getPid handle) \pid -> forM_ [sigTERM, sigKILL] \s -> try @IOException (signalProcessGroup s pid) >> threadDelay 300_000
+      (((), out), err) <- (feed `concurrently` contents outM) `concurrently` contents errM `onException` stop
+      (,out,err) <$> waitForProcess handle
 
 
 within :: Int -> IO (Either Text a) -> IO (Either Text a)
