@@ -156,7 +156,6 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.UUID.Quasi (uuid)
-import Data.UUID.V5 qualified as UUIDv5
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple.FromField (FromField (..))
 import Database.PostgreSQL.Simple.FromRow
@@ -1763,7 +1762,7 @@ otelIdNamespace = [uuid|6f1a7c30-9b2d-5e84-8a3f-0c1d2e3f4a5b|]
 -- fields (@observed_timestamp@/@start_time@ → currentTime) which aren't stable
 -- across reprocessing.
 deterministicOtelId :: OtelLogsAndSpans -> Text
-deterministicOtelId r = UUID.toText $ UUIDv5.generateNamed otelIdNamespace $ intercalate [0x1f] (map BS.unpack keyParts)
+deterministicOtelId r = UUID.toText $ generateNamedV5 otelIdNamespace $ BS.intercalate "\x1f" keyParts
   where
     -- JSON-encode every part (incl. project_id/name) so the 0x1f delimiter can
     -- never appear inside a part (Aeson escapes it). Raw encodeUtf8 would let two

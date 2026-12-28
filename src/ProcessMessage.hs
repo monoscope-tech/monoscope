@@ -105,7 +105,7 @@ import System.Tracing (Tracing, batchSpanAttrs, withSpan_)
 import System.Types (DB)
 import Text.RE.TDFA (RE, re, reRegex)
 import Text.Regex.TDFA qualified as TDFA
-import Utils (b64ToJson, jsonToMap, nestedJsonFromDotNotation, replaceAllFormats, toXXHash)
+import Utils (b64ToJson, jsonToMap, mergeDotNotation, nestedJsonFromDotNotation, replaceAllFormats, toXXHash)
 
 
 processMessages
@@ -343,7 +343,7 @@ httpKeyOf canonicalTemplates otelSpan =
         fromMaybe "unknown"
           $ (attrValue ^? key "monoscope" . key "sdk_type" . _String)
           <|> (attrValue ^? key "apitoolkit" . key "sdk_type" . _String)
-      !sdkType = fromMaybe LogQueries.SDKUnknown $ readMaybe $ toString sdkTypeStr
+      !sdkType = fromMaybe LogQueries.SDKUnknown $ LogQueries.sdkTypeNamed sdkTypeStr
       !urlPath' = LogQueries.normalizeUrlPath sdkType statusCode method routePath
       !(!urlPathDyn, !_pathParamsDyn, !hasDyn) = ensureUrlParamsWith canonicalTemplates.idPrefixes urlPath'
       -- A path with its own captured params still has to be matched against the
@@ -485,16 +485,16 @@ stampHashesAtIngest caches spans = V.map stamp spans
               >>= ( \path ->
                       AesonText
                         <$> jsonToMap
-                          ( AE.Object attrs
-                              `lodashMerge` nestedJsonFromDotNotation
-                                ( [ ("monoscope.endpoint.route", AE.String path)
-                                  , ("monoscope.endpoint.route_inferred", AE.Bool $ pathSource == DerivedFromUrl)
-                                  , ("http.request.method", AE.String canonicalMethod)
-                                  , ("http.route", AE.String path)
-                                  ]
-                                    <> [("server.address", AE.String canonicalHost) | not (T.null canonicalHost)]
-                                    <> [("http.request.method_original", AE.String method) | Just method <- [originalMethod], method /= canonicalMethod, not hasOriginalMethod]
-                                )
+                          ( mergeDotNotation
+                              (AE.Object attrs)
+                              ( [ ("monoscope.endpoint.route", AE.String path)
+                                , ("monoscope.endpoint.route_inferred", AE.Bool $ pathSource == DerivedFromUrl)
+                                , ("http.request.method", AE.String canonicalMethod)
+                                , ("http.route", AE.String path)
+                                ]
+                                  <> [("server.address", AE.String canonicalHost) | not (T.null canonicalHost)]
+                                  <> [("http.request.method_original", AE.String method) | Just method <- [originalMethod], method /= canonicalMethod, not hasOriginalMethod]
+                              )
                           )
                   )
       pure r{hashes = Just $ spanHashes <> errHashes, attributes = normalizedAttrs <|> r.attributes}
