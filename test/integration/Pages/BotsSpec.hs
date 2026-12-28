@@ -5,14 +5,15 @@ import BackgroundJobs.Types qualified as JobQueue
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.QSem (newQSem)
 import Control.Exception (ErrorCall (..), bracket_, finally, throwIO)
-import Control.Lens (ix, to, toListOf, (.~), (?~), (^.), (^..), (^?), _2, _Just)
+import Control.Lens (ix, to, toListOf, (.~), (?~), (^.), (^..), (^?), (^?!), _2, _Just)
 import Control.Lens qualified as Lens
 import Data.Aeson ((.=))
 import Data.Aeson qualified as AE
 import Data.Aeson.Encode.Pretty (encodePretty)
 import Data.Aeson.KeyMap qualified as KEM
-import Data.Aeson.Lens (key, values, _Array, _Bool, _Number, _Object, _String)
+import Data.Aeson.Lens (key, values, _Array, _Bool, _Integer, _Number, _Object, _String)
 import Data.Aeson.QQ (aesonQQ)
+import Data.Aeson.Types (Pair)
 import Data.Base64.Types (extractBase64)
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
@@ -45,7 +46,6 @@ import Effectful.Error.Static (Error, catchError)
 import Effectful.Reader.Static qualified as Reader
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
-import Pkg.ChatMessage qualified as Chat
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Slack
 import Models.Apis.Investigations qualified as Investigations
@@ -65,6 +65,7 @@ import Network.Wreq qualified as Wreq
 import Network.Wreq.Types qualified as WreqTypes
 import OddJobs.Job qualified as OddJobs
 import OpenAI.V1.Chat.Completions qualified as OpenAIV1
+import OpenTelemetry.Trace.Core (SpanHot (hotName))
 import Pages.AIThreads qualified as AIThreads
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Bots.Discord (discordInteractionsH, linkDiscordGetH, startInstallGetH)
@@ -78,6 +79,7 @@ import Pages.Projects qualified as ProjectPages
 import Pages.Settings qualified as Settings
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
+import Pkg.ChatMessage qualified as Chat
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (idFromText)
 import Pkg.Git qualified as Git
@@ -2066,6 +2068,66 @@ spec = around withTestResources do
       let count since = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (AI.defaultAgenticConfig testPid) $ toolCall "count_query" $ ("query", AE.String "body has \"since-window\"") : map (("since",) . AE.String) (maybeToList since))
       traverse count ([Nothing, Just "7D", Just "30D", Just "soon"] :: [Maybe Text])
         >>= (`shouldSatisfy` \case [hour, week, tooLong, bad] -> "matches 0" `T.isInfixOf` hour && "matches 1" `T.isInfixOf` week && "at most 7D" `T.isInfixOf` tooLong && "not a duration" `T.isInfixOf` bad; _ -> False)
+    -- Dec 2026: a weekly report passed since "7d", so its baseline week was empty ("traffic 1 → 136,731"), while
+    -- the 17.7M identical errors a team would act on went unmentioned: they were as many the week before.
+    it "reportRun_seesBothPeriodsThePatternsAndTheSessions" \tr -> do
+      pid <- createTestProject tr "Report evidence"
+      apiKey <- createTestAPIKey tr pid "report-evidence"
+      let daysAgo d = addUTCTime (-d * 86400) frozenTime
+          config = AI.reportConfig (Issues.reportWindow 7 frozenTime) $ AI.defaultAgenticConfig pid
+          run name args = runTestBg frozenTime tr $ AI.executeToolCall config $ toolCall name args
+          rows result = [(r ^?! key "group" . _String, r ^? key "previous" . _Integer, r ^? key "current" . _Integer) | r <- result.rawData ^.. _Just . key "rows" . values]
+      for_ ([2, 3, 4, 9, 10, 11] :: [NominalDiffTime]) \d -> ingestErrorLog tr apiKey ("queue is full for worker " <> show (round d * 1111 :: Int)) [] (daysAgo d)
+      ingestErrorLog tr apiKey "card declined" [] (daysAgo 1)
+      ingestLog tr apiKey "went quiet" (daysAgo 9)
+      for_ ([(1, Just "checkout broke"), (2, Nothing), (9, Nothing)] :: [(NominalDiffTime, Maybe Text)]) \(d, err) -> ingestSessionEvent tr apiKey "GET /cart" [("session.id", "sess-" <> show (round d :: Int)), ("user.email", "ada@example.com")] err (daysAgo d)
+      counted <- run "count_query" [("query", AE.String "body has \"queue\""), ("since", AE.String "7d")]
+      counted.formatted `shouldSatisfy` T.isInfixOf "matches 6"
+      patterns <- run "compare_periods" []
+      -- One template for every worker id, with a true baseline; nothing is new or gone by omission.
+      [(p, c) | (g, p, c) <- rows patterns, "queue is full" `T.isInfixOf` g] `shouldBe` [(Just 3, Just 3)]
+      [(g, p, c) | (g, p, c) <- rows patterns, any (`T.isInfixOf` g) ["card declined", "went quiet"]] `shouldMatchList` [("card declined", Just 0, Just 1), ("went quiet", Just 1, Just 0)]
+      byService <- run "compare_periods" [("by", AE.String "resource.service.name"), ("query", AE.String "level == \"ERROR\"")]
+      [(p, c) | (_, p, c) <- rows byService] `shouldBe` [(Just 3, Just 4)]
+      -- sampleLogs_showWhyItFailed: they printed a title alone when the reason was in the status or an attribute.
+      sample <- run "sample_logs" [("query", AE.String "name == \"GET /cart\"")]
+      sample.formatted `shouldContainAll` ["GET /cart", "checkout broke", "sess-1"]
+      refused <- run "compare_periods" [("by", AE.String "nope; drop")]
+      refused.formatted `shouldSatisfy` T.isInfixOf "Unknown field"
+      sessions <- run "list_sessions" []
+      (sessions.rawData ^? _Just . key "sessions" . key "previous" . _Integer, sessions.rawData ^? _Just . key "sessions" . key "current" . _Integer) `shouldBe` (Just 1, Just 2)
+      sessions.formatted `shouldContainAll` ["sess-1", "checkout broke"]
+      sessions.formatted `shouldNotSatisfy` T.isInfixOf "ada@example.com"
+    -- The same report quoted nanoseconds as microseconds: p95 "177.5 ms → 122,349 ms" was 177 → 121.
+    it "reportHighlight_withNumbersNoToolReturned_isDropped" \_ -> do
+      let measured = AI.ToolCallInfo "run_query" mempty "" $ Just $ AE.object ["data" AE..= ([[AE.String "previous", AE.Number 177507600], [AE.String "current", AE.Number 122349210]] :: [[AE.Value]]), "rows" AE..= ([AE.object ["previous" AE..= (5486 :: Int), "current" AE..= (30735 :: Int)]] :: [AE.Value])]
+          report :: [(Text, [Pair])] -> Maybe AI.ReportDigest
+          report hs = fst <$> AI.reportRunAnswer testPid (Issues.reportWindow 7 frozenTime) (AI.AgenticChatResult (decodeUtf8 $ AE.encode $ AE.object ["headline" AE..= ("p95 up 689x" :: Text), "highlights" AE..= [AE.object $ ["title" AE..= t, "detail" AE..= ("d" :: Text), "link" AE..= ("/log_explorer?query=level%20%3D%3D" :: Text)] <> extra | (t, extra) <- hs]]) [measured])
+          change :: Double -> Double -> Text -> [Pair]
+          change p c u = ["previous" AE..= p, "current" AE..= c, "unit" AE..= u]
+          titles = maybe [] (map (.title) . (.highlights))
+          mixed = report [("wrong unit", change 177.5 122349.2 "ms"), ("404s", change 5486 30735 "events"), ("p95 fell", change 177.5 122.3 "ms"), ("flood", ["ongoing" AE..= True] <> change 5486 5486 "events")]
+      titles mixed `shouldBe` ["404s", "p95 fell", "flood"]
+      -- A headline may rest on the dropped claim, so it falls back to a surviving one.
+      ((.headline) <$> mixed, (.headline) <$> report [("404s", change 5486 30735 "events")]) `shouldBe` (Just "404s", Just "p95 up 689x")
+      -- reportLink_encodedOnce: an already encoded query was escaped again, so Explore opened "%20" as text.
+      (mixed >>= listToMaybe . (.highlights) >>= (.link)) `shouldBe` Just ("/p/" <> testPid.toText <> "/log_explorer?query=level%20%3D%3D")
+    it "reportRun_scoresItsPromptVersionWithoutQuotingTheCustomer" \tr -> do
+      pid <- createTestProject tr "Scored reports"
+      project <- runTestBg frozenTime tr (Projects.projectById pid) >>= maybe (fail "project missing") pure
+      let numbered t (p, c) = AE.object ["title" AE..= (t :: Text), "detail" AE..= ("d" :: Text), "previous" AE..= (p :: Int), "current" AE..= (c :: Int), "unit" AE..= ("events" :: Text)]
+          digest = decodeUtf8 $ AE.encode $ AE.object ["headline" AE..= ("Checkout errors rose" :: Text), "has_findings" AE..= True, "highlights" AE..= ([numbered "Checkout 5xx" (412, 1980), numbered "Invented" (7, 9999)] :: [AE.Value])]
+          measured = AI.ToolCallInfo "run_query" mempty "" $ Just $ AE.toJSON ([412, 1980] :: [Int])
+          target = "weekly-report v" <> show Issues.weeklyReportTemplate.version
+      seen <- newIORef []
+      ((), spans) <- withCapturedSpans \tp -> do
+        let traced = tr{trTracerProvider = tp}
+        slot <- runTestBg frozenTime traced (Issues.provisionReportRoutines project) >>= maybe (fail "not scheduled") pure
+        runTestBg frozenTime traced $ Jobs.runAIRoutineWith 5_000_000 (\config -> scripted seen [] digest (chat config "Report") $> Right (AI.AgenticChatResult digest [measured])) (\_ _ -> pass) traced.trATCtx slot.id slot.scheduledAt
+      [(textAttr h "gen_ai.prompt.name", textAttr h "gen_ai.prompt.version") | (_, h) <- spans, "invoke_agent" `T.isPrefixOf` hotName h] `shouldBe` [(Just "weekly-report", Just $ show Issues.weeklyReportTemplate.version)]
+      let evals = [h | (_, h) <- spans, hotName h == "gen_ai.evaluation.result"]
+      [(textAttr h "gen_ai.evaluation.name", textAttr h "gen_ai.evaluation.target", textAttr h "gen_ai.evaluation.score.label", textAttr h "gen_ai.evaluation.explanation") | h <- evals]
+        `shouldMatchList` [(Just "Report numbers verified", Just target, Just "fail", Just "1 of 2 findings had numbers no tool returned"), (Just "Report findings", Just target, Nothing, Nothing)]
     it "durableQueryHint_reusesResultsWithoutChangingTheToolReceipts" \tr -> do
       seen <- newIORef []
       let conv = conversation 90
@@ -3967,10 +4029,11 @@ spec = around withTestResources do
       runQueryEffect tr $ Investigations.retainEvidencePermission testPid [conv] PM.PAdmin
       let csv = call tr (Settings.auditLogCsvGetH testPid (Just Projects.ASAgent) Nothing)
           api principal = map (\(e :: Projects.ActivityEntry) -> (e.targetTitle, e.targetId)) <$> toBaseServantResponse tr (case Routes.apiV1Server principal of ApiH.ApiV1Routes{ApiH.auditEventsList = audit} -> audit (Just Projects.ASAgent) Nothing Nothing Nothing)
-      let -- What the model reads: an agent has no more of the trail than the member who asked.
-          readBy access config = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (tooled config){AI.access = access} $ toolCall "list_audit_events" [("source", "agent")])
-          asked access = readBy access $ AI.defaultAgenticConfig testPid
-          hidden = (`shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText])
+      let
+        -- What the model reads: an agent has no more of the trail than the member who asked.
+        readBy access config = (.formatted) <$> runTestBg frozenTime tr (AI.executeToolCall (tooled config){AI.access = access} $ toolCall "list_audit_events" [("source", "agent")])
+        asked access = readBy access $ AI.defaultAgenticConfig testPid
+        hidden = (`shouldNotSatisfy` \t -> any (`T.isInfixOf` t) ["secret-title", conv.toText])
       csv >>= (`shouldContainAll` ["secret-title", conv.toText])
       -- An admin's agent reads it only where the conversation is already as restricted.
       readBy (member tr) (AI.defaultAgenticConfig testPid){AI.conversationId = Just conv} >>= (`shouldContainAll` ["secret-title", conv.toText])

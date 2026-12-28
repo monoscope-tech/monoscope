@@ -447,7 +447,7 @@ threadPageGetH pid convId docM runM hxTarget = do
   reportM <- case (find ((== Issues.RunSucceeded) . (.status)) runs, any ("#ai-document" `T.isSuffixOf`) hxTarget) of
     (Just run, False)
       | Just window <- (`Issues.reportWindow` run.startedAt) <$> (Issues.reportWindowDays =<< (.templateKey) =<< conversationM) ->
-          Issues.getRunResponse pid run.id <&> (>>= \response -> fst <$> AI.reportRunAnswer pid window (AI.AgenticChatResult response []))
+          Issues.getRoutineRunEvidence pid run.id <&> \evidence -> fst <$> (AI.reportRunAnswer pid window =<< AET.parseMaybe AE.parseJSON =<< (.findings) =<< evidence)
     _ -> pure Nothing
   runContent <- forM runM \run -> do
     evidence <- Issues.getRoutineRunEvidence pid run.id >>= maybe (throwError Servant.err404) pure

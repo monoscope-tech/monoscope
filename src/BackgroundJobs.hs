@@ -610,10 +610,13 @@ runAIRoutineWith timeoutMicros execute enqueueNext authCtx routineId scheduledAt
     case result of
       Left err -> pure (Issues.FailedResult $ Issues.RunFailure err (Issues.ConversationNotice $ "Routine failed: " <> err), Nothing)
       Right answer -> do
-        let publish = AI.agenticResponseHasFindings routine.reportWhen answer
+        let reported = report answer
+        when (isJust reportWindow) $ scoreReport context $ fst <$> reported
+        -- A report left with nothing after its numbers were checked has no findings, whatever it claimed.
+        let publish = AI.agenticResponseHasFindings routine.reportWhen answer && (routine.reportWhen == Issues.ReportAlways || not (any (null . (.highlights) . fst) reported))
             completion = if publish then Issues.CompletedResult Issues.ResultSucceeded Issues.PublishAnswer else Issues.CompletedResult Issues.ResultNoFindings Issues.RetainAnswer
         issue <- if publish && routine.policy == Issues.Autonomous && not (null candidates) then improvementIssue routine.projectId candidates answer else pure Nothing
-        pure (completion $ maybe (AI.prepareRunAnswer (Just routine.claimedAt) answer) snd (report answer), issue)
+        pure (completion $ maybe (AI.prepareRunAnswer (Just routine.claimedAt) answer) snd reported, issue)
   case outcome of
     Just (Left err)
       | Just (AI.AgentAwaitingReview identifier deadline) <- fromException err -> do
@@ -638,6 +641,21 @@ runAIRoutineWith timeoutMicros execute enqueueNext authCtx routineId scheduledAt
           for_ ((,,) <$> templateKey <*> reportWindow <*> answer) \(key, window, a) ->
             maybe (Log.logAttention "Report routine answer was not a report digest; nothing was delivered" (AE.object ["routine_id" AE..= routineId, "project_id" AE..= routine.projectId])) (deliverReport authCtx routine key window . fst) (report a)
           for_ next $ \slot -> enqueueNext slot.id slot.scheduledAt
+
+
+-- | How each version of a report prompt does, as evals of its run. Counts only: a finding quotes the customer's telemetry.
+scoreReport :: Issues.RunContext -> Maybe AI.ReportDigest -> ATBackgroundCtx ()
+scoreReport run = \case
+  Nothing -> score "Report numbers verified" [("error.type", OA.toAttribute @Text "not_a_digest")]
+  Just digest -> do
+    let kept = length digest.highlights
+        found = kept + digest.dropped
+    score "Report numbers verified" [("gen_ai.evaluation.score.label", OA.toAttribute @Text $ bool "fail" "pass" $ digest.dropped == 0), ("gen_ai.evaluation.explanation", OA.toAttribute @Text $ show digest.dropped <> " of " <> show found <> " findings had numbers no tool returned")]
+    score "Report findings" [("gen_ai.evaluation.score.value", OA.toAttribute kept)]
+    when (digest.dropped > 0) $ Log.logAttention "Report findings dropped: no tool result held their numbers" $ AE.object ["project_id" AE..= run.projectId, "conversation_id" AE..= run.conversationId, "dropped" AE..= digest.dropped, "kept" AE..= kept]
+  where
+    target = maybe "edited report prompt" (\t -> t.key <> " v" <> show t.version) $ Issues.shippedTemplate run.instructions
+    score name result = withSpan_ "gen_ai.evaluation.result" ([("gen_ai.evaluation.name", OA.toAttribute @Text name), ("gen_ai.evaluation.target", OA.toAttribute target), ("gen_ai.conversation.id", OA.toAttribute run.rootId.toText)] <> result) pass
 
 
 improvementIssue :: Projects.ProjectId -> [Telemetry.Opportunity] -> AI.AgenticChatResult -> ATBackgroundCtx (Maybe Issues.Issue)
