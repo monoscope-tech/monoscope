@@ -40,7 +40,7 @@ try {
   const config = getDefaultBuildConfig();
   if (builder) config.arch = 'x86_64';
   // The browser profile carries GHC and its seed store, Rust, Go, Node, Python and Chromium.
-  if (profile === 'browser') config.rootfs = { ...config.rootfs, sizeMb: 24576 };
+  if (profile === 'browser') config.rootfs = { ...config.rootfs, sizeMb: 32768 };
   config.oci = { image: (await readFile(join(context, 'image-id'), 'utf8')).trim(), pullPolicy: 'never', runtime: engine };
   if (profile === 'browser') {
     const rootfsInit = join(context, 'init');
