@@ -302,7 +302,8 @@ shownRuns = 10
 -- alone, so any language will do; "Other language" says so to a coding assistant.
 runSnippets :: DatasetDetail -> [(Text, Text, Text, Html (), Text)]
 runSnippets d =
-  [ ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
+  [ ("cli", "group-has-[#run-cli:checked]/run:block", "Command line", "Works with an agent in any language. Needs the " >> a_ [class_ "text-textBrand hover:underline", href_ "https://github.com/monoscope-tech/monoscope/blob/master/docs/cli.md#test-an-ai-agent-with-a-dataset", target_ "_blank", rel_ "noopener"] "Monoscope CLI" >> " 0.6.34 or later.", cli)
+  , ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
   , ("typescript", "group-has-[#run-typescript:checked]/run:block", "TypeScript", "Save as run.mts, then " >> setup "npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@2 @opentelemetry/exporter-trace-otlp-proto@0.223", typescript)
   , ("other", "group-has-[#run-other:checked]/run:block", "Other language", "Paste this into your coding assistant. The script needs a " >> key_ >> ".", other)
   ]
@@ -314,6 +315,18 @@ runSnippets d =
     url = d.host <> "api/v1/llm_datasets/" <> toUriStr d.name
     traces = d.host <> "v1/traces"
     dataset = decodeUtf8 @Text $ AE.encode d.name
+    quoted = "'" <> T.replace "'" "'\\''" d.name <> "'"
+    cli =
+      [text|
+        # Your agent has a URL: it gets {"input": question}, and answers with {"output": answer} or plain text
+        monoscope llm-datasets run $quoted --name "prompt v2" --judge --url http://localhost:3000/chat
+
+        # Or a command: it reads the question on stdin, and prints the answer
+        monoscope llm-datasets run $quoted --name "prompt v2" --judge -- ./ask-agent
+
+        # --judge has a model compare each answer with the expected one. For your own check, use --check COMMAND.
+        # In CI, add --fail-under 90 to fail the job when fewer than 90% pass.
+      |]
     python =
       [text|
         import json, os, httpx
