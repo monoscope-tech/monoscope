@@ -904,6 +904,7 @@ test-suite integration-tests
       Pages.UptimeSpec
       Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
+      Pkg.ReportExperiment
       Pkg.TestUtils
       ReplaySpec
       Spec
@@ -1229,6 +1230,7 @@ test-suite test-dev
       Pages.UptimeSpec
       Pkg.DecisionsSpec
       Pkg.EmbeddingFairnessSpec
+      Pkg.ReportExperiment
       Pkg.TestUtils
       ReplaySpec
       Spec

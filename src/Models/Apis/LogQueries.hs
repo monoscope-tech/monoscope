@@ -980,7 +980,7 @@ data PeriodSort = SortVolume | SortErrorCount | SortChange
 -- | Events per value of a field (or per message template) in a period and the one before it, with the
 -- events of each period in total. Both periods are counted in one pass over raw events, so a zero is
 -- a real zero: the hourly pattern stats keep only 'LogPatterns.hourlyStatsRetentionHours'. Groups past
--- the row cap are the rarest across both periods. 'Nothing' when the field is unknown.
+-- the row cap rank last by the sort asked for; the totals still count them. 'Nothing' when the field is unknown.
 comparePeriods
   :: (Labeled "timefusion" Hasql :> es, Time.Time :> es)
   => Projects.ProjectId -> [Section] -> (UTCTime, UTCTime) -> Text -> PeriodSort -> Eff es (Maybe ((Int64, Int64), [PeriodCounts]))
@@ -992,6 +992,11 @@ comparePeriods pid queryAST (from, to) by ordering = forM (groupFieldSql by) \fi
       count' period = [HI.sql|, COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)::BIGINT|]
       errors period = count' $ period <> [HI.sql| AND |] <> rawSql isErrorSql
       p95 period = [HI.sql|, (approx_percentile_cont(duration, 0.95) FILTER (WHERE |] <> period <> [HI.sql|))::float8 / 1e6|]
+      -- Ranked as asked before the cap too, or a rare new error is cut as noise.
+      rankSql = case ordering of
+        SortVolume -> mempty
+        SortErrorCount -> [HI.sql|COUNT(*) FILTER (WHERE |] <> rawSql isErrorSql <> [HI.sql|) DESC,|]
+        SortChange -> [HI.sql|ABS(COUNT(*) FILTER (WHERE |] <> isCurrent <> [HI.sql|) - COUNT(*) FILTER (WHERE |] <> isPrevious <> [HI.sql|)) DESC,|]
       total period = [HI.sql|, (SUM(COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)) OVER ())::BIGINT|]
   rows <-
     Hasql.withHasqlTimefusion
@@ -1005,7 +1010,9 @@ comparePeriods pid queryAST (from, to) by ordering = forM (groupFieldSql by) \fi
       <> [HI.sql|, ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)|]
       <> foldMap total [isPrevious, isCurrent]
       <> rawSql (" FROM otel_logs_and_spans WHERE " <> scopedQueryWhere now (Just SSpans) (mkScopedQuery pid window Nothing Nothing) queryAST)
-      <> [HI.sql| GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 5000|]
+      <> [HI.sql| GROUP BY 1 ORDER BY |]
+      <> rankSql
+      <> [HI.sql| COUNT(*) DESC LIMIT 5000|]
   let counted = [PeriodCounts (T.dropAround (== '"') value) before after beforeErrors afterErrors beforeP95 afterP95 services | (value, before, after, beforeErrors, afterErrors, beforeP95, afterP95, services, _, _) <- rows]
       rank c = case ordering of SortVolume -> max c.previous c.current; SortErrorCount -> max c.previousErrors c.currentErrors; SortChange -> abs $ c.current - c.previous
       groups = if by == "message" then [c{group = template} :: PeriodCounts | (template, c) <- HM.toList $ mergeByTemplate now (<>) [(c.group, c) | c <- counted]] else counted

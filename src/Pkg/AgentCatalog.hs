@@ -274,7 +274,7 @@ localTools = Map.fromList [(tool.name, tool) | operation <- [minBound .. maxBoun
       SampleLogs -> readTool "Get sample log entries matching a query" [("query", "string", "KQL query to match"), ("limit", "integer", "Max samples (default 3, max 5)"), sinceArg]
       ComparePeriods ->
         optionalReadTool
-          "Compare a period with the equally long one before it: exact event counts, error counts and p95 latency (ms) per group, for both, in one call. Groups by message template (log patterns, exceptions, failed operations) unless by names a field. Sort by error_count to see what dominates the errors, change for what grew, shrank, appeared or stopped, volume for the noisiest."
+          "Compare a period with the equally long one before it: exact event counts, error counts and p95 latency (ms) per group, for both, in one call. Groups by message template (log patterns, exceptions, failed operations) unless by names a field. Sort by error_count to see what dominates the errors, change for what grew, shrank, appeared or stopped, volume for the noisiest. uncounted_events, when present, are in groups too rare to list, so a group's count may be low: filter with query for an exact one."
           [("query", "string", "Optional KQL filter, e.g. kind == \"server\""), ("by", "string", "message (default) or a field, e.g. resource.service.name, name, url_path, attributes.http.route, attributes.http.response.status_code"), ("sort", "string", "volume (default), error_count or change"), ("limit", "integer", "Max groups (default 20, max 40)"), periodArg]
       ListSessions ->
         optionalReadTool
