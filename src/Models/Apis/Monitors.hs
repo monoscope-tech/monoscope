@@ -34,6 +34,7 @@ module Models.Apis.Monitors (
   monitorsBulkUpdate,
   QueryMonitor (..),
   MonitorAlertConfig (..),
+  recipientTeams,
   QueryMonitorId,
   pattern QueryMonitorId,
   unQueryMonitorId,
@@ -52,14 +53,16 @@ module Models.Apis.Monitors (
   pruneEvaluations,
 ) where
 
+import Control.Lens ((%~), (.~))
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAsciiLower, isDigit)
 import Data.Default (Default (def))
 import Data.Effectful.Hasql qualified as Hasql
+import Data.Generics.Labels ()
 import Data.OpenApi (ToSchema)
 import Data.Text qualified as T
-import Data.Text.Display (Display)
+import Data.Text.Display (Display, display)
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
@@ -190,6 +193,21 @@ data MonitorAlertConfig = MonitorAlertConfig
   deriving (FromField, HI.DecodeValue, HI.EncodeValue, ToField) via Aeson MonitorAlertConfig
   deriving (AE.FromJSON, AE.ToJSON) via DAE.Snake MonitorAlertConfig
   deriving (ToSchema) via SnakeSchema MonitorAlertConfig
+
+
+-- | The teams as a monitor alerts them: its own addresses, when it lists any, replace theirs, or join them under
+-- @emailAll@. A team's email switch governs only the team's addresses.
+recipientTeams :: MonitorAlertConfig -> [ProjectMembers.Team] -> [ProjectMembers.Team]
+recipientTeams config teams
+  | V.null config.emails = teams
+  | otherwise =
+      teams <&> \t ->
+        t
+          & #notify_emails
+          .~ (CI.original <$> config.emails)
+            <> bool mempty t.notify_emails (config.emailAll && ProjectMembers.isChannelEnabled ProjectMembers.Email t)
+            & #disabled_channels
+          %~ V.filter (/= display ProjectMembers.Email)
 
 
 data QueryMonitor = QueryMonitor

@@ -1,10 +1,11 @@
-module Models.Apis.MonitorDefinitions (MonitorInput (..), monitorConfig, monitorFromInput, monitorToInput, compileAlertSql) where
+module Models.Apis.MonitorDefinitions (MonitorInput (..), monitorConfig, monitorFromInput, monitorToInput, keepOwnEmails, compileAlertSql) where
 
-import Control.Lens ((?~))
+import Control.Lens ((.~), (?~))
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.CaseInsensitive qualified as CI
 import Data.Default (Default (..))
+import Data.Generics.Labels ()
 import Data.OpenApi (ToSchema (..))
 import Data.OpenApi qualified as OpenApi
 import Data.Text qualified as T
@@ -217,6 +218,13 @@ monitorFromInput pid now mid existingM inp =
       , environment = inp.environment
       , service = inp.service
       }
+
+
+-- | The forms have no field for a monitor's own addresses, so saving one keeps those stored.
+keepOwnEmails :: Maybe Monitors.QueryMonitor -> MonitorInput -> MonitorInput
+keepOwnEmails existingM inp = case monitorToInput <$> existingM of
+  Just stored | null inp.emails, not (null stored.emails) -> inp & #emails .~ stored.emails & #emailAll .~ stored.emailAll
+  _ -> inp
 
 
 monitorToInput :: Monitors.QueryMonitor -> MonitorInput
