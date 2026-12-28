@@ -643,7 +643,7 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
         pure
           $ ExperimentsBody
           $ paged (\r -> r.name : maybeToList r.dataset)
-          $ listing (Evals.experimentColumns True) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
+          $ listing (Evals.experimentColumns Nothing) runs (\r -> windowed window ((urls.traces pid).llmExperimentGetH r.spanId Nothing)) (countNoun (length runs) "experiment" <> bool "" " (newest only)" (length runs >= fromIntegral Evals.runCap))
           $ ZeroState{icon = "flask", title = "No experiments in this time range", description = "An experiment is one run of a dataset through your agent. Open a dataset for the code to run it, then compare runs here to see what got better or worse.", action = docs "Run an experiment"}
       DatasetsView -> do
         (runsKnown, rows) <- LLMLibrary.selectDatasetRows pid

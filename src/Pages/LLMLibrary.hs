@@ -63,8 +63,9 @@ import Models.Apis.LLMLibrary qualified as Library
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
-import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), copyButton_, disclosure_, formField_, localTimeFmt_, primaryButton_, tonePill_)
+import NeatInterpolation (text)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), highlightJs_, mkPageCtx)
+import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), copyButton_, disclosure_, formField_, localTimeFmt_, primaryButton_, segmented_, tonePill_)
 import Pages.Containers (mkWindow, mkWindowOr)
 import Pages.GenAIMessages (Call (..), genAIMessages, messageParts)
 import Pages.LLMEvals (dash_, number_)
@@ -114,21 +115,11 @@ datasetColumns :: [Column DatasetRow]
 datasetColumns =
   [ col "Dataset" (span_ [class_ "font-medium text-textStrong"] . toHtml . (.name)) & fillCol
   , col "Cases" (\d -> maybe dash_ number_ $ (prettyPrintCount . fromIntegral . (.cases) <$> d.saved) <|> (prettyPrintCount . round <$> (listToMaybe d.runs >>= (.cases)))) & withAttrs [class_ "w-20 text-right"]
-  , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "min-w-44"]
-  , col "Change" (maybe dash_ change_ . change) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
+  , col "Last run" (maybe dash_ (\r -> maybe (unless r.failed dash_) (Evals.digest_ . Evals.PassRate) r.passRate >> Evals.runBadge_ r) . listToMaybe . (.runs)) & withAttrs [class_ "sm:min-w-44"]
+  , col "Change" (Evals.change_ . join . viaNonEmpty head . Evals.passChanges . (.runs)) & withAttrs [class_ "w-24 whitespace-nowrap text-right"]
   , col "Runs" (maybe dash_ (number_ . prettyPrintCount . fromIntegral) . (.ran)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
   , col "Last activity" (maybe dash_ (localTimeFmt_ "MMM dd, HH:mm") . (\d -> max ((.updatedAt) <$> d.saved) ((.started) <$> listToMaybe d.runs))) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
   ]
-  where
-    -- In points of the pass rate, against the run before. SDKs leave crashed cases out of the rate, so a run with any does not compare.
-    change :: DatasetRow -> Maybe Int
-    change d = case d.runs of
-      now : before : _ | all (\(r :: Evals.Experiment) -> r.crashed == 0 && not r.failed) [now, before] -> (\a b -> round $ 100 * (a - b)) <$> now.passRate <*> before.passRate
-      _ -> Nothing
-    change_ n
-      | n > 0 = span_ [class_ "text-xs tabular-nums text-textSuccess"] $ toHtml $ "+" <> show @Text n <> " pts"
-      | n < 0 = span_ [class_ "text-xs tabular-nums text-textError"] $ toHtml $ "−" <> show @Text (abs n) <> " pts"
-      | otherwise = span_ [class_ "text-xs text-textWeak"] "No change"
 
 
 -- | What a conversation's last model call was asked and answered: the draft of a test case.
@@ -264,7 +255,7 @@ datasetGetH pid name = do
   window <- mkWindow Nothing Nothing (Just "30D")
   (cases, runs) <-
     concurrently (maybe (pure []) (Library.datasetCases (Just $ fromIntegral shownText + 1) . (.id)) saved)
-      $ (\rs -> Evals.withTotals pid rs $ take 10 rs)
+      $ (\rs -> Evals.withTotals pid rs $ take (shownRuns + 1) rs)
       =<< Evals.selectExperiments pid window.fromTime window.toTime (Evals.RunsOf name)
   addRespHeaders $ DatasetPage $ PageCtx (libraryCtx pid "datasets" name bw) DatasetDetail{pid, host = hostPath ctx.config.hostUrl "", name, saved, cases, runs}
 
@@ -293,52 +284,172 @@ heading_ title sub actions = header_ [class_ "flex flex-wrap items-end justify-b
   div_ [class_ "flex flex-wrap items-center gap-2"] actions
 
 
-snippet_ :: Text -> Html ()
-snippet_ code = div_ [class_ "relative mt-2"] do
-  pre_ [class_ "overflow-x-auto rounded-lg border border-strokeWeak bg-fillWeaker p-3 pe-20 text-xs text-textStrong"] $ code_ $ toHtml code
-  copyButton_ "btn btn-xs absolute end-2 top-2" "h-3 w-3" "my previousElementSibling's textContent" []
+-- | Code to copy, under a line that says how to set it up. @lang@ is a highlight.js name; "plaintext" for prose.
+snippet_ :: Text -> Html () -> Text -> Html ()
+snippet_ lang setup code = div_ [class_ "mt-2 rounded-lg border border-strokeWeak bg-fillWeaker"] do
+  div_ [class_ "flex items-center justify-between gap-3 border-b border-strokeWeak py-1.5 pe-1.5 ps-3"] do
+    span_ [class_ "min-w-0 text-xs text-textWeak break-words"] setup
+    copyButton_ "btn btn-xs shrink-0" "h-3 w-3" "my parentElement's nextElementSibling's textContent" []
+  pre_ [class_ "whitespace-pre-wrap break-words p-3 text-xs text-textStrong [&_.hljs-comment]:!text-textWeak [&_code]:!bg-transparent [&_code]:!p-0"] $ code_ [class_ $ "language-" <> lang] $ toHtml code
+
+
+-- | How many runs a dataset's page lists; one more is read, for the last one's change.
+shownRuns :: Int
+shownRuns = 10
+
+
+-- | Ways to run a dataset, as (id, its panel's class, label, setup, code). A run is read by its span attributes
+-- alone, so any language will do; "Other language" says so to a coding assistant.
+runSnippets :: DatasetDetail -> [(Text, Text, Text, Html (), Text)]
+runSnippets d =
+  [ ("python", "group-has-[#run-python:checked]/run:block", "Python", setup "pip install httpx opentelemetry-sdk opentelemetry-exporter-otlp-proto-http", python)
+  , ("typescript", "group-has-[#run-typescript:checked]/run:block", "TypeScript", "Save as run.mts, then " >> setup "npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-node@2 @opentelemetry/exporter-trace-otlp-proto@0.223", typescript)
+  , ("other", "group-has-[#run-other:checked]/run:block", "Other language", "Paste this into your coding assistant. The script needs a " >> key_ >> ".", other)
+  ]
+  where
+    -- npm versions are named because the newest exporter and SDK need different versions of the API.
+    -- One key reads the dataset and sends the spans, which only full access allows; new keys default to ingest only.
+    setup install = code_ [class_ "nohighlight"] (toHtml @Text install) >> ". Set MONOSCOPE_API_KEY to a " >> key_ >> "."
+    key_ = a_ [class_ "text-textBrand hover:underline", href_ $ urls.apiGet d.pid] "Full access API key"
+    url = d.host <> "api/v1/llm_datasets/" <> toUriStr d.name
+    traces = d.host <> "v1/traces"
+    dataset = decodeUtf8 @Text $ AE.encode d.name
+    python =
+      [text|
+        import json, os, httpx
+        from opentelemetry import trace
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        KEY = os.environ["MONOSCOPE_API_KEY"]
+
+        def my_agent(question):
+            raise SystemExit("Call your agent here, and return its answer as text")
+
+        def passes(answer, expected):
+            raise SystemExit("Return True when the answer is right. `expected` is what the dataset says a right answer says")
+
+        provider = TracerProvider(shutdown_on_exit=False)  # a script stopped early reports nothing
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter("$traces", headers={"x-api-key": KEY})))
+        tracer = provider.get_tracer("experiments")
+
+        cases = httpx.get("$url", headers={"Authorization": f"Bearer {KEY}"}).raise_for_status().json()["cases"]
+        results = []
+        with tracer.start_as_current_span("experiment") as run:
+            run.set_attributes({"gen_ai.operation.name": "experiment", "name": "prompt v2", "dataset_name": $dataset, "n_cases": len(cases)})
+            for case in cases:
+                with tracer.start_as_current_span("case") as span:
+                    span.set_attributes({"case_name": case["name"], "inputs": case["inputs"], "expected_output": case["expected_output"] or ""})
+                    try:
+                        answer = my_agent(case["inputs"])
+                    except Exception as e:  # shown as a crashed case; the rest still run
+                        span.set_status(trace.StatusCode.ERROR, str(e))
+                        continue
+                    ok = bool(passes(answer, case["expected_output"]))
+                    results.append(ok)
+                    span.set_attributes({"output": answer, "assertions": json.dumps({"right answer": {"value": ok}})})
+            if results:
+                run.set_attribute("assertion_pass_rate", sum(results) / len(results))
+        provider.shutdown()  # sends the last spans
+        print(f"{sum(results)} of {len(cases)} passed")
+      |]
+    typescript =
+      [text|
+        import { SpanStatusCode } from "@opentelemetry/api";
+        import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
+        import { BatchSpanProcessor, NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+
+        type Case = { name: string; inputs: string; expected_output: string | null };
+        const key = process.env.MONOSCOPE_API_KEY!;
+
+        async function myAgent(question: string): Promise<string> {
+          console.error("Call your agent here, and return its answer as text");
+          process.exit(1);
+        }
+
+        async function passes(answer: string, expected: string | null): Promise<boolean> {
+          console.error("Return true when the answer is right. `expected` is what the dataset says a right answer says");
+          process.exit(1);
+        }
+
+        const exporter = new OTLPTraceExporter({ url: "$traces", headers: { "x-api-key": key } });
+        const provider = new NodeTracerProvider({ spanProcessors: [new BatchSpanProcessor(exporter)] });
+        provider.register();
+        const tracer = provider.getTracer("experiments");
+
+        const res = await fetch("$url", { headers: { Authorization: "Bearer " + key } });
+        if (!res.ok) throw new Error("Could not read the dataset: " + res.status);
+        const { cases } = (await res.json()) as { cases: Case[] };
+        const results: boolean[] = [];
+        await tracer.startActiveSpan("experiment", async (run) => {
+          run.setAttributes({ "gen_ai.operation.name": "experiment", name: "prompt v2", dataset_name: $dataset, n_cases: cases.length });
+          for (const c of cases) {
+            await tracer.startActiveSpan("case", async (span) => {
+              span.setAttributes({ case_name: c.name, inputs: c.inputs, expected_output: c.expected_output ?? "" });
+              let answer: string;
+              try {
+                answer = await myAgent(c.inputs);
+              } catch (e) { // shown as a crashed case; the rest still run
+                span.setStatus({ code: SpanStatusCode.ERROR, message: String(e) });
+                span.end();
+                return;
+              }
+              const ok = await passes(answer, c.expected_output);
+              results.push(ok);
+              span.setAttributes({ output: answer, assertions: JSON.stringify({ "right answer": { value: ok } }) });
+              span.end();
+            });
+          }
+          if (results.length) run.setAttribute("assertion_pass_rate", results.filter(Boolean).length / results.length);
+          run.end();
+        });
+        await provider.shutdown(); // sends the last spans
+        console.log(results.filter(Boolean).length + " of " + cases.length + " passed");
+      |]
+    other =
+      [text|
+        Write a script, in this repository's language, that tests our AI agent with a Monoscope dataset and sends the result as OpenTelemetry spans. Read the API key, which needs full access, from MONOSCOPE_API_KEY.
+
+        1. GET $url with the header "Authorization: Bearer <key>". It returns {"cases": [{"name", "inputs", "expected_output"}]}; expected_output can be null.
+        2. Start a root span "experiment" with these attributes: gen_ai.operation.name = "experiment", name = a label for the version under test (take it as an argument), dataset_name = $dataset, n_cases = the number of cases (integer).
+        3. For each case, start a direct child span "case" with case_name, inputs and expected_output. Ask the agent `inputs`, with that span active so the agent's own spans nest under it.
+        4. If the agent fails, set the case span's status to error with the message, and go on with the next case.
+        5. Otherwise decide whether the answer passes, and set output (the answer) and assertions, a JSON string: {"right answer": {"value": true, "reason": "why"}}.
+        6. On the root span set assertion_pass_rate: passed divided by the cases that got an answer, from 0 to 1. Leave it out when none did.
+        7. Export over OTLP/HTTP to $traces with the header "x-api-key: <key>". Flush before the script exits, and print how many passed.
+
+        expected_output often describes a right answer instead of quoting one, so do not compare for equality. Look at the cases, then ask me how an answer should be checked.
+      |]
 
 
 datasetDetail_ :: DatasetDetail -> Html ()
 datasetDetail_ d = page_ do
+  highlightJs_
   heading_ d.name (maybe (bool "No cases saved here. Listed from the experiments that name it." "No cases saved here, and no experiments in the last 30 days." $ null d.runs) (const $ countNoun (length d.cases) "case") d.saved) $ when (isJust d.saved) do
     a_ [class_ "btn btn-sm", href_ $ (urls.traces d.pid).llmDatasetExportGetH d.name, download_ $ d.name <> ".json"] $ faSprite_ "download" "regular" "h-3.5 w-3.5" >> "Download JSON"
     button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmDatasetDelete d.name, hxConfirm_ $ "Delete “" <> d.name <> "” and its " <> countNoun (length d.cases) "case" <> "? Its experiments stay listed.", hxSwap_ "none"] "Delete dataset"
-  when (isJust d.saved)
-    $ disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Run it against your agent"
-    $ snippet_
-    $ unlines
-      [ "import json, os, httpx"
-      , "from opentelemetry import trace  # set up to export to Monoscope"
-      , ""
-      , "r = httpx.get(\"" <> d.host <> "api/v1/llm_datasets/" <> toUriStr d.name <> "\", headers={\"Authorization\": f\"Bearer {os.environ['MONOSCOPE_API_KEY']}\"})"
-      , "cases, passed = r.raise_for_status().json()[\"cases\"], 0"
-      , "tracer = trace.get_tracer(\"experiments\")"
-      , "with tracer.start_as_current_span(\"experiment\") as run:"
-      , "    run.set_attributes({\"gen_ai.operation.name\": \"experiment\", \"name\": \"prompt v2\", \"dataset_name\": " <> decodeUtf8 (AE.encode d.name) <> ", \"n_cases\": len(cases)})"
-      , "    for case in cases:"
-      , "        with tracer.start_as_current_span(\"case\") as span:"
-      , "            span.set_attributes({\"case_name\": case[\"name\"], \"inputs\": case[\"inputs\"], \"expected_output\": case[\"expected_output\"] or \"\"})"
-      , "            output = my_agent(case[\"inputs\"])  # returns its answer as text"
-      , "            ok = output == case[\"expected_output\"]  # or any check of your own"
-      , "            passed += ok"
-      , "            span.set_attributes({\"output\": output, \"assertions\": json.dumps({\"exact match\": {\"value\": ok}})})"
-      , "    run.set_attribute(\"assertion_pass_rate\", passed / len(cases))"
-      ]
+  when (isJust d.saved && not (null d.cases))
+    $ disclosure_ [class_ "group/run rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" (div_ [class_ "flex min-w-0 flex-col"] $ "Test your agent" >> span_ [class_ "text-xs font-normal text-textWeak"] (toHtml purpose))
+    $ div_ [class_ "mt-3"] do
+      segmented_ "flex w-max max-w-full gap-0.5 rounded-lg bg-fillWeak p-0.5 text-xs" "Language" "run-with" "run-" [(lang, label) | (lang, _, label, _, _) <- runSnippets d]
+      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (bool lang "plaintext" $ lang == "other") setup code
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
       Table
-        { columns = Evals.experimentColumns False
-        , rows = V.fromList d.runs
+        { columns = Evals.experimentColumns $ Just \r -> join $ M.lookup r.spanId changes
+        , rows = V.fromList $ take shownRuns d.runs
         , features = def{rowLink = Just \r -> (urls.traces d.pid).llmExperimentGetH r.spanId Nothing Nothing Nothing (Just "30D")}
         , config = def{renderAsTable = True}
         }
-  when (isJust d.saved || not (null d.runs)) $ newItem_ (null d.cases) "Add case" $ caseForm_ d.pid $ AddTo d.name
-  when (isJust d.saved) $ section_ [class_ "flex flex-col gap-2"] do
+  when (isJust d.saved || not (null d.runs)) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Cases"
-    toHtml Table{columns = caseColumns, rows = V.fromList d.cases, features = def{rowAttrs = Just $ const [class_ "group/row align-top"]}, config = def{renderAsTable = True}}
+    newItem_ (null d.cases) "Add case" $ caseForm_ d.pid $ AddTo d.name
+    when (isJust d.saved) $ toHtml Table{columns = caseColumns, rows = V.fromList d.cases, features = def{rowAttrs = Just $ const [class_ "group/row align-top"]}, config = def{renderAsTable = True}}
   where
+    changes = M.fromList $ zip (map (.spanId) d.runs) (Evals.passChanges d.runs)
+    purpose = "Ask it " <> bool "these " "this " (length d.cases == 1) <> countNoun (length d.cases) "question" <> " before you ship a change, " <> bool "and compare the answers with your last run." "and see which it gets right." (null d.runs)
     caseColumns =
       [ col "Input" (clamp_ . (.input)) & withAttrs [class_ "min-w-48"]
       , col "Expected answer" (maybe dash_ clamp_ . (.expected)) & withAttrs [class_ "min-w-48"]
@@ -546,10 +657,11 @@ instance ToHtml PromptDetail where
 
 promptDetail_ :: PromptDetail -> Html ()
 promptDetail_ d = page_ do
+  highlightJs_
   heading_ d.prompt.name ("v" <> show d.prompt.live <> " live · " <> countNoun (length d.versions) "version")
     $ button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmPromptDelete d.prompt.name, hxConfirm_ $ "Delete “" <> d.prompt.name <> "” and every version? Applications fetching it will get an error.", hxSwap_ "none"] "Delete prompt"
   disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Use it in your code"
-    $ snippet_
+    $ snippet_ "python" "Python"
     $ unlines
       [ "import os, httpx"
       , ""

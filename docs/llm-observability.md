@@ -181,7 +181,8 @@ page reads the window's newest 5,000 events.
 ### Experiments
 A run is one span with `gen_ai.operation.name = experiment` and a child span per case carrying
 `case_name`, `inputs`, `expected_output`, `output` and the `assertions`, `scores` and `labels` maps:
-the shape evaluation SDKs export, and what the snippet on a dataset page sends. The detail page compares a run with the previous
+the shape evaluation SDKs export, and what the scripts on a dataset page send (Python, TypeScript, or a prompt that has a coding
+assistant write one in any other language). The detail page compares a run with the previous
 one of its dataset, or any other you pick, with regressions first. Only pass/fail results and crashes
 decide whether a case regressed; a number shows its difference, since higher is not always better.
 Crashed cases are counted separately because SDKs leave them out of the pass rate.

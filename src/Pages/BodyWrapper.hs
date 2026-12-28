@@ -1,4 +1,4 @@
-module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, dashboardSectionTags, dashboardSection, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
+module Pages.BodyWrapper (bodyWrapper, Dep (..), loadDeps, highlightJs_, frontendBuild, BWConfig (..), llmCallsUrl, apiCatalogUrl, stepUrl, PageCtx (..), NavigationResponse (..), navigationResponse, mkPageCtx, mkProjectPageCtx, mkAIPageCtx, settingsContentTarget, navTabAttrs, dashboardSectionTags, dashboardSection, checkFreeTierStatus, externalHeadScripts_, navSearchGetH, AiComposerMode (..), openAiComposerAttr_) where
 
 import Data.Aeson qualified as AE
 import Data.CaseInsensitive qualified as CI
@@ -295,6 +295,28 @@ depAssets = \case
 -- | A JS promise that settles once the DOM is parsed and every dep has loaded; each dep loads once.
 loadDeps :: [Dep] -> Text
 loadDeps ds = "window.loadDeps(" <> T.intercalate ", " ["'" <> show d <> "'" | d <- ds] <> ")"
+
+
+-- | Highlights the page's code snippets in the reader's theme, including ones swapped in later.
+highlightJs_ :: Monad m => HtmlT m ()
+highlightJs_ = do
+  link_ [rel_ "stylesheet", href_ (assetUrl "/public/assets/deps/highlightjs/atom-one-light.min.css"), id_ "hljs-light"]
+  link_ [rel_ "stylesheet", href_ (assetUrl "/public/assets/deps/highlightjs/atom-one-dark.min.css"), id_ "hljs-dark"]
+  script_
+    $ loadDeps [HighlightJs]
+    <> """
+       .then(() => {
+         const theme = () => { const dark = document.body.dataset.theme === 'dark'; for (const [id, off] of [['hljs-light', dark], ['hljs-dark', !dark]]) { const el = document.getElementById(id); if (el) el.disabled = off; } };
+         const highlight = root => document.getElementById('hljs-light') && root.querySelectorAll('code:not(.hljs)').forEach(el => hljs.highlightElement(el));
+         theme();
+         highlight(document);
+         // Once per document; the theme toggle, cookie restore and OS preference all write body's data-theme.
+         if (window.__hljsHooked) return;
+         window.__hljsHooked = true;
+         new MutationObserver(theme).observe(document.body, { attributeFilter: ['data-theme'] });
+         document.addEventListener('htmx:after:swap', e => highlight(e.target));
+       });
+       """
 
 
 -- TODO: Rename to pageCtx
