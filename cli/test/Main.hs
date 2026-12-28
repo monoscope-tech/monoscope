@@ -14,6 +14,7 @@ import CLI.Dashboard qualified as Dash
 import CLI.Experiment (Agent (..), Check (..), ExperimentOpts (..), runExperiment)
 import CLI.LogView
 import CLI.UI (drawList)
+import Control.Concurrent (threadDelay)
 import Data.Aeson qualified as AE
 import Data.Aeson.QQ.Simple (aesonQQ)
 import Data.ByteString qualified as BS
@@ -31,9 +32,10 @@ import Network.Wai qualified as Wai
 import Network.Wai.Handler.Warp (testWithApplication)
 import OpenTelemetry.Exporter.OTLP.Span qualified as OTLP
 import Relude
+import System.Directory (listDirectory)
 import System.Environment (setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
-import System.Process (readProcessWithExitCode)
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
 
@@ -86,8 +88,10 @@ main = hspec do
         run asking{agent = Program "true" []}
         length <$> sent "/api/v1/llm_datasets/judge" `shouldReturn` 0
         -- timedOutAgent_leftItsChildrenRunning: only the shell was stopped, and what it started went on.
-        run asking{agent = Program "sh" ["-c", "sleep 47.31; echo late"], check = Unchecked, timeoutSeconds = 1}
-        readProcessWithExitCode "pgrep" ["-f", "sleep 47.31"] "" >>= (`shouldBe` ExitFailure 1) . (\(code, _, _) -> code)
+        withSystemTempDirectory "agent" \dir -> do
+          run asking{agent = Program "sh" ["-c", "sh -c 'sleep 3; touch " <> dir <> "/late'; echo late"], check = Unchecked, timeoutSeconds = 1}
+          threadDelay 3_000_000
+          listDirectory dir `shouldReturn` []
         -- failedExport_lostTheRun: the run's own span goes last, and a failure before it hid every case.
         writeIORef requests []
         run asking{agent = Program "echo" ["reject-this"], check = Unchecked} `shouldThrow` (== ExitFailure 1)

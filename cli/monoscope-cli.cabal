@@ -151,14 +151,15 @@ test-suite cli-tests
     , base
     , brick
     , bytestring
+    , directory
     , effectful
     , hs-opentelemetry-exporter-otlp
     , hspec
     , http-types
     , monoscope-cli
     , monoscope-shared
-    , process
     , relude  >=1.2.0.0
+    , temporary
     , text
     , utf8-string
     , vector
