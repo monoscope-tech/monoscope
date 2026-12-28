@@ -551,7 +551,9 @@ spec = around withTestResources do
       -- datasetRow_crashesDoNotCompare: the rate leaves crashed cases out, so fixing a crash read as a drop.
       renderT datasets `shouldSatisfy` not . T.isInfixOf " pts"
       run "e8" "c8" "other" (addUTCTime (-54) now) "0.5" [("steady", "41", exact "false", recall "1")]
-      renderT <$> call tr (LLMLibrary.datasetGetH pid "refunds") >>= (`shouldContainAll` ["No cases saved here", "run e1", "run e2"])
+      renderT <$> call tr (LLMLibrary.datasetGetH pid "refunds") >>= (`shouldContainAll` ["No cases saved here", "run e1", "run e2", "Change"])
+      -- datasetPage_showsWhatChanged: "did my change help?" took arithmetic between two rows.
+      renderT <$> call tr (LLMLibrary.datasetGetH pid "other") >>= (`shouldContainAll` ["−50 pts"])
       renderT <$> call tr (LLMLibrary.datasetGetH pid "nobody") >>= (`shouldContainAll` ["no experiments in the last 30 days"])
       -- datasetRow_failedRun_saysError: a run that broke before any case showed only a dash. One naming a blank dataset is no dataset.
       forM_ ([("e6", "c6", "broken"), ("e7", "c7", "")] :: [(Text, Text, Text)]) \(trId, root, dataset) ->
@@ -599,7 +601,9 @@ spec = around withTestResources do
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
       map (.name) detail.runs `shouldBe` ["run of refunds"]
-      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds"]
+      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds", "Test your agent", "Python", "TypeScript", "Other language", "/v1/traces"]
+      -- runSnippet_exactMatch_failedRightAnswers: expected answers describe a right one, so equality failed nearly every case.
+      renderT page `shouldSatisfy` not . T.isInfixOf "== case["
       -- saveCase_fullDataset_stillCorrectsAnAnswer: a full dataset refused every save, corrections included.
       runQueryEffect tr $ forM_ ([3 .. Library.maxCases] :: [Int64]) \n -> void $ Library.saveCase pid "refunds" ("filler " <> show n) Nothing Nothing
       save "refunds" "One too many" "" >>= (`shouldBe` Just LLMLibrary.DatasetFull) . leftToMaybe

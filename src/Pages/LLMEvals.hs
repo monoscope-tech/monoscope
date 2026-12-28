@@ -34,6 +34,8 @@ module Pages.LLMEvals (
   experimentTraces,
   unsure,
   experimentColumns,
+  passChanges,
+  change_,
   changeOf,
   experimentGetH,
   ExperimentGet (..),
@@ -310,7 +312,7 @@ scorePill_ s = span_ (class_ "inline-flex min-w-0" : [term "data-tippy-content" 
 digest_ :: Digest -> Html ()
 digest_ = \case
   PassRate r -> div_ [class_ "flex items-center gap-2"] do
-    div_ [class_ "h-1.5 flex-1 overflow-hidden rounded-full bg-fillWeak"] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> pctText r] ""
+    div_ [class_ "h-1.5 flex-1 overflow-hidden rounded-full bg-fillWeak max-sm:hidden"] $ div_ [class_ "h-full rounded-full bg-fillNeutral-strong", style_ $ "width:" <> pctText r] ""
     span_ [class_ "w-[4.5rem] whitespace-nowrap text-right text-textWeak"] $ strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml $ pctText r) >> " pass"
   Average x -> span_ [class_ "text-textWeak"] $ "avg " >> strong_ [class_ "font-medium tabular-nums text-textStrong"] (toHtml $ formatScore x)
   Labels ls -> div_ [class_ "flex flex-wrap gap-1"] do
@@ -760,9 +762,9 @@ runBadge_ r
   | otherwise = when r.failed $ tonePill_ ErrorBadge "Error"
 
 
--- | With the dataset column, or without it on the dataset's own page.
-experimentColumns :: Bool -> [Column Experiment]
-experimentColumns withDataset =
+-- | With each run's dataset or, on a dataset's own page, how it changed from the run before.
+experimentColumns :: Maybe (Experiment -> Maybe Int) -> [Column Experiment]
+experimentColumns change =
   [ col
       "Experiment"
       ( \r -> div_ [class_ "flex min-w-0 flex-col"] do
@@ -771,10 +773,36 @@ experimentColumns withDataset =
       )
       & fillCol
   ]
-    <> [col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 whitespace-nowrap max-md:hidden"] | withDataset]
-    <> [ col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "min-w-44"]
-       , col "Cases" (maybe dash_ (number_ . prettyPrintCount . round) . (.cases)) & withAttrs [class_ "w-16 text-right"]
+    <> [col "Dataset" (maybe dash_ (span_ [class_ "block truncate text-textWeak"] . toHtml) . (.dataset)) & withAttrs [class_ "w-48 whitespace-nowrap max-md:hidden"] | isNothing change]
+    <> [col "Passed" (maybe dash_ (digest_ . PassRate) . (.passRate)) & withAttrs [class_ "sm:min-w-44"]]
+    <> [col "Change" (change_ . ofRun) & withAttrs [class_ "w-24 whitespace-nowrap text-right"] | ofRun <- toList change]
+    <> [ col "Cases" (maybe dash_ (number_ . prettyPrintCount . round) . (.cases)) & withAttrs [class_ "w-16 text-right"]
        , col "Cost" (maybe dash_ (number_ . GenAI.formatUsd) . (.cost)) & withAttrs [class_ "w-20 text-right max-md:hidden"]
        , col "Time" (number_ . toText . getDurationNSMS . fromIntegral . (.duration)) & withAttrs [class_ "w-20 whitespace-nowrap text-right max-md:hidden"]
        , col "Started" (localTimeFmt_ "MMM dd, HH:mm" . (.started)) & withAttrs [class_ "w-32 whitespace-nowrap max-md:hidden"]
        ]
+
+
+-- | How far each run's pass rate moved from the run after it in the list, in points. SDKs leave crashed cases out
+-- of the rate, so a run with any does not compare.
+--
+-- >>> import Data.Time (UTCTime (UTCTime), fromGregorian)
+-- >>> let run r c = Experiment{spanId = "", traceId = "", started = UTCTime (fromGregorian 2026 1 1) 0, duration = 0, failed = False, name = "", task = Nothing, dataset = Nothing, cases = Nothing, passRate = r, cost = Nothing, crashed = c}
+-- >>> passChanges [run (Just 0.83) 0, run (Just 0.17) 0, run (Just 0.5) 1, run (Just 0.5) 0]
+-- [Just 66,Nothing,Nothing,Nothing]
+passChanges :: [Experiment] -> [Maybe Int]
+passChanges runs = zipWith moved runs (map Just (drop 1 runs) <> [Nothing])
+  where
+    moved :: Experiment -> Maybe Experiment -> Maybe Int
+    moved now beforeM = do
+      before <- beforeM
+      guard $ all (\(r :: Experiment) -> r.crashed == 0 && not r.failed) [now, before]
+      (\a b -> round $ 100 * (a - b)) <$> now.passRate <*> before.passRate
+
+
+change_ :: Maybe Int -> Html ()
+change_ = maybe dash_ \n ->
+  if
+    | n > 0 -> span_ [class_ "text-xs tabular-nums text-textSuccess"] $ toHtml $ "+" <> show @Text n <> " pts"
+    | n < 0 -> span_ [class_ "text-xs tabular-nums text-textError"] $ toHtml $ "−" <> show @Text (abs n) <> " pts"
+    | otherwise -> span_ [class_ "text-xs text-textWeak"] "No change"
