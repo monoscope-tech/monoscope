@@ -95,7 +95,7 @@ import Relude
 import System.Tracing (NotInstrumented)
 import Utils (toXXHash)
 import Web.Wire (FacetValue (..))
-import "cryptonite" Crypto.Hash (SHA256, hash)
+import "crypton" Crypto.Hash (SHA256, hash)
 
 
 -- $setup

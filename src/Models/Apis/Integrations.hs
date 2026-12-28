@@ -81,7 +81,6 @@ import Control.Lens ((.~), (^.))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types qualified as Aeson
 import Data.Base64.Types (extractBase64)
-import Data.ByteArray qualified as BA
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Effectful.Hasql qualified as Hasql
@@ -121,7 +120,8 @@ import System.Config (EnvConfig (..))
 import System.Types (DB, Refusal (..))
 import Text.Slugify (slugify)
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
-import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
+import "crypton" Crypto.Hash (Digest, SHA256, hash)
+import "ram" Data.ByteArray qualified as BA
 
 
 data SlackChannel = SlackChannel Text Text

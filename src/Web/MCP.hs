@@ -36,7 +36,7 @@ import Data.Aeson.QQ (aesonQQ)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Graph qualified as Graph
-import Data.HashMap.Strict.InsOrd qualified as IOH
+import Data.HashMap.Strict.InsOrd.Compat qualified as IOH
 import Data.Map.Strict qualified as Map
 import Data.OpenApi (OpenApi)
 import Data.OpenApi qualified as OA

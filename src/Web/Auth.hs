@@ -56,7 +56,6 @@ import Data.Aeson qualified as AE
 import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (ToJSON)
 import Data.Bits (shiftR, (.&.))
-import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
 import Data.Char (isAlphaNum)
@@ -121,7 +120,8 @@ import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Hash qualified as Crypto
+import "crypton" Crypto.Hash qualified as Crypto
+import "ram" Data.ByteArray qualified as BA
 
 
 type APItoolkitAuthContext = AuthHandler Request (Headers '[Header "Set-Cookie" SetCookie] Projects.Session)

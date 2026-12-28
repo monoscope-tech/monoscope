@@ -132,13 +132,13 @@ import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
-import Langchain.LLM.Core qualified as LLM
 import Models.Apis.Integrations qualified as Integrations
 import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import OpenAI.V1.Chat.Completions qualified as OpenAIV1
 import Pkg.AgentCatalog (ReviewApprover (..))
 import Pkg.AgentCatalog qualified as Catalog
+import Pkg.ChatMessage qualified as LLM
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Relude
 import System.Types (DB)

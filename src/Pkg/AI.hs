@@ -99,6 +99,7 @@ import Data.Effectful.UUID (UUIDEff, genUUID)
 import Data.Effectful.Wreq qualified as W
 import Data.HashMap.Strict qualified as HM
 import Data.List qualified as L
+import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
 import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime)
@@ -115,9 +116,6 @@ import Effectful.Timeout qualified as Timeout
 import Hasql.Interpolate qualified as HI
 import Hasql.Transaction qualified as Tx
 import Hasql.Transaction.Sessions qualified as TxS
-import Langchain.LLM.Core qualified as LLM
-import Langchain.Memory.Core (BaseMemory (..))
-import Langchain.Memory.TokenBufferMemory (TokenBufferMemory (..))
 import Models.Apis.Incidents qualified as Incidents
 import Models.Apis.Integrations qualified as Integrations
 import Models.Apis.Investigations (AgenticChatResult (..), ToolCallInfo (..), ToolResult (..))
@@ -142,6 +140,7 @@ import OpenAI.V1.Tool qualified as OAITool
 import OpenTelemetry.Attributes qualified as OA
 import Pkg.AgentCatalog (LocalOperation (..))
 import Pkg.AgentCatalog qualified as Catalog
+import Pkg.ChatMessage qualified as LLM
 import Pkg.Components.TimePicker (TimePicker (..), parseSince, parseTimeRange)
 import Pkg.Components.Widget qualified as Widget
 import Pkg.Decisions qualified as Decisions
@@ -675,7 +674,6 @@ data ToolLimits = ToolLimits
   , maxQueryResults :: Int
   , maxDisplayRows :: Int
   , maxBodyPreview :: Int
-  , maxTokenBuffer :: Int
   }
 
 
@@ -708,7 +706,6 @@ defaultLimits =
     , maxQueryResults = 100
     , maxDisplayRows = 20
     , maxBodyPreview = 100
-    , maxTokenBuffer = 8000
     }
 
 
@@ -1557,8 +1554,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
           (before, (query, result) : after) -> do
             hint <- queryHint alternatives step.toolCalls query result
             pure $ map snd before <> [hint] <> map snd after
-        history <- liftIO $ addMessagesToMemory config.limits.maxTokenBuffer step.history (message : zipWith mkToolResultMsg calls guided)
-        let loaded = mapMaybe requestedProjectTool calls
+        let history = NE.appendList step.history $ message : zipWith mkToolResultMsg calls guided
+            loaded = mapMaybe requestedProjectTool calls
             tools = fromMaybe V.empty step.request.tools
             newTools = foldl' (\defs tool -> if any ((== toolName tool) . toolName) defs then defs else V.snoc defs tool) tools loaded
         advance $ Investigations.ModelPending step{Investigations.history = history, Investigations.request = step.request{OpenAIV1.tools = Just newTools}, Investigations.iteration = step.iteration + 1, Investigations.toolCalls = step.toolCalls <> receipts}
@@ -1602,8 +1599,8 @@ runAgenticLoopRaw turn journal config apiKey checkpoint = do
         forM (nonEmpty authorized) $ \followups -> do
           void $ requireConfigAccess config
           let followupMessages = map (\followup -> LLM.Message LLM.User ("Slack reply from <@" <> followup.slackUserId <> "> at " <> followup.messageTs <> ":\n" <> followup.text) LLM.defaultMessageData) $ toList followups
-          history <- liftIO $ addMessagesToMemory config.limits.maxTokenBuffer step.history followupMessages
-          let next = Investigations.ModelPending step{Investigations.history = history, Investigations.iteration = step.iteration + 1}
+          let history = NE.appendList step.history followupMessages
+              next = Investigations.ModelPending step{Investigations.history = history, Investigations.iteration = step.iteration + 1}
           updated <- Investigations.commitProgress cursor journal next $ Just $ Investigations.FollowupsAccepted step.iteration followups
           pure (updated, next)
       _ -> pure Nothing
@@ -1674,13 +1671,6 @@ mkToolResultMsg tc result =
   where
     retained = (8192 - T.length truncated) `div` 2
     truncated = "\n[middle truncated: narrow the query or request the next page]\n"
-
-
-addMessagesToMemory :: Int -> LLM.ChatHistory -> [LLM.Message] -> IO LLM.ChatHistory
-addMessagesToMemory maxTokens history newMsgs = do
-  let allMsgs = maybe history (history <>) (nonEmpty newMsgs)
-  result <- messages TokenBufferMemory{maxTokens, tokenBufferMessages = allMsgs}
-  pure $ fromMaybe allMsgs (rightToMaybe result)
 
 
 callRoutineLLM :: (DB es, ELLM.LLM :> es, Time.Time :> es) => Config.EnvConfig -> Text -> Issues.RunContext -> Text -> Eff es (Either Text Text)

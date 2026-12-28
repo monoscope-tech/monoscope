@@ -34,8 +34,8 @@
     "@codemirror/view": "^6.44.3",
     "@lezer/highlight": "^1.2.5",
     "@lit-labs/virtualizer": "^2.1.1",
-    "@milkdown/crepe": "7.25.0",
-    "@milkdown/kit": "7.25.0",
+    "@milkdown/crepe": "7.28.0",
+    "@milkdown/kit": "7.28.0",
     "@napi-rs/canvas": "^1.2.1",
     "@rrweb/replay": "^2.4.0",
     "@rrweb/types": "^2.0.0-alpha.18",
@@ -68,7 +68,9 @@
     "vitest-canvas-mock": "^1.2.0"
   },
   "overrides": {
-    "micromark-extension-math": { "katex": "^0.19.1" },
+    "micromark-extension-math": {
+      "katex": "^0.19.1"
+    },
     "dompurify": "^3.5.0",
     "underscore": "^1.13.8"
   }

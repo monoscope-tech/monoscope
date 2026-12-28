@@ -258,7 +258,7 @@ jobs:
     needs: [gate, frontend, deps]
     if: needs.gate.outputs.skip_e2e != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     container: *hs-container
     services: *hs-services
     env: *hs-env

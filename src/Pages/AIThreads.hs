@@ -20,7 +20,6 @@ import Effectful.Concurrent.Async (concurrently)
 import Effectful.Error.Static (throwError)
 import Effectful.Reader.Static (ask)
 import Effectful.Time qualified as Time
-import Langchain.LLM.Core qualified as LLM
 import Lucid hiding (for_)
 import Lucid qualified
 import Lucid.Aria qualified as Aria
@@ -37,6 +36,7 @@ import Pages.Components (BadgeColor (..), EmptyStateCfg (..), EmptyStateSize (..
 import Pages.Issues qualified as IssuePage
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
+import Pkg.ChatMessage qualified as LLM
 import Pkg.Components.Table (Config (..), EmptyStateAction (..), Features (..), SearchMode (..), Table (..), ZeroState (ZeroState), col, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), encodeEnumSC)

@@ -219,7 +219,7 @@ tools and CLI commands too: `monoscope llm-datasets`, `monoscope llm-prompts`.
 
 Monoscope's own assistant is an agent: the copilot dock, issue analysis, Slack
 investigations, routines and the log-pattern judges all call `Data.Effectful.LLM`.
-- `runLLMReal` calls the OpenAI client directly (langchain-hs discards `usage`) and wraps each
+- `runLLMReal` calls the OpenAI client directly and wraps each
   call in a `chat {model}` span with the canonical attributes and real token usage.
 - The agent loop opens `invoke_agent monoscope-assistant` (with `gen_ai.conversation.id`)
   and an `execute_tool {name}` span per tool call.

@@ -20,7 +20,7 @@ import Pkg.Git qualified as Git
 import Relude
 import UnliftIO.Exception (tryAny)
 import UnliftIO.Timeout qualified as Timeout
-import "cryptonite" Crypto.Hash (Digest, SHA256, hashlazy)
+import "crypton" Crypto.Hash (Digest, SHA256, hashlazy)
 
 
 -- No Generic/FromJSON or exported fields: only an authorized completed DB read

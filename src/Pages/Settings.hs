@@ -72,7 +72,6 @@ module Pages.Settings (
 import Control.Lens ((.~), (?~), (^.))
 import Data.Aeson qualified as AE
 import Data.Aeson.Types (parseMaybe)
-import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.CaseInsensitive qualified as CI
@@ -91,6 +90,7 @@ import Effectful.Error.Static (throwError)
 import Hasql.Interpolate qualified as HI
 import System.Logging qualified as Log
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
+import "ram" Data.ByteArray qualified as BA
 
 import BackgroundJobs (errorTrendChartUrl, notifyPlanChange)
 import BackgroundJobs qualified as BJ

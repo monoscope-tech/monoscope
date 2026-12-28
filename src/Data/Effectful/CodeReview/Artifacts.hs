@@ -30,7 +30,7 @@ import System.Process.Typed (readProcessStdout_)
 import Text.Regex.TDFA qualified as TDFA
 import UnliftIO.Exception (bracket, bracketOnError, throwIO, tryAny)
 import UnliftIO.Timeout qualified as Timeout
-import "cryptonite" Crypto.Hash (Digest, SHA256, hash)
+import "crypton" Crypto.Hash (Digest, SHA256, hash)
 
 
 data ArtifactStore = ArtifactStore {usageDir :: FilePath, cacheDir :: FilePath}

@@ -32,7 +32,6 @@ import Database.PostgreSQL.Simple.Types (PGArray (..), Query (..))
 import Effectful.Dispatch.Dynamic (interpose)
 import Effectful.Time qualified as Time
 import Hasql.Interpolate qualified as HI
-import Langchain.LLM.Core qualified as Chat
 import Lucid qualified
 import Models.Apis.ErrorPatterns qualified as Errors
 import Models.Apis.Incidents qualified as I
@@ -61,6 +60,7 @@ import Pages.Settings qualified as Settings
 import Pages.Uptime qualified as Uptime
 import Pkg.AI qualified as AI
 import Pkg.AgentCatalog qualified as Catalog
+import Pkg.ChatMessage qualified as Chat
 import Pkg.Components.Widget qualified as Widget
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Mail qualified as Mail

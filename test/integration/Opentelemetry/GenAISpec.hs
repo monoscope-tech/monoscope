@@ -17,7 +17,6 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful.Dispatch.Dynamic (interpose)
-import Langchain.LLM.Core qualified as Chat
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -32,6 +31,7 @@ import Pages.LogExplorer.Log qualified as Log
 import Pages.LogExplorer.LogItem qualified as LogItem
 import Pages.Telemetry qualified as TelemetryPage
 import Pkg.AI qualified as AI
+import Pkg.ChatMessage qualified as Chat
 import Pkg.Components.Table (Features (pagination), Pagination (..), Table (..))
 import Pkg.Decisions qualified as Decisions
 import Pkg.DeriveUtils (AesonText (..))

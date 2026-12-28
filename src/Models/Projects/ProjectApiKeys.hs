@@ -31,7 +31,6 @@ where
 import Control.Exception (throwIO)
 import Control.Exception.Safe qualified as Safe
 import Data.Base64.Types qualified as B64T
-import Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.Cache qualified as Cache
 import Data.Char (isAlphaNum, isAscii)
@@ -69,9 +68,10 @@ import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
 import "base64" Data.ByteString.Base64 qualified as B64
-import "cryptonite" Crypto.Cipher.AES (AES256)
-import "cryptonite" Crypto.Cipher.Types qualified as Cipher
-import "cryptonite" Crypto.Error (eitherCryptoError, throwCryptoError)
+import "crypton" Crypto.Cipher.AES (AES256)
+import "crypton" Crypto.Cipher.Types qualified as Cipher
+import "crypton" Crypto.Error (eitherCryptoError, throwCryptoError)
+import "ram" Data.ByteArray qualified as BA
 
 
 type ProjectApiKeyId = UUIDId "project_api_key"

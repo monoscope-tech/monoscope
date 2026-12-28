@@ -35,13 +35,13 @@
 - cookie
 - safe-exceptions
 - annotated-exception
-- cryptonite
+- crypton
 - jose-jwt
 - crypton-connection
 - crypton-x509
 - crypton-x509-store
 - temporary
-- memory
+- ram
 - data-default
 - deriving-aeson
 - dotenv
@@ -147,7 +147,6 @@
 - ki-effectful
 - grapesy
 - http-semantics
-- langchain-hs
 - openai
 - minio-hs
 - conduit

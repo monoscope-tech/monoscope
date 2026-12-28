@@ -72,7 +72,6 @@ import Kafka.Metadata qualified as KM
 import Kafka.Producer (KafkaProducer)
 import Kafka.Types (Millis (..), TopicName (..))
 import Kafka.Types qualified as KT
-import Langchain.DocumentLoader.Core qualified
 import Log (LogLevel (..), Logger, runLogT)
 import Log qualified as LogLegacy
 import Lucid (Html)
@@ -4155,7 +4154,7 @@ data MergeConfig k = MergeConfig
 embedAndMerge :: forall k. (Ord k, PatternMergeDB.MergeKey k) => Projects.ProjectId -> Config.AuthContext -> MergeConfig k -> ATBackgroundCtx ()
 embedAndMerge pid ctx cfg =
   PatternMergeDB.getUnembeddedPatterns @k pid >>= \items -> unless (null items) do
-    let docs = map (\(k, txt) -> (k, Langchain.DocumentLoader.Core.Document (toLazy $ cfg.normalizeEmb txt) mempty)) items
+    let docs = map (second cfg.normalizeEmb) items
         save batch = do
           count <- PatternMergeDB.updatePatternEmbeddings batch
           Log.logInfo "Saved pattern embeddings" $ AE.object ["project_id" AE..= pid, "pattern_type" AE..= cfg.label, "saved" AE..= count]

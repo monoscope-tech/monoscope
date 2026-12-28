@@ -40,11 +40,11 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.Effectful.CodeReview.Policy qualified as Policy
 import Data.Map.Strict qualified as Map
 import Deriving.Aeson qualified as DAE
-import Langchain.LLM.Core qualified as LLM
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.ProjectMemory qualified as Memory
 import Network.HTTP.Types (renderStdMethod)
+import Pkg.ChatMessage qualified as LLM
 import Pkg.DeriveUtils (UUIDId, WrappedEnumSC (..), constructorName, encodeEnumSC)
 import Relude
 import Text.Casing (quietSnake)
@@ -60,7 +60,7 @@ import Web.Operations qualified as Operations
 -- >>> import Data.Map.Strict qualified as Map
 -- >>> import Data.UUID qualified as UUID
 -- >>> import Pkg.DeriveUtils (UUIDId (..))
--- >>> import Langchain.LLM.Core qualified as LLM
+-- >>> import Pkg.ChatMessage qualified as LLM
 -- >>> let call = LLM.ToolCall "legacy" "function" (LLM.ToolFunction "save_artifact" Map.empty)
 
 

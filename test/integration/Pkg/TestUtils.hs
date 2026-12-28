@@ -165,7 +165,7 @@ import Data.Aeson.KeyMap qualified as AEKM
 import Data.Aeson.QQ (aesonQQ)
 import Data.Aeson.Types (KeyValue (..))
 import Data.Base64.Types (extractBase64)
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
@@ -309,10 +309,10 @@ import Web.Auth qualified as Auth
 import Web.Cookie (SetCookie)
 import Web.I18n qualified as I18n
 import "base16-bytestring" Data.ByteString.Base16 qualified as B16
-import "cryptonite" Crypto.Error (throwCryptoError)
-import "cryptonite" Crypto.Hash (SHA256)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
-import "cryptonite" Crypto.PubKey.Ed25519 qualified as Ed25519
+import "crypton" Crypto.Error (throwCryptoError)
+import "crypton" Crypto.Hash (SHA256)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.PubKey.Ed25519 qualified as Ed25519
 
 
 migrationsDirr :: FilePath

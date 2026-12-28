@@ -14,7 +14,7 @@ import Control.Lens ((%~), (.~), (^.), _1)
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AEKey
 import Data.Aeson.KeyMap qualified as AEKM
-import Data.ByteArray qualified as BA
+import "ram" Data.ByteArray qualified as BA
 import Data.ByteString.Base16 qualified as B16
 import Data.Cache qualified as Cache
 import Data.Effectful.Hasql qualified as Hasql
@@ -82,8 +82,8 @@ import Utils (usageSettleTime)
 import Web.Auth qualified as Auth
 import Web.I18n qualified as I18n
 import Web.Links (CookieProtectedRoutes (..), urls)
-import "cryptonite" Crypto.Hash (SHA256)
-import "cryptonite" Crypto.MAC.HMAC qualified as HMAC
+import "crypton" Crypto.Hash (SHA256)
+import "crypton" Crypto.MAC.HMAC qualified as HMAC
 
 
 spec :: Spec
