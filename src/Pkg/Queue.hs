@@ -81,6 +81,7 @@ import Relude
 import Relude.Extra.Foldable1 (minimum1)
 import System.Config
 import System.IO.Unsafe (unsafePerformIO)
+import System.Logging (logWarn)
 import System.Tracing (MessagingOp (Process), MessagingSystem (..), NotInstrumented, SpanKind (Consumer), SpanStatus (..), addEvent, batchSpanAttrs, messagingAttrs, setStatus, withSpanKind)
 import System.Types (ATBackgroundCtx, ATBackgroundEffects, runBackground)
 import UnliftIO (throwIO)
@@ -785,13 +786,16 @@ watchStep progress@(position, committed) (low, end) prev = PartitionWatch{progre
 -- wait while it does not move. 'stallStep' cannot see that: a silent partition puts nothing in flight. The
 -- end offset is asked of the broker, since librdkafka's statistics only learn it from the fetches a silent partition stopped making.
 watchPartitions :: Int -> Text -> (K.TopicName -> K.PartitionId -> ConsumerEff (K.Offset, K.Offset)) -> ConsumerEff Void
-watchPartitions interval clientId bounds = flip fix mempty \next seen -> do
+watchPartitions interval clientId bounds = flip fix (0, mempty) \next (failures, seen) -> do
   threadDelay interval
+  let failed :: Show e => e -> ConsumerEff (Int, Map PartKey PartitionWatch)
+      failed e = (failures + 1, seen) <$ lookupFailed (failures + 1) (show e)
   -- A failed sample must not end the consumer it watches. 'handleAny' misses the Error effect, which throws asynchronously.
-  next =<< handleAny (failed seen) (either (failed seen . snd) pure =<< tryError @K.KafkaError (sample seen))
+  next =<< handleAny failed (either (failed . snd) (pure . (0,)) =<< tryError @K.KafkaError (sample seen))
   where
-    failed :: Show e => Map PartKey PartitionWatch -> e -> ConsumerEff (Map PartKey PartitionWatch)
-    failed seen e = seen <$ LogBase.logAttention "kafka.consumer.partition_watch_failed" (AE.object ["client_id" AE..= clientId, "error" AE..= show @Text e])
+    -- The monitor pages on partition_watch_failed, so a lone failure, as a shutdown causes, goes by another name.
+    lookupFailed :: Int -> Text -> ConsumerEff ()
+    lookupFailed n e = (if n `mod` failedSamples == 0 then LogBase.logAttention "kafka.consumer.partition_watch_failed" else logWarn "kafka.consumer.partition_watch_retry") $ AE.object ["client_id" AE..= clientId, "error" AE..= e, "failed_samples" AE..= n]
     offsetsOf tps = Map.fromList [((t.unTopicName, p), o) | K.TopicPartition t p (K.PartitionOffset o) <- tps]
     sample :: Map PartKey PartitionWatch -> ConsumerEff (Map PartKey PartitionWatch)
     sample seen = do
@@ -815,6 +819,11 @@ watchPartitions interval clientId bounds = flip fix mempty \next seen -> do
 -- | Samples a partition may sit still with records waiting: five minutes at production's one a minute.
 silentSamples :: Int
 silentSamples = 5
+
+
+-- | Lookups that must fail in a row before silent partitions count as unseen: three minutes at production's one a minute.
+failedSamples :: Int
+failedSamples = 3
 
 
 -- | The Kafka consumer loop (primary ingest + DLQ replay) over 'KE.KafkaConsumer'. Ki threads

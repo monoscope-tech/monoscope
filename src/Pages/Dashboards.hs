@@ -118,7 +118,7 @@ import Lucid.Hyperscript (__)
 import Models.Apis.Cohorts qualified as Cohorts
 import Models.Apis.Issues qualified as Issues
 import Models.Apis.LogQueries qualified as LogQueries
-import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, monitorFromInput, monitorToInput)
+import Models.Apis.MonitorDefinitions (MonitorInput (..), compileAlertSql, keepOwnEmails, monitorFromInput, monitorToInput)
 import Models.Apis.Monitors qualified as Monitors
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.DashboardTemplates (Editable, ReadOnly (..), askTemplates, create, detach, duplicate, editableIn, getDashboardTemplates, loadDashboardFromVM, templateList, updateSchema, updateTags, updateTitle, withCurrentTags)
@@ -1708,6 +1708,7 @@ widgetAlertUpsertH pid _widgetIdPath dashboardIdM form = act do
           first MonitorQueryInvalid
             $ fmap (\m -> m{Monitors.widgetId = Just targetWid, Monitors.dashboardId = dashboardIdM})
             $ monitorFromInput pid now queryMonitorId existingMonitor
+            $ keepOwnEmails existingMonitor
             $ let (checkIntervalMins, timeWindowMins, notifyAfterMins, stopAfterCount) = Alerts.scheduleOf form
                in MonitorInput
                     { unit = unitM
