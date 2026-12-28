@@ -384,16 +384,16 @@ authorizePostH form = do
         Just "all" -> pure $ Just AllProjects
         choice -> pure $ CloudProject <$> mfilter (\pid -> any ((== pid) . (.id)) sess.persistentSession.projects.getProjects) (Projects.projectIdFromText =<< choice)
       issued <- forM target \t -> do
-        let (kind :: Text, projectId, relayUrl, relayKey) = case t of
-              CloudProject pid -> ("project", Just pid, Nothing, Nothing)
-              AllProjects -> ("all_projects", Nothing, Nothing, Nothing)
-              Relay origin key -> ("relay", Nothing, Just origin, Just key)
+        let (kind :: Text, projectId, allProjects, relayUrl, relayKey) = case t of
+              CloudProject pid -> ("project", Just pid, False, Nothing, Nothing)
+              AllProjects -> ("all_projects", Nothing, True, Nothing, Nothing)
+              Relay origin key -> ("relay", Nothing, False, Just origin, Just key)
         sessId <- Projects.newSession (basicCredential cfg) sess.user.id
         code <- newToken "msc_"
         grantId <- genUUID
         EHasql.interpExecute_
           [HI.sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, all_projects, relay_url, relay_key, redirect_uri, code_challenge, code_hash, code_expires_at)
-                   VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{projectId}, #{kind == "all_projects"}, #{relayUrl}, #{relayKey}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
+                   VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{projectId}, #{allProjects}, #{relayUrl}, #{relayKey}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
         Metrics.bump Metrics.mcpOAuthGrants [("kind", OA.toAttribute kind)]
         pure code
       back $ maybe (errorParams AccessDenied) (one . ("code",)) issued

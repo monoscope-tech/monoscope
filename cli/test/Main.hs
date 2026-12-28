@@ -70,7 +70,7 @@ main = hspec do
               _ -> (status200, "")
       testWithApplication (pure app) \port -> do
         let host = "http://127.0.0.1:" <> show port
-            cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing}
+            cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing, logins = []}
             asking = ExperimentOpts{dataset = "a b", name = "v2", agent = Endpoint $ host <> "/chat", check = ByModel, failUnder = Nothing, timeoutSeconds = 10}
             run o = runEff $ runHTTPWreq $ runEnvironment $ runIngestionStatic "k" $ runExperiment cfg o OutputJSON
             sent path = reverse . filter (\(p, _, _) -> p == path) <$> readIORef requests
