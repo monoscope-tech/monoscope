@@ -13,6 +13,8 @@ module Web.Wire (
   Paged (..),
   ProjectInfo (..),
   IngestionKey (..),
+  AnswerToJudge (..),
+  AnswerVerdict (..),
 ) where
 
 import Data.Aeson qualified as AE
@@ -55,6 +57,8 @@ data ProblemCode
   | PQueryFailed
   | PSessionExpired
   | PAccountDeactivated
+  | PAiAllowanceSpent
+  | PModelUnavailable
   deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
   deriving (AE.FromJSON, AE.ToJSON, ToSchema) via WrappedEnumSC 'Nothing "P" ProblemCode
 
@@ -82,6 +86,20 @@ newtype IngestionKey = IngestionKey {key :: Text}
   deriving stock (Generic)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
   deriving (ToSchema) via CamelSchema IngestionKey
+
+
+-- | One of a dataset's answers, for a model to check.
+data AnswerToJudge = AnswerToJudge {question :: Text, answer :: Text, expected :: Text}
+  deriving stock (Generic)
+  deriving (AE.FromJSON, AE.ToJSON) via DAES.Snake AnswerToJudge
+  deriving (ToSchema) via SnakeSchema AnswerToJudge
+
+
+-- | 'passed' is missing when the model could not tell; 'likelihood' is its probability that the answer is right.
+data AnswerVerdict = AnswerVerdict {passed :: Maybe Bool, likelihood :: Double}
+  deriving stock (Eq, Generic, Show)
+  deriving (AE.FromJSON, AE.ToJSON) via DAES.Snake AnswerVerdict
+  deriving (ToSchema) via SnakeSchema AnswerVerdict
 
 
 -- | Envelope every paginated @/api/v1@ listing returns.

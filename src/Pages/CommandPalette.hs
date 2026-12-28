@@ -134,7 +134,8 @@ paletteShell_ pid = do
             , hxVals_ "js:{query: document.getElementById('cmd-palette-input').value, allowActions: true, path: location.pathname + location.search, title: document.title}"
             , hxTarget_ "#ai-dock"
             , hxSwap_ "outerMorph"
-            , [__|on htmx:after:request set #ai-dock-open.checked to true then if #ai-dock-input exists call #ai-dock-input.focus() end|]
+            , -- After the swap: asked before the dock's first load, the request ends with no dock to open yet.
+              [__|on htmx:after:swap set #ai-dock-open.checked to true then if #ai-dock-input exists call #ai-dock-input.focus() end|]
             ]
             do
               faSprite_ "sparkles" "regular" "w-3.5 h-3.5 shrink-0 text-iconBrand"

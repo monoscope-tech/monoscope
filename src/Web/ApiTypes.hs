@@ -110,7 +110,8 @@ import Pages.Charts.Types qualified as Charts
 import Pkg.Components.Widget qualified as Widget
 import Pkg.DeriveUtils (CamelSchema (..), JsonValueSchema (..), SnakeJSON (..), SnakeSchema (..), WrappedEnumSC (..))
 import Relude
-import Servant (Accept, FromHttpApiData, MimeUnrender (..), NoContent, ServerError (..), ToHttpApiData (..), WithStatus, err400, err401, err403, err404)
+import Servant (Accept, FromHttpApiData, MimeUnrender (..), NoContent, ServerError (..), ToHttpApiData (..), WithStatus, err400, err401, err403, err404, err503)
+import Servant.Server (err429)
 import System.Types (Mime)
 import Web.Wire (ApiProblem (..), ApiProblemBody (..), Paged (..), ProblemCode (..))
 
@@ -163,6 +164,8 @@ data ApiError
   | InvalidRequest Text
   | DemoReadOnly
   | InsufficientRole
+  | AIAllowanceSpent
+  | ModelUnavailable
   deriving stock (Eq, Show)
 
 
@@ -194,6 +197,8 @@ refusal e = problem status ApiProblem{code = c, message = msg, field = fieldM, s
       ProjectInactive -> (err403, PProjectInactive, "Project is deactivated or deleted", Nothing)
       InvalidRequest m -> (err400, PInvalidRequest, m, Nothing)
       DemoReadOnly -> (err401, PAuthenticationRequired, "The demo project is read-only without credentials", Nothing)
+      AIAllowanceSpent -> (err429, PAiAllowanceSpent, "This project's AI allowance is used up for now; try again tomorrow", Nothing)
+      ModelUnavailable -> (err503, PModelUnavailable, "The model that judges answers is not available; try again later", Nothing)
       InsufficientRole -> (err403, PUnauthorized, "Your role on this project does not allow this", Nothing)
     resource = \case
       RMonitor -> "Monitor"

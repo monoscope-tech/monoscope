@@ -59,7 +59,8 @@ test('Explorer stays highlighted through tab navigation and browser history', as
 test('command palette asks the assistant by default and keeps logs one step down', async ({ page }) => {
   let posted = '';
   await page.route('**/ai/dock', async (route) => {
-    if (route.request().method() !== 'POST') return route.continue();
+    // The dock's own first load comes last: asked before it, the palette used to leave the dock shut.
+    if (route.request().method() !== 'POST') return void setTimeout(() => route.continue().catch(() => {}), 4000);
     posted = route.request().postData() ?? '';
     await route.fulfill({ contentType: 'text/html', body: '<div id="ai-dock"><input type="checkbox" id="ai-dock-open" hx-morph-skip></div>' });
   });
@@ -198,6 +199,24 @@ test('browser back from RUM dashboard to Home never opens an empty details drawe
   await page.waitForLoadState('networkidle');
   await expect(page.locator('#details-open')).not.toBeChecked();
   await expect(page.locator('#global-data-drawer')).not.toBeChecked();
+});
+
+// Regression: Explorer's docked details panel survived the morph, leaving a screen-high blank below every page opened from it.
+test('pages opened from Explorer end where their content does, and Explorer keeps its docked panel', async ({ page }) => {
+  const panel = page.locator('#log_details_container');
+  const open = (path: string) => page.locator(`#main-sidenav a.main-nav-link[href^="${project}/${path}"]`).first().click();
+  for (const mode of ['inline', 'drawer']) {
+    await page.goto(project + '/log_explorer');
+    await page.evaluate((m) => localStorage.setItem('log_details_mode', m), mode);
+    for (const path of ['llm', 'issues']) {
+      await open(path);
+      await expect(page).toHaveURL(new RegExp(`/${path}`));
+      await expect(panel).toHaveCSS('position', 'fixed');
+      await open('log_explorer');
+      await expect(page).toHaveURL(/\/log_explorer/);
+      await expect(panel).toHaveCSS('position', mode === 'drawer' ? 'fixed' : 'relative');
+    }
+  }
 });
 
 // Regression: links with a flyout lost their htmx attributes, so ten sections reloaded the whole

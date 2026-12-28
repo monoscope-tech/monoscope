@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               monoscope-cli
-version:            0.6.33
+version:            0.6.34
 license:            AGPL-3.0-only
 license-file:       ../LICENSE
 author:             Monoscope
@@ -79,6 +79,7 @@ library
     CLI.Config
     CLI.Core
     CLI.Dashboard
+    CLI.Experiment
     CLI.LogView
     CLI.Main
     CLI.Resource
@@ -150,11 +151,18 @@ test-suite cli-tests
     , base
     , brick
     , bytestring
+    , directory
+    , effectful
     , hs-opentelemetry-exporter-otlp
     , hspec
+    , http-types
     , monoscope-cli
+    , monoscope-shared
     , relude  >=1.2.0.0
+    , temporary
     , text
     , utf8-string
     , vector
     , vty
+    , wai
+    , warp

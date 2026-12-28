@@ -17,6 +17,7 @@ import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Effectful.Dispatch.Dynamic (interpose)
+import Effectful.Error.Static (catchError)
 import Models.Apis.ErrorPatterns qualified as ErrorPatterns
 import Models.Apis.LLMLibrary qualified as Library
 import Models.Telemetry.Telemetry qualified as Telemetry
@@ -41,10 +42,12 @@ import Proto.Opentelemetry.Proto.Logs.V1.Logs qualified as PL
 import Proto.Opentelemetry.Proto.Logs.V1.Logs_Fields qualified as PLF
 import Proto.Opentelemetry.Proto.Trace.V1.Trace qualified as PT
 import Proto.Opentelemetry.Proto.Trace.V1.Trace_Fields qualified as PTF
+import Servant.Server (ServerError (..))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Timeout (timeout)
 import UnliftIO.Async (mapConcurrently)
 import Web.ApiHandlers qualified as Api
+import Web.Wire qualified as Wire
 import Web.ApiTypes qualified as ApiT
 
 
@@ -86,12 +89,12 @@ spec = around withTestResources do
       map (`path` genAI "ai.toolCall") [["tool", "name"], ["tool", "call", "id"]] `shouldBe` [Just "search_logs", Just "call-9"]
       -- Both conv-1 traces are one conversation; the lone OpenLLMetry call is only a call.
       let (from, to) = around' now
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       map (\c -> (c.key, c.llmCalls, c.toolCalls, c.title, map flag c.flags)) (toList table.rows) `shouldBe` [("conv-1", 2, 1, Just "Why is checkout slow?", [("Truncated", Just "A reply stopped at the output token limit.")])]
       -- "LLM calls" is the Explorer over the promoted gen_ai.operation.name column.
       let llmCalls aiOnly = def{Log.query = Just $ "attributes.gen_ai.operation.name " <> bool "== null" "!= null" aiOnly, Log.from = from, Log.to = to}
       forM_ ([(True, 5), (False, 0)] :: [(Bool, Int)]) \(aiOnly, n) -> call tr (Log.logExplorerDataH pid (llmCalls aiOnly)) >>= (`shouldBe` n) . V.length . (.logsData)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.TopicsBody topics))) <- call tr $ LLM.llmGetH pid (Just "topics") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.TopicsBody topics))) <- call tr $ LLM.llmGetH pid Nothing (Just "topics") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       map (\t -> (t.template, length t.conversations)) (toList topics.rows) `shouldBe` [("Why is checkout slow?", 1)]
       -- A plain-language signal: one judge call over the day's conversations, matches shown as pills and a facet.
       Right LLM.SignalCreated{} <- call tr $ LLM.llmSignalPostH pid (LLM.SignalForm Decisions.KindSignal "Slow checkout" "The user asks why checkout is slow.")
@@ -116,7 +119,7 @@ spec = around withTestResources do
       readIORef asked >>= (`shouldBe` 0) . length
       replicateM_ 2 $ runTestBg (addUTCTime 1200 now) tr $ judge $ LLM.evaluateSignals pid
       readIORef asked >>= (`shouldSatisfy` \ds -> length ds == 1 && all (\d -> "Why is checkout slow?" `T.isInfixOf` show d.state && any (("The user asks why checkout is slow." `T.isInfixOf`) . (.instructions)) d.questions) ds)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody flagged))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing (Just "Slow checkout") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody flagged))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing (Just "Slow checkout") Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       (map (.key) (toList flagged.rows), renderT flagged) `shouldSatisfy` \(ks, html) -> ks == ["conv-1"] && "Judged 90% likely" `T.isInfixOf` html
       -- The list says which eval it is filtered by, and opens an alert on it: a query that finds the result just given.
       renderT flagged `shouldContainAll` ["The user asks why checkout is slow.", "Create alert", "alert_title=Slow%20checkout"]
@@ -127,7 +130,7 @@ spec = around withTestResources do
       [(e.score.name, e.giver) | c <- toList flagged.rows, e <- c.flags, e.score.name == "Slow checkout"] `shouldBe` [("Slow checkout", Evals.Model Decisions.KindSignal)]
       -- The verdict reaches the conversation page too.
       renderT <$> call tr (LLM.conversationGetH pid "conv-1" from to Nothing) >>= (`shouldContainAll` ["Slow checkout", "Judged 90% likely"])
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- call tr $ LLM.llmGetH pid (Just "signals") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody evals))) <- call tr $ LLM.llmGetH pid Nothing (Just "signals") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       renderT evals `shouldContainAll` ["update-query"]
       -- Plain-language signals list their verdicts; every built-in rule is listed beside them.
       sort [(e.name, e.flagged, length e.results, isJust e.described) | e <- toList evals.rows] `shouldBe` sort (("Slow checkout", 1, 1, True) : [(LLM.ruleLabel r, fromEnum (r == LLM.Truncated), 1, False) | r <- universe])
@@ -200,7 +203,7 @@ spec = around withTestResources do
       event 4 "sess-b" "p2" [("event.name", "api_request"), ("model", "claude-sonnet-4-5"), ("input_tokens", "100"), ("output_tokens", "900"), ("cost_usd", "0.5")]
       ingestLogRecord tr apiKey ("ERROR", PL.SEVERITY_NUMBER_ERROR) "checkout failed" [("event.name", "api_error"), ("session.id", "sess-a")] (addUTCTime 5 now)
       let (from, to) = around' now
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       map (\c -> (c.key, c.title, c.llmCalls, c.tokens, c.cost)) (toList table.rows) `shouldBe` [("sess-b", Just "Write the tests", 1, 1000, Just 0.5), ("sess-a", Just "Fix the failing build", 1, 5030, Just 0.0021)]
       renderT <$> call tr (LLM.conversationGetH pid "sess-a" from to Nothing) >>= (`shouldContainAll` ["Fix the failing build", "$0.0021", "name=\"rating\""])
       -- The refreshing shell resends an unset picker as since=&from=&to=; that list read the app-wide
@@ -208,8 +211,47 @@ spec = around withTestResources do
       event (-7200) "sess-c" "p3" [("event.name", "user_prompt"), ("prompt", "Two hours ago")]
       event (-7199) "sess-c" "p3" [("event.name", "api_request"), ("model", "claude-sonnet-4-5"), ("input_tokens", "1"), ("output_tokens", "1"), ("cost_usd", "0.01")]
       setTestTime tr.trTestClock (addUTCTime 60 now)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody refreshed))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "") (Just "") (Just "") (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody refreshed))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "") (Just "") (Just "") (Just "1") Nothing
       sort (map (.key) (toList refreshed.rows)) `shouldBe` ["sess-a", "sess-b", "sess-c"]
+
+    it "holds a loaded range for its next filter, tab and Back, until a refresh or a rating" \tr -> do
+      pid <- createTestProject tr "LLM held range"
+      apiKey <- createTestAPIKey tr pid "held"
+      now <- Telemetry.roundUTCToMicros <$> getCurrentTime
+      setTestTime tr.trTestClock now
+      let (from, to) = around' now
+          chat trId conv = ingestSpanLinked tr apiKey trId ("d" <> trId) Nothing "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] now
+          open target view signal deferred currentUrl = call tr $ LLM.llmGetH pid target view Nothing Nothing signal Nothing Nothing Nothing Nothing from to Nothing deferred currentUrl
+          conversation = Just $ "https://monoscope.test/p/" <> pid.toText <> "/llm/conversations/conv-1"
+          keys = \case
+            DeferredBody (LLM.ConversationsBody t) -> Just $ sort $ map (.key) $ toList t.rows
+            _ -> Nothing
+          -- A filter or page click swaps the list, so it gets the list without the page around it.
+          click signal = open (Just "div#llmContainer") Nothing signal Nothing conversation >>= \case
+            LLM.LLMList body -> pure $ keys body
+            LLM.LLMPage{} -> fail "a list swap was sent the whole page"
+          visit deferred currentUrl = open Nothing Nothing Nothing deferred currentUrl >>= \case
+            LLM.LLMPage _ (PageCtx _ body) -> pure $ keys body
+            LLM.LLMList _ -> fail "a page visit was sent only the list"
+          rate rating = call tr (Evals.conversationRatePostH pid Evals.RatingForm{conversation = Just "conv-1", trace = "", rating, comment = Nothing}) >>= (`shouldSatisfy` isRight)
+      chat "e1" "conv-1"
+      -- heldWindow_toolCallWithNul_isStillHeld: jsonb refuses a NUL, and a tool call's arguments can carry one.
+      ingestSpanLinked tr apiKey "e3" "de3" Nothing "execute_tool sh" [("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", "sh"), ("gen_ai.conversation.id", "conv-3"), ("gen_ai.tool.call.arguments", "{\"command\":\"printf 'a\\u0000b'\"}")] now
+      rate "bad"
+      visit (Just "1") Nothing `shouldReturn` Just ["conv-1", "conv-3"]
+      chat "e2" "conv-2"
+      click Nothing `shouldReturn` Just ["conv-1", "conv-3"]
+      -- The rating comes back out of what is held, on the filter and on another tab.
+      click (Just "Rated bad") `shouldReturn` Just ["conv-1"]
+      open Nothing (Just "evals") Nothing Nothing conversation >>= \case
+        LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.EvalsBody t))) -> [r.flagged | r <- toList t.rows, r.name == "User rating"] `shouldBe` [1]
+        _ -> fail "Evals did not open from what is held"
+      visit Nothing conversation `shouldReturn` Just ["conv-1", "conv-3"]
+      visit Nothing Nothing `shouldReturn` Nothing
+      visit (Just "1") Nothing `shouldReturn` Just ["conv-1", "conv-2", "conv-3"]
+      setTestTime tr.trTestClock (addUTCTime 1 now)
+      rate "good"
+      visit Nothing conversation `shouldReturn` Nothing
 
     it "lists a trace spread over hours as one conversation, on both read paths" \tr -> do
       pid <- createTestProject tr "LLM hours"
@@ -219,7 +261,7 @@ spec = around withTestResources do
       let emit n ago name attrs = ingestSpanLinked tr apiKey "8c4e" ("c" <> show n) Nothing name attrs (addUTCTime (negate ago) now)
           chat n ago = emit n ago "chat gpt-4o" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", "conv-h"), ("gen_ai.usage.input_tokens", "10")]
           listed t = do
-            LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody tbl))) <- call t $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "24H") (Just "1") Nothing
+            LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody tbl))) <- call t $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "24H") (Just "1") Nothing
             pure [(c.key, c.llmCalls, c.toolCalls, length c.units) | c <- toList tbl.rows]
       chat (1 :: Int) 7200 >> chat 2 60
       -- A tool span in the same trace that does not repeat the conversation id is still its row.
@@ -236,7 +278,7 @@ spec = around withTestResources do
       piSpan (0 :: Int) "invoke_agent pi" [("gen_ai.operation.name", "invoke_agent"), ("gen_ai.agent.name", "pi")]
       chat 1 >> piSpan 2 "execute_tool submit_review" [("gen_ai.operation.name", "execute_tool"), ("gen_ai.tool.name", "submit_review"), ("gen_ai.tool.call.arguments", "{\"summary\":\"Retry budget\\noutlasts the deploy\"}")] >> chat 3
       let (from, to) = around' now
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       map (\c -> (c.key, c.llmCalls, c.toolCalls, c.tokens, c.cost)) (toList table.rows) `shouldBe` [("routine-run", 2, 1, 2130, Just 0.0246)]
       -- Pi sends each turn's delta, so the prompt is rarely captured: the run is named by its first tool call, not "pi run".
       map LLM.displayTitle (toList table.rows) `shouldBe` ["submit_review: Retry budget outlasts the deploy"]
@@ -252,7 +294,7 @@ spec = around withTestResources do
       let (from, to) = around' now
           chat n conv ago messages = ingestSpanLinked tr apiKey ("f" <> n) ("e" <> n) Nothing "chat gpt-4o" ([("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] <> messages) (addUTCTime (negate ago) now)
           exchange q a = [("gen_ai.input.messages", said "user" q), ("gen_ai.output.messages", said "assistant" a)]
-          view v = call tr $ LLM.llmGetH pid (Just v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+          view v = call tr $ LLM.llmGetH pid Nothing (Just v) Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
           judgeOf = \d -> pure $ answeringAll (if "GOOD" `T.isInfixOf` show d.state then 0.95 else if "UNCLEAR" `T.isInfixOf` show d.state then 0.5 else 0.05) d
           run = runTestBg now tr $ deciding judgeOf $ LLM.evaluateSignals pid
       chat "1" "conv-good" 1500 $ exchange "Refund order 12" "GOOD"
@@ -342,7 +384,7 @@ spec = around withTestResources do
           deleteJudge = dbExec tr [sql| DELETE FROM apis.llm_signals WHERE project_id = ? |] (Only pid)
           judgeAt at p before = runTestBg at tr $ deciding (\d -> answeringAll p d <$ before) $ LLM.evaluateSignals pid
           verdicts = do
-            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid (Just "evals") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+            LLM.LLMPage _ (PageCtx _ (DeferredBody body)) <- call tr $ LLM.llmGetH pid Nothing (Just "evals") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
             pure $ results body
       -- judge_fullFetchKeepsNewestConversation: the spans of an older, busy conversation filled the fetch.
       ingestSpanReq tr
@@ -353,7 +395,7 @@ spec = around withTestResources do
       judgeAt now 0.05 pass
       verdicts `shouldReturn` [(Just "conv-late", Evals.Failed)]
       -- judge_scoreAfterThePastRange: a range that ended before the verdict was given still flags the conversation.
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody past))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from (Just $ toText $ iso8601Show $ addUTCTime (-600) now) Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody past))) <- call tr $ LLM.llmGetH pid Nothing (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from (Just $ toText $ iso8601Show $ addUTCTime (-600) now) Nothing (Just "1") Nothing
       [c.key | c <- toList past.rows, e <- c.flags, e.giver == Evals.Model Decisions.KindJudge] `shouldBe` ["conv-late"]
       -- judge_recreatedVerdictReplacesOld: rewording a judge is a delete and a create under the same name.
       deleteJudge >> newJudge
@@ -423,7 +465,7 @@ spec = around withTestResources do
       now <- getCurrentTime
       let (from, to) = around' now
           page n size search = do
-            LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody t))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing n size search from to Nothing (Just "1") Nothing
+            LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody t))) <- call tr $ LLM.llmGetH pid Nothing Nothing Nothing Nothing Nothing Nothing n size search from to Nothing (Just "1") Nothing
             pure (map (.key) (toList t.rows), (\p -> (p.currentPage, p.totalCount)) <$> t.features.pagination)
       forM_ ([1 .. 5] :: [Int]) \i -> do
         let conv = "conv-" <> show i
@@ -447,13 +489,14 @@ spec = around withTestResources do
           -- As pydantic-evals sends it: the event's name only in event_name, linked to the judged span by context.
           evaluate trByte spanBytes name attrs = ingestLogRecordWith ((PLF.eventName .~ "gen_ai.evaluation.result") . (PLF.traceId .~ (BS.replicate 15 0 <> one trByte)) . (PLF.spanId .~ spanBytes)) tr apiKey ("INFO", PL.SEVERITY_NUMBER_INFO) "evaluation" (("gen_ai.evaluation.name", name) : attrs) (ago 30)
           span1 = BS.replicate 7 0 <> one 0xb1
-          page view signal = call tr $ LLM.llmGetH pid (Just view) Nothing Nothing signal Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+          page view signal = call tr $ LLM.llmGetH pid Nothing (Just view) Nothing Nothing signal Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
           opensWhole view fromPage =
-            call tr (LLM.llmGetH pid (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing Nothing $ Just $ "https://monoscope.test/p/" <> pid.toText <> fromPage) <&> \case
+            call tr (LLM.llmGetH pid Nothing (Just view) Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing Nothing $ Just $ "https://monoscope.test/p/" <> pid.toText <> fromPage) <&> \case
               LLM.LLMPage _ (PageCtx _ (DeferredBody _)) -> True
               LLM.LLMPage _ (PageCtx _ DeferredShell{}) -> False
+              LLM.LLMList _ -> False
       -- Another LLM tab stays up until the next one is ready; from any other page the skeleton comes first.
-      traverse (opensWhole "signals") ["/llm?view=topics", "/llm", "/log_explorer?query=/llm", "/llm/experiments/e1"] `shouldReturn` [True, True, False, False]
+      traverse (opensWhole "signals") ["/log_explorer?query=/llm", "/llm/experiments/e1", "/llm?view=topics", "/llm"] `shouldReturn` [False, False, True, True]
       chat "a1" "b1" "conv-good" >> chat "a2" "b2" "conv-bad"
       evaluate 0xa1 span1 "grounded" [("gen_ai.evaluation.score.label", "pass"), ("gen_ai.evaluation.score.value", "1")]
       evaluate 0xa1 span1 "relevance" [("gen_ai.evaluation.score.value", "0.87")]
@@ -532,10 +575,10 @@ spec = around withTestResources do
         ingestSpanLinked tr apiKey trId ("m" <> trId) (guard (trId == "e2") $> "c21") "chat" [("gen_ai.operation.name", "chat"), ("gen_ai.request.model", "gpt-4o"), ("gen_ai.conversation.id", conv)] (addUTCTime at now)
       -- A day's runs are read at once; a longer window's are looked up by hour first.
       forM_ ([(from, to, Nothing), (Nothing, Nothing, Just "24H"), (Nothing, Nothing, Just "7D")] :: [(Maybe Text, Maybe Text, Maybe Text)]) \(start, end, since) -> do
-        LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing start end since (Just "1") Nothing
+        LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody asked))) <- call tr $ LLM.llmGetH pid Nothing (Just "conversations") Nothing Nothing Nothing Nothing Nothing Nothing Nothing start end since (Just "1") Nothing
         map (.key) (toList asked.rows) `shouldBe` ["asked-by-user"]
       renderT <$> call tr (LLM.conversationGetH pid "asked-by-run" from to Nothing) >>= (`shouldSatisfy` not . T.isInfixOf "No spans for this conversation")
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ExperimentsBody table))) <- call tr $ LLM.llmGetH pid Nothing (Just "experiments") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       [(e.name, e.dataset, e.cases, e.passRate, e.crashed) | e <- toList table.rows] `shouldBe` [("run e2", Just "refunds", Just 3, Just 0.67, 1), ("run e3", Just "other", Just 1, Just 1, 0), ("run e1", Just "refunds", Just 3, Just 0.5, 0)]
       detail <- open (pad "c2") Nothing
       ((.name) . fst <$> detail.baseline, map (.name) detail.others) `shouldBe` (Just "run e1", ["run e1"])
@@ -545,7 +588,7 @@ spec = around withTestResources do
       -- The regression leads the table.
       T.length (fst $ T.breakOn ">breaks<" html) `shouldSatisfy` (< T.length (fst $ T.breakOn ">steady<" html))
       -- A dataset the code owns is listed from its runs, and opens.
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody datasets))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody datasets))) <- call tr $ LLM.llmGetH pid Nothing (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
       [(d.name, isJust d.saved, d.ran, map (.name) d.runs) | d <- toList datasets.rows] `shouldBe` [("refunds", False, Just 2, ["run e2", "run e1"]), ("other", False, Just 1, ["run e3"])]
       renderT datasets `shouldContainAll` ["67%", "1 crashed"]
       -- datasetRow_crashesDoNotCompare: the rate leaves crashed cases out, so fixing a crash read as a drop.
@@ -558,7 +601,7 @@ spec = around withTestResources do
       -- datasetRow_failedRun_saysError: a run that broke before any case showed only a dash. One naming a blank dataset is no dataset.
       forM_ ([("e6", "c6", "broken"), ("e7", "c7", "")] :: [(Text, Text, Text)]) \(trId, root, dataset) ->
         ingestSpanReq tr $ mkSpanRequest trId root Nothing "evaluate" [] (Just $ defMessage & PTF.code .~ PT.Status'STATUS_CODE_ERROR & PTF.message .~ "boom") [mkAttr "gen_ai.operation.name" "experiment", mkAttr "dataset_name" dataset] (mkResource apiKey []) (addUTCTime (-55) now)
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody broken))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody broken))) <- call tr $ LLM.llmGetH pid Nothing (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (Just "1") Nothing
       [(d.name, map (.failed) d.runs) | d <- toList broken.rows, d.name `notElem` ["refunds", "other"]] `shouldBe` [("broken", [True])]
       renderT broken `shouldContainAll` ["Error", "−50 pts"]
       -- A case saved from a conversation leads back to it from every run.
@@ -596,7 +639,7 @@ spec = around withTestResources do
       call tr (LLMLibrary.datasetExportGetH pid "refunds") `shouldReturn` exported
       AE.toJSON exported ^.. key "cases" . values . key "expected_output" . _String `shouldBe` ["It ships Monday.", "It ships Monday."]
       toBaseServantResponse tr (Api.apiDatasetGet other "refunds") `shouldThrow` \(e :: SomeException) -> "404" `T.isInfixOf` show e
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.DatasetsBody listed))) <- call tr $ LLM.llmGetH pid Nothing (Just "datasets") Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       [(d.name, (.cases) <$> d.saved, d.ran) | d <- toList listed.rows] `shouldBe` [("refunds", Just 2, Just 0)]
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
@@ -627,6 +670,14 @@ spec = around withTestResources do
       save "large" "Where is order 12?" "It ships Friday." >>= (`shouldSatisfy` isRight)
       call tr (LLMLibrary.datasetDeleteH pid "large") >>= (`shouldSatisfy` isRight)
       toBaseServantResponse tr (Api.apiDatasetsList pid) >>= (`shouldBe` 0) . length
+
+    it "judges an answer against the expected one, and says when it cannot" \tr -> do
+      let refusal answer = snd <$> runAsBaseRecordingHTTP tr (catchError @ServerError (Api.apiAnswerJudge testPid (Wire.AnswerToJudge "Where is order 12?" answer "Gives a delivery date") $> 200) (\_ err -> pure err.errHTTPCode))
+          judged p = snd <$> runAsBaseRecordingHTTP tr (deciding (pure . answeringAll p) $ Api.apiAnswerJudge testPid $ Wire.AnswerToJudge "Where is order 12?" "It ships Monday." "Gives a delivery date")
+      traverse judged [0.95, 0.05, 0.5] `shouldReturn` [Wire.AnswerVerdict (Just True) 0.95, Wire.AnswerVerdict (Just False) 0.05, Wire.AnswerVerdict Nothing 0.5]
+      refusal " " `shouldReturn` 400
+      -- No decision model is configured in tests: an outage must not read as a failed answer.
+      refusal "It ships Monday." `shouldReturn` 503
 
     it "versions prompts, serves the live one and counts each version's calls" \tr -> do
       pid <- createTestProject tr "LLM prompts"
@@ -693,7 +744,7 @@ spec = around withTestResources do
       -- The same run, read back through the pages a user would open.
       -- Through TimeFusion reads, which CI points at a real TimeFusion.
       (from, to) <- around' <$> getCurrentTime
-      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH telemetryProject Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
+      LLM.LLMPage _ (PageCtx _ (DeferredBody (LLM.ConversationsBody table))) <- call tr $ LLM.llmGetH telemetryProject Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing from to Nothing (Just "1") Nothing
       run <- maybe (fail "the assistant run is not listed as a conversation") pure $ viaNonEmpty head $ toList table.rows
       (run.agents, run.title, run.llmCalls >= 2, run.toolCalls >= 1) `shouldBe` (["monoscope"], Just "plot error trend over time", True, True)
       detail <- call tr $ LLM.conversationGetH telemetryProject run.key from to Nothing

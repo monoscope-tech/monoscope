@@ -14,7 +14,10 @@ for (const method of ['pushState', 'replaceState'] as const) {
 // #main-content outlives the page in it, so its scroll offset is ours to reset and restore.
 const scrollTops = new Map<string, number>();
 const entryKey = () => (window as any).navigation?.currentEntry?.key as string | undefined;
+// htmx restores a page once the address bar already names it, so the page being left is noted here.
+let leaving = '';
 (window as any).navigation?.addEventListener('navigate', () => {
+  leaving = location.href;
   const key = entryKey();
   if (key) scrollTops.set(key, main()?.scrollTop ?? 0);
 });
@@ -53,7 +56,7 @@ export const visit = (url: string | URL) => {
 document.addEventListener('htmx:before:history:restore', (e) => {
   if (!inShell(new URL(location.href))) return;
   e.preventDefault();
-  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true' }).then((current) => {
+  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true', 'HX-Current-URL': leaving || location.href }).then((current) => {
     if (current) main()?.scrollTo({ top: scrollTops.get(entryKey() ?? '') ?? 0 });
   });
 });
@@ -94,7 +97,9 @@ document.addEventListener('htmx:before:history:update', (e) => {
   // An element that renders its own children reads the page's query as it connects. Morphed onto the
   // next page's empty copy it would stay connected and end up blank, so let that copy connect instead.
   htmx_before_swap(_elt: Element, { ctx }: any) {
-    if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => (el as any).renderRoot === el && el.remove());
+    // A ticked or unticked box likewise ignores the next page's `checked`: Explorer's details panel stayed docked
+    // under every page opened from it, as a blank screen below the content.
+    if (isPageSwap(ctx)) main()?.querySelectorAll('*').forEach((el) => ((el as any).renderRoot === el || el.id === 'details-drawer-mode') && el.remove());
   },
   // An error page, a download, text or a page with another shell cannot be swapped in; go there instead.
   htmx_after_request(_elt: Element, { ctx }: any) {
