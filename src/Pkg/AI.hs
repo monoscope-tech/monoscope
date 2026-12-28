@@ -82,7 +82,7 @@ module Pkg.AI (
   projectPagePath,
 ) where
 
-import Control.Lens ((%~), (.~), (^.), (^..), (^?))
+import Control.Lens (cosmos, (%~), (.~), (^.), (^..), (^?), _Just)
 import Control.Monad.Except qualified as Except
 import Data.Aeson qualified as AE
 import Data.Aeson.Key qualified as AK
@@ -101,8 +101,9 @@ import Data.HashMap.Strict qualified as HM
 import Data.List qualified as L
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
+import Data.Scientific (Scientific)
 import Data.Text qualified as T
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, diffUTCTime, formatTime)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime)
 import Data.Time.Zones (utcTZ, utcToLocalTimeTZ)
 import Data.Time.Zones.All qualified as TZ
 import Data.Traversable (for)
@@ -122,7 +123,7 @@ import Models.Apis.Investigations (AgenticChatResult (..), ToolCallInfo (..), To
 import Models.Apis.Investigations qualified as Investigations
 import Models.Apis.IssueEnhancement.Types qualified as Enhancement
 import Models.Apis.Issues qualified as Issues
-import Models.Apis.LogQueries (SecuredSql (..), SqlSource (..), executeSecuredQuery, selectLogTable)
+import Models.Apis.LogQueries (PeriodSort (..), SecuredSql (..), SessionRow (..), SessionSort (..), SessionSummary (..), SessionsRead (..), SqlSource (..), comparePeriods, executeSecuredQuery, fetchSessions, reportComparison, selectLogTable)
 import Models.Apis.SchemaCatalog qualified as SchemaCatalog
 import Models.Projects.CodeContext qualified as CodeContext
 import Models.Projects.ProjectMembers qualified as ProjectMembers
@@ -148,17 +149,18 @@ import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..), encodeEnumSC, idFromTex
 import Pkg.EmailTemplates qualified as ET
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser (ResultShape (Events), parseQueryToAST, resultShape)
+import Pkg.Parser.Stats (Section)
 import Pkg.SchemaLearning (FacetData (..), FacetSummary (..), FacetValue (..))
 import Pkg.Slack qualified as Slack
 import Relude
 import System.Config qualified as Config
 import System.Logging qualified as Log
-import System.Tracing (SpanKind (Internal), SpanStatus (Error), Tracing, setStatus, withSpanKind)
+import System.Tracing (SpanKind (Internal), SpanStatus (Error), Tracing, concurrentlyWithCtx, setStatus, withSpanKind)
 import System.Types (DB, ProjectToolCtx)
 import UnliftIO.Exception (throwIO, withException)
 import Utils (encodeText, hostPath, nonEmptyT, unwrapJsonPrimValue)
 import Web.ApiTypes (ApiActor (..))
-import Web.HttpApiData (parseQueryParam)
+import Web.HttpApiData (FromHttpApiData, parseQueryParam, parseUrlPiece)
 import Web.Links (CookieProtectedRoutes (..), urls)
 import Web.MCP qualified as MCP
 
@@ -352,11 +354,19 @@ runWidgets ranAt response = take 10 . map pin . filter (all (isRight . parseQuer
 
 -- | A report routine's answer: a headline, then at most five highlights, each with the chart that
 -- makes its point. One malformed highlight, chart query or link drops alone.
-data ReportDigest = ReportDigest {headline :: Text, highlights :: [ReportHighlight]}
+data ReportDigest = ReportDigest
+  { headline :: Text
+  , highlights :: [ReportHighlight]
+  , dropped :: Int -- Highlights whose numbers no tool returned
+  }
   deriving stock (Show)
 
 
-data ReportHighlight = ReportHighlight {title :: Text, detail :: Text, widget :: Maybe Widget.Widget, link :: Maybe Text}
+data ReportHighlight = ReportHighlight {title :: Text, detail :: Text, change :: Maybe ReportChange, widget :: Maybe Widget.Widget, link :: Maybe Text}
+  deriving stock (Show)
+
+
+data ReportChange = ReportChange {unit :: Maybe Text, previous :: Scientific, current :: Scientific}
   deriving stock (Show)
 
 
@@ -380,24 +390,27 @@ parseReportDigest pid response = do
   headline <- nonEmptyT $ T.strip <$> val ^? key "headline" . _String
   let highlight h = do
         title <- nonEmptyT $ T.strip <$> h ^? key "title" . _String
-        let change = liftA2 (,) (h ^? key "previous" . _Number) (h ^? key "current" . _Number)
-        guard $ all (material $ h ^? key "unit" . _String) change
+        let change = ReportChange (h ^? key "unit" . _String) <$> h ^? key "previous" . _Number <*> h ^? key "current" . _Number
+        guard $ h ^? key "ongoing" . _Bool == Just True || all material change
         pure
-          ( maybeToRight title change
+          ( maybeToRight title $ change <&> \c -> (c.previous, c.current)
           , ReportHighlight
               { title
               , detail = foldMap T.strip $ h ^? key "detail" . _String
+              , change
               , widget = mfilter (all (\q -> isRight (parseQueryToAST q) && not ("ago(" `T.isInfixOf` q)) . (.query)) $ Widget.modelWidget <$> (parseMaybe AE.parseJSON =<< h ^? key "widget")
               , link = projectLink =<< h ^? key "link" . _String
               }
           )
-  pure $ ReportDigest headline $ take 5 $ map snd $ nubOrdOn fst $ mapMaybe highlight $ val ^.. key "highlights" . values
+  pure $ ReportDigest headline (take 5 $ map snd $ nubOrdOn fst $ mapMaybe highlight $ val ^.. key "highlights" . values) 0
   where
     -- The prompt's materiality rules, enforced: under 20% is no change, and event counts under 50 are noise.
-    material unit (previous, current) = abs (current - previous) >= 0.2 * max (abs previous) 1 && (unit /= Just "events" || max previous current >= 50)
+    -- An ongoing problem is worth telling without having changed.
+    material c = abs (c.current - c.previous) >= 0.2 * max (abs c.previous) 1 && (c.unit /= Just "events" || max c.previous c.current >= 50)
     -- The agent writes project-relative paths; anything leaving the project is dropped, and what could
-    -- close the Slack/Discord link markup it is rendered into (| < > ( ) [ ] spaces) is percent-encoded.
-    projectLink l = toText . URI.escapeURIString (\c -> URI.isUnescapedInURI c && c `notElem` ("()[]" :: String)) . toString <$> scoped
+    -- close the Slack/Discord link markup it is rendered into (| < > ( ) [ ] spaces) is percent-encoded;
+    -- '%' stays, as the path usually arrives encoded.
+    projectLink l = toText . URI.escapeURIString (\c -> c == '%' || URI.isUnescapedInURI c && c `notElem` ("()[]" :: String)) . toString <$> scoped
       where
         scoped
           | ("/p/" <> pid.toText <> "/") `T.isPrefixOf` l = Just l
@@ -406,13 +419,29 @@ parseReportDigest pid response = do
 
 
 -- | A report run's answer: the digest as markdown with each chart pinned to the report window,
--- so in-app charts show the period the report describes.
+-- so in-app charts show the period the report describes. A highlight whose numbers no single tool result
+-- holds is dropped, and the headline, which may rest on it, gives way to the first one left.
 reportRunAnswer :: Projects.ProjectId -> (UTCTime, UTCTime) -> AgenticChatResult -> Maybe (ReportDigest, Issues.RunAnswer)
 reportRunAnswer pid window answer =
   parseReportDigest pid answer.response <&> \digest ->
-    let pinned = digest{highlights = [h{widget = Widget.pinWidget (reportComparison window) <$> h.widget} | h <- digest.highlights]}
+    let (verified, unverified) = L.partition (all measured . (.change)) digest.highlights
+        pinned =
+          ReportDigest
+            { headline = if null unverified then digest.headline else maybe "No finding could be confirmed in this period" (.title) $ listToMaybe verified
+            , highlights = [h{widget = Widget.pinWidget (reportComparison window) <$> h.widget} | h <- verified]
+            , dropped = length unverified
+            }
         md = digestMarkdown pinned []
      in (pinned, Issues.RunAnswer{content = md, widgets = AE.toJSON <$> guarded (not . null) (mapMaybe (.widget) pinned.highlights), report = md, evidence = Issues.AgentEvidence answer})
+  where
+    toolNumbers = [call.rawData ^.. _Just . cosmos . _Number | call <- answer.toolCalls]
+    measured c = any (\numbers -> all (\v -> any (\n -> any (\scale -> abs (n * scale - v) <= 0.02 * abs v) $ scales c.unit) numbers) [c.previous, c.current]) toolNumbers
+    -- Durations are stored in nanoseconds, and a ratio may be quoted as a percentage.
+    scales = \case
+      Just "ms" -> [1, 1e-6]
+      Just "s" -> [1, 1e-3, 1e-9]
+      Just "percent" -> [1, 100]
+      _ -> [1]
 
 
 -- | Charts span the window 'reportRunAnswer' pinned each widget to.
@@ -422,18 +451,9 @@ reportItems secret host pid digest = forM digest.highlights \h ->
     <&> \chart -> ET.ReportItem h.title h.detail (join chart) (hostPath host <$> h.link)
 
 
--- | A report compares its period with the one before, so its queries and charts span both.
---
--- >>> import Data.Time (UTCTime (..), fromGregorian)
--- >>> reportComparison (UTCTime (fromGregorian 2026 11 9) 0, UTCTime (fromGregorian 2026 11 16) 0)
--- (2026-11-02 00:00:00 UTC,2026-11-16 00:00:00 UTC)
-reportComparison :: (UTCTime, UTCTime) -> (UTCTime, UTCTime)
-reportComparison (from, to) = (addUTCTime (diffUTCTime from to) from, to)
-
-
--- | A report run's agent: its queries see both periods, with room to query each signal it compares.
+-- | A report run's agent: its queries see both periods, with room to follow leads through every signal.
 reportConfig :: (UTCTime, UTCTime) -> AgenticConfig -> AgenticConfig
-reportConfig window config = config{timeRange = bimap Just Just (reportComparison window), maxIterations = 12}
+reportConfig window config = config{timeRange = bimap Just Just (reportComparison window), reportPeriod = Just window, maxIterations = 25}
 
 
 -- | The digest as markdown, each highlight followed by its chart image when one is given.
@@ -694,7 +714,7 @@ data ToolLimits = ToolLimits
 -- >>> defaultLimits.maxDisplayRows
 -- 20
 -- >>> defaultLimits.maxBodyPreview
--- 100
+-- 300
 defaultLimits :: ToolLimits
 defaultLimits =
   ToolLimits
@@ -705,7 +725,7 @@ defaultLimits =
     , defaultSampleLimit = 3
     , maxQueryResults = 100
     , maxDisplayRows = 20
-    , maxBodyPreview = 100
+    , maxBodyPreview = 300
     }
 
 
@@ -830,6 +850,7 @@ data AgenticConfig = AgenticConfig
   , projectId :: Projects.ProjectId
   , access :: AgentAccess
   , timeRange :: (Maybe UTCTime, Maybe UTCTime)
+  , reportPeriod :: Maybe (UTCTime, UTCTime) -- The period a report covers; its queries always span this and the one before
   , facetContext :: Maybe FacetSummary
   , limits :: ToolLimits
   , sourceConfig :: Maybe Config.EnvConfig
@@ -898,6 +919,7 @@ defaultAgenticConfig pid =
     , projectId = pid
     , access = ServiceAccess
     , timeRange = (Nothing, Nothing)
+    , reportPeriod = Nothing
     , facetContext = Nothing
     , limits = defaultLimits
     , sourceConfig = Nothing
@@ -996,12 +1018,19 @@ formatSummarizeResults :: V.Vector (V.Vector AE.Value) -> Text
 formatSummarizeResults = T.intercalate ", " . mapMaybe (\case [k, v] -> Just $ "\"" <> k <> "\" (" <> v <> ")"; _ -> Nothing) . textRows
 
 
+-- | Each sample's text and attributes, less the instrumentation's own: producers disagree on where they put
+-- the reason for a failure, so all of them are shown.
 formatSampleLogs :: Int -> V.Vector (V.Vector AE.Value) -> Text
-formatSampleLogs maxBody = T.intercalate "\n" . mapMaybe formatRow . textRows
+formatSampleLogs maxBody = T.intercalate "\n" . mapMaybe (formatRow . V.toList) . V.toList
   where
     formatRow = \case
-      lvl : nm : svc : body@(_ : _) -> Just $ "  - [" <> lvl <> "] " <> nm <> " (" <> svc <> "): " <> T.take maxBody (unwords body)
+      lvl : nm : svc : body : status : attributes : identifiers ->
+        Just $ "  - [" <> shown lvl <> "] " <> shown nm <> " (" <> shown svc <> "): " <> unwords (filter (`notElem` ["", "null"]) $ map (T.take maxBody . shown) [body, status] <> map shown (take 2 identifiers) <> [T.take (4 * maxBody) $ details attributes])
       _ -> Nothing
+    shown = unwrapJsonPrimValue True
+    details = \case
+      AE.Object o -> encodeText $ foldr KM.delete o ["callstack", "code", "thread", "telemetry", "domain"]
+      other -> shown other
 
 
 formatQueryResults :: Int -> V.Vector (V.Vector AE.Value) -> Int -> Text
@@ -1192,7 +1221,7 @@ slackEvidenceMessage = \case
 
 initialLocalOperations :: AgenticConfig -> [LocalOperation]
 initialLocalOperations config =
-  [SearchProjectTools, GetProjectToolSchema, GetFieldValues, GetServices, GetFacets, RunQuery, CountQuery, SampleLogs, ListProjectMemory, ReadProjectMemory]
+  [SearchProjectTools, GetProjectToolSchema, GetFieldValues, GetServices, GetFacets, RunQuery, ComparePeriods, ListSessions, CountQuery, SampleLogs, ListProjectMemory, ReadProjectMemory]
     <> [WriteProjectMemory | writes, isJust config.conversationId]
     <> [SendToSlack | writes]
     <> [operation | SlackInvestigationAccess{} <- [config.access], operation <- [GetInvestigationHistory, GetRelatedIncidents, GetIncidentContext]]
@@ -1473,7 +1502,7 @@ withInvestigationJournal config userQuery model action = withSpanKind Internal "
     (MemberAccess{}; ServiceAccess; SlackAccess{}; SlackCommandAccess{}) -> action Nothing
   where
     agentAttrs =
-      [("gen_ai.operation.name", "invoke_agent"), ("gen_ai.provider.name", "openai"), ("gen_ai.request.model", OA.toAttribute model), ("monoscope.project_id", OA.toAttribute config.projectId.toText)] <> case config.invocationMode of
+      [("gen_ai.operation.name", "invoke_agent"), ("gen_ai.provider.name", "openai"), ("gen_ai.request.model", OA.toAttribute model), ("monoscope.project_id", OA.toAttribute config.projectId.toText)] <> foldMap (\t -> [("gen_ai.prompt.name", OA.toAttribute t.key), ("gen_ai.prompt.version", OA.toAttribute $ show @Text t.version)]) (Issues.shippedTemplate . (.instructions) =<< invocationContext config.invocationMode) <> case config.invocationMode of
         -- An unattended run's root is also its Pi sessions' conversation, so the run's whole spend reads as one.
         DurableRun run | (Issues.ScheduledRun; Issues.TriggeredRun _) <- run.source -> unattended "monoscope-routine" run
         DurableRun run | Issues.FixRun _ <- run.source -> unattended "monoscope-fix" run
@@ -1885,7 +1914,7 @@ executeToolCall :: ProjectToolCtx es => AgenticConfig -> LLM.ToolCall -> Eff es 
 executeToolCall config call = Investigations.operationResponse config.projectId <$> executeToolAt Nothing config call
 
 
-executeToolAt :: ProjectToolCtx es => Maybe Investigations.CheckpointCursor -> AgenticConfig -> LLM.ToolCall -> Eff es Investigations.OperationResult
+executeToolAt :: forall es. ProjectToolCtx es => Maybe Investigations.CheckpointCursor -> AgenticConfig -> LLM.ToolCall -> Eff es Investigations.OperationResult
 executeToolAt cursor config tc = do
   authority <- requireConfigAccess config
   let funcName = LLM.toolFunctionName (LLM.toolCallFunction tc)
@@ -1986,7 +2015,33 @@ executeToolAt cursor config tc = do
       GetFieldValues -> EffectfulOperation $ required "field" \field -> kql ("| summarize count() by " <> field <> " | sort by count_ desc | take " <> show (limit config.limits.maxFieldValues config.limits.defaultFieldLimit)) [] \(results, _, _) -> noRaw ("Values for '" <> field <> "': " <> formatSummarizeResults results)
       GetServices -> EffectfulOperation $ kql ("| summarize count() by resource.service.name | sort by count_ desc | take " <> show config.limits.maxServices) [] \(results, _, _) -> noRaw ("Available services: " <> formatSummarizeResults results)
       CountQuery -> EffectfulOperation $ required "query" \query -> kql query [] \(_, _, count) -> noRaw ("Query '" <> query <> "' matches " <> show count <> " entries")
-      SampleLogs -> EffectfulOperation $ required "query" \query -> kql (withTake (limit config.limits.maxSampleLogs config.limits.defaultSampleLimit) query) ["level", "name", "resource.service.name", "body"] \(results, _, _) -> noRaw ("Sample logs:\n" <> formatSampleLogs config.limits.maxBodyPreview results)
+      SampleLogs -> EffectfulOperation $ required "query" \query -> kql (withTake (limit config.limits.maxSampleLogs config.limits.defaultSampleLimit) query) ["level", "name", "resource.service.name", "body", "status_message", "attributes"] \(results, _, _) -> noRaw ("Sample logs:\n" <> formatSampleLogs config.limits.maxBodyPreview results)
+      ComparePeriods -> EffectfulOperation $ overPeriods SortVolume \ordering window ast -> do
+        let by = fromMaybe "message" $ getTextArg "by" args
+        comparePeriods config.projectId ast window by ordering <&> \case
+          Nothing -> failed ("Unknown field '" <> by <> "'")
+          Just ((previous, current), groups) ->
+            structured $ AE.object ["events" AE..= versus previous current, "period_start" AE..= fst window, "groups" AE..= length groups, "rows" AE..= take (limit 40 20) groups]
+      ListSessions -> EffectfulOperation $ overPeriods SortErrors \ordering window@(from, _) ast -> do
+        let sessionsIn skip range = fetchSessions config.projectId ast (bimap Just Just range) Nothing Nothing (Just ordering) skip WithHeader
+        -- Only the totals of the period before are used, so its page is skipped along with the reads that fill one.
+        ((before, _, _), (after, _, rows)) <- concurrentlyWithCtx (sessionsIn maxBound (fst $ reportComparison window, from)) (sessionsIn 0 window)
+        let both f = versus (f <$> before) (f <$> after)
+            millis = (`div` 1_000_000)
+            -- A session without its own id is keyed by its user, whose email stays out of the conversation.
+            row r =
+              AE.object
+                [ "session_id" AE..= mfilter (not . T.isInfixOf "@") (Just r.sessionId)
+                , "events" AE..= r.eventCount
+                , "errors" AE..= r.errorCount
+                , "duration_ms" AE..= millis r.durationNs
+                , "last_seen" AE..= r.lastSeen
+                , "services" AE..= r.services
+                , "landing_page" AE..= (T.take 120 <$> r.landingUrl)
+                , "first_error" AE..= (T.take 200 <$> r.firstError)
+                , "has_replay" AE..= r.hasReplay
+                ]
+        pure $ structured $ AE.object ["sessions" AE..= both (.totalSessions), "sessions_with_errors" AE..= both (.erroredSessions), "users" AE..= both (.uniqueUsers), "median_duration_ms" AE..= both (millis . (.medianDurationNs)), "period_start" AE..= from, "rows" AE..= map row (take (limit 20 10) rows)]
       GetFacets -> EffectfulOperation $ pure $ noRaw case foldMap (facetLines \(FacetValue v c) -> "\"" <> v <> "\" (" <> show c <> ")") config.facetContext of
         [] -> "No facet data available"
         ls -> "Facet data:\n" <> T.intercalate "\n" ls
@@ -2051,19 +2106,34 @@ executeToolAt cursor config tc = do
           Left parseErr -> pure $ noRaw ("Error: Query parse failed - " <> show parseErr)
           Right queryAST -> do
             now <- Time.currentTime
-            -- An explicit window ends at the run's window end (or now) and stays inside a configured window;
-            -- without one it may reach back at most 7 days. Without since, the run's window (usually the last hour).
-            let (configFrom, configTo) = config.timeRange
-                anchor = fromMaybe now configTo
-            case traverse (\s -> maybeToRight s $ parseSince anchor s) (getTextArg "since" args) of
-              Left s -> pure $ failed ("since '" <> s <> "' is not a duration like 30M, 6H or 7D")
-              Right (Just (from, _, _)) | isNothing configFrom, from < addUTCTime (-(7 * 86400)) anchor -> pure $ failed "since must be at most 7D"
+            -- Without since, the run's window (usually the last hour). A report's window is fixed: narrowing
+            -- it would empty the baseline it compares against.
+            case bool (sinceWindow now) (Right Nothing) $ isJust config.reportPeriod of
+              Left err -> pure $ failed err
               Right since -> do
                 let timeRange = case (since, config.timeRange) of
-                      (Just (from, to, _), _) -> (Just $ maybe from (max from) configFrom, Just to)
+                      (Just (from, to), (configFrom, _)) -> (Just $ maybe from (max from) configFrom, Just to)
                       (Nothing, (Nothing, Nothing)) -> (Just $ addUTCTime (-3600) now, Just now)
                       (Nothing, configured) -> configured
-                either (\err -> noRaw ("Error: Query execution failed - " <> err)) render <$> Config.withDemoSlotEff config.projectId (selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing)
+                    note result = if isJust config.reportPeriod && Map.member "since" args then result{formatted = result.formatted <> "\n(since was ignored: a report's queries always cover its period and the one before. Filter on timestamp to look at part of it.)"} else result
+                either (\err -> noRaw ("Error: Query execution failed - " <> err)) (note . render) <$> Config.withDemoSlotEff config.projectId (selectLogTable config.projectId queryAST query Nothing timeRange cols Nothing Nothing Nothing Nothing)
+        -- A since window ends at the run's window end (or now); a run without a window may reach back at most 7 days.
+        sinceWindow now = forM (getTextArg "since" args) \s -> case parseSince (fromMaybe now $ snd config.timeRange) s of
+          Nothing -> Left $ "since '" <> s <> "' is not a duration like 30M, 6H or 7D"
+          Just (from, to, _)
+            | isNothing (fst config.timeRange), from < addUTCTime (-(7 * 86400)) to -> Left "since must be at most 7D"
+            | otherwise -> Right (from, to)
+        -- The report's period, else the since window (a day unless given), with the caller's optional filter.
+        overPeriods :: FromHttpApiData ordering => ordering -> (ordering -> (UTCTime, UTCTime) -> [Section] -> Eff es ToolResult) -> Eff es ToolResult
+        overPeriods fallback run = do
+          now <- Time.currentTime
+          let period = maybe (fromMaybe (addUTCTime (-86400) now, now) <$> sinceWindow now) Right config.reportPeriod
+          case (,,) <$> maybe (Right fallback) parseUrlPiece (getTextArg "sort" args) <*> period <*> first (\err -> "query did not parse: " <> show err) (maybe (Right []) parseQueryToAST $ getTextArg "query" args) of
+            Left err -> pure $ failed err
+            Right (ordering, window, ast) -> Config.withDemoSlotEff config.projectId $ run ordering window ast
+        versus :: AE.ToJSON a => a -> a -> AE.Value
+        versus previous current = AE.object ["previous" AE..= previous, "current" AE..= current]
+        structured value = ToolResult (encodeText value) (Just value)
     recovery tool = case tool.agentPolicy of
       Just MCP.ReadOnly{} -> ReplayReads
       (Nothing; Just MCP.ConversationWrite; Just MCP.ProjectMemoryWrite; Just MCP.ProjectWrite; Just MCP.ExternalPublication; Just MCP.Administration{}) -> case tool.dispatch of

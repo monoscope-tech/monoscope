@@ -198,6 +198,8 @@ data LocalOperation
   | GetServices
   | CountQuery
   | SampleLogs
+  | ComparePeriods
+  | ListSessions
   | GetFacets
   | RunQuery
   | RunSqlQuery
@@ -240,7 +242,7 @@ localPolicy = \case
   -- Every member's Home shows it, so it is a project write, not the conversation's own.
   HighlightOnHome -> ProjectWrite
   WriteProjectMemory -> ProjectMemoryWrite
-  (GetFieldValues; GetServices; CountQuery; SampleLogs; GetFacets; RunQuery; RunSqlQuery; GetInvestigationHistory; GetRelatedIncidents; GetIncidentContext; ReadArtifact; SearchProjectTools; GetProjectToolSchema; GetCodeContext; ListRunbooks; ReadRunbook; GetLinkedRepositories; GetDeployments; ListProjectMemory; ReadProjectMemory; OpenPage; ReadPage; Click; Fill) -> ReadOnly ProjectMembers.PView
+  (GetFieldValues; GetServices; CountQuery; SampleLogs; ComparePeriods; ListSessions; GetFacets; RunQuery; RunSqlQuery; GetInvestigationHistory; GetRelatedIncidents; GetIncidentContext; ReadArtifact; SearchProjectTools; GetProjectToolSchema; GetCodeContext; ListRunbooks; ReadRunbook; GetLinkedRepositories; GetDeployments; ListProjectMemory; ReadProjectMemory; OpenPage; ReadPage; Click; Fill) -> ReadOnly ProjectMembers.PView
 
 
 operationName :: OperationCall -> Text
@@ -270,6 +272,14 @@ localTools = Map.fromList [(tool.name, tool) | operation <- [minBound .. maxBoun
       GetServices -> readTool "Get list of services in this project" []
       CountQuery -> readTool "Get count of results for a KQL query" [("query", "string", "KQL query to count"), sinceArg]
       SampleLogs -> readTool "Get sample log entries matching a query" [("query", "string", "KQL query to match"), ("limit", "integer", "Max samples (default 3, max 5)"), sinceArg]
+      ComparePeriods ->
+        optionalReadTool
+          "Compare a period with the equally long one before it: exact event counts, error counts and p95 latency (ms) per group, for both, in one call. Groups by message template (log patterns, exceptions, failed operations) unless by names a field. Sort by error_count to see what dominates the errors, change for what grew, shrank, appeared or stopped, volume for the noisiest."
+          [("query", "string", "Optional KQL filter, e.g. kind == \"server\""), ("by", "string", "message (default) or a field, e.g. resource.service.name, name, url_path, attributes.http.route, attributes.http.response.status_code"), ("sort", "string", "volume (default), error_count or change"), ("limit", "integer", "Max groups (default 20, max 40)"), periodArg]
+      ListSessions ->
+        optionalReadTool
+          "User sessions in a period against the one before: how many, how many hit errors, distinct users and typical length, then the sessions themselves with their landing page, first error and whether a replay exists. Use it to tell which failures people actually met."
+          [("query", "string", "Optional KQL filter, e.g. resource.service.name == \"web\""), ("sort", "string", "errors (default), events, duration, last_seen or first_seen"), ("limit", "integer", "Max sessions (default 10, max 20)"), periodArg]
       GetFacets -> readTool "Get precomputed facets for common fields like services, status codes, methods" []
       RunQuery -> readTool "Execute a KQL query and return results" [("query", "string", "KQL query to execute"), ("limit", "integer", "Max results (default 20)"), sinceArg]
       RunSqlQuery -> readTool "Execute raw SQL on otel_logs_and_spans table. PREFER KQL queries (run_query) when possible - use SQL only for complex JOINs or aggregations not expressible in KQL" [("query", "string", "SQL SELECT query (project_id filter auto-injected for security)"), ("limit", "integer", "Max results (default 20, max 100)")]
@@ -297,6 +307,7 @@ localTools = Map.fromList [(tool.name, tool) | operation <- [minBound .. maxBoun
       where
         name = localToolName operation
         readTool = definition True
+        periodArg = ("since", "string", "Length of the period, ending now, e.g. 6H or 7D (default 1D, at most 7D); a report run always uses its own period")
         sinceArg = ("since", "string", "Optional window ending now, e.g. 6H or 7D (at most 7D); without it the query covers the run's window, usually the last hour")
         optionalReadTool = definition False
         definition firstRequired description props = fromSchema description (propsSchema props [key' | firstRequired, (key', _, _) <- take 1 props])

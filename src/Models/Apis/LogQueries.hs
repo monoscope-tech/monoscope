@@ -24,6 +24,10 @@ module Models.Apis.LogQueries (
   ExplorerUrl (..),
   fetchLogPatterns,
   fetchSessions,
+  comparePeriods,
+  reportComparison,
+  PeriodCounts (..),
+  PeriodSort (..),
   SessionSort (..),
   SessionsRead (..),
   sessionSortLabel,
@@ -847,8 +851,7 @@ fetchLogPatterns
   -> Eff es (Int, [PatternRow])
 fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip = do
   now <- Time.currentTime
-  let pidTxt = pid.toText
-      scope = mkScopedQuery pid dateRange environment service
+  let scope = mkScopedQuery pid dateRange environment service
       fullWhere = scopedQueryWhere now sourceM scope queryAST
       target = fromMaybe "summary" targetM
   Log.logTrace "fetchLogPatterns: start"
@@ -886,14 +889,8 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
       Log.logTrace "fetchLogPatterns: falling back to on-the-fly query" $ AE.object ["full_where" AE..= fullWhere]
       let bucketW = bucketWidthSecs dateRange now
           bucketCol = "floor(extract(epoch from timestamp) / " <> show bucketW <> ")::BIGINT"
-      rawResults :: [(Text, Int, Int, Maybe Text, Maybe Text)] <- Hasql.withHasqlTimefusion case resolveFieldExpr target of
-        Just (Left colExpr) ->
-          Hasql.interp $ rawSql ("SELECT " <> colExpr <> "::text, " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere <> " AND " <> colExpr <> " IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000")
-        Just (Right pathParts) ->
-          -- One text parameter per segment: TimeFusion reads a text[] parameter (`#>> $1`) as NULL.
-          let path = [HI.sql|attributes|] <> foldMap (\p -> [HI.sql|->#{p}|]) (init pathParts) <> [HI.sql|->>#{last pathParts}|]
-           in Hasql.interp $ [HI.sql|SELECT |] <> path <> rawSql (", " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE project_id=") <> [HI.sql|#{pidTxt} |] <> rawSql (" AND " <> fullWhere) <> [HI.sql| AND |] <> path <> [HI.sql| IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
-        Nothing -> pure []
+      rawResults :: [(Text, Int, Int, Maybe Text, Maybe Text)] <- flip foldMap (groupFieldSql target) \field ->
+        Hasql.withHasqlTimefusion $ Hasql.interp $ [HI.sql|SELECT |] <> field <> rawSql (", " <> bucketCol <> " as bi, count(*)::BIGINT as cnt, concat(level,'') as lvl, concat(resource___service___name,'') as svc FROM otel_logs_and_spans WHERE " <> fullWhere <> " AND ") <> field <> [HI.sql| IS NOT NULL GROUP BY 1, 2, 4, 5 ORDER BY cnt DESC LIMIT 20000|]
       Log.logTrace "fetchLogPatterns: on-the-fly query done" $ AE.object ["raw_results" AE..= length rawResults]
       -- Level and service arrive per (pattern, bucket, level, service) group rather than
       -- as a SQL `mode()`: DataFusion has no such aggregate, so TimeFusion — which is what
@@ -905,35 +902,114 @@ fetchLogPatterns pid queryAST dateRange sourceM targetM environment service skip
           tally n = foldMap (\v -> one (v, n)) . mfilter (not . T.null)
           -- Ties break on the value so a pattern's level doesn't flicker between renders.
           modal = fmap fst . listToMaybe . sortOn (\(v, c) -> (Down c, v)) . HM.toList
-          grouped =
-            HM.fromListWith
-              agg
-              [(replaceAllFormats val, (cnt, tally cnt lvl, tally cnt svc, [(bi, cnt)])) | (val, bi, cnt, lvl, svc) <- rawResults, not (T.null val)]
-          drainTree =
-            let keys = V.fromList $ HM.keys grouped
-             in Drain.buildDrainTree Drain.tokenizeForDrain id (const Nothing) Drain.emptyDrainTree keys now
-          merged =
-            HM.fromListWith
-              agg
-              [ (dr.templateStr, foldl' agg (0, HM.empty, HM.empty, []) $ mapMaybe (`HM.lookup` grouped) $ V.toList dr.logIds)
-              | dr <- V.toList $ Drain.getAllLogGroups drainTree
-              ]
+          merged = mergeByTemplate now agg [(val, (cnt, tally cnt lvl, tally cnt svc, [(bi, cnt)])) | (val, bi, cnt, lvl, svc) <- rawResults]
           sorted = take aggregatePageSize $ drop skip $ sortOn (Down . (\(c, _, _, _) -> c) . snd) $ HM.toList merged
           range = bucketRange [bi | (_, (_, _, _, bs)) <- sorted, (bi, _) <- bs]
       Log.logTrace "fetchLogPatterns: normalization done" $ AE.object ["patterns" AE..= HM.size merged]
       pure (HM.size merged, [PatternRow{logPattern = pat, count = fromIntegral cnt, level = modal lvls, service = modal svcs, volume = densifyBuckets range bs, mergedCount = 0, isError = maybe False ((== "error") . T.toLower) (modal lvls), hashes = []} | (pat, (cnt, lvls, svcs, bs)) <- sorted])
+
+
+-- | The text a KQL field groups by. Column names come only from whitelists; a path binds each segment
+-- as its own parameter, since TimeFusion reads a text[] parameter (`#>> $1`) as NULL.
+groupFieldSql :: Text -> Maybe HI.Sql
+groupFieldSql f
+  | f == "message" = column "LEFT(COALESCE(NULLIF(attributes___exception___message, ''), NULLIF(status_message, ''), NULLIF(body::text, ''), name), 300)"
+  | f == "url_path" = column "attributes___url___path"
+  | f == "exception" = column "attributes___exception___message"
+  | f == "summary" = column "array_to_string(summary, chr(30))"
+  | f `S.member` flattenedOtelAttributes = column $ transformFlattenedAttribute f
+  | f `elem` (["body", "level", "kind", "name", "status_code", "status_message"] :: [Text]) = column f
+  | Just rest <- T.stripPrefix "attributes." f, Just parts <- nonEmpty (T.splitOn "." rest), not (T.null rest) = Just $ [HI.sql|attributes|] <> foldMap (\p -> [HI.sql|->#{p}|]) (init parts) <> [HI.sql|->>#{last parts}|]
+  | otherwise = Nothing
   where
-    -- SAFETY: All Left branches produce safe column names from hardcoded whitelists
-    -- (flattenedOtelAttributes, the inline root-column list). Right branch binds each path segment as a parameter.
-    -- User input never reaches SQL as raw text — only as column lookups or parameterized values.
-    resolveFieldExpr f
-      | f == "url_path" = Just $ Left "attributes___url___path"
-      | f == "exception" = Just $ Left "attributes___exception___message"
-      | f == "summary" = Just $ Left "array_to_string(summary, chr(30))"
-      | f `S.member` flattenedOtelAttributes = Just $ Left $ transformFlattenedAttribute f
-      | f `elem` (["body", "level", "kind", "name", "status_code", "status_message"] :: [Text]) = Just $ Left f
-      | Just rest <- T.stripPrefix "attributes." f, Just parts <- nonEmpty (T.splitOn "." rest), not (T.null rest) = Just $ Right parts
-      | otherwise = Nothing
+    column c = Just $ rawSql $ "(" <> c <> ")::text"
+
+
+-- | Fold rows whose texts differ only in ids and numbers into one template each.
+mergeByTemplate :: UTCTime -> (a -> a -> a) -> [(Text, a)] -> HM.HashMap Text a
+mergeByTemplate now agg rows = HM.fromListWith agg [(dr.templateStr, foldl' agg x xs) | dr <- V.toList $ Drain.getAllLogGroups tree, x : xs <- [mapMaybe (`HM.lookup` grouped) $ V.toList dr.logIds]]
+  where
+    grouped = HM.fromListWith agg [(replaceAllFormats val, row) | (val, row) <- rows, not (T.null val)]
+    tree = Drain.buildDrainTree Drain.tokenizeForDrain id (const Nothing) Drain.emptyDrainTree (V.fromList $ HM.keys grouped) now
+
+
+-- | A report compares its period with the one before, so its queries and charts span both.
+--
+-- >>> import Data.Time (UTCTime (..), fromGregorian)
+-- >>> reportComparison (UTCTime (fromGregorian 2026 11 9) 0, UTCTime (fromGregorian 2026 11 16) 0)
+-- (2026-11-02 00:00:00 UTC,2026-11-16 00:00:00 UTC)
+reportComparison :: (UTCTime, UTCTime) -> (UTCTime, UTCTime)
+reportComparison (from, to) = (addUTCTime (diffUTCTime from to) from, to)
+
+
+-- | One group's activity in a period and in the equally long one before it.
+data PeriodCounts = PeriodCounts
+  { group :: Text
+  , previous :: Int64
+  , current :: Int64
+  , previousErrors :: Int64
+  , currentErrors :: Int64
+  , previousP95Ms :: Maybe Double
+  , currentP95Ms :: Maybe Double
+  , services :: Maybe (V.Vector Text)
+  }
+  deriving stock (Generic, Show)
+  deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.CamelToSnake], DAE.OmitNothingFields] PeriodCounts
+
+
+-- | Percentiles of two groups do not combine, so a merged group has none.
+instance Semigroup PeriodCounts where
+  a <> b =
+    PeriodCounts
+      { group = a.group
+      , previous = a.previous + b.previous
+      , current = a.current + b.current
+      , previousErrors = a.previousErrors + b.previousErrors
+      , currentErrors = a.currentErrors + b.currentErrors
+      , previousP95Ms = Nothing
+      , currentP95Ms = Nothing
+      , services = V.fromList . ordNub . V.toList <$> a.services <> b.services
+      }
+
+
+data PeriodSort = SortVolume | SortErrorCount | SortChange
+  deriving stock (Bounded, Enum, Eq, Generic, Read, Show)
+  deriving (Display, FromHttpApiData) via WrappedEnumSC 'Nothing "Sort" PeriodSort
+
+
+-- | Events per value of a field (or per message template) in a period and the one before it, with the
+-- events of each period in total. Both periods are counted in one pass over raw events, so a zero is
+-- a real zero: the hourly pattern stats keep only 'LogPatterns.hourlyStatsRetentionHours'. Groups past
+-- the row cap are the rarest across both periods. 'Nothing' when the field is unknown.
+comparePeriods
+  :: (Labeled "timefusion" Hasql :> es, Time.Time :> es)
+  => Projects.ProjectId -> [Section] -> (UTCTime, UTCTime) -> Text -> PeriodSort -> Eff es (Maybe ((Int64, Int64), [PeriodCounts]))
+comparePeriods pid queryAST (from, to) by ordering = forM (groupFieldSql by) \field -> do
+  now <- Time.currentTime
+  let window = bimap Just Just $ reportComparison (from, to)
+      isCurrent = [HI.sql|timestamp >= #{from}|]
+      isPrevious = [HI.sql|timestamp < #{from}|]
+      count' period = [HI.sql|, COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)::BIGINT|]
+      errors period = count' $ period <> [HI.sql| AND |] <> rawSql isErrorSql
+      p95 period = [HI.sql|, (approx_percentile_cont(duration, 0.95) FILTER (WHERE |] <> period <> [HI.sql|))::float8 / 1e6|]
+      total period = [HI.sql|, (SUM(COUNT(*) FILTER (WHERE |] <> period <> [HI.sql|)) OVER ())::BIGINT|]
+  rows <-
+    Hasql.withHasqlTimefusion
+      $ Hasql.interp
+      $ [HI.sql|SELECT COALESCE(|]
+      <> field
+      <> [HI.sql|, '(none)')|]
+      <> foldMap count' [isPrevious, isCurrent]
+      <> foldMap errors [isPrevious, isCurrent]
+      <> foldMap p95 [isPrevious, isCurrent]
+      <> [HI.sql|, ARRAY_AGG(DISTINCT resource___service___name) FILTER (WHERE resource___service___name IS NOT NULL)|]
+      <> foldMap total [isPrevious, isCurrent]
+      <> rawSql (" FROM otel_logs_and_spans WHERE " <> scopedQueryWhere now (Just SSpans) (mkScopedQuery pid window Nothing Nothing) queryAST)
+      <> [HI.sql| GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 5000|]
+  let counted = [PeriodCounts (T.dropAround (== '"') value) before after beforeErrors afterErrors beforeP95 afterP95 services | (value, before, after, beforeErrors, afterErrors, beforeP95, afterP95, services, _, _) <- rows]
+      rank c = case ordering of SortVolume -> max c.previous c.current; SortErrorCount -> max c.previousErrors c.currentErrors; SortChange -> abs $ c.current - c.previous
+      groups = if by == "message" then [c{group = template} :: PeriodCounts | (template, c) <- HM.toList $ mergeByTemplate now (<>) [(c.group, c) | c <- counted]] else counted
+  pure (fromMaybe (0, 0) $ listToMaybe [(before, after) | (_, _, _, _, _, _, _, _, before, after) <- rows], [c{group = T.take 160 c.group} :: PeriodCounts | c <- sortOn (Down . rank) groups])
 
 
 -- | Session identity for the Sessions viz, shared by 'fetchSessions' and the

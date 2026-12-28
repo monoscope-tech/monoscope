@@ -229,6 +229,16 @@ investigations, routines and the log-pattern judges all call `Data.Effectful.LLM
 - Our self-telemetry project therefore shows every assistant conversation, its cost and its
   tools — the first customer of the feature.
 
+### Report quality
+A routine run on a shipped prompt carries `gen_ai.prompt.name` and `.version` on its `invoke_agent` span, so
+versions compare by latency and failures in the Explorer. A run on a prompt someone rewrote carries neither.
+Each report also records two evals, targeted at `weekly-report v8` and the like:
+- **Report numbers verified** fails when a finding's numbers match no tool result. Such findings are dropped
+  before delivery. An answer that is not a report at all is an error of the eval.
+- **Report findings** counts what was kept.
+
+They hold counts only, never a finding's text, which quotes the customer's telemetry.
+
 ### Content capture
 Our own spans record prompts and completions only when
 `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` is `SPAN_ONLY`/`SPAN_AND_EVENT` (the GenAI
