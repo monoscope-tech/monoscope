@@ -232,7 +232,7 @@ investigations, routines and the log-pattern judges all call `Data.Effectful.LLM
 ### Report quality
 A routine run on a shipped prompt carries `gen_ai.prompt.name` and `.version` on its `invoke_agent` span, so
 versions compare by latency and failures in the Explorer. A run on a prompt someone rewrote carries neither.
-Each report also records two evals, targeted at `weekly-report v8` and the like:
+Each report also records two evals, targeted at `weekly-report v9` and the like:
 - **Report numbers verified** fails when a finding's numbers match no tool result. Such findings are dropped
   before delivery. An answer that is not a report at all is an error of the eval.
 - **Report findings** counts what was kept.
@@ -244,7 +244,7 @@ To try a changed prompt before shipping it, run it over the "Weekly report" data
 test project, and the output is what its team would be sent. The model, tools and stores are real. In the test watcher:
 ```bash
 printf '%s\n' '--match "__none__"' 'Pkg.ReportExperiment.serve 8096' > .test-args
-monoscope llm-datasets run "Weekly report" --name "v9 draft" --judge --timeout 400 --url http://localhost:8096
+monoscope llm-datasets run "Weekly report" --name "v10 draft" --judge --timeout 400 --url http://localhost:8096
 ```
 Each line of an input is a kind of event with its count in the week before and in the report's week: a request when it has a
 `path`, else a log. Never copy a customer's telemetry into a case.
