@@ -12,7 +12,7 @@
         set f to the first &lt;[role=option]:not([hidden])/&gt; in me
         if f add .active to f end
       end
-      on keydown[key==&#39;ArrowDown&#39; or key==&#39;ArrowUp&#39;] halt the event
+      on every keydown[key==&#39;ArrowDown&#39; or key==&#39;ArrowUp&#39;] halt the event
         set opts to &lt;[role=option]:not([hidden])/&gt; in me
         set d to -1
         if event.key is &#39;ArrowDown&#39; set d to 1 end
@@ -79,7 +79,7 @@
         set f to the first &lt;[role=option]:not([hidden])/&gt; in me
         if f add .active to f end
       end
-      on keydown[key==&#39;ArrowDown&#39; or key==&#39;ArrowUp&#39;] halt the event
+      on every keydown[key==&#39;ArrowDown&#39; or key==&#39;ArrowUp&#39;] halt the event
         set opts to &lt;[role=option]:not([hidden])/&gt; in me
         set d to -1
         if event.key is &#39;ArrowDown&#39; set d to 1 end
