@@ -328,7 +328,7 @@ groupVerdict kind stage members
 -- | When a described eval flags a conversation: a signal when its description is true, a judge when it is not.
 data SignalKind = KindSignal | KindJudge
   deriving stock (Eq, Generic, Ord, Read, Show)
-  deriving (FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData) via WrappedEnumSC 'Nothing "Kind" SignalKind
+  deriving (AE.FromJSON, AE.ToJSON, FromHttpApiData, HI.DecodeValue, HI.EncodeValue, ToHttpApiData) via WrappedEnumSC 'Nothing "Kind" SignalKind
 
 
 -- | Per (kind, key, name, description), the probability that the conversation shows it or meets it; all

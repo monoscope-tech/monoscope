@@ -9,8 +9,10 @@ const page = (body: string) => `<nav id="main-sidenav">${body}</nav><main id="ma
 const respond = (body: string, type = 'text/html;charset=utf-8') => new Response(body, { headers: { 'Content-Type': type } });
 const settle = () => new Promise((r) => setTimeout(r, 30));
 let htmx: any;
+const navigation = new EventTarget();
 
 beforeAll(async () => {
+  (window as any).navigation = navigation;
   Object.defineProperty(document, 'adoptedStyleSheets', { value: [], writable: true, configurable: true });
   CSSStyleSheet.prototype.replaceSync = () => {};
   const evaluate = XPathExpression.prototype.evaluate;
@@ -127,4 +129,16 @@ test('a page that cannot be fetched, such as one that redirects to another site,
   document.getElementById('x')!.click();
   await settle();
   expect(assign.mock.calls).toEqual([[`${P}/monitors`]]);
+});
+
+test('Back says which page it leaves, so the server can answer with what it holds instead of a skeleton', async () => {
+  const fetch = answer();
+  mount('');
+  Element.prototype.scrollTo = () => {};
+  const left = location.href;
+  navigation.dispatchEvent(new Event('navigate'));
+  history.replaceState({}, '', P + '/llm');
+  document.dispatchEvent(new CustomEvent('htmx:before:history:restore', { cancelable: true, detail: { path: P + '/issues' } }));
+  await settle();
+  expect(fetch.mock.calls[0][1]).toMatchObject({ headers: { 'HX-History-Restore-Request': 'true', 'HX-Current-URL': left } });
 });

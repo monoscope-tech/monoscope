@@ -41,6 +41,7 @@ module Pages.LLMEvals (
   ExperimentGet (..),
   ExperimentDetail (..),
   recordEvaluations,
+  resultsKey,
   conversationRatePostH,
   RatingForm (..),
   Rated (..),
@@ -83,9 +84,10 @@ import Pages.LogExplorer.LogItem qualified as LogItem
 import Pkg.Components.Table (Column, Config (..), Features (..), Table (..), col, fillCol, withAttrs)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Decisions (SignalKind (..))
-import Pkg.DeriveUtils (AesonText, rawSql, unAesonTextMaybe)
+import Pkg.DeriveUtils (AesonText, DB, rawSql, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
+import Pkg.QueryCache qualified as QueryCache
 import Relude hiding (ask)
 import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
@@ -169,9 +171,17 @@ evaluationEvent pid e = event{Telemetry.summary = Telemetry.generateSummary even
       Errored -> (Nothing, Nothing :: Maybe Double)
 
 
-recordEvaluations :: (IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
-recordEvaluations ctx pid evals =
-  Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
+-- | Holds the time results were last recorded, so a held window ('Pages.LLM.windowKey') is never older than them.
+resultsKey :: Projects.ProjectId -> Text
+resultsKey pid = "llmResults:" <> pid.toText
+
+
+recordEvaluations :: (DB es, IOE :> es, Labeled "timefusion" Hasql :> es, Log :> es, Sleep :> es, Time.Time :> es) => AuthContext -> Projects.ProjectId -> V.Vector Evaluation -> Eff es (Either Telemetry.WriteFailure ())
+recordEvaluations ctx pid evals = do
+  recorded <- Telemetry.bulkInsertOtelLogsAndSpansTF ctx.timefusionWrite $ Telemetry.mintOtelLogIds $ evaluationEvent pid <$> evals
+  -- Outlives every held window ('TimePicker.cacheTtl' is at most 300 seconds).
+  whenRight_ recorded \_ -> void $ QueryCache.tolerant "New LLM results not marked" $ QueryCache.shareCached (resultsKey pid) 600 =<< Time.currentTime
+  pure recorded
 
 
 evaluationCap, runCap, caseCap :: Int64
