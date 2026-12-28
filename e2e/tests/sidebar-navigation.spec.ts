@@ -57,6 +57,8 @@ test('Explorer stays highlighted through tab navigation and browser history', as
 // A letter typed on the page opens the palette; any query leads with Ask AI, so Enter hands it to
 // the floating assistant with the page it was asked from, while ↓ still reaches the log search.
 test('command palette asks the assistant by default and keeps logs one step down', async ({ page }) => {
+  // Chrome 161 returns a promise from scrollIntoView; arrow keys pressed before it settles must still count.
+  await page.addInitScript(() => { Element.prototype.scrollIntoView = () => new Promise<void>(() => {}); });
   let posted = '';
   await page.route('**/ai/dock', async (route) => {
     // The dock's own first load comes last: asked before it, the palette used to leave the dock shut.

@@ -1334,6 +1334,7 @@ keyboardActivateAttr_ = [__|on keydown[key=='Enter' or key==' '] halt the event 
 -- | Combobox keyboard nav for a wrapper holding the search input and its @[role=option]@ items
 -- (hidden ones skipped): typing highlights the first visible option, arrows move @.active@,
 -- Enter clicks it. Filtering itself belongs on the options, e.g. @hx-live:hidden@.
+-- Arrows need @on every@: Chrome 161's @scrollIntoView@ returns a promise, and a plain @on@ drops keys until it settles.
 listboxNavAttr_ :: Attribute
 listboxNavAttr_ =
   [__|on input call htmx.live.refresh() then wait 0ms
@@ -1346,7 +1347,7 @@ listboxNavAttr_ =
         set f to the first <[role=option]:not([hidden])/> in me
         if f add .active to f end
       end
-      on keydown[key=='ArrowDown' or key=='ArrowUp'] halt the event
+      on every keydown[key=='ArrowDown' or key=='ArrowUp'] halt the event
         set opts to <[role=option]:not([hidden])/> in me
         set d to -1
         if event.key is 'ArrowDown' set d to 1 end
