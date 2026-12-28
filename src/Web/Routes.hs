@@ -231,6 +231,9 @@ data Routes mode = Routes
   , openaiAppsChallenge :: mode :- ".well-known" :> "openai-apps-challenge" :> Get '[PlainText] Text
   , museChallenge :: mode :- ".well-known" :> "muse-challenge" :> Capture "token" Text :> Get '[PlainText] Text
   , mcpServerCard :: mode :- "api" :> "v1" :> "mcp" :> "server-card" :> Header "Host" Text :> Get '[JSON] AE.Value
+  , -- The same documents with .well-known appended to the endpoint, for clients that discover that way
+    mcpProtectedResource :: mode :- "api" :> "v1" :> "mcp" :> ".well-known" :> "oauth-protected-resource" :> Header "Host" Text :> Get '[JSON] OAuth.ProtectedResource
+  , mcpServerMetadata :: mode :- "api" :> "v1" :> "mcp" :> ".well-known" :> "oauth-authorization-server" :> Get '[JSON] OAuth.AuthServerMetadata
   , apiV1 :: mode :- "api" :> "v1" :> AuthProtect "api-key-auth" :> NamedRoutes ApiV1Routes
   , apiV1OpenApi :: mode :- "api" :> "v1" :> "openapi.json" :> Get '[JSON] OpenApi
   , -- After 'apiV1': its POST takes MCP calls, so only the other methods (a browser's GET) reach here.
@@ -320,6 +323,8 @@ server trustedProxies otlpTraces otlpLogs collectUsage runNow =
         , -- Host-verification file from Muse's connector platform (public; challenge expires 2026-12-20)
           museChallenge = \t -> if t == "d5d2752de0479f8906bea448083c3dc0bd5f7c7cf510e116879a8fa86663dfe8" then pure ("muse-challenge=" <> t) else Error.throwError err404
         , mcpServerCard = \host -> Reader.asks @AuthContext \ctx -> MCP.serverCard ctx.config host
+        , mcpProtectedResource = OAuth.protectedResourceH []
+        , mcpServerMetadata = OAuth.authServerMetadataH []
         , apiV1 = apiV1Server
         , apiV1OpenApi = pure apiV1OpenApiSpec
         , mcpSetup = MCP.setupPage

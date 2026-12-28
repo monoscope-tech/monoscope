@@ -489,9 +489,10 @@ isAppUrl :: Text -> Text -> Text -> Bool
 isAppUrl path hostUrl u = u == onAppHost path hostUrl (Just $ hostOf u)
 
 
--- | MCP clients start OAuth discovery from this challenge (RFC 9728).
+-- | MCP clients start OAuth discovery from this challenge (RFC 9728). No @scope@: the metadata
+-- lists it, and directory reviewers (Grok/Cursor) reject a challenge that carries more.
 mcpChallenge :: Text -> Request -> (HeaderName, ByteString)
-mcpChallenge hostUrl req = ("WWW-Authenticate", encodeUtf8 $ "Bearer resource_metadata=\"" <> mcpResourceMetadata hostUrl (decodeUtf8 <$> requestHeaderHost req) <> "\", scope=\"" <> mcpScope <> "\"")
+mcpChallenge hostUrl req = ("WWW-Authenticate", encodeUtf8 $ "Bearer resource_metadata=\"" <> mcpResourceMetadata hostUrl (decodeUtf8 <$> requestHeaderHost req) <> "\"")
 
 
 hostOf :: Text -> Text

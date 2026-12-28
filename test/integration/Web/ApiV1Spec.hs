@@ -808,7 +808,7 @@ spec = describe "API v1" do
           formPost p fields = request app H.methodPost p [(H.hContentType, "application/x-www-form-urlencoded")] (toLazy $ H.renderSimpleQuery False fields) <&> \r -> (status r, fromMaybe AE.Null $ AE.decode @AE.Value (WT.simpleBody r))
       -- The 401 names the resource metadata, which names this host as the issuer whose metadata promises PKCE and iss.
       unauth <- request app H.methodPost "/api/v1/mcp" [json] (AE.encode $ rpc "tools/list" [])
-      List.lookup "WWW-Authenticate" (WT.simpleHeaders unauth) `shouldBe` Just (encodeUtf8 $ "Bearer resource_metadata=\"" <> Auth.mcpResourceMetadata host Nothing <> "\", scope=\"mcp\"")
+      List.lookup "WWW-Authenticate" (WT.simpleHeaders unauth) `shouldBe` Just (encodeUtf8 $ "Bearer resource_metadata=\"" <> Auth.mcpResourceMetadata host Nothing <> "\"")
       prm <- getJson "/.well-known/oauth-protected-resource/api/v1/mcp"
       (prm ^? _Just . key "resource" . _String, prm ^.. _Just . key "authorization_servers" . _Array . traverse . _String) `shouldBe` (Just (Auth.mcpResource host Nothing), [issuer])
       asm <- getJson "/.well-known/oauth-authorization-server"
