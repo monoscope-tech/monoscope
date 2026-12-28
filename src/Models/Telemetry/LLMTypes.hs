@@ -1,6 +1,7 @@
 -- | What the LLM pages read from telemetry.
 module Models.Telemetry.LLMTypes (Unit (..), Verdict (..), Score (..), Evaluation (..), Giver (..), Rule (..)) where
 
+import Data.Aeson qualified as AE
 import Data.Time (UTCTime)
 import Hasql.Interpolate qualified as HI
 import Pkg.Decisions (SignalKind)
@@ -71,11 +72,13 @@ instance Semigroup Unit where
 
 
 data Verdict = Passed | Failed | Measured Double | Labelled Text | Errored
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 data Score = Score {name :: Text, verdict :: Verdict, reason :: Maybe Text}
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 -- | One eval's result with what it checked: a step (its parent span), a trace, or a conversation.
@@ -88,15 +91,18 @@ data Evaluation = Evaluation
   , target :: Maybe Text
   , giver :: Giver
   }
-  deriving stock (Show)
+  deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 -- | Where a result comes from: a built-in rule, an eval the team described for a model, an evaluator the
 -- customer runs, or a member.
 data Giver = BuiltIn Rule | Model SignalKind | Evaluator | Member Text
-  deriving stock (Eq, Ord, Show)
+  deriving stock (Eq, Generic, Ord, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 -- | The built-in evals: free, explainable rules over a conversation's spans.
 data Rule = ToolError | ModelError | Truncated | Filtered | Looping | ContextPressure
-  deriving stock (Bounded, Enum, Eq, Ord, Show)
+  deriving stock (Bounded, Enum, Eq, Generic, Ord, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)

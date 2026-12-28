@@ -1,12 +1,16 @@
 # Changelog
 
-## 0.6.34
+## 0.6.35
 
 - `monoscope auth login` adds an account instead of replacing the last one. `monoscope auth logout EMAIL` ends one; `auth logout` still ends all.
 
 - `-p`, `MONOSCOPE_PROJECT` and the `project` setting take a project's name as well as its UUID, and the login that has the project is used.
 
 - `monoscope projects list` shows the projects of every account; `monoscope projects use NAME` sets the default.
+
+## 0.6.34
+
+- `llm-datasets run` asks your agent a dataset's questions and records the answers as an experiment. The agent is a URL or a command, so it can be written in any language. `--judge` has a model check each answer, `--check COMMAND` uses your own check, and `--fail-under PERCENT` fails a CI job.
 
 ## 0.6.31
 

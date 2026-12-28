@@ -10,6 +10,7 @@ import System.IO (hSetEncoding, isEOF, utf8)
 import CLI.Commands hiding (value)
 import CLI.Config (CLIConfig (..), resolveConfig)
 import CLI.Core (Ingestion, OutputMode (..), apiGetJson, detectOutputMode, dieWith, runIngestion, setOutputMode)
+import CLI.Experiment (Agent (..), Check (..), ExperimentOpts (..), runExperiment)
 import CLI.Resource qualified as Resource
 import CLI.UI (Picker, runPicker)
 import Data.Aeson qualified as AE
@@ -59,6 +60,7 @@ data Command
   | SendEventCmd SendEventOpts
   | ChartCmd ChartCmdOpts
   | StatusCmd StatusOpts
+  | ExperimentCmd ExperimentOpts
   | OpenCmd OpenOpts
   | GuestSessionCmd FilePath
   | WorkspaceCmd FilePath Workspace.Options Workspace.Operation
@@ -171,7 +173,7 @@ commandParser =
           , cmd "telemetrygen" (TelemetryGenCmd <$> telemetryGenParser) (progDesc "Generate synthetic telemetry (traces/logs/metrics)" <> examplesFooter telemetryGenExamples)
           , cmd "send-event" (SendEventCmd <$> sendEventParser) (progDesc "Send a real event (log/trace/error) from a script or CI" <> examplesFooter sendEventExamples)
           ]
-          <> commandTree ((["dashboards", "render"], DashRenderCmd <$> dashRenderParser, progDesc "Draw a dashboard in the terminal" <> examplesFooter dashRenderExamples) : apiLeaves)
+          <> commandTree ((["dashboards", "render"], DashRenderCmd <$> dashRenderParser, progDesc "Draw a dashboard in the terminal" <> examplesFooter dashRenderExamples) : (["llm-datasets", "run"], ExperimentCmd <$> experimentParser, progDesc "Ask your agent a dataset's questions and record the answers as an experiment" <> examplesFooter experimentExamples) : apiLeaves)
       )
   where
     workspaceParser =
@@ -597,6 +599,40 @@ chartExamples =
   ]
 
 
+experimentParser :: Parser ExperimentOpts
+experimentParser =
+  ExperimentOpts
+    <$> strArgument (metavar "DATASET" <> help "Dataset name, as `monoscope llm-datasets list` shows it")
+    <*> strOption (long "name" <> short 'n' <> metavar "NAME" <> help "What is under test, e.g. \"prompt v2\"")
+    <*> ( Endpoint
+            <$> strOption (long "url" <> metavar "URL" <> help "POST {\"input\": question} here; the answer is the response's \"output\", or its whole body")
+            <|> Program
+            <$> strArgument (metavar "-- COMMAND" <> help "Command that reads the question on stdin and prints the answer")
+            <*> many (strArgument (metavar "ARGS"))
+        )
+    <*> ( flag' ByModel (long "judge" <> help "A model judges each answer against the expected one (uses the project's AI allowance)")
+            <|> ByCommand
+            <$> strOption (long "check" <> metavar "COMMAND" <> help "Shell command that reads {input, output, expected_output} on stdin; exit 0 passes, 1 fails")
+            <|> pure Unchecked
+        )
+    <*> optional (option (eitherReader percent) (long "fail-under" <> metavar "PERCENT" <> help "Exit 1 when fewer answers pass, or any case crashed or was not checked"))
+    <*> option (eitherReader positive) (long "timeout" <> metavar "SECONDS" <> value 120 <> showDefault <> help "How long to wait for each answer")
+  where
+    percent s = maybeToRight "expected a number from 0 to 100" $ mfilter (\n -> n >= 0 && n <= 100) $ readMaybe s
+    positive s = maybeToRight "expected a whole number of seconds, 1 to 3600" $ mfilter (\n -> n >= 1 && n <= 3600) $ readMaybe s
+
+
+experimentExamples :: [Text]
+experimentExamples =
+  [ "Examples:"
+  , "  monoscope llm-datasets run \"support-questions\" --name \"prompt v2\" --judge --url http://localhost:3000/chat"
+  , "  monoscope llm-datasets run \"support-questions\" --name \"prompt v2\" --judge -- ./ask-agent --model small"
+  , "  monoscope llm-datasets run \"support-questions\" --name \"$GIT_SHA\" --check ./check.sh --fail-under 90 -- ./ask-agent"
+  , ""
+  , "The agent gets the case's trace context (a traceparent header, or TRACEPARENT), so its own spans nest under the case."
+  ]
+
+
 sendEventParser :: Parser SendEventOpts
 sendEventParser =
   SendEventOpts
@@ -719,6 +755,7 @@ run version global = \case
   TelemetryGenCmd opts -> withCfgMode global $ \cfg _ -> runTelemetryGen cfg opts
   SendEventCmd opts -> withCfgMode global $ \cfg _ -> runSendEvent cfg opts
   ChartCmd opts -> withCfgMode global $ \cfg mode -> runChart cfg opts mode
+  ExperimentCmd opts -> withCfgMode global $ \cfg mode -> runExperiment cfg opts mode
   StatusCmd opts -> withCfgMode global $ \cfg mode -> runStatus cfg opts mode
   OpenCmd opts -> withCfgMode global $ \cfg _ -> runOpen cfg opts
   GuestSessionCmd request -> liftIO $ Guest.runSession request

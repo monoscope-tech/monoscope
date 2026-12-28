@@ -42,11 +42,13 @@ module CLI.Commands (
   OpenTarget (..),
   parseOpenTarget,
   uiPath,
+  MeInfo (..),
   runStatus,
   StatusOpts (..),
   -- Telemetry generation
   runTelemetryGen,
   cliExporterConfig,
+  withCliTracer,
   TelemetryGenOpts (..),
   -- Send event
   runSendEvent,
