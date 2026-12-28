@@ -60,7 +60,7 @@ import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.ProjectMemory qualified as Memory
 import Models.Projects.Projects qualified as Projects
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), RequestBody (..), defaultRequest, requestBody, responseStatus)
-import Network.HTTP.Types (Status, StdMethod (GET), parseQuery, parseSimpleQuery, renderSimpleQuery, status202, status204, status401, status403, status429, status503)
+import Network.HTTP.Types (Status, StdMethod (GET), parseQuery, parseSimpleQuery, renderSimpleQuery, status202, status204, status401, status403, status429, status503, urlDecode)
 import Network.Wreq qualified as Wreq
 import Network.Wreq.Types qualified as WreqTypes
 import OddJobs.Job qualified as OddJobs
@@ -274,6 +274,7 @@ spec = around withTestResources do
       sharedBody <- body shared
       sharedBody ^? key "channel" . _String `shouldBe` Just "C0123ABCDEF"
       (sharedBody ^? key "blocks" . _Array . ix 2 . key "image_url" . _String) `shouldSatisfy` maybe False (T.isInfixOf $ "p/" <> testPid.toText <> "/widget.png?")
+      chartProfiles (decodeUtf8 $ AE.encode sharedBody) `shouldReturn` [Just Widget.PngSlack]
       setSchema did "Changed"
       denied 400 submit
       -- A chart URL too large to sign used to be posted as image_url "", which Slack
@@ -1968,6 +1969,7 @@ spec = around withTestResources do
         email.subject `shouldBe` "Checkout errors rose 4.8x · Report routines"
         email.htmlBody `shouldContainAll` ["Checkout 5xx up 4.8x", "Search recovered", "/widget.png?", "/p/" <> pid.toText <> "/issues", "Open the report"]
         email.htmlBody `shouldNotSatisfy` T.isInfixOf "evil.example"
+        chartProfiles email.htmlBody `shouldReturn` replicate 2 (Just Widget.PngEmail)
       docs <- runQueryEffect tr $ Issues.listArtifacts pid reportConv Nothing
       [(T.isPrefixOf "weekly-report-20" $ toText doc.key, doc.title) | doc <- docs, toText doc.key /= "latest-result"] `shouldBe` [(True, "Checkout errors rose 4.8x")]
       opened <- runQueryEffect tr $ Issues.listArtifacts pid reportConv ((.key) <$> find ((/= "latest-result") . toText . (.key)) docs)
@@ -1994,6 +1996,8 @@ spec = around withTestResources do
       (chatEmailed, chatOnly) <- deliver Issues.DestinationSlack (addUTCTime 7200 frozenTime)
       (emailed > 0, length emailChat, chatEmailed, length chatOnly) `shouldBe` (True, 1, 0, 1)
       chatOnly `shouldSatisfy` all (\message -> all (`T.isInfixOf` message) ["Checkout errors rose 4.8x", "*Checkout 5xx up 4.8x*", "image_url", "Open the report"])
+      -- reportCharts_inSlack_areDark: they were signed for email, so rendered as white cards in a dark channel.
+      foldMapM chartProfiles chatOnly `shouldReturn` [Just Widget.PngSlack]
       -- A run keeps only the versions it wrote: three runs of one dated report keep each distinct version once.
       dbOne @_ @Bool tr [sql|SELECT count(*) = count(DISTINCT md5(kept.content)) AND count(*) < 3 FROM apis.ai_routine_run_artifacts kept JOIN apis.ai_routine_runs run ON run.id = kept.run_id WHERE run.conversation_id = ? AND kept.key LIKE 'weekly-report-%'|] (Only reportConv) `shouldReturn` True
       -- reportDelivery_restrictedEvidence_staysInConversation: a report that read its owner's private Slack is
@@ -2105,6 +2109,7 @@ spec = around withTestResources do
       ingestSpanReq tr $ mergeSpanRequests [mkSpanRequest (show i) (show i) Nothing ("op-" <> show (i `mod` 5001)) [] Nothing [] (mkResource apiKey []) (addUTCTime (-3600) frozenTime) | i <- [1 .. 10002 :: Int]]
       ingestSessionEvent tr apiKey "checkout" [] (Just "card service down") (addUTCTime (-3600) frozenTime)
       compared <- runTestBg frozenTime tr $ AI.executeToolCall (AI.defaultAgenticConfig pid) $ toolCall "compare_periods" [("by", AE.String "name"), ("sort", AE.String "error_count")]
+      -- 5,001 spans' names, two of each, and one error make 5,002 groups: the cap leaves two out, so four events.
       (compared.rawData ^? _Just . key "rows" . values . key "group" . _String, compared.rawData ^? _Just . key "uncounted_events" . _Integer) `shouldBe` (Just "checkout", Just 4)
     -- The same report quoted nanoseconds as microseconds: p95 "177.5 ms → 122,349 ms" was 177 → 121.
     it "reportHighlight_withNumbersNoToolReturned_isDropped" \_ -> do
@@ -6507,3 +6512,10 @@ withSlackMCPResponses fixture = interpose @HTTP.HTTP \_ -> \case
 -- | An unthreaded message from @U0123ABCDEF@ at @ts@.
 channelMessage :: Text -> Text -> Text -> Text -> AE.Value
 channelMessage teamId channelId text ts = threadEvent teamId channelId text ts ts & key "event" . key "thread_ts" .~ AE.Null
+
+
+-- | The profile each chart link in a message was signed with; it decides the image's size and theme.
+chartProfiles :: Text -> IO [Maybe Widget.PngProfile]
+chartProfiles message = forM (drop 1 $ T.splitOn "widgetZ=" message) \link -> do
+  signed <- Widget.decodeWidgetZ $ decodeUtf8 $ urlDecode True $ encodeUtf8 $ T.takeWhile (`notElem` ['&', '"', '\\']) link
+  either fail (pure . (.pngProfile)) $ AE.eitherDecodeStrictText @Widget.Widget $ fold signed

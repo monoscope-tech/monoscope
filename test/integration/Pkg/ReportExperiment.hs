@@ -1,5 +1,6 @@
 -- | The report agent as an HTTP endpoint for `monoscope llm-datasets run`: each case's input is a made-up
--- project's telemetry, the answer what its team would be sent. The prompt, tools, model and stores are real.
+-- project's telemetry, the answer what its team would be sent. The prompt, tools, model, stores and
+-- clock are real, so two runs of a case differ.
 module Pkg.ReportExperiment (serve) where
 
 import Control.Lens ((.~))
@@ -11,7 +12,7 @@ import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Data.UUID qualified as UUID
 import Data.UUID.V4 (nextRandom)
 import Models.Apis.Issues qualified as Issues
-import Network.HTTP.Types (ResponseHeaders, status200, status400, status500)
+import Network.HTTP.Types (hContentType, status200, status400, status500)
 import Network.Wai (responseLBS, strictRequestBody)
 import Network.Wai.Handler.Warp qualified as Warp
 import OpenTelemetry.Trace (getGlobalTracerProvider)
@@ -49,7 +50,7 @@ data Happening = Happening
 serve :: Warp.Port -> IO ()
 serve port = withTestResources \tr -> Warp.runSettings (Warp.setPort port $ Warp.setHost "127.0.0.1" Warp.defaultSettings) \request respond -> do
   sent <- strictRequestBody request
-  let reply status = respond . responseLBS status ([("Content-Type", "application/json")] :: ResponseHeaders)
+  let reply status = respond . responseLBS status [(hContentType, "application/json")]
   case AE.eitherDecode @Case sent >>= AE.eitherDecodeStrictText . (.input) of
     Left e -> reply status400 $ AE.encode e
     Right happenings -> answer tr happenings >>= either (reply status500 . AE.encode) (\text -> reply status200 $ AE.encode $ AE.object ["output" AE..= text])
@@ -87,4 +88,5 @@ ingestHappening tr apiKey h times = case h.path of
     extra = foldMap Map.toList h.attributes
     severity = \case
       "ERROR" -> ("ERROR", PL.SEVERITY_NUMBER_ERROR)
+      "WARN" -> ("WARN", PL.SEVERITY_NUMBER_WARN)
       level -> (level, PL.SEVERITY_NUMBER_INFO)

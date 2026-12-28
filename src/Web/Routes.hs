@@ -1128,7 +1128,7 @@ reportPreviewH tools pid templateM = do
     Right answer -> case AI.reportRunAnswer pid (start, end) answer of
       Nothing -> pure $ pre_ [style_ "white-space:pre-wrap"] $ toHtml answer.response
       Just (digest, _) -> do
-        items <- AI.reportItems ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid digest
+        items <- AI.reportItems Widget.PngEmail ctx.config.apiKeyEncryptionSecretKey ctx.config.hostUrl pid digest
         let (subject, html) = ET.routineReportEmail "Preview" (template.title <> " to now") digest.headline (urls.aiRoutinesGet pid) items
         pure $ ET.emailWrapper subject html >> details_ (summary_ "Raw answer" >> pre_ [style_ "white-space:pre-wrap"] (toHtml answer.response))
 

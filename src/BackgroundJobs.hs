@@ -719,7 +719,8 @@ deliverReport authCtx routine templateKey (from, to) digest = do
       tz = fromMaybe TZ.utcTZ $ TZ.tzByName $ encodeUtf8 routine.timezone
       day fmt = toText . formatTime defaultTimeLocale fmt . TZ.utcToLocalTimeTZ tz
       period = (if diffUTCTime to from <= nominalDay then day "%a %-d %b %Y" to else day "%-d %b" from <> " – " <> day "%-d %b %Y" to) <> " · " <> routine.timezone
-  items <- AI.reportItems authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid digest
+      itemsFor profile = AI.reportItems profile authCtx.config.apiKeyEncryptionSecretKey authCtx.config.hostUrl pid digest
+  items <- itemsFor Widget.PngEmail
   let key = Issues.mkArtifactKey $ templateKey <> "-" <> day "%Y-%m-%d" to
       body = "*" <> period <> "*\n\n" <> AI.digestMarkdown digest (map (.chart) items)
       reportUrl = hostPath authCtx.config.hostUrl $ urls.aiThreadGet pid routine.conversationId (rightToMaybe key)
@@ -738,7 +739,8 @@ deliverReport authCtx routine templateKey (from, to) digest = do
     whenJustM (ProjectMembers.getEveryoneTeam pid) \team -> do
       let (subject, html) = ET.routineReportEmail project.title period digest.headline reportUrl items
           email = FanoutEmail{recipients = teamEmails team, subject, body = ET.renderEmail subject html} <$ guard (routine.destination == Issues.DestinationEmail)
-      void $ fanOutToTeam team Fanout{slack = InlineSlack, threads = Nothing, email} (RoutineReportAlert digest.headline period items reportUrl) pid project.title reportUrl
+      chatItems <- itemsFor Widget.PngSlack
+      void $ fanOutToTeam team Fanout{slack = InlineSlack, threads = Nothing, email} (RoutineReportAlert digest.headline period chatItems reportUrl) pid project.title reportUrl
 
 
 -- | Post the daily internal admin digest (usage, new projects, issues, alerts, job health) to ops Slack.
