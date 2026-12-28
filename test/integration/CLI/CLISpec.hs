@@ -93,7 +93,7 @@ spec = around withCliResources $ describe "CLI" do
               , "issues", "issues list", "issues ack", "issues bulk", "endpoints", "endpoints list", "log-patterns", "log-patterns list", "log-patterns bulk", "reviews", "reviews request"
               , "teams", "teams create", "teams update", "teams patch", "teams bulk", "members", "members add", "members patch", "members remove"
               , "schema", "facets", "services list", "events search", "events context", "events tail", "metrics query", "metrics chart"
-              , "auth login", "completion", "logs search"
+              , "auth login", "auth logout", "projects", "projects list", "projects use", "completion", "logs search"
               ]
     misusage <- forM (map (True,) leaves <> map (False,) groups) \(leaf, args) -> do
       (ec, out, _) <- run [] (map toString args <> ["--help"])
@@ -466,6 +466,49 @@ spec = around withCliResources $ describe "CLI" do
     catalog ["--offset", "5"] >>= \v -> v ^? key "total" `shouldBe` Just (AE.Number 2)
     inactive <- catalog ["--inactive"]
     (names inactive, inactive ^? key "active", inactive ^? key "total") `shouldBe` (["checkout.old"], Just (AE.Bool False), Just (AE.Number 1))
+
+  -- cliSecondLogin_replacedTheFirst: past3 and talstack belong to different accounts, and each login dropped the other.
+  it "several accounts: logins add up, a project's name picks its login, logging out of one keeps the other" \tr -> withCliBin \bin -> withSystemTempDirectory "monoscope-accounts" \dir -> do
+    mine <- createTestProject tr "Past-3"
+    theirs <- createTestProject tr "Talstack"
+    other <- UUID4.nextRandom
+    dbExec tr [sql|INSERT INTO users.users (id, first_name, last_name, active, email) VALUES (?, 'O', 'A', true, 'other-login@example.test')|] (Only other)
+    dbExec tr [sql|UPDATE projects.project_members SET user_id = ? WHERE project_id = ?|] (other, theirs)
+    let session uid = do
+          token <- UUID4.nextRandom
+          UUID.toString token <$ runQueryEffect tr (Projects.insertSession (Projects.PersistentSessionId token) uid (Projects.SessionData mempty))
+        login = session >=> \token -> pure ["auth", "login", "--token", token]
+        me = (Servant.getResponse tr.trSessAndHeader).user.id
+    withLiveServer tr \port -> do
+      inherited <- getEnvironment
+      let env = [("XDG_CONFIG_HOME", dir), ("MONOSCOPE_API_URL", "http://127.0.0.1:" <> show port)] <> filter (\(k, _) -> k /= "XDG_CONFIG_HOME" && not ("MONOSCOPE_" `isPrefixOf` k)) inherited
+          run args = runBin (Proc.proc bin ("--json" : args)){Proc.cwd = Just dir, Proc.env = Just env}
+          ok args = do
+            (ec, out, err) <- run args
+            (args, ec, bool "" err (ec /= ExitSuccess)) `shouldBe` (args, ExitSuccess, "")
+            pure out
+          meIn args = (^? key "project_id" . _String) <$> (ok (args <> ["me"]) >>= jsonOut)
+      for_ [me, Projects.UserId other] $ login >=> ok
+      listed <- ok ["projects", "list"] >>= jsonOut
+      [(n, a) | p <- listed ^.. values, Just n <- [p ^? key "name" . _String], n `elem` ["Past-3", "Talstack"], Just a <- [p ^? key "account" . _String]] `shouldSatisfy` \ps -> length ps == 2 && ("Talstack", "other-login@example.test") `elem` ps
+      traverse meIn [["-p", "past3"], ["-p", "talstack"], ["-p", toString theirs.toText]] `shouldReturn` map (Just . (.toText)) [mine, theirs, theirs]
+      _ <- ok ["projects", "use", "talstack"]
+      meIn [] `shouldReturn` Just theirs.toText
+      (missingEc, _, missing) <- run ["-p", "nowhere", "me"]
+      (missingEc, "monoscope auth login" `T.isInfixOf` missing) `shouldBe` (ExitFailure 1, True)
+      _ <- ok ["auth", "logout", "other-login@example.test"]
+      meIn ["-p", "past3"] `shouldReturn` Just mine.toText
+      (goneEc, _, _) <- run ["-p", "talstack", "me"]
+      goneEc `shouldBe` ExitFailure 1
+      -- Releases before several accounts saved one bare token, which must survive the upgrade and take a second login.
+      session me >>= writeFile (dir <> "/monoscope/tokens.json") . ("token: " <>)
+      meIn ["-p", "past3"] `shouldReturn` Just mine.toText
+      _ <- login (Projects.UserId other) >>= ok
+      traverse meIn [["-p", "past3"], ["-p", "talstack"]] `shouldReturn` map (Just . (.toText)) [mine, theirs]
+      -- A key reaches its own project only, so naming another must fail rather than answer for the key's.
+      apiKey <- createTestAPIKey tr mine "accounts-key"
+      (keyEc, _, _) <- runBin (Proc.proc bin ["--json", "-p", "talstack", "me"]){Proc.cwd = Just dir, Proc.env = Just $ ("MONOSCOPE_API_KEY", toString apiKey) : env}
+      keyEc `shouldBe` ExitFailure 1
 
   it "telemetry export: send-event lands in search, a rejected export exits 1 without claiming delivery, a browser-login session needs no exporter overrides" \tr -> do
     apiKey <- createTestAPIKey tr testPid "lifecycle-send-key"

@@ -48,7 +48,7 @@ main = hspec do
       setEnv "OTEL_EXPORTER_OTLP_HEADERS" "authorization=dummy-secret"
       traverse_ unsetEnv ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"]
       conf <- OTLP.loadExporterEnvironmentVariables
-      let repo = CLIConfig{apiUrl = "http://127.0.0.1:9", credential = Nothing, projectId = Nothing, untrustedBy = Just ".monoscope.yaml"}
+      let repo = CLIConfig{apiUrl = "http://127.0.0.1:9", credential = Nothing, projectId = Nothing, logins = [], untrustedBy = Just ".monoscope.yaml"}
           headers c = (OTLP.otlpHeaders c, OTLP.otlpTracesHeaders c)
       headers (cliExporterConfig repo "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k")])
       headers (cliExporterConfig repo{untrustedBy = Nothing} "k" conf) `shouldBe` (Nothing, Just [("x-api-key", "k"), ("authorization", "dummy-secret")])
@@ -70,7 +70,7 @@ main = hspec do
               _ -> (status200, "")
       testWithApplication (pure app) \port -> do
         let host = "http://127.0.0.1:" <> show port
-            cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing}
+            cfg = CLIConfig{apiUrl = host, credential = Just $ ApiKey "k", projectId = Nothing, untrustedBy = Nothing, logins = []}
             asking = ExperimentOpts{dataset = "a b", name = "v2", agent = Endpoint $ host <> "/chat", check = ByModel, failUnder = Nothing, timeoutSeconds = 10}
             run o = runEff $ runHTTPWreq $ runEnvironment $ runIngestionStatic "k" $ runExperiment cfg o OutputJSON
             sent path = reverse . filter (\(p, _, _) -> p == path) <$> readIORef requests

@@ -9,9 +9,10 @@ module CLI.Config (
   parseConfigKey,
   resolveConfig,
   configDir,
-  loadToken,
-  saveToken,
-  removeToken,
+  Login (..),
+  loginAccount,
+  saveLogins,
+  addLogin,
   configFilePath,
   setConfigValue,
 ) where
@@ -19,7 +20,6 @@ module CLI.Config (
 import Relude
 
 import Data.ByteString qualified as BS
-import Data.Map.Strict qualified as Map
 import Data.UUID (UUID)
 import Data.UUID qualified as UUID
 import Data.Yaml qualified as Yaml
@@ -31,16 +31,29 @@ import System.Directory (XdgDirectory (..), getXdgDirectory)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (withBinaryFile)
 import System.Posix.Files (setFileMode)
+import Web.Wire (AccountInfo (..))
 
 
 data CLIConfig = CLIConfig
   { apiUrl :: Text
   , credential :: Maybe Credential
   , projectId :: Maybe Text
+  , logins :: [Login]
+  -- ^ Every saved login, latest first, when the credential comes from them.
   , untrustedBy :: Maybe Text
   -- ^ The repo's @.monoscope.yaml@ when it, not the user, chose 'apiUrl'.
   }
   deriving stock (Show)
+
+
+-- | A saved login: its token, and the account as last seen (unknown until the server is asked).
+data Login = Login {token :: Text, account :: Maybe AccountInfo}
+  deriving stock (Generic, Show)
+  deriving anyclass (Yaml.FromJSON, Yaml.ToJSON)
+
+
+loginAccount :: Login -> Text
+loginAccount l = maybe "unknown account" (.email) l.account
 
 
 -- | What the CLI authenticates with. Project API keys are base64 ciphertext, never
@@ -110,7 +123,7 @@ resolveConfig = do
   envApiUrl <- Env.lookupEnv "MONOSCOPE_API_URL"
   envApiKey <- Env.lookupEnv "MONOSCOPE_API_KEY"
   envProject <- Env.lookupEnv "MONOSCOPE_PROJECT"
-  storedKey <- loadToken
+  saved <- loadLogins
   let projCfg = maybe emptyConfig snd repo
       merged = mergeConfigs [global, projCfg]
       trustedUrl = fromMaybe "https://api.monoscope.tech" $ (toText <$> envApiUrl) <|> global.api_url
@@ -132,10 +145,13 @@ resolveConfig = do
     <> ". Set MONOSCOPE_API_URL="
     <> apiUrl
     <> " if you trust it."
+  let chosen = asum [guard trusted *> (toText <$> envApiKey), projCfg.api_key, guard trusted *> global.api_key]
+      logins = if trusted && isNothing chosen then saved else []
   pure
     CLIConfig
       { apiUrl
-      , credential = parseCredential <$> asum [guard trusted *> (toText <$> envApiKey), projCfg.api_key, guard trusted *> (global.api_key <|> storedKey)]
+      , credential = parseCredential <$> (chosen <|> ((.token) <$> listToMaybe logins))
+      , logins
       , projectId = (toText <$> envProject) <|> merged.project
       , untrustedBy = repoFile <$ guard (not trusted)
       }
@@ -184,32 +200,35 @@ mergeConfigs = foldl' merge emptyConfig
         }
 
 
-loadToken :: (FileSystem :> es, IOE :> es) => Eff es (Maybe Text)
-loadToken = do
+-- | @tokens.json@; before several logins could be saved it held one @token@.
+data TokensFile = TokensFile {token :: Maybe Text, logins :: Maybe [Login]}
+  deriving stock (Generic)
+  deriving anyclass (Yaml.FromJSON)
+
+
+loadLogins :: (FileSystem :> es, IOE :> es) => Eff es [Login]
+loadLogins = do
   f <- tokensFile
   exists <- doesFileExist f
   if exists
-    then
-      liftIO
-        $ Yaml.decodeFileEither @(Map Text Text) f
-        >>= \case
-          Right m -> pure $ Map.lookup "token" m
-          Left _ -> pure Nothing
-    else pure Nothing
+    then liftIO $ Yaml.decodeFileEither @TokensFile f <&> either (const []) \t -> fold t.logins <> [Login tok Nothing | Just tok <- [t.token]]
+    else pure []
 
 
-saveToken :: (FileSystem :> es, IOE :> es) => Text -> Eff es ()
-saveToken token = do
+saveLogins :: (FileSystem :> es, IOE :> es) => [Login] -> Eff es ()
+saveLogins logins = do
   f <- tokensFile
-  let m = one ("token", token) :: Map Text Text
-  writePrivateYaml f m
+  if null logins
+    then whenM (doesFileExist f) $ removeFile f
+    else writePrivateYaml f (one ("logins", logins) :: Map Text [Login])
 
 
-removeToken :: (FileSystem :> es, IOE :> es) => Eff es ()
-removeToken = do
-  f <- tokensFile
-  exists <- doesFileExist f
-  when exists $ removeFile f
+-- | Save a login ahead of the others, replacing the same account's; a new API key replaces the last one.
+addLogin :: (FileSystem :> es, IOE :> es) => Login -> Eff es ()
+addLogin new = loadLogins >>= saveLogins . (new :) . filter (not . replaced)
+  where
+    isKey l = case parseCredential l.token of ApiKey _ -> True; Session _ -> False
+    replaced l = l.token == new.token || (if isKey new then isKey l else not (isKey l) && isJust new.account && ((.email) <$> l.account) == ((.email) <$> new.account))
 
 
 configFilePath :: (FileSystem :> es, IOE :> es) => Eff es FilePath

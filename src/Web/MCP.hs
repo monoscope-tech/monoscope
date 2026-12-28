@@ -10,6 +10,7 @@ module Web.MCP (
   Tool (..),
   Dispatch (..),
   ToolHost (..),
+  ProjectChoice (..),
   OpenApiBinding (..),
   AgentPolicy (..),
   minimumPermission,
@@ -61,6 +62,7 @@ import Network.Wai qualified as Wai
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.LLM qualified as ELLM
 import Lucid
+import Models.Projects.ProjectMembers qualified as PM
 import Models.Projects.Projects qualified as ProjectsM
 import Network.Wai.Test qualified as WT
 import Pkg.AgentCatalog (AgentPolicy (..), Tool (..), apiOperations, minimumPermission, schemaObject)
@@ -79,6 +81,7 @@ import Web.ApiTypes (ApiProblem (..), ApiProblemBody (..))
 import Web.Auth (isAppUrl, mcpResource, plainPage_)
 import Web.Operations (Operation (..))
 import Web.Operations qualified as Operations
+import Web.Wire qualified as Wire
 
 
 -- | Hard ceiling on a single tool call. Keeps a hung sub-handler from blocking
@@ -113,6 +116,12 @@ data Dispatch
 -- | Where tools run: the REST app, behind the caller's refusal, which 'runTool' applies to
 -- every tool so that no dispatch arm can skip it.
 data ToolHost = ToolHost {refusal :: Wai.Request -> Maybe Servant.ServerError, restApp :: Servant.Application}
+
+
+-- | A connection to all of a member's projects, across the accounts they added: every tool call names one of them and is authorized
+-- again there ('Nothing' if the member has since left), so it runs with the member's role in that project.
+-- 'addAccount' yields the code, and the page to type it on, that joins another account's projects.
+data ProjectChoice = ProjectChoice {projects :: [Wire.ProjectInfo], addAccount :: ATBaseCtx (Text, Text), enter :: Projects.ProjectId -> ATBaseCtx (Maybe ToolHost)}
 
 
 -- | Everything we need to forward an MCP @tools/call@ into the inner sub-app.
@@ -748,9 +757,10 @@ supportedVersions = latestVersion : toList legacyVersions
 
 
 -- | Serve one JSON-RPC message, validated in the order the transport spec checks it:
--- Origin, JSON, envelope, notification, era headers, @_meta@, version, method.
-serve :: Map Text (Tool Dispatch) -> ToolHost -> Projects.ProjectId -> Envelope -> ATBaseCtx Reply
-serve reg host pid env = do
+-- Origin, JSON, envelope, notification, era headers, @_meta@, version, method. Tools act on @pid@,
+-- unless the connection leaves each call a 'ProjectChoice'.
+serve :: Map Text (Tool Dispatch) -> ToolHost -> Projects.ProjectId -> Maybe ProjectChoice -> Envelope -> ATBaseCtx Reply
+serve reg host pid choiceM env = do
   cfg <- Reader.asks @AuthContext (.config)
   if not (all (allowedOrigin cfg.hostUrl) env.origin)
     then pure $ Forbidden $ rpcError AE.Null (-32600) "Origin not allowed"
@@ -783,15 +793,15 @@ serve reg host pid env = do
               | otherwise -> Right Modern
     unsupported mid v = rpc mid "error" $ AE.object ["code" AE..= (-32022 :: Int), "message" AE..= ("Unsupported protocol version" :: Text), "data" AE..= AE.object ["supported" AE..= supportedVersions, "requested" AE..= v]]
     dispatch cfg era mid m params = case m of
-      "initialize" | Legacy <- era -> ok $ AE.object ["protocolVersion" AE..= negotiated, "capabilities" AE..= capabilities, "serverInfo" AE..= serverInfo cfg, "instructions" AE..= instructions]
+      "initialize" | Legacy <- era -> ok $ AE.object ["protocolVersion" AE..= negotiated, "capabilities" AE..= capabilities, "serverInfo" AE..= serverInfo cfg, "instructions" AE..= instructions (isJust choiceM)]
       "ping" | Legacy <- era -> ok $ AE.object []
-      "server/discover" | Modern <- era -> ok $ cached $ AE.object ["supportedVersions" AE..= supportedVersions, "capabilities" AE..= capabilities, "instructions" AE..= instructions]
+      "server/discover" | Modern <- era -> ok $ cached $ AE.object ["supportedVersions" AE..= supportedVersions, "capabilities" AE..= capabilities, "instructions" AE..= instructions (isJust choiceM)]
       "tools/list"
         | KM.member "cursor" params -> failWith (-32602) "Invalid cursor: tools/list returns every tool in one page"
         | otherwise -> ok $ cached $ AE.object ["tools" AE..= map describeTool (Map.elems advertised)]
       "tools/call" -> case (textArg "name" params, fromMaybe KM.empty (KM.lookup "arguments" params >>= preview _Object)) of
         (Nothing, _) -> failWith (-32602) "Invalid params: name is required"
-        (Just toolName, args) -> maybe (ok $ toolError ("Unknown tool: " <> toolName)) (\t -> ok =<< runTool host pid t args) (Map.lookup toolName advertised)
+        (Just toolName, args) -> maybe (ok $ toolError ("Unknown tool: " <> toolName)) (\t -> ok =<< call t args) (Map.lookup toolName advertised)
       -- Nothing is offered under these; answering lets legacy clients probe without an error.
       "resources/list" | Legacy <- era -> ok $ AE.object ["resources" AE..= ([] :: [AE.Value])]
       "resources/templates/list" | Legacy <- era -> ok $ AE.object ["resourceTemplates" AE..= ([] :: [AE.Value])]
@@ -809,7 +819,30 @@ serve reg host pid env = do
           Modern -> (if code == -32601 then NotFound else BadRequest) $ rpcError mid code msg
         cached = over _Object (KM.insert "ttlMs" (AE.Number 300_000) . KM.insert "cacheScope" "private")
     -- A tool without an agent policy (ingestion) is neither listed nor callable.
-    advertised = Map.filter (isJust . (.agentPolicy)) reg
+    advertised = maybe id (\choice -> (Map.fromList [(t.name, t) | t <- connectionTools choice] <>) . Map.map takesProject) choiceM $ Map.filter (isJust . (.agentPolicy)) reg
+    -- About the connection rather than a project, so any role may call them.
+    connectionTools choice =
+      [ Tool "list_projects" "List the projects this connection reaches, with their ids and names. Pass either as the project argument of every other tool." (schemaObject KM.empty []) (Just $ ReadOnly PM.PView)
+          $ ViaComposite H.GET "/me" \_ _ -> pure $ okResult $ AE.object ["projects" AE..= choice.projects]
+      , Tool "add_account" "Start adding another Monoscope account, so this connection also reaches its projects. Use it when the user wants a project that list_projects lacks and that belongs to a different login. Returns a page and a code: give the user both; nothing changes until they sign in there with the other account and approve. Then call list_projects." (schemaObject KM.empty []) (Just ConversationWrite)
+          $ ViaComposite H.GET "/me" \_ _ ->
+            choice.addAccount <&> \(code, url) -> okResult $ AE.object ["url" AE..= url, "code" AE..= code, "expires_in_minutes" AE..= (15 :: Int), "next" AE..= ("Open the url, use \"Use a different account\" to sign in with the account to add, then enter the code." :: Text)]
+      ]
+    takesProject t =
+      t
+        { inputSchema =
+            t.inputSchema
+              & over (key "properties" . _Object) (KM.insert "project" $ AE.object ["type" AE..= ("string" :: Text), "description" AE..= ("Project to act on: its name, or its id from list_projects." :: Text)])
+              & over (key "required" . _Array) (pure "project" <>)
+        }
+    call t args = case (choiceM, textArg "project" args) of
+      (Nothing, Just _) -> pure $ toolError "This connection reaches one project only, so nothing was run. To choose a project per call, reconnect Monoscope and pick \"All my projects\"."
+      (Just choice, wanted) | t.name `notElem` map (.name) (connectionTools choice) -> case (`Wire.projectNamed` choice.projects) =<< maybeToRight "project is required: pass a project's name, or call list_projects" wanted of
+        Left why -> pure $ toolError $ why <> ". A project of another Monoscope account can be reached after add_account"
+        Right p -> do
+          entered <- forM (ProjectsM.projectIdFromText p.id) \chosen -> fmap (chosen,) <$> choice.enter chosen
+          maybe (pure $ toolError $ "You no longer have access to " <> p.name) (\(chosen, there) -> runTool there chosen t $ KM.delete "project" args) $ join entered
+      _ -> runTool host pid t args
     capabilities = AE.object ["tools" AE..= AE.object ["listChanged" AE..= True]]
     describeTool t =
       let (method, access) = case t.dispatch of
@@ -856,6 +889,21 @@ dynamicOutputs :: Map Text AE.Value
 dynamicOutputs =
   Map.fromList
     [
+      ( "list_projects"
+      , [aesonQQ|{"type": "object", "properties": {
+          "projects": {"type": ["array", "null"], "description": "The projects this connection reaches.", "items": {"type": "object", "properties": {
+            "id": {"type": ["string", "null"], "description": "Project id."},
+            "name": {"type": ["string", "null"], "description": "Project name."}}}}}}|]
+      )
+    ,
+      ( "add_account"
+      , [aesonQQ|{"type": "object", "properties": {
+          "url": {"type": ["string", "null"], "description": "Page where the user signs in with the other account."},
+          "code": {"type": ["string", "null"], "description": "Code to enter there."},
+          "expires_in_minutes": {"type": ["integer", "null"], "description": "How long the code works."},
+          "next": {"type": ["string", "null"], "description": "What to tell the user to do."}}}|]
+      )
+    ,
       ( "find_error_patterns"
       , [aesonQQ|{"type": "object", "properties": {
           "as_of": {"type": ["string", "null"], "description": "When the counts were taken (ISO-8601 UTC)."},
@@ -1020,10 +1068,11 @@ serverInfo cfg =
     ]
 
 
-instructions :: Text
-instructions =
+-- | What a client is told on connecting, given whether each call chooses its project.
+instructions :: Bool -> Text
+instructions choosesProject =
   [text|
-    Monoscope is an observability platform. These tools act on one project: the one this connection was authorized for.
+    Monoscope is an observability platform. $scope
 
     Investigating:
     - Call `get_schema` first to learn the telemetry fields, then call `search_events` with a KQL query (for example `level == "ERROR" and resource.service.name == "checkout"`) over a time range such as since="1h". If you are unsure of KQL, call `search_events_nl` to translate a plain-language question into a query.
@@ -1035,6 +1084,12 @@ instructions =
 
     Changes (acknowledging issues, muting monitors, editing dashboards) are refused when the signed-in member's role does not allow them; the error says so. Times are UTC unless a timezone is given.
     |]
+  where
+    scope =
+      bool
+        "These tools act on one project: the one this connection was authorized for."
+        "This connection reaches several projects: pass `project` (a name or id, e.g. the one the user mentions) on every call; `list_projects` lists them. If the user wants a project that is not listed, it may belong to another of their Monoscope accounts: `add_account` returns a page and code to give them. Ids belong to the project they came from."
+        choosesProject
 
 
 runTool :: ToolHost -> Projects.ProjectId -> Tool Dispatch -> AE.Object -> ATBaseCtx AE.Value
@@ -1163,7 +1218,7 @@ setupPage req send = do
       note = p_ [class_ "mt-1 text-sm text-textWeak"]
       page = plainPage_ "MCP server" do
         h1_ [class_ "text-xl font-semibold text-textStrong"] "Monoscope MCP server"
-        p_ [class_ "mt-2 text-sm text-textWeak text-pretty"] "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project."
+        p_ [class_ "mt-2 text-sm text-textWeak text-pretty"] "Connect an AI assistant to your logs, traces, metrics, issues and monitors. Add this URL as a remote MCP server; you will sign in to Monoscope and pick a project, or all of them."
         snippet url
         section "Claude" do
           note "Settings → Connectors → Add custom connector, then paste the URL. In Claude Code:"

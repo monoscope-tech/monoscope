@@ -66,9 +66,10 @@ import Servant.Server (ServerError (..), err400, err401, err422)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ATBaseCtx)
 import Utils (faSprite_, hmacSha256Hex, safeScrapeUrl)
-import Web.Auth (basicCredential, isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, standaloneSession, stripBearer, tokenDigest)
+import Web.Auth (basicCredential, bearerProjects, isAppUrl, mcpChallenge, mcpPath, mcpResource, mcpScope, oauthTokenPrefix, plainPage_, standaloneSession, stripBearer, tokenDigest)
 import Web.FormUrlEncoded (Form, FromForm (..), ToForm (..), defaultFormOptions, genericFromForm, genericToForm, parseMaybe)
 import Web.FormUrlEncoded qualified as Form
+import Web.Wire qualified as Wire
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 
 
@@ -304,7 +305,7 @@ instance ToHtml Consent where
     Ask{..} -> do
       heading $ "Connect " <> clientName <> " to Monoscope"
       p_ [class_ "mt-2 text-sm text-textWeak"] $ "Signed in as " >> span_ [class_ "font-medium text-textStrong"] (toHtml email)
-      p_ [class_ "mt-4 text-sm text-textWeak text-pretty"] "It can search telemetry and read issues, monitors and dashboards in the project you pick, and make the changes your role there allows."
+      p_ [class_ "mt-4 text-sm text-textWeak text-pretty"] "It can search telemetry and read issues, monitors and dashboards in what you pick, and make the changes your role there allows."
       form_ [method_ "POST", action_ "/oauth/authorize", class_ "mt-6"] do
         forM_ (Form.toListStable $ toForm request) \(k, v) -> input_ [type_ "hidden", name_ k, value_ v]
         fieldset_ do
@@ -315,6 +316,11 @@ instance ToHtml Consent where
               forM_ (zip [0 :: Int ..] projects) \(i, pr) -> label_ [class_ "flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-fillHover has-[:checked]:bg-fillSelected"] do
                 input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ pr.id.toText, required_ ""] <> [checked_ | i == 0, isNothing relay]
                 span_ [class_ "truncate text-sm"] $ toHtml pr.title
+          unless (null projects) $ label_ [class_ "mt-3 flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 ring-1 ring-strokeWeak hover:bg-fillHover has-[:checked]:bg-fillSelected"] do
+            input_ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ "all", required_ ""]
+            span_ [class_ "text-sm"] do
+              "All my projects"
+              span_ [class_ "block text-xs text-textWeak"] "Including any you join later. You can also add your other Monoscope accounts."
           div_ [class_ "group mt-3 rounded-xl px-3 py-2.5 ring-1 ring-strokeWeak has-[:checked]:bg-fillSelected"] do
             label_ [class_ "flex cursor-pointer items-center gap-3"] do
               input_ $ [type_ "radio", class_ "radio radio-sm radio-primary", name_ "project_id", value_ "self_hosted", required_ ""] <> [checked_ | null projects || isJust relay]
@@ -353,8 +359,8 @@ consentFor :: Projects.Session -> AuthorizeRequest -> Authorization -> Maybe (Te
 consentFor sess req a relay = Ask{request = req, clientName = a.clientName, destination = destinationOf a.redirectUri, email = CI.original sess.user.email, projects = V.toList sess.persistentSession.projects.getProjects, relay}
 
 
--- | What a grant answers for: one of the member's projects, or a self-hosted origin and its sealed key.
-data GrantTarget = CloudProject Projects.ProjectId | Relay Text Text
+-- | What a grant answers for: one of the member's projects, all of them, or a self-hosted origin and its sealed key.
+data GrantTarget = CloudProject Projects.ProjectId | AllProjects | Relay Text Text
 
 
 -- | Allow mints the session and a ten-minute code; Deny answers @access_denied@. Either way the client
@@ -375,18 +381,20 @@ authorizePostH form = do
       target <- case field "project_id" of
         _ | field "decision" /= Just "allow" || Projects.isDemoGuest sess.user -> pure Nothing
         Just "self_hosted" -> connectRelay instanceUrl (fold $ field "api_key") >>= either refused (pure . Just . uncurry Relay)
+        Just "all" -> pure $ Just AllProjects
         choice -> pure $ CloudProject <$> mfilter (\pid -> any ((== pid) . (.id)) sess.persistentSession.projects.getProjects) (Projects.projectIdFromText =<< choice)
       issued <- forM target \t -> do
-        let (projectId, relayUrl, relayKey) = case t of
-              CloudProject pid -> (Just pid, Nothing, Nothing)
-              Relay origin key -> (Nothing, Just origin, Just key)
+        let (kind :: Text, projectId, allProjects, relayUrl, relayKey) = case t of
+              CloudProject pid -> ("project", Just pid, False, Nothing, Nothing)
+              AllProjects -> ("all_projects", Nothing, True, Nothing, Nothing)
+              Relay origin key -> ("relay", Nothing, False, Just origin, Just key)
         sessId <- Projects.newSession (basicCredential cfg) sess.user.id
         code <- newToken "msc_"
         grantId <- genUUID
         EHasql.interpExecute_
-          [HI.sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, relay_url, relay_key, redirect_uri, code_challenge, code_hash, code_expires_at)
-                   VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{projectId}, #{relayUrl}, #{relayKey}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
-        Metrics.bump Metrics.mcpOAuthGrants [("kind", OA.toAttribute @Text $ maybe "project" (const "relay") relayUrl)]
+          [HI.sql| INSERT INTO users.oauth_grants (id, client_id, session_id, project_id, all_projects, relay_url, relay_key, redirect_uri, code_challenge, code_hash, code_expires_at)
+                   VALUES (#{grantId}, #{a.clientId}, #{sessId}, #{projectId}, #{allProjects}, #{relayUrl}, #{relayKey}, #{a.redirectUri}, #{a.challenge}, #{tokenDigest code}, now() + interval '10 minutes') |]
+        Metrics.bump Metrics.mcpOAuthGrants [("kind", OA.toAttribute kind)]
         pure code
       back $ maybe (errorParams AccessDenied) (one . ("code",)) issued
 
@@ -521,14 +529,17 @@ tokenH req = do
   let (access, refresh) = successors spent salt
       family = tokenDigest <$> refreshFamily spent
       answer (accessToken, refreshToken) expiresIn = pure $ addHeader "no-store" TokenResponse{tokenType = "Bearer", scope = mcpScope, ..}
-  -- A relay grant has no project.
   rotated <-
-    EHasql.interpOne @(Maybe Projects.ProjectId)
+    EHasql.interpOne @(Maybe Projects.ProjectId, Bool)
       [HI.sql| UPDATE users.oauth_grants SET code_hash = NULL, access_hash = #{tokenDigest access}, access_expires_at = now() + make_interval(secs => #{accessTtlSeconds}::int), refresh_hash = #{tokenDigest refresh},
                  refresh_family = #{tokenDigest <$> refreshFamily refresh}, spent_refresh_hash = #{tokenDigest spent <$ family}, rotation_salt = #{salt}, rotated_at = now()
-               WHERE client_id = #{cid} AND ^{redeemable} RETURNING project_id |]
+               WHERE client_id = #{cid} AND ^{redeemable} RETURNING project_id, all_projects |]
   case rotated of
-    Just projectM -> traverse_ (`Activation.recordActivationMilestone` Activation.McpConnected) projectM >> answer (access, refresh) accessTtlSeconds
+    Just (projectM, allProjects) -> do
+      -- A relay grant has no cloud project to record.
+      reached <- if allProjects then foldMap (mapMaybe (\(p :: Wire.ProjectInfo) -> Projects.projectIdFromText p.id)) <$> bearerProjects access else pure $ maybeToList projectM
+      void $ Activation.recordActivationMilestones Activation.McpConnected Nothing $ V.fromList reached
+      answer (access, refresh) accessTtlSeconds
     Nothing ->
       EHasql.interpOne
         [HI.sql| SELECT rotation_salt, extract(epoch FROM access_expires_at - now())::bigint FROM users.oauth_grants

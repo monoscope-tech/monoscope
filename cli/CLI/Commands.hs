@@ -2,6 +2,10 @@ module CLI.Commands (
   -- Auth
   runAuth,
   AuthCommand (..),
+  -- Projects
+  ProjectsCommand (..),
+  runProjects,
+  chooseProject,
   -- Config commands
   runConfigInit,
   runConfigSet,
@@ -56,12 +60,12 @@ module CLI.Commands (
 import Relude
 
 import CLI.Chart qualified as Chart
-import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), allConfigKeys, configDir, configFilePath, configKeyText, parseConfigKey, removeToken, resolveConfig, saveToken, setConfigValue)
+import CLI.Config (CLIConfig (..), ConfigKey (..), Credential (..), Login (..), addLogin, allConfigKeys, configDir, configFilePath, configKeyText, credentialText, loginAccount, parseConfigKey, parseCredential, resolveConfig, saveLogins, setConfigValue)
 import CLI.Core (Ingestion, OutputMode (..), apiDelete, apiGet, apiGetJson, apiPostUnauth, dieWith, ingestionKey, isInteractiveTTY, isJsonOutput, printDebug, printError, renderAPIError, renderJSON, renderTable, renderWith, urlEncode, withAPIResult)
 import CLI.Dashboard qualified as Dash
 import CLI.LogView (EventRow (..), LogFormat (..), eventRows, parseLogFormat, renderEventLine, renderLogfmt, renderWaterfall)
 import CLI.Resource qualified as CLIResource
-import CLI.Table (termWidth)
+import CLI.Table (brand, defaultRichTableOpts, muted, plain, renderRichTableWith, termWidth)
 import CLI.UI (Picker, inputForm, selectFromList, withSpinner)
 import CLI.Validate (EventKind (..), validateDurationOrDie, validateKindOrDie, validateOrDie, validateQueryOrDie, validateSinceOrDie)
 import Control.Exception (bracket)
@@ -74,12 +78,14 @@ import Data.Char (isHexDigit, isSpace)
 import Data.Default (def)
 import Data.Effectful.Wreq (HTTP, runHTTPWreq)
 import Data.HashMap.Strict qualified as HM
+import Data.List qualified as L
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime)
 import Data.Time qualified
 import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
+import Data.UUID qualified as UUID
 import Data.Vector qualified as V
 import Deriving.Aeson qualified as DAE
 import Effectful
@@ -108,13 +114,13 @@ import System.IO (hPutStrLn)
 import System.Process (spawnProcess)
 import UnliftIO.Concurrent (threadDelay)
 import UnliftIO.Exception (catch, tryAny)
-import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
+import Web.Wire (AccountInfo (..), DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..), projectNamed)
 import Web.Wire qualified as Wire
 
 
 -- Auth
 
-data AuthCommand = AuthLogin (Maybe Text) | AuthStatus | AuthLogout
+data AuthCommand = AuthLogin (Maybe Text) | AuthStatus | AuthLogout (Maybe Text)
   deriving stock (Show)
 
 
@@ -124,6 +130,7 @@ data AuthStatusJson = AuthStatusJson
   , method :: Maybe Text
   , apiUrl :: Text
   , project :: Maybe Text
+  , accounts :: [Text]
   }
   deriving stock (Generic)
   deriving (AE.ToJSON) via DAE.CustomJSON '[DAE.FieldLabelModifier '[DAE.CamelToSnake]] AuthStatusJson
@@ -132,7 +139,7 @@ data AuthStatusJson = AuthStatusJson
 runAuth :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es) => AuthCommand -> Eff es ()
 runAuth = \case
   AuthLogin (Just token) -> do
-    saveToken token
+    addLogin $ Login token Nothing
     dir <- configDir
     putTextLn $ "Token saved to " <> toText dir <> "/tokens.json"
   AuthLogin Nothing -> do
@@ -163,9 +170,16 @@ runAuth = \case
           <$> pollForToken baseUrl resp.deviceCode 60
       liftIO $ putStr ("\r\ESC[K" :: String) >> hFlush stdout
       sessId <- hoistEither $ maybeToRight "No session received" tokenResp.sessionId
-      lift $ saveToken sessId
-      putTextLn "Authenticated successfully!"
-      lift $ selectProject tokenResp.projects
+      -- A server that cannot name the account still said which projects it has.
+      account <- lift $ rightToMaybe <$> fetchAccount cfg sessId
+      lift $ addLogin $ Login sessId account
+      putTextLn $ "Signed in" <> foldMap ((" as " <>) . escapeControls . (.email)) account <> "."
+      let projects = ((.projects) <$> account) <|> tokenResp.projects
+          others = filter (\l -> loginAccount l /= maybe "" (.email) account) cfg.logins
+      -- Adding an account leaves the default project alone.
+      if isJust cfg.projectId && not (null others)
+        then putTextLn $ "Its projects: " <> escapeControls (T.intercalate ", " $ map (.name) $ fold projects) <> ". Use one with -p NAME, or make it the default with `monoscope projects use NAME`."
+        else lift $ selectProject projects
     whenLeft_ result dieWith
   AuthStatus -> do
     cfg <- resolveConfig
@@ -176,21 +190,97 @@ runAuth = \case
     let method = ("env" :: Text) <$ envKey <|> "token" <$ cfg.credential
     ifM
       isJsonOutput
-      (renderJSON AuthStatusJson{authenticated = isJust method, method, apiUrl = cfg.apiUrl, project = cfg.projectId})
+      (renderJSON AuthStatusJson{authenticated = isJust method, method, apiUrl = cfg.apiUrl, project = cfg.projectId, accounts = map loginAccount cfg.logins})
       $ case method of
         Nothing -> printError "Not authenticated. Run: monoscope auth login --token <token>"
         Just m -> do
           putTextLn $ "Authenticated via " <> if m == "env" then "MONOSCOPE_API_KEY environment variable" else "stored token"
+          unless (null cfg.logins) $ putTextLn $ "Accounts: " <> T.intercalate ", " (map loginAccount cfg.logins)
           putTextLn $ "API URL: " <> cfg.apiUrl
           whenJust cfg.projectId $ \p -> putTextLn $ "Project: " <> p
-  AuthLogout -> do
+  AuthLogout accountM -> do
     cfg <- resolveConfig
+    let (ending, kept) = L.partition (\l -> maybe True ((== T.toLower (loginAccount l)) . T.toLower) accountM) cfg.logins
+    whenJust accountM \email -> when (null ending) $ dieWith $ "No saved login for " <> email <> "; saved: " <> T.intercalate ", " (map loginAccount cfg.logins)
     -- Deleting the local file alone left a copied token valid on the server.
-    whenJust cfg.credential \case
-      Session _ -> whenLeftM_ (apiDelete cfg "/api/device/session") $ printError . ("Could not end the session on the server: " <>) . renderAPIError
+    for_ (if null cfg.logins then toList cfg.credential else map (parseCredential . (.token)) ending) \case
+      cred@(Session _) -> whenLeftM_ (apiDelete cfg{credential = Just cred} "/api/device/session") $ printError . ("Could not end the session on the server: " <>) . renderAPIError
       ApiKey _ -> pass
-    removeToken
+    saveLogins kept
     putTextLn "Logged out"
+
+
+-- Projects
+
+data ProjectsCommand = ProjectsList | ProjectsUse Text
+  deriving stock (Show)
+
+
+fetchAccount :: (Environment :> es, HTTP :> es, IOE :> es) => CLIConfig -> Text -> Eff es (Either Text AccountInfo)
+fetchAccount cfg token = first renderAPIError <$> apiGetJson (cfg{credential = Just $ parseCredential token, projectId = Nothing} :: CLIConfig) "/api/device/account" []
+
+
+-- | Ask the server again what each saved login reaches; one it refuses keeps what was last known.
+refreshLogins :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es) => CLIConfig -> Eff es [Login]
+refreshLogins cfg = do
+  fresh <- forM (loginsOf cfg) \l -> case parseCredential l.token of
+    ApiKey _ -> pure l
+    Session _ ->
+      fetchAccount cfg l.token >>= \case
+        Left e -> l <$ printError ("Could not list the projects of " <> loginAccount l <> ": " <> e)
+        Right a -> pure (l{account = Just a} :: Login)
+  unless (null cfg.logins) $ saveLogins fresh
+  pure fresh
+
+
+-- | The saved logins, or the one given by an environment variable or config key.
+loginsOf :: CLIConfig -> [Login]
+loginsOf cfg = if null cfg.logins then [Login (credentialText c) Nothing | Just c <- [cfg.credential]] else cfg.logins
+
+
+-- | Settle the project a command acts on, given by name or id, and the login that reaches it. The server is
+-- asked only when what was last seen of the logins does not answer.
+chooseProject :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es) => Maybe Text -> CLIConfig -> Eff es CLIConfig
+chooseProject flag cfg = case flag <|> cfg.projectId of
+  Nothing -> pure cfg
+  Just wanted
+    | isId, length (loginsOf cfg) <= 1 -> pure asGiven
+    -- A key reaches its own project whatever is asked, so a project named for it would be a silent lie.
+    | null sessions -> if isJust flag && not isId then dieWith "An API key reaches only its own project. Run `monoscope auth login` to choose projects by name." else pure asGiven
+    | otherwise -> case pick sessions of
+        Right found -> pure found
+        Left _ ->
+          refreshLogins cfg >>= (. pick) \case
+            Right found -> pure found
+            -- An id no login lists may still be readable, as the demo project is.
+            Left _ | isId -> pure asGiven
+            Left why -> dieWith $ why <> ". If it belongs to another account, add that account with `monoscope auth login`."
+    where
+      isId = isJust $ UUID.fromText wanted
+      asGiven = cfg{projectId = Just wanted} :: CLIConfig
+      sessions = [l | l <- loginsOf cfg, Session _ <- [parseCredential l.token]]
+      pick logins = do
+        let reach = [(p, l) | l <- logins, Just a <- [l.account], p <- a.projects]
+        p <- projectNamed wanted $ ordNubOn (.id) $ map fst reach
+        pure (cfg{projectId = Just p.id, credential = parseCredential . (.token) . snd <$> find ((== p.id) . (.id) . fst) reach} :: CLIConfig)
+
+
+runProjects :: (Environment :> es, FileSystem :> es, HTTP :> es, IOE :> es) => ProjectsCommand -> OutputMode -> Eff es ()
+runProjects cmd mode = do
+  cfg <- resolveConfig
+  when (isNothing cfg.credential) $ dieWith "Not authenticated. Run: monoscope auth login"
+  case cmd of
+    ProjectsList -> do
+      logins <- refreshLogins cfg
+      current <- (.projectId) <$> if isJust cfg.projectId then chooseProject Nothing (if null cfg.logins then cfg else cfg{logins}) else pure cfg
+      let rows = [(p, a.email, Just p.id == current) | l <- logins, Just a <- [l.account], p <- a.projects]
+      renderWith mode (AE.toJSON [AE.object ["id" AE..= p.id, "name" AE..= p.name, "account" AE..= email, "default" AE..= isDefault] | (p, email, isDefault) <- rows])
+        $ renderRichTableWith defaultRichTableOpts ["name", "account", "id", ""] [[brand p.name, plain email, muted p.id, plain $ bool "" "default" isDefault] | (p, email, isDefault) <- rows]
+    ProjectsUse wanted -> do
+      chosen <- chooseProject (Just wanted) cfg
+      whenJust chosen.projectId \pid -> do
+        setConfigValue CKProject pid
+        renderWith mode (AE.object ["project" AE..= pid]) $ putTextLn $ "Using project: " <> pid
 
 
 -- Config commands
@@ -229,7 +319,7 @@ runConfigInit mode = do
         ]
   let field k = guarded (not . T.null) =<< Map.lookup k result
   setConfigValue CKApiUrl $ fromMaybe "https://api.monoscope.tech" (field "api_url")
-  whenJust (field "token") saveToken
+  whenJust (field "token") \token -> addLogin $ Login token Nothing
   whenJust (field "project") (setConfigValue CKProject)
   f <- configFilePath
   putTextLn $ "Configuration saved to " <> toText f

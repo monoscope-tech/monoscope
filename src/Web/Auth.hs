@@ -17,6 +17,7 @@ module Web.Auth (
   apiKeyAuthHandler,
   ApiKeyAuthContext,
   resolveApiPrincipal,
+  bearerProjects,
   APItoolkitAuthContext,
   authorizeUserAndPersist,
   basicCredential,
@@ -37,6 +38,8 @@ module Web.Auth (
   deviceTokenH,
   deviceApproveH,
   deviceLogoutH,
+  deviceAccountH,
+  accountCode,
   DeviceCodeForm (..),
   plainPage_,
   tokenDigest,
@@ -119,6 +122,7 @@ import Web.Cookie (SetCookie (..), defaultSetCookie, parseCookies, sameSiteLax)
 import Web.FormUrlEncoded (FromForm)
 import Web.I18n qualified as I18n
 import Web.Wire (DeviceCodeResponse (..), DeviceTokenResponse (..), ProjectInfo (..))
+import Web.Wire qualified as Wire
 import "base64" Data.ByteString.Base64 qualified as B64
 import "crypton" Crypto.Hash qualified as Crypto
 import "ram" Data.ByteArray qualified as BA
@@ -379,27 +383,56 @@ type ApiKeyAuthContext = AuthHandler Request ApiPrincipal
 -- the session and project its grant pinned, so it carries that member's current role too.
 resolveApiPrincipal :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es, IOE :> es, Log :> es) => Text -> Maybe Projects.ProjectId -> Eff es (Maybe ApiPrincipal)
 resolveApiPrincipal bearerToken pidM =
-  runMaybeT $ oauth <|> (guard (not oauthLike && isNothing (UUID.fromText token)) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
-    sessId <- hoistMaybe $ Projects.PersistentSessionId <$> UUID.fromText token
-    pid <- hoistMaybe pidM
-    sessionPrincipal sessId pid
+  runMaybeT $ (guard (not oauthLike && isNothing (UUID.fromText token)) *> (uncurry APIKey <$> MaybeT (ProjectApiKeys.resolveApiKey UsedForApi token))) <|> do
+    (sessions, pinned) <- bearerSessions token
+    let reach = [(p.id, sess) | sess <- toList sessions, p <- V.toList sess.projects.getProjects]
+        -- An all-projects grant still needs one project before a tool call names its own: never the demo
+        -- if there is another, whose read slot would then bound every call.
+        anyOwn = guard oauthLike *> listToMaybe (sortOn (== Projects.demoProjectId) $ map fst reach)
+    pid <- hoistMaybe $ pinned <|> pidM <|> anyOwn
+    sess <- hoistMaybe $ L.lookup pid reach
+    fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
+      ProjectMembers.PAdmin -> Authenticated pid
+      ProjectMembers.PEdit -> Editor pid
+      ProjectMembers.PView -> Viewer pid
   where
     token = stripBearer bearerToken
     oauthLike = oauthTokenPrefix `T.isPrefixOf` token
-    oauth = do
-      guard oauthLike
-      (sessId, pid) <- MaybeT $ EHasql.interpOne [HI.sql| SELECT session_id, project_id FROM users.oauth_grants WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() AND project_id IS NOT NULL |]
-      sessionPrincipal (Projects.PersistentSessionId sessId) pid
-    sessionPrincipal sessId pid = do
-      cfg <- lift $ asks @AuthContext (.config)
-      sess <- MaybeT $ standaloneSession cfg sessId
-      -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
-      guard $ not $ Projects.isDemoGuest sess.user.getUser
-      guard $ V.any ((== pid) . (.id)) sess.projects.getProjects
-      fromMaybe ProjectMembers.PView <$> lift (ProjectMembers.getSessionPermission pid sess.userId) <&> \case
-        ProjectMembers.PAdmin -> Authenticated pid
-        ProjectMembers.PEdit -> Editor pid
-        ProjectMembers.PView -> Viewer pid
+
+
+-- | The member sessions behind a login or OAuth token, and the project the token is held to: none for
+-- a login, or for a grant of all the member's projects, which may also hold accounts added to it since.
+bearerSessions :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es) => Text -> MaybeT (Eff es) (NonEmpty Projects.PersistentSession, Maybe Projects.ProjectId)
+bearerSessions token = do
+  (sessId, added, pinned) <-
+    if oauthTokenPrefix `T.isPrefixOf` token
+      then
+        MaybeT
+          $ EHasql.interpOne
+            [HI.sql| SELECT session_id, ARRAY(SELECT a.session_id FROM users.oauth_grant_accounts a WHERE a.grant_id = g.id), project_id
+                                           FROM users.oauth_grants g WHERE access_hash = #{tokenDigest token} AND access_expires_at > now() AND (project_id IS NOT NULL OR all_projects) |]
+      else hoistMaybe $ (,V.empty,Nothing) <$> UUID.fromText token
+  cfg <- lift $ asks @AuthContext (.config)
+  let live sid = do
+        sess <- MaybeT $ standaloneSession cfg $ Projects.PersistentSessionId sid
+        -- The demo guest's session ids are public; on the demo it is the read-only 'DemoReader'.
+        guard $ not $ Projects.isDemoGuest sess.user.getUser
+        pure sess
+  own <- live sessId
+  others <- lift $ mapMaybeM (runMaybeT . live) $ V.toList added
+  pure (own :| others, pinned)
+
+
+-- | The projects a token leaves each request to choose from; 'Nothing' if it is held to one, or invalid.
+bearerProjects :: (DB es, Effectful.Reader.Static.Reader AuthContext :> es) => Text -> Eff es (Maybe [ProjectInfo])
+bearerProjects bearerToken = runMaybeT do
+  (sessions, pinned) <- bearerSessions $ stripBearer bearerToken
+  guard $ isNothing pinned
+  pure $ ordNubOn (.id) $ foldMap projectInfos sessions
+
+
+projectInfos :: Projects.PersistentSession -> [ProjectInfo]
+projectInfos sess = [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
 
 
 -- | OAuth codes and tokens are stored as SHA-256 digests, so a database read cannot replay them.
@@ -585,6 +618,14 @@ deviceLogoutH :: Maybe Text -> ATBaseCtx NoContent
 deviceLogoutH authM = NoContent <$ whenJust (Projects.PersistentSessionId <$> (UUID.fromText . stripBearer =<< authM)) deleteSession
 
 
+-- | The account behind a CLI login and its projects. An OAuth token is no credential here: its audience is the MCP endpoint.
+deviceAccountH :: Maybe Text -> ATBaseCtx Wire.AccountInfo
+deviceAccountH authM =
+  runMaybeT (hoistMaybe (mfilter (not . T.isPrefixOf oauthTokenPrefix) (stripBearer <$> authM)) >>= bearerSessions) >>= \case
+    Just (sess :| _, _) -> pure Wire.AccountInfo{email = CI.original sess.user.getUser.email, projects = projectInfos sess}
+    Nothing -> throwError err401
+
+
 deleteSession :: DB es => Projects.PersistentSessionId -> Eff es ()
 deleteSession sid = unless (sid == demoGuestSessionId) $ EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE id = #{sid.getPersistentSessionId} |]
 
@@ -608,14 +649,15 @@ loginH
   -> Maybe Text -- screen_hint: "signup" opens Auth0's sign-up tab
   -> Maybe Text -- login_hint: pre-fills the email field
   -> Maybe Text -- connection: an Auth0 connection ("github", "google-oauth2") skips its chooser for that provider
+  -> Maybe Text -- prompt: "login" asks again instead of reusing the browser's Auth0 session, to switch accounts
   -> ATBaseCtx (Headers '[Header "Location" Text, Header "Set-Cookie" SetCookie, Header "Set-Cookie" SetCookie] NoContent)
-loginH redirectToM screenHintM loginHintM connectionM = do
+loginH redirectToM screenHintM loginHintM connectionM promptM = do
   envCfg <- asks @AuthContext (.config)
   when envCfg.basicAuthEnabled $ throwError basicAuthChallenge
   stateVar <- UUID.toText <$> genUUID
   let escapedUri = escapedQueryPartial $ envCfg.auth0Callback <> "?redirect_to=" <> toUriStr (safeRedirect redirectToM)
       hintParam name = maybe "" (\v -> "&" <> name <> "=" <> decodeUtf8 (urlEncode True $ encodeUtf8 v))
-      redirectTo = envCfg.auth0Domain <> "/authorize?response_type=code&client_id=" <> envCfg.auth0ClientId <> "&redirect_uri=" <> escapedUri <> "&state=" <> stateVar <> "&scope=openid profile email" <> hintParam "screen_hint" screenHintM <> hintParam "login_hint" loginHintM <> hintParam "connection" connectionM
+      redirectTo = envCfg.auth0Domain <> "/authorize?response_type=code&client_id=" <> envCfg.auth0ClientId <> "&redirect_uri=" <> escapedUri <> "&state=" <> stateVar <> "&scope=openid profile email" <> hintParam "screen_hint" screenHintM <> hintParam "login_hint" loginHintM <> hintParam "connection" connectionM <> hintParam "prompt" promptM
   pure $ addHeader redirectTo $ addHeader emptySessionCookie $ addHeader (oauthStateCookie loginStateCookie stateVar) NoContent
 
 
@@ -907,6 +949,17 @@ deviceCodeH requesterIp userAgent = do
   pure DeviceCodeResponse{expiresIn = 300, ..}
 
 
+-- | A code that adds whoever approves it at @/device@ to an all-projects MCP grant, and where to type it.
+accountCode :: (DB es, UUIDEff :> es) => EnvConfig -> Text -> Eff es (Text, Text)
+accountCode cfg bearerToken = do
+  userCode <- deviceUserCode . UUID.toWords <$> genUUID
+  (rowId, deviceCode) <- (,) <$> genUUID <*> (UUID.toText <$> genUUID)
+  EHasql.interpExecute_
+    [HI.sql| INSERT INTO users.device_auth_codes (id, device_code, user_code, expires_at, grant_id)
+             SELECT #{rowId}, #{deviceCode}, #{userCode}, now() + interval '15 minutes', id FROM users.oauth_grants WHERE access_hash = #{tokenDigest $ stripBearer bearerToken} AND all_projects |]
+  pure (userCode, hostPath cfg.hostUrl "device")
+
+
 -- | Eight independent characters (40 bits) from a v4 UUID's random bits. The old code derived
 -- its last two characters from the first four, leaving 2^20 codes that any logged-in user
 -- could enumerate to bind someone else's waiting CLI to their own account.
@@ -936,10 +989,7 @@ deviceTokenH mCode = do
       case (consumed :: [Maybe UUID.UUID]) of
         (Just sessUuid : _) -> do
           mbSess <- Projects.getPersistentSession (Projects.PersistentSessionId sessUuid)
-          let projectInfos =
-                mbSess <&> \sess ->
-                  [ProjectInfo p.id.toText p.title | p <- V.toList sess.projects.getProjects]
-          pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) projectInfos Nothing
+          pure $ DeviceTokenResponse (Just $ UUID.toText sessUuid) (projectInfos <$> mbSess) Nothing
         -- No approved row consumed: distinguish pending / expired / invalid (or already used).
         _ -> do
           rows <-
@@ -959,6 +1009,10 @@ data DeviceCodeForm = DeviceCodeForm {code :: Text, confirm :: Maybe Bool}
   deriving anyclass (FromForm)
 
 
+-- | Who asks for an approval: a CLI (address, program, time), or an MCP connection adding an account (client, owner's email).
+data ApprovalRequester = FromCLI (Maybe Text) (Maybe Text) (Maybe UTCTime) | FromConnection Text Text
+
+
 -- | GET asks for the code; only the POST approves. A GET that approved let any link bind an
 -- attacker's CLI device code to whoever clicked it, and a link carrying the code still made
 -- approval one click, so the approver now types the code their own terminal shows. The first
@@ -970,13 +1024,21 @@ deviceApproveH formM = do
     let userCode = T.toUpper $ T.strip form.code
         gone = hoistEither $ Left "Invalid, expired, or already used code."
     -- The shared demo guest is anyone on the internet; a session minted from it is no one's.
-    when (Projects.isDemoGuest sess.user) $ hoistEither $ Left "Sign in to authorize the CLI."
+    when (Projects.isDemoGuest sess.user) $ hoistEither $ Left "Sign in to approve this."
     -- Check before minting: each failed guess used to leave a live, orphaned session row.
     pending <-
       lift
-        $ EHasql.interpOne @(Maybe Text, Maybe Text, Maybe UTCTime)
-          [HI.sql| SELECT requester_ip, requester_agent, created_at FROM users.device_auth_codes WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-    requester <- maybe gone pure pending
+        $ EHasql.interpOne @(Maybe Text, Maybe Text, Maybe UTCTime, Maybe UUID.UUID, Maybe Text, Maybe Text, Maybe Projects.UserId)
+          [HI.sql| SELECT d.requester_ip, d.requester_agent, d.created_at, d.grant_id, c.client_name, u.email::text, u.id FROM users.device_auth_codes d
+                   LEFT JOIN users.oauth_grants g ON g.id = d.grant_id LEFT JOIN users.oauth_clients c ON c.client_id = g.client_id
+                   LEFT JOIN users.persistent_sessions ps ON ps.id = g.session_id LEFT JOIN users.users u ON u.id = ps.user_id
+                   WHERE d.user_code = #{userCode} AND d.session_id IS NULL AND d.expires_at > now() |]
+    (ip, agent, createdAt, grantM, clientM, ownerM, ownerId) <- maybe gone pure pending
+    let requester = case (,) <$> clientM <*> ownerM of
+          Just (client, owner) -> FromConnection client owner
+          Nothing -> FromCLI ip agent createdAt
+    -- The likeliest slip: the browser is still signed in to the account the connection already has.
+    when (ownerId == Just sess.user.id) $ hoistEither $ Left $ "This connection already has " <> CI.original sess.user.email <> ". Switch to the account you want to add, then enter the code again."
     if form.confirm /= Just True
       then pure $ Just (userCode, requester)
       else do
@@ -988,37 +1050,47 @@ deviceApproveH formM = do
             $ EHasql.interpExecute
               [HI.sql| UPDATE users.device_auth_codes SET session_id = #{sessUuid}
                 WHERE user_code = #{userCode} AND session_id IS NULL AND expires_at > now() |]
-        Nothing <$ when (updated == 0) gone
+        when (updated == 0) gone
+        whenJust grantM \grantId -> lift do
+          -- Adding an account again replaces its session.
+          EHasql.interpExecute_ [HI.sql| DELETE FROM users.persistent_sessions WHERE user_id = #{sess.user.id} AND id IN (SELECT session_id FROM users.oauth_grant_accounts WHERE grant_id = #{grantId}) |]
+          EHasql.interpExecute_ [HI.sql| INSERT INTO users.oauth_grant_accounts (session_id, grant_id) VALUES (#{sessUuid}, #{grantId}) |]
+        pure Nothing
+  cfg <- asks @AuthContext (.config)
   addRespHeaders $ plainPage_ "Device Authorization" do
-    h1_ [class_ "text-xl font-semibold text-textStrong"] "Monoscope CLI"
-    case result of
-      Left err -> p_ [class_ "mt-2 text-sm text-textError"] (toHtml err)
-      Right (Just Nothing) -> p_ [class_ "mt-2 text-sm text-textSuccess"] "Device authorized! You can close this tab."
-      Right (Just (Just (userCode, (ip, agent, createdAt)))) -> do
-        p_ [class_ "mt-2 text-sm text-textWeak"] $ "Sign the Monoscope CLI in as " <> span_ [class_ "font-medium text-textStrong"] (toHtml (CI.original sess.user.email)) <> "?"
-        dl_ [class_ "mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-xl p-4 text-sm ring-1 ring-strokeWeak"] do
-          let row k v = dt_ [class_ "text-textWeak"] k >> dd_ [class_ "break-all text-textStrong"] (toHtml $ fromMaybe "unknown" v)
-          row "Requested from" ip
-          row "Program" agent
-          row "Requested at" $ toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt
-        div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
+    let email = span_ [class_ "font-medium text-textStrong"] $ toHtml $ CI.original sess.user.email
+        switchAccount = unless cfg.basicAuthEnabled $ a_ [href_ "/login/start?redirect_to=/device&prompt=login", class_ "link mt-4 inline-block text-sm"] "Use a different account"
+        caution body = div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
           faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
-          span_ do
-            "Approve only if you just ran "
-            code_ [class_ "font-mono"] "monoscope auth login"
-            " from this device and location. Anyone you approve gets access to your account."
+          span_ body
+    h1_ [class_ "text-xl font-semibold text-textStrong"] "Connect to Monoscope"
+    case result of
+      Left err -> p_ [class_ "mt-2 text-sm text-textError"] (toHtml err) >> switchAccount
+      Right (Just Nothing) -> p_ [class_ "mt-2 text-sm text-textSuccess"] "Approved. You can close this tab."
+      Right (Just (Just (userCode, requester))) -> do
+        let details (rows :: [(Html (), Maybe Text)]) = dl_ [class_ "mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-xl p-4 text-sm ring-1 ring-strokeWeak"] $ forM_ rows \(k, v) ->
+              dt_ [class_ "text-textWeak"] k >> dd_ [class_ "break-all text-textStrong"] (toHtml $ fromMaybe "unknown" v)
+        case requester of
+          FromCLI ip agent createdAt -> do
+            p_ [class_ "mt-2 text-sm text-textWeak"] $ "Sign the Monoscope CLI in as " <> email <> "?"
+            details [("Requested from", ip), ("Program", agent), ("Requested at", toText . formatTime defaultTimeLocale "%F %T UTC" <$> createdAt)]
+            caution $ "Approve only if you just ran " <> code_ [class_ "font-mono"] "monoscope auth login" <> " from this device and location. Anyone you approve gets access to your account."
+          FromConnection client owner -> do
+            p_ [class_ "mt-2 text-sm text-textWeak"] $ "Let this AI assistant also use every project of " <> email <> ", with your role in each?"
+            details [("Assistant", Just client), ("Connected by", Just owner)]
+            caution "Approve only if that account is yours and you just asked this assistant to add another. Whoever uses it gets your access."
         form_ [method_ "POST", action_ "/device", class_ "mt-6"] do
           input_ [type_ "hidden", name_ "code", value_ userCode]
           input_ [type_ "hidden", name_ "confirm", value_ "true"]
           button_ [type_ "submit", class_ "btn btn-primary w-full"] "Approve"
         a_ [href_ "/", class_ "btn btn-ghost mt-2 w-full"] "Cancel"
+        switchAccount
       Right Nothing -> do
-        p_ [class_ "mt-2 text-sm text-textWeak"] $ "Sign the Monoscope CLI in as " <> span_ [class_ "font-medium text-textStrong"] (toHtml (CI.original sess.user.email)) <> "."
-        div_ [class_ "mt-5 flex items-start gap-2 rounded-lg bg-fillWarning/10 p-3 text-sm text-textWarning", role_ "note"] do
-          faSprite_ "triangle-exclamation" "solid" "mt-0.5 size-4 shrink-0"
-          span_ "Only continue if you just ran monoscope auth login yourself. Anyone with this code gets access to your account."
+        p_ [class_ "mt-2 text-sm text-textWeak"] $ "Signed in as " <> email <> "."
+        switchAccount
+        caution "Only continue if you just ran monoscope auth login, or asked your AI assistant to add this account. Anyone with this code gets access to your account."
         form_ [method_ "POST", action_ "/device", class_ "mt-6"] do
           label_ [class_ "block text-sm font-medium text-textStrong"] do
-            "Code shown in your terminal"
+            "Code from your terminal or assistant"
             input_ [name_ "code", required_ "", autocomplete_ "off", class_ "input mt-2 w-full text-center font-mono text-lg uppercase tracking-[0.2em]"]
           button_ [type_ "submit", class_ "btn btn-primary mt-4 w-full"] "Continue"
