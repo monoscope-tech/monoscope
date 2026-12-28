@@ -53,7 +53,7 @@ export const visit = (url: string | URL) => {
 document.addEventListener('htmx:before:history:restore', (e) => {
   if (!inShell(new URL(location.href))) return;
   e.preventDefault();
-  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true' }).then((current) => {
+  void swapPage((e as CustomEvent).detail.path, {}, { 'HX-History-Restore-Request': 'true', 'HX-Current-URL': location.href }).then((current) => {
     if (current) main()?.scrollTo({ top: scrollTops.get(entryKey() ?? '') ?? 0 });
   });
 });

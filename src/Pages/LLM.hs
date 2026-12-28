@@ -72,7 +72,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
 import Models.Telemetry.LLMTypes (Rule (..), Unit (..))
 import Models.Telemetry.LLMTypes qualified as Evals
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkPageCtx, navTabAttrs)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), llmCallsUrl, mkAIPageCtx, mkPageCtx, navTabAttrs)
 import Pages.Components (BadgeColor (..), Deferred (..), EmptyStateAction (..), FieldCfg (..), FieldSize (..), RefreshingDeferred (..), callout_, dialogTrigger_, disclosure_, formField_, infoTip_, localTimeFmt_, nativeDialogWith_, primaryButton_, tableSkeleton_, tonePill_, withDeferredBody)
 import Pages.Containers (mkWindowOr, windowed)
 import Pages.GenAIMessages (Call (..), genAIAt, genAIMessages, messageParts, message_)
@@ -87,10 +87,13 @@ import Pkg.DeriveUtils (DB, UUIDId, rawSql, unAesonTextMaybe)
 import Pkg.Drain qualified as Drain
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
+import Pkg.QueryCache qualified as QueryCache
 import Relude hiding (Reader, ask)
 import Relude.Extra.Tuple (fmapToFst)
+import System.Clock (TimeSpec (sec))
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Toast (..), ToastLevel (..), act, addRespHeaders, done, successToast)
+import UnliftIO.Exception (tryAny)
 import Utils (LoadingSize (..), TabStrip (..), countNoun, drawerRowAttrs_, encodeText, faSprite_, fmtInt, formatUTC, getDurationNSMS, htmxIndicator_, navTabStrip_, nonEmptyT, prettyPrintCount, replaceAllFormats, toUriStr, tokenFlow, truncateText)
 import Web.FormUrlEncoded (FromForm)
 import Web.HttpApiData (toUrlPiece)
@@ -139,6 +142,7 @@ data Conversation = Conversation
   -- ^ The first tool call, named when no prompt was captured (Pi sends only each turn's delta).
   }
   deriving stock (Generic, Show)
+  deriving anyclass (AE.FromJSON, AE.ToJSON)
 
 
 -- | A conversation with no captured prompt is named after its first tool call, else its agent.
@@ -465,12 +469,14 @@ instance ToHtml LLMBody where
 
 
 -- | The project whose overview widgets head the page (none on Evals, where the form leads), and the page.
-data LLMGet = LLMPage (Maybe Projects.ProjectId) (PageCtx (Deferred LLMBody))
+-- A swap of the list alone gets the list alone.
+data LLMGet = LLMPage (Maybe Projects.ProjectId) (PageCtx (Deferred LLMBody)) | LLMList (Deferred LLMBody)
 
 
 -- | The overview widgets sit outside the deferred container, so they fetch while the list loads.
 instance ToHtml LLMGet where
   toHtml (LLMPage overview (PageCtx bw body)) = toHtml $ PageCtx bw $ whenJust overview overview_ >> toHtml (RefreshingDeferred body)
+  toHtml (LLMList body) = toHtml $ RefreshingDeferred body
   toHtmlRaw = toHtml
 
 
@@ -500,9 +506,26 @@ pagedBy url search pageM perPageM terms t =
     from = currentPage * perPage
 
 
-llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
-llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP sinceP deferredM currentUrlM = do
-  (_, _, bw) <- mkPageCtx pid
+-- | A time range's conversations and results are held for its next filter, page or tab, and for Back; nothing
+-- else about a list needs TimeFusion. Loading the page, its refresh and a new range always read again.
+windowKey :: Projects.ProjectId -> TimePicker.TimeWindow -> Maybe UUID.UUID -> Text
+windowKey pid window rated = "llmWindow:" <> show (pid, window.fromQuery, window.toQuery, window.sinceQuery, rated)
+
+
+-- | What is held is a copy: failing to read or write it must not cost the reader the page.
+tolerant :: (IOE :> es, Log :> es) => Text -> Eff es a -> Eff es (Maybe a)
+tolerant what = tryAny >=> either (\e -> Nothing <$ Log.logAttention what (displayException e)) (pure . Just)
+
+
+-- | Past this many conversations a held window would be megabytes to write and read on every view.
+heldConversations :: Int
+heldConversations = 3000
+
+
+llmGetH :: Projects.ProjectId -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> Maybe Text -> ATAuthCtx (RespHeaders LLMGet)
+llmGetH pid targetM viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP sinceP deferredM currentUrlM = do
+  let listOnly = any ("#llmContainer" `T.isSuffixOf`) targetM
+  (_, _, bw) <- bool mkPageCtx mkAIPageCtx listOnly pid
   let view = fromMaybe ConversationsView $ viewNamed =<< viewM
       -- Experiments run far less often than conversations happen.
       defaultWindow = if view == ExperimentsView then "7D" else "24H"
@@ -531,14 +554,22 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
       path = T.takeWhile (/= '?')
       -- From another LLM tab, that tab stays on screen until this one is ready, instead of a skeleton.
       switching = any ((path (tabLink view) `T.isSuffixOf`) . path) currentUrlM
-  body <- withDeferredBody (deferredM <|> "1" <$ guard (view == PromptsView || switching)) "llmContainer" url (tableSkeleton_ 8) do
-    let conversationsIn = do
+      readsWindow = view `elem` ([ConversationsView, TopicsView, EvalsView] :: [View])
+  heldKey <- if readsWindow then windowKey pid window . join <$> tolerant "LLM rating marker not read" (QueryCache.sharedCached $ Evals.ratedKey pid) else pure ""
+  held <- if readsWindow && isNothing deferredM && isJust currentUrlM then join <$> tolerant "Held LLM window not read" (QueryCache.sharedCached heldKey) else pure Nothing
+  body <- withDeferredBody (deferredM <|> "1" <$ guard (view == PromptsView || switching || isJust held)) "llmContainer" url (tableSkeleton_ 8) do
+    let readWindow = do
           -- A model checks a conversation up to a day after it ended. Read apart, so that day's results cannot use up the window's cap.
           let results from to = Evals.selectEvaluations pid from to Nothing
           (units, ((during, scoresCapped), (after, _))) <- concurrently (windowUnits pid window) $ concurrently (results (unitsStart window) window.toTime) $ if window.toTime >= now then pure ([], "") else results window.toTime (addUTCTime nominalDay window.toTime)
           let convs = conversationsOf units
-          given <- ((after <> during) <>) <$> selectVerdicts pid (map (.key) convs)
-          pure (withFlags given convs, given, bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped)
+              found = (convs, after <> during, bool "" (" (newest " <> show unitCap <> " traces)") (length units >= fromIntegral unitCap) <> scoresCapped)
+          when (length convs <= heldConversations) $ void $ tolerant "LLM window not held" $ QueryCache.shareCached heldKey (sec $ TimePicker.cacheTtl window) found
+          pure found
+        conversationsIn = do
+          (convs, scores, capped) <- maybe readWindow pure held
+          given <- (scores <>) <$> selectVerdicts pid (map (.key) convs)
+          pure (withFlags given convs, given, capped)
         reset = windowed window ((urls.traces pid).llmGetH (Just $ viewParam view) Nothing Nothing Nothing Nothing Nothing perPageM searchM) Nothing
         zero = ZeroState{icon = "sparkles", title = "No LLM or agent telemetry yet", description = "Send OpenTelemetry GenAI spans from any SDK or framework — OpenLLMetry, OpenInference, Vercel AI SDK, LangChain, the OpenAI Agents SDK, Claude Code — and conversations, cost and tool calls appear here.", action = docs "Instrument your agent"}
         docs = ESLink "https://monoscopehq.com/docs/sdks/llm-observability/"
@@ -674,17 +705,20 @@ llmGetH pid viewM agentM modelM signalM topicM pageM perPageM searchM fromP toP 
               , features = base.features{rowLink = Just \t -> link ConversationsView Nothing Nothing Nothing (Just t.template) Nothing, resultSummary = Just $ show (length topics) <> " topics across " <> show (length conversations) <> " conversations" <> capped}
               }
   addRespHeaders
-    $ LLMPage (pid <$ guard (view `elem` [ConversationsView, TopicsView]))
-    $ PageCtx
-      bw
-        { pageTitle = "LLM & Agents"
-        , menuItem = Just "LLM & Agents"
-        , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
-        , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
-            div_ [class_ "flex gap-2 max-md:hidden"] jumps_
-            unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
-        }
-      body
+    $ if listOnly
+      then LLMList body
+      else
+        LLMPage (pid <$ guard (view `elem` [ConversationsView, TopicsView]))
+          $ PageCtx
+            bw
+              { pageTitle = "LLM & Agents"
+              , menuItem = Just "LLM & Agents"
+              , navTabs = Just $ navTabStrip_ NavLinks "LLM views" "" $ [(toHtml (viewLabel v), tabLink v, v == tabOf view) | v <- universe, tabOf v == v]
+              , pageActions = Just $ div_ [class_ "inline-flex items-center gap-2", data_ "default-window" defaultWindow] do
+                  div_ [class_ "flex gap-2 max-md:hidden"] jumps_
+                  unless kept $ TimePicker.liveDataControls_ Nothing window.currentRange Nothing TimePicker.RefreshOnly
+              }
+            body
   where
     chips :: [Text] -> Html ()
     chips xs = div_ [class_ "flex min-w-0 flex-wrap gap-1"] $ forM_ (take 2 xs) (span_ [class_ "truncate rounded bg-fillWeak px-1.5 py-0.5 text-xs text-textWeak"] . toHtml) >> when (length xs > 2) (span_ [class_ "text-xs text-textWeak"] $ toHtml $ "+" <> show @Text (length xs - 2))

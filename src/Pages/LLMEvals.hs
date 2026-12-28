@@ -41,6 +41,7 @@ module Pages.LLMEvals (
   ExperimentGet (..),
   ExperimentDetail (..),
   recordEvaluations,
+  ratedKey,
   conversationRatePostH,
   RatingForm (..),
   Rated (..),
@@ -52,6 +53,7 @@ import Data.Default (def)
 import Data.Effectful.Hasql (Hasql)
 import Data.Effectful.Hasql qualified as Hasql
 import Data.Effectful.Sleep (Sleep)
+import Data.Effectful.UUID qualified as UUID
 import Data.Foldable1 qualified as F1
 import Data.List (partition)
 import Data.Map.Strict qualified as M
@@ -86,8 +88,8 @@ import Pkg.Decisions (SignalKind (..))
 import Pkg.DeriveUtils (AesonText, rawSql, unAesonTextMaybe)
 import Pkg.GenAI qualified as GenAI
 import Pkg.Parser.Eval (jsonAsText)
+import Pkg.QueryCache qualified as QueryCache
 import Relude hiding (ask)
-import Relude.Extra.Bifunctor (bimapF)
 import Relude.Extra.Foldable1 (average1)
 import Relude.Extra.Tuple (traverseToSnd)
 import System.Config (AuthContext (..))
@@ -361,6 +363,11 @@ humanScore :: Text
 humanScore = "User rating"
 
 
+-- | Holds a new value after each rating, so a held window ('Pages.LLM.windowKey') is never older than one.
+ratedKey :: Projects.ProjectId -> Text
+ratedKey pid = "llmRated:" <> pid.toText
+
+
 conversationRatePostH :: Projects.ProjectId -> RatingForm -> ATAuthCtx (ActionResult RatingRejection Rated)
 conversationRatePostH pid form = act do
   (sess, _) <- ProjectMembers.sessionAndProjectAtLeastMember ProjectMembers.PEdit pid
@@ -371,9 +378,9 @@ conversationRatePostH pid form = act do
     | maybe False ((> 2000) . T.length) reason -> pure $ Left RatingCommentTooLong
     | Just verdict <- M.lookup form.rating $ M.fromList [("good", Passed), ("bad", Failed)] -> do
         let score = Score humanScore verdict reason
-        bimapF (const RatingNotSaved) (const $ Rated score)
-          $ recordEvaluations ctx pid
-          $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, giver = Member sess.user.id.toText}
+        saved <- recordEvaluations ctx pid $ V.singleton Evaluation{score, at = now, traceId = form.trace, parentId = Nothing, conversation = nonEmptyT form.conversation, target = Nothing, giver = Member sess.user.id.toText}
+        whenRight_ saved \_ -> QueryCache.shareCached (ratedKey pid) 600 =<< UUID.genUUID
+        pure $ bimap (const RatingNotSaved) (const $ Rated score) saved
     | otherwise -> pure $ Left RatingUnknown
 
 
