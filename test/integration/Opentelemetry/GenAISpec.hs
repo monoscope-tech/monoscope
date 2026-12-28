@@ -601,7 +601,7 @@ spec = around withTestResources do
       forM_ ["refunds", "another"] \dataset -> ingestSpanLinked tr apiKey ("d2" <> dataset) ("e2" <> dataset) Nothing "evaluate" [("gen_ai.operation.name", "experiment"), ("name", "run of " <> dataset), ("dataset_name", dataset)] now
       page@(LLMLibrary.DatasetPage (PageCtx _ detail)) <- call tr $ LLMLibrary.datasetGetH pid "refunds"
       map (.name) detail.runs `shouldBe` ["run of refunds"]
-      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds", "Test your agent", "Python", "TypeScript", "Other language", "/v1/traces", "Full access API key"]
+      renderT page `shouldContainAll` ["It ships Monday.", "Download JSON", "/api/v1/llm_datasets/refunds", "Test your agent", "Python", "TypeScript", "Other language", "/v1/traces", "Full access API key", "language-python", "language-typescript", "language-plaintext"]
       -- runSnippet_exactMatch_failedRightAnswers: expected answers describe a right one, so equality failed nearly every case.
       renderT page `shouldSatisfy` not . T.isInfixOf "== case["
       -- saveCase_fullDataset_stillCorrectsAnAnswer: a full dataset refused every save, corrections included.

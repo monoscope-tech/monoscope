@@ -64,7 +64,7 @@ import Models.Ids qualified as Projects
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as ProjectsM
 import NeatInterpolation (text)
-import Pages.BodyWrapper (BWConfig (..), PageCtx (..), mkPageCtx)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), highlightJs_, mkPageCtx)
 import Pages.Components (BadgeColor (..), FieldCfg (..), FieldSize (..), copyButton_, disclosure_, formField_, localTimeFmt_, primaryButton_, segmented_, tonePill_)
 import Pages.Containers (mkWindow, mkWindowOr)
 import Pages.GenAIMessages (Call (..), genAIMessages, messageParts)
@@ -284,13 +284,13 @@ heading_ title sub actions = header_ [class_ "flex flex-wrap items-end justify-b
   div_ [class_ "flex flex-wrap items-center gap-2"] actions
 
 
--- | Code to copy, under a line that says how to set it up.
-snippet_ :: Html () -> Text -> Html ()
-snippet_ setup code = div_ [class_ "mt-2 rounded-lg border border-strokeWeak bg-fillWeaker"] do
+-- | Code to copy, under a line that says how to set it up. @lang@ is a highlight.js name; "plaintext" for prose.
+snippet_ :: Text -> Html () -> Text -> Html ()
+snippet_ lang setup code = div_ [class_ "mt-2 rounded-lg border border-strokeWeak bg-fillWeaker"] do
   div_ [class_ "flex items-center justify-between gap-3 border-b border-strokeWeak py-1.5 pe-1.5 ps-3"] do
     span_ [class_ "min-w-0 text-xs text-textWeak break-words"] setup
     copyButton_ "btn btn-xs shrink-0" "h-3 w-3" "my parentElement's nextElementSibling's textContent" []
-  pre_ [class_ "whitespace-pre-wrap break-words p-3 text-xs text-textStrong"] $ code_ $ toHtml code
+  pre_ [class_ "whitespace-pre-wrap break-words p-3 text-xs text-textStrong [&_.hljs-comment]:!text-textWeak [&_code]:!bg-transparent [&_code]:!p-0"] $ code_ [class_ $ "language-" <> lang] $ toHtml code
 
 
 -- | How many runs a dataset's page lists; one more is read, for the last one's change.
@@ -309,7 +309,7 @@ runSnippets d =
   where
     -- npm versions are named because the newest exporter and SDK need different versions of the API.
     -- One key reads the dataset and sends the spans, which only full access allows; new keys default to ingest only.
-    setup install = code_ (toHtml @Text install) >> ". Set MONOSCOPE_API_KEY to a " >> key_ >> "."
+    setup install = code_ [class_ "nohighlight"] (toHtml @Text install) >> ". Set MONOSCOPE_API_KEY to a " >> key_ >> "."
     key_ = a_ [class_ "text-textBrand hover:underline", href_ $ urls.apiGet d.pid] "Full access API key"
     url = d.host <> "api/v1/llm_datasets/" <> toUriStr d.name
     traces = d.host <> "v1/traces"
@@ -425,6 +425,7 @@ runSnippets d =
 
 datasetDetail_ :: DatasetDetail -> Html ()
 datasetDetail_ d = page_ do
+  highlightJs_
   heading_ d.name (maybe (bool "No cases saved here. Listed from the experiments that name it." "No cases saved here, and no experiments in the last 30 days." $ null d.runs) (const $ countNoun (length d.cases) "case") d.saved) $ when (isJust d.saved) do
     a_ [class_ "btn btn-sm", href_ $ (urls.traces d.pid).llmDatasetExportGetH d.name, download_ $ d.name <> ".json"] $ faSprite_ "download" "regular" "h-3.5 w-3.5" >> "Download JSON"
     button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmDatasetDelete d.name, hxConfirm_ $ "Delete “" <> d.name <> "” and its " <> countNoun (length d.cases) "case" <> "? Its experiments stay listed.", hxSwap_ "none"] "Delete dataset"
@@ -432,7 +433,7 @@ datasetDetail_ d = page_ do
     $ disclosure_ [class_ "group/run rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" (div_ [class_ "flex min-w-0 flex-col"] $ "Test your agent" >> span_ [class_ "text-xs font-normal text-textWeak"] (toHtml purpose))
     $ div_ [class_ "mt-3"] do
       segmented_ "flex w-max max-w-full gap-0.5 rounded-lg bg-fillWeak p-0.5 text-xs" "Language" "run-with" "run-" [(lang, label) | (lang, _, label, _, _) <- runSnippets d]
-      forM_ (runSnippets d) \(_, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ setup code
+      forM_ (runSnippets d) \(lang, shown, _, setup, code) -> div_ [class_ $ "hidden " <> shown] $ snippet_ (bool lang "plaintext" $ lang == "other") setup code
   unless (null d.runs) $ section_ [class_ "flex flex-col gap-2"] do
     h3_ [class_ "text-sm font-semibold text-textStrong"] "Experiments, last 30 days"
     toHtml
@@ -656,10 +657,11 @@ instance ToHtml PromptDetail where
 
 promptDetail_ :: PromptDetail -> Html ()
 promptDetail_ d = page_ do
+  highlightJs_
   heading_ d.prompt.name ("v" <> show d.prompt.live <> " live · " <> countNoun (length d.versions) "version")
     $ button_ [type_ "button", class_ "btn btn-sm btn-ghost text-textError", hxDelete_ $ (urls.traces d.pid).llmPromptDelete d.prompt.name, hxConfirm_ $ "Delete “" <> d.prompt.name <> "” and every version? Applications fetching it will get an error.", hxSwap_ "none"] "Delete prompt"
   disclosure_ [class_ "rounded-xl border border-strokeWeak bg-bgRaised px-4 py-3"] "text-sm font-medium text-textStrong" "Use it in your code"
-    $ snippet_ "Python"
+    $ snippet_ "python" "Python"
     $ unlines
       [ "import os, httpx"
       , ""

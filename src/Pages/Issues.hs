@@ -138,7 +138,7 @@ import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects (User (id))
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.Telemetry qualified as Telemetry
-import Pages.BodyWrapper (BWConfig (..), Dep (..), PageCtx (..), checkFreeTierStatus, loadDeps, mkPageCtx, navTabAttrs)
+import Pages.BodyWrapper (BWConfig (..), PageCtx (..), checkFreeTierStatus, highlightJs_, mkPageCtx, navTabAttrs)
 import Pages.Bots.Utils qualified as Bots
 import Pages.Components (BadgeColor (..), EmptyStateAction (..), EmptyStateCfg (..), EmptyStateSize (..), SavedView (..), SavedViewsMenu (..), agoText, codeContextUrl, colorChip_, copyButton_, curlCommand, detailsClosedBelowAttr_, disclosure_, durationMenu_, emptyState_, eventsCountCell_, externalLink_, fieldLabel_, filterInputAttr_, inlineIconBtn_, kvList_, lastSeenCell_, localTimeFmt_, metadataChip_, options_, periodToggle_, pollSelfAttrs_, resetFormOnRefusalAttr_, resizer_, savedViewsMenu_, sectionLabel_, silenceBadge_, sparkline_, stackFrames_, statFigure_, tonePill_, untilLabel)
 import Pages.LogExplorer.Log (virtualTable)
@@ -149,7 +149,7 @@ import Pkg.AI qualified as AI
 import Pkg.Components.Table (BulkAction (..), Column (..), Config (..), Features (..), Pagination (..), SearchMode (..), TabFilter (..), TabFilterOpt (..), Table (..), TableHeaderActions (..), TableResponse (..), TableRows (..), ZeroState (..), col, multiSelectFilter, withAttrs, withColHeaderExtra)
 import Pkg.Components.TimePicker qualified as TimePicker
 import Pkg.Components.Widget qualified as Widget
-import Pkg.DeriveUtils (UUIDId (..), assetUrl, pgSpan)
+import Pkg.DeriveUtils (UUIDId (..), pgSpan)
 import Pkg.ErrorFingerprint qualified as EF
 import Pkg.Mail qualified as Mail
 import Pkg.Parser (ScopedQuery (..), applyScopedKqlContext, mkScopedQuery)
@@ -2850,28 +2850,6 @@ issueColumns pid period names toggleM =
           div_ [class_ "flex items-center gap-3"] do
             button_ [type_ "button", class_ "cursor-pointer text-textBrand tap-target font-medium", hxSwap_ "none", hxPost_ ackUrl] $ toHtml $ bool "Ack" "Unack" isAcknowledged
             button_ [type_ "button", class_ "cursor-pointer text-textBrand tap-target font-medium", hxSwap_ "none", hxPost_ archiveUrl] $ toHtml $ bool "Archive" "Unarchive" isArchived
-
-
--- | Highlights the page's code snippets in the reader's theme, including ones swapped in later.
-highlightJs_ :: Monad m => HtmlT m ()
-highlightJs_ = do
-  link_ [rel_ "stylesheet", href_ (assetUrl "/public/assets/deps/highlightjs/atom-one-light.min.css"), id_ "hljs-light"]
-  link_ [rel_ "stylesheet", href_ (assetUrl "/public/assets/deps/highlightjs/atom-one-dark.min.css"), id_ "hljs-dark"]
-  script_
-    $ loadDeps [HighlightJs]
-    <> """
-       .then(() => {
-         const theme = () => { const dark = document.body.dataset.theme === 'dark'; for (const [id, off] of [['hljs-light', dark], ['hljs-dark', !dark]]) { const el = document.getElementById(id); if (el) el.disabled = off; } };
-         const highlight = root => document.getElementById('hljs-light') && root.querySelectorAll('code:not(.hljs)').forEach(el => hljs.highlightElement(el));
-         theme();
-         highlight(document);
-         // Once per document; the theme toggle, cookie restore and OS preference all write body's data-theme.
-         if (window.__hljsHooked) return;
-         window.__hljsHooked = true;
-         new MutationObserver(theme).observe(document.body, { attributeFilter: ['data-theme'] });
-         document.addEventListener('htmx:after:swap', e => highlight(e.target));
-       });
-       """
 
 
 renderLogContent_ :: Monad m => Text -> HtmlT m ()
