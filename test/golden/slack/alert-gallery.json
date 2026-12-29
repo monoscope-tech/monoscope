@@ -1068,7 +1068,7 @@
         ]
     },
     {
-        "label": "new endpoints",
+        "label": "daily digest",
         "payload": {
             "attachments": [
                 {
@@ -1076,25 +1076,15 @@
                         {
                             "block_id": "status",
                             "text": {
-                                "text": ":large_blue_circle: *2 new endpoints*  <https://example.com/issues/1|POST /api/v1/refunds +1>",
+                                "text": ":large_blue_circle: *Daily digest*  <https://example.com/issues/1|2 notifications since yesterday>",
                                 "type": "mrkdwn"
                             },
                             "type": "section"
                         },
                         {
-                            "block_id": "facts",
-                            "elements": [
-                                {
-                                    "text": "*api.acme.io*  ·  payments · production",
-                                    "type": "mrkdwn"
-                                }
-                            ],
-                            "type": "context"
-                        },
-                        {
                             "block_id": "evidence",
                             "text": {
-                                "text": "• `POST /api/v1/refunds`\n• `GET /api/v1/refunds/:id`",
+                                "text": "• `New endpoint: POST /api/v1/refunds on api.acme.io`\n• `New endpoint: GET /api/v1/refunds/:id on api.acme.io`",
                                 "type": "mrkdwn"
                             },
                             "type": "section"
@@ -1116,30 +1106,21 @@
                                     "style": "primary",
                                     "text": {
                                         "emoji": true,
-                                        "text": "Open issue",
+                                        "text": "Open inbox",
                                         "type": "plain_text"
                                     },
                                     "type": "button",
                                     "url": "https://example.com/issues/1"
-                                },
-                                {
-                                    "text": {
-                                        "emoji": true,
-                                        "text": "View in Explorer",
-                                        "type": "plain_text"
-                                    },
-                                    "type": "button",
-                                    "url": "https://example.com/log_explorer?query=%28attributes.http.route%20in%20%28%22%2Fapi%2Fv1%2Frefunds%22%2C%22%2Fapi%2Fv1%2Frefunds%2F%3Aid%22%29%20OR%20attributes.url.path%20in%20%28%22%2Fapi%2Fv1%2Frefunds%22%2C%22%2Fapi%2Fv1%2Frefunds%2F%3Aid%22%29%29"
                                 }
                             ],
                             "type": "actions"
                         }
                     ],
                     "color": "#3E63DD",
-                    "fallback": "2 new endpoints · POST /api/v1/refunds +1"
+                    "fallback": "Daily digest · 2 notifications since yesterday"
                 }
             ],
-            "text": "2 new endpoints · POST /api/v1/refunds +1"
+            "text": "Daily digest · 2 notifications since yesterday"
         },
         "thread": []
     }

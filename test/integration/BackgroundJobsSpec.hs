@@ -12,7 +12,7 @@ import Control.Exception (ErrorCall (..), MaskingState (Unmasked), bracket_, get
 import Data.Aeson qualified as AE
 import Data.Aeson.KeyMap qualified as KM
 import Data.Effectful.Hasql qualified as Hasql
-import Data.Effectful.Notify (EmailData (..), Notification (..), SlackData (..))
+import Data.Effectful.Notify (DiscordData (..), EmailData (..), Notification (..), SlackData (..))
 import Data.Effectful.Wreq (runHTTPRecord)
 import Data.HashMap.Strict qualified as HM
 import Data.Pool (withResource)
@@ -38,7 +38,6 @@ import OpenTelemetry.Instrumentation.Hasql qualified as OHasql
 import Pages.BodyWrapper (PageCtx (..))
 import Pages.Projects qualified as ProjectPages
 import Pkg.DeriveUtils (mkHasqlPool)
-import Pkg.EmailTemplates qualified as Email
 import Pkg.ExtractionWorker qualified as ExtractionWorker
 import Pkg.TestUtils
 import Servant qualified
@@ -312,8 +311,10 @@ spec = around withTestResources do
           (,mailed sent,not $ null [() | SlackNotification _ <- sent]) . (== Just t) <$> dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.error_patterns WHERE project_id = ? AND hash = ?|] (testPid, hash)
     zipWithM remindAt [addUTCTime (fromIntegral h * 3600) later | h <- [2 :: Int ..]] [(3, 25), (10, 25), (10, 169), (31, 169)] `shouldReturn` [(True, [], True), (False, [], False), (True, [], True), (False, [], False)]
     title <- dbOne @_ @Text tr [sql|SELECT title FROM apis.issues WHERE id = ?|] (Only issueId)
-    (digest, ()) <- runTestBackgroundWithNotifications later tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationDigest later
+    let digestAt = addUTCTime (30 * 3600) later
+    (digest, ()) <- runTestBackgroundWithNotifications digestAt tr.trLogger tr.trATCtx $ BackgroundJobs.runNotificationDigest digestAt
     [(e.receiver, T.count ("Still firing: " <> title) e.htmlBody) | EmailNotification e <- digest] `shouldBe` [("hello@monoscope.tech", 1)]
+    [() | SlackNotification _ <- digest] `shouldBe` []
 
     -- One Warp transport error from different stacks groups to one pattern.
     let warp = "Warp: Client closed connection prematurely"
@@ -326,40 +327,54 @@ spec = around withTestResources do
 
     -- With new-endpoint alerts off the issue was once stamped notified anyway, so re-enabling recovered nothing.
     let endpointAlerts = saveAlertToggle tr \form v -> form{ProjectPages.endpointAlerts = v}
-        row = Email.EndpointAlertRow{label = "GET /gated", host = Nothing, service = Nothing, environment = Nothing}
+        row = BackgroundJobs.EndpointAlertRow{label = "GET /gated", host = Nothing, service = Nothing}
     endpointAlerts False
     iid <- dbOne @_ @Issues.IssueId tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, endpoint_hash) VALUES (?, 'api_change', 'GET /gated', 'endpoint-gate-hash', 'endpoint-gate-hash') RETURNING id|] (Only testPid)
-    let send = fst <$> captureNotifs tr (BackgroundJobs.sendNewEndpointAlerts testPid "endpoint-gate-hash" [(iid, row)])
+    let send = fst <$> captureNotifs tr (BackgroundJobs.digestNewEndpoints testPid [(iid, row)])
         notified = dbOne @_ @(Maybe UTCTime) tr [sql|SELECT last_notified_at FROM apis.issues WHERE id = ?|] (Only iid)
     send `shouldReturn` []
     notified `shouldReturn` Nothing
     endpointAlerts True
-    map (\case SlackNotification{} -> "slack"; n -> show n) <$> send `shouldReturn` ["slack" :: Text]
+    send `shouldReturn` []
     isJust <$> notified `shouldReturn` True
 
-  -- newEndpoints_mailedEveryMemberPerBatch: each discovery batch mailed every member, up to ten mails an hour.
-  it "new endpoints reach email as one digest a day, sent only to the project's alert recipients" \tr -> do
+  -- newEndpoints_sentPerBatch: each discovery batch mailed every member, then (once email was digested) still
+  -- posted to chat, WhatsApp and PagerDuty: 98 batches in a week for one project (2026-12-29).
+  it "new endpoints reach email and chat as one digest at 9am project time, and never page" \tr -> do
     runTestBg frozenTime tr pass
-    dbExec tr [sql|UPDATE projects.projects SET endpoint_alerts = TRUE, error_alerts = FALSE WHERE id = ?|] (Only testPid)
-    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}' WHERE project_id = ? AND is_everyone|] (Only testPid)
-    let mails ns = [(e.receiver, e.htmlBody) | EmailNotification e <- ns]
+    seedSlackChannel tr
+    -- 09:00 in Lagos is 08:00 UTC; the clock starts at midnight UTC.
+    dbExec tr [sql|UPDATE projects.projects SET endpoint_alerts = TRUE, error_alerts = FALSE, time_zone = 'Africa/Lagos' WHERE id = ?|] (Only testPid)
+    dbExec tr [sql|UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}', discord_channels = '{D_TEST}', phone_numbers = '{+4915112345678}', pagerduty_services = '{pd-key}' WHERE project_id = ? AND is_everyone|] (Only testPid)
+    let paths = ["GET /one", "GET /two", "GET /three", "GET /four"]
+        listed t = [p | p <- paths, p `T.isInfixOf` t]
+        channel = \case
+          EmailNotification e -> (e.receiver, listed e.htmlBody)
+          SlackNotification s -> ("slack", listed $ decodeUtf8 $ AE.encode s.payload)
+          DiscordNotification d -> ("discord", listed $ decodeUtf8 $ AE.encode d.payload)
+          other -> (show other, [])
         discover path = do
           iid <- dbOne @_ @Issues.IssueId tr [sql|INSERT INTO apis.issues (project_id, issue_type, title, target_hash, endpoint_hash) VALUES (?, 'api_change', ?, ?, ?) RETURNING id|] (testPid, path, path, path)
-          mails . fst <$> captureNotifs tr (BackgroundJobs.sendNewEndpointAlerts testPid path [(iid, Email.EndpointAlertRow{label = path, host = Just "api.example.com", service = Nothing, environment = Nothing})])
-        digest = mails . fst <$> captureNotifs tr (Time.currentTime >>= BackgroundJobs.runNotificationDigest)
-        listing sent = [(to, [path | path <- ["GET /one", "GET /two", "GET /three"], path `T.isInfixOf` body]) | (to, body) <- sent]
+          map channel . fst <$> captureNotifs tr (BackgroundJobs.digestNewEndpoints testPid [(iid, BackgroundJobs.EndpointAlertRow{label = path, host = Just "api.example.com", service = Nothing})])
+        digest = map channel . fst <$> captureNotifs tr (Time.currentTime >>= BackgroundJobs.runNotificationDigest)
+        everywhere ps = [("test@monoscope.tech", ps), ("slack", ps), ("discord", ps)]
     traverse discover ["GET /one", "GET /two"] `shouldReturn` [[], []]
-    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /one", "GET /two"])]
+    advanceMinutes tr (7 * 60 + 59)
+    digest `shouldReturn` []
+    advanceMinutes tr 1
+    digest `shouldReturn` everywhere ["GET /one", "GET /two"]
     advanceMinutes tr 61
     discover "GET /three" `shouldReturn` []
     digest `shouldReturn` []
-    advanceMinutes tr (24 * 60)
-    listing <$> digest `shouldReturn` [("test@monoscope.tech", ["GET /three"])]
+    -- An hour late still sends once, and the next day's is back at nine.
+    advanceHours tr 24
+    digest `shouldReturn` everywhere ["GET /three"]
     digest `shouldReturn` []
-    -- With email switched off nothing is queued to arrive later.
+    -- A channel switched off is skipped; the others still hear.
     dbExec tr [sql|UPDATE projects.teams SET disabled_channels = '{email}' WHERE project_id = ? AND is_everyone|] (Only testPid)
     void $ discover "GET /four"
-    dbOne @_ @Int tr [sql|SELECT count(*)::int FROM apis.notification_digest_queue WHERE project_id = ? AND sent_at IS NULL|] (Only testPid) `shouldReturn` 0
+    advanceHours tr 23
+    digest `shouldReturn` drop 1 (everywhere ["GET /four"])
 
   it "notification budget: 20 per hour, held for the hour, reset by the next, overflow digested on the test clock" \tr -> do
     let consume = runTestBgNoReset tr $ Time.currentTime >>= BackgroundJobs.consumeNotificationToken testPid
@@ -372,10 +387,11 @@ spec = around withTestResources do
     consume `shouldReturn` False
     advanceMinutes tr 31
     consume `shouldReturn` True
-    -- The 24h window only selects projects: once selected, every queued row flushes, stamped with
+    -- The 48h window only selects projects: once selected, every queued row flushes, stamped with
     -- the test clock rather than the wall clock.
-    let now' = addUTCTime (61 * 60) frozenTime
-    digestRow "too-old" (addUTCTime (-25 * 3600) now')
+    advanceHours tr 9
+    let now' = addUTCTime (9 * 3600 + 61 * 60) frozenTime
+    digestRow "too-old" (addUTCTime (-50 * 3600) now')
     runTestBgNoReset tr $ BackgroundJobs.runNotificationDigest now'
     dbQuery tr [sql|SELECT sent_at FROM apis.notification_digest_queue WHERE project_id = ?|] (Only testPid) `shouldReturn` replicate 5 (Only (Just now'))
 

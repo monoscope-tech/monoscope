@@ -1069,7 +1069,7 @@ notificationsTestPostH pid TestForm{..} = do
       let errHash = (errorData :: ErrorPatterns.ATError).hash
       chartUrlM <- errorTrendChartUrl appCtx pid errHash (addUTCTime (-3600) now) now
       pure baseAlert{chartUrl = chartUrlM}
-    (EndpointAlert{}; ShapeAlert; RoutineReportAlert{}; MonitorsAlert{}; LogPatternAlert{}; LogPatternRateChangeAlert{}; MonitorsRecoveryAlert{}) -> pure baseAlert
+    (DigestAlert{}; ShapeAlert; RoutineReportAlert{}; MonitorsAlert{}; LogPatternAlert{}; LogPatternRateChangeAlert{}; MonitorsRecoveryAlert{}) -> pure baseAlert
 
   Log.logTrace "Sending test notification" (channel, pid, issueType)
 
@@ -1078,7 +1078,7 @@ notificationsTestPostH pid TestForm{..} = do
       testTemplate
         | Just mk <- lookup issueType [("runtime_exception", ET.runtimeErrorsEmail), ("escalating_errors", ET.escalatingErrorsEmail), ("regressed_errors", ET.regressedErrorsEmail), ("error_spike", ET.errorSpikesEmail)] =
             mk project.title (hostPath appCtx.config.hostUrl projectUrl) issuesUrl [] Nothing Nothing Nothing
-        | otherwise = ET.anomalyEndpointEmail "Test User" project.title issuesUrl [ET.EndpointAlertRow "GET /api/v1/test" (Just "api.example.com") (Just "api-service") (Just "production")]
+        | otherwise = ET.digestEmail project.title issuesUrl (hostPath appCtx.config.hostUrl $ urls.projects.integrationGet pid) ["New endpoint: GET /api/v1/test on api.example.com"]
       sendTestEmail email = let (subj, html) = testTemplate; subj' = "[Test] " <> subj in sendRenderedEmail email subj' (ET.renderEmail subj' html)
 
   -- The @everyone team is the single source of truth for project notification settings,

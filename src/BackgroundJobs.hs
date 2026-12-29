@@ -1,12 +1,12 @@
 {-# LANGUAGE StrictData #-}
 
-module BackgroundJobs (fairRun, fairLanes, lanesOf, scrapePrometheusProject, notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, sendNewEndpointAlerts, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, collapseEndpointAlertFamilies, newEndpointAlertsPerHour, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, activeSessionProjects, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
+module BackgroundJobs (fairRun, fairLanes, lanesOf, scrapePrometheusProject, notifyPlanChange, recordDeployments, jobsWorkerInit, jobRunnerName, releaseStaleLocks, jobsWorkerInitWithTools, jobsWorkerConfig, longJobsConfig, jobsRunner, runWorkspaceMaintenanceTimer, runReviewWorkerHeartbeat, ensureDailyJobScheduled, processBackgroundJob, processBackgroundJobWithTools, enqueueAIRoutine, enqueueJobs, runAIRoutineWith, BgJobs (..), jobTypeName, runHourlyJob, runNotificationDigest, lastDigestAt, runNotificationSweep, runSlackIncidentDeliveries, expireLapsedAcks, generateOtelFacetsBatch, throwParsePayload, checkTriggeredQueryMonitors, evaluateQueryMonitorValue, monitorStatus, detectSpikeOrDrop, aboveVolumeFloor, isAlertableLogLevel, isIssueWorthy, isFailurePattern, spikeZScoreThreshold, spikeMinAbsoluteDelta, spikeMinBaselineRate, dropMinBaselineRate, calculateLogPatternBaselines, detectLogPatternSpikes, processNewLogPatterns, pruneStaleLogPatterns, calculateErrorBaselines, detectErrorSpikes, detectPerformanceIssues, detectFrontendIssues, detectFeedback, applyUptimeResult, evaluateCronMonitor, notifyErrorSubscriptions, sweepErrorSubscriptions, consumeNotificationToken, endpointTemplateDiscovery, notifyDiscoveredEndpoints, digestNewEndpoints, runHostRetentionSweep, autoAckProvenEndpoints, endpointAutoAckLockName, provenEndpointMinRequests, provenEndpointMinHours, EndpointAlertRow (..), collapseEndpointAlertFamilies, endpointMergeCleanup, reviewResidualEndpointGroups, residualGroups, mergeEvidenceMet, routeWordFraction, looksLikeRouteWord, recheckQuarantinedMerges, sharedIdPrefix, promoteConfirmedIdRules, shapeAgreementOk, autoApplyTrusted, proposePathTemplates, runShape, patternEmbeddingAndMerge, reviewErrorGroups, errorGroupEvidenceMet, processProjectErrors, maskCollapsesDistinctShapes, promoteErrorMask, processEagerBatch, flushDrainTask, runErrorDecayFiber, runDrainFlusher, runDrainAgeFlushTimer, runSchemaFlusherFiber, runSessionBackfillTimer, backfillSessionAttributes, activeSessionProjects, tfExec, getStripeSubDetails, getStripeInvoices, scheduleTrialReminders, StripeSubDetails (..), StripeInvoice (..), StripeInvoiceScope (..), errorTrendChartUrl, sendAlertToChannels) where
 
 import BackgroundJobs.Types (BgJobs (..))
 import BackgroundJobs.Types qualified as Jobs
 import Control.Concurrent (threadDelay)
 import Control.Exception qualified as CE
-import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _1, _3)
+import Control.Lens (view, (.~), (<>~), (?~), (^.), (^?), _3)
 import Control.Monad.Except (throwError)
 import Control.Retry qualified as Retry
 import Data.Aeson qualified as AE
@@ -39,7 +39,7 @@ import Data.Pool (Pool, withResource)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Display (display)
-import Data.Time (DayOfWeek (Monday), UTCTime (..), addDays, addUTCTime, dayOfWeek, formatTime)
+import Data.Time (DayOfWeek (Monday), LocalTime (..), TimeOfDay (..), UTCTime (..), addDays, addUTCTime, dayOfWeek, formatTime)
 import Data.Time.Clock (NominalDiffTime, diffUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (POSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Time.Format (defaultTimeLocale)
@@ -159,7 +159,7 @@ import System.Types (ATBackgroundCtx, ATBackgroundEffects, DB, runBackground)
 import UnliftIO (withRunInIO)
 import UnliftIO qualified as UIO
 import UnliftIO.Exception (bracket, catch, throwIO, try, tryAny, withException)
-import Utils (FreeTierStatus (..), calculateCycleStartDate, countNoun, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', toXXHash, truncateHour, usageSettleTime, usageWindowStart)
+import Utils (FreeTierStatus (..), calculateCycleStartDate, fmtInt, formatUTC, freeTierUsageStatus, hostPath, jsonToMap, nestedJsonFromDotNotation, nonEmptyT, prettyPrintCount, showFFloat', toXXHash, truncateHour, usageSettleTime, usageWindowStart)
 import Web.Links
 
 
@@ -1785,10 +1785,10 @@ sendAlertToChannels
   -> Issues.Issue
   -> Projects.Project
   -> Text
-  -> Maybe (Text, Html ())
+  -> (Text, Html ())
   -> ATBackgroundCtx Bool
 sendAlertToChannels teamIds alert (rootPayload, replyPayload) issue project alertUrl mail =
-  (alertTargets project.id mail =<< ProjectMembers.teamsOrEveryone project.id teamIds) >>= \case
+  (alertTargets project.id (Just mail) =<< ProjectMembers.teamsOrEveryone project.id teamIds) >>= \case
     [] -> do
       Log.logAttention "sendAlertToChannels: no @everyone team for project; no dispatch" (AE.object ["project_id" AE..= project.id])
       pure False
@@ -1836,11 +1836,10 @@ alertTargets pid mail teams = do
 
 -- | Who a project's own notifications (digests, host wake-ups) are mailed to: the @everyone
 -- recipient list, or no one while its email channel is off.
-projectAlertEmails :: Projects.ProjectId -> ATBackgroundCtx [Text]
-projectAlertEmails pid =
-  ProjectMembers.getEveryoneTeam pid >>= \case
-    Just team | ProjectMembers.isChannelEnabled ProjectMembers.Email team -> Projects.projectEmailRecipients pid $ teamEmails team
-    _ -> pure []
+projectAlertEmails :: Projects.ProjectId -> Maybe ProjectMembers.Team -> ATBackgroundCtx [Text]
+projectAlertEmails pid = \case
+  Just team | ProjectMembers.isChannelEnabled ProjectMembers.Email team -> Projects.projectEmailRecipients pid $ teamEmails team
+  _ -> pure []
 
 
 teamEmails :: ProjectMembers.Team -> [Text]
@@ -2133,36 +2132,33 @@ expireLapsedAcks = do
   forM_ unarchived \(pid, iid) -> Issues.logIssueActivity pid iid Issues.IEUnarchived Nothing Nothing
 
 
--- | Mail each project's queued notifications as one digest, at most one a day. The job runs hourly,
--- so a project's first digest goes out within the hour and later ones a day apart. New endpoints and
--- issue alerts are each held back while their own project toggle is off; monitors have no toggle.
+-- | Send each project's queued notifications as one digest on every channel, at 9am in the
+-- project's time zone ('lastDigestAt'). The job runs hourly; what is queued after the hour waits for the next day's.
+-- New endpoints and issue alerts are each held back while their own project toggle is off; monitors have no toggle.
 runNotificationDigest :: UTCTime -> ATBackgroundCtx ()
 runNotificationDigest _scheduledTime = do
   ctx <- ask @Config.AuthContext
   unless ctx.config.pauseNotifications do
     now <- Time.currentTime
-    -- A row waits up to a day for its digest, plus the slack of an hourly job.
+    -- A row waits up to a day for its digest; the second day covers missed runs.
     projectIds :: [Projects.ProjectId] <-
       HI.getOneColumn
         <<$>> Hasql.interp
           [HI.sql|
-            SELECT DISTINCT project_id FROM apis.notification_digest_queue q
-            WHERE sent_at IS NULL
-              AND created_at >= #{now}::timestamptz - interval '48 hours'
-              AND NOT EXISTS (SELECT 1 FROM apis.notification_digest_queue s
-                WHERE s.project_id = q.project_id AND s.sent_at > #{now}::timestamptz - interval '24 hours')
+            SELECT DISTINCT project_id FROM apis.notification_digest_queue
+            WHERE sent_at IS NULL AND created_at >= #{now}::timestamptz - interval '48 hours'
           |]
     forM_ projectIds \pid ->
       whenJustM (Projects.projectById pid) \project -> do
+        let due = lastDigestAt project.timeZone now
         rows :: [(UUID.UUID, Text, Text)] <-
           Hasql.interp
             [HI.sql|
               SELECT id, reason, title
               FROM apis.notification_digest_queue
-              WHERE project_id = #{pid} AND sent_at IS NULL
+              WHERE project_id = #{pid} AND sent_at IS NULL AND created_at < #{due}
                 AND CASE WHEN reason = #{newEndpointReason} THEN #{project.endpointAlerts} WHEN reason = #{monitorRefireReason} THEN TRUE ELSE #{project.errorAlerts} END
               ORDER BY created_at ASC
-              LIMIT 500
             |]
         unless (null rows) do
           let idsVec = V.fromList [i | (i, _, _) <- rows]
@@ -2172,12 +2168,16 @@ runNotificationDigest _scheduledTime = do
                 | reason == monitorRefireReason = "Fired again: "
                 | reason == newLogPatternReason = "" -- the issue's title says so
                 | otherwise = "[" <> reason <> "] "
-              entries = ordNub [label reason <> title | (_, reason, title) <- rows]
-              subj = "[" <> project.title <> "] " <> countNoun (length entries) "notification" <> " today"
+              entriesOf keep = ordNub [label reason <> title | (_, reason, title) <- rows, keep reason]
               url = hostPath ctx.config.hostUrl $ (urls.issues pid).listGet (Just "Inbox") Nothing Nothing Nothing Nothing Nothing Nothing [] []
-              rendered = ET.renderEmail subj $ ET.digestEmail project.title url (hostPath ctx.config.hostUrl $ urls.projects.integrationGet pid) entries
-          recipients <- projectAlertEmails pid
-          forM_ recipients \to -> void $ tryAny $ sendRenderedEmail to subj rendered
+              (subj, html) = ET.digestEmail project.title url (hostPath ctx.config.hostUrl $ urls.projects.integrationGet pid) $ entriesOf (const True)
+              body = ET.renderEmail subj html
+          teamM <- ProjectMembers.getEveryoneTeam pid
+          recipients <- projectAlertEmails pid teamM
+          forM_ recipients \to -> tryStep "notification-digest-email" $ sendRenderedEmail to subj body
+          -- Chat already heard each reminder and repeat firing in its incident's thread.
+          whenNotNull (entriesOf (`notElem` [errorReminderReason, monitorRefireReason])) \entries ->
+            tryStep "notification-digest-chat" $ broadcastToEveryone teamM DigestAlert{entries, digestUrl = url} pid project.title url
           -- Mark sent even if a channel silently no-ops; keep retrying patterns
           -- on the fast path via last_notified_at, not here.
           void
@@ -2187,6 +2187,22 @@ runNotificationDigest _scheduledTime = do
               WHERE id = ANY(#{idsVec}::uuid[])
             |]
           Log.logInfo "notification_digest_sent" (AE.object ["project_id" AE..= pid.toText, "count" AE..= length rows, "recipients" AE..= length recipients])
+
+
+-- | The latest moment at or before now when the zone's clock read nine, the hour digests go out; an unset or unknown zone is UTC.
+--
+-- >>> import Data.Time (UTCTime)
+-- >>> import Text.Read (read)
+-- >>> let at t = read (t <> " UTC") :: UTCTime
+-- >>> [lastDigestAt "" (at t) | t <- ["2026-06-02 08:59:59", "2026-06-02 09:00:00"]]
+-- [2026-06-01 09:00:00 UTC,2026-06-02 09:00:00 UTC]
+-- >>> [lastDigestAt z (at "2026-06-02 08:30:00") | z <- ["Africa/Lagos", "Asia/Kolkata", "America/New_York", "Nowhere/Land"]]
+-- [2026-06-02 08:00:00 UTC,2026-06-02 03:30:00 UTC,2026-06-01 13:00:00 UTC,2026-06-01 09:00:00 UTC]
+lastDigestAt :: Text -> UTCTime -> UTCTime
+lastDigestAt zone now = TZ.localTimeToUTCTZ tz $ LocalTime (bool (addDays (-1) day) day $ hour >= 9) (TimeOfDay 9 0 0)
+  where
+    tz = fromMaybe TZ.utcTZ $ TZ.tzByName $ encodeUtf8 zone
+    LocalTime day (TimeOfDay hour _ _) = TZ.utcToLocalTimeTZ tz now
 
 
 -- | The digest reason of a newly discovered endpoint.
@@ -2340,8 +2356,8 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                     void $ execute [HI.sql|UPDATE apis.error_patterns SET last_notified_at = #{sub.lastNotifiedAt} WHERE id = #{sub.errorId}|]
                     void
                       $ execute
-                        [HI.sql|INSERT INTO apis.notification_digest_queue (project_id, error_pattern_id, issue_id, reason, title)
-                  VALUES (#{pid}, #{sub.errorId}, #{sub.issueId}, 'rate_limit', #{sub.issueTitle})|]
+                        [HI.sql|INSERT INTO apis.notification_digest_queue (project_id, error_pattern_id, issue_id, reason, title, created_at)
+                  VALUES (#{pid}, #{sub.errorId}, #{sub.issueId}, 'rate_limit', #{sub.issueTitle}, #{now})|]
                     pure $ Right NotificationDigested
                   else do
                     previous <- Incidents.latestEpisodeTx pid source
@@ -2399,7 +2415,7 @@ dispatchDueErrorNotifications ctx pid now dueErrors = unless (null dueErrors)
                     ErrorSpike -> ET.errorSpikesEmail
                   (subj, html) = mkEmail project.title baseUrl errorsUrl [sub.errorData] chart occText ongoingFor
               when (digestMail && ProjectMembers.isChannelEnabled ProjectMembers.Email team)
-                $ enqueueDigest pid (Just sub.errorId) (Just sub.issueId) errorReminderReason sub.issueTitle
+                $ enqueueDigest pid (Just sub.errorId) (Just sub.issueId) errorReminderReason [sub.issueTitle]
               refs <-
                 fanOutToTeam
                   team
@@ -2452,19 +2468,20 @@ consumeNotificationTokenTx pid now =
 
 
 -- | Push a rate-limited or low-signal notification into the digest queue. The
--- NotificationDigestJob mails these as at most one digest a day per project.
+-- NotificationDigestJob sends these as one digest a day per project.
 enqueueDigest
   :: Projects.ProjectId
   -> Maybe ErrorPatterns.ErrorPatternId
   -> Maybe Issues.IssueId
   -> Text -- reason: 'rate_limit' | 'log_pattern_rate_change' | 'log_pattern' | 'new_endpoint' | 'error_reminder' | 'monitor_refire'
-  -> Text -- title (used for the digest body)
+  -> [Text] -- titles, one digest line each
   -> ATBackgroundCtx ()
-enqueueDigest pid errorPatternId issueId reason title =
+enqueueDigest pid errorPatternId issueId reason titles = do
+  now <- Time.currentTime
   Hasql.interpExecute_
     [HI.sql|
-      INSERT INTO apis.notification_digest_queue (project_id, error_pattern_id, issue_id, reason, title)
-      VALUES (#{pid}, #{errorPatternId}, #{issueId}, #{reason}, #{title})
+      INSERT INTO apis.notification_digest_queue (project_id, error_pattern_id, issue_id, reason, title, created_at)
+      SELECT #{pid}, #{errorPatternId}, #{issueId}, #{reason}, title, #{now} FROM unnest(#{V.fromList titles}::text[]) title
     |]
 
 
@@ -2493,6 +2510,11 @@ claimIssueNotification iid now cooldownHours =
       |]
 
 
+-- | Whether an issue alerts every channel at once or waits for the daily digest.
+data Urgency = Immediate | Digested
+  deriving stock (Eq, Show)
+
+
 -- | Dispatch an issue notification with dedup + rate-limit + digest fallback.
 --
 -- Dedup: 'claimIssueNotification' atomically stamps 'apis.issues.last_notified_at'.
@@ -2503,9 +2525,10 @@ claimIssueNotification iid now cooldownHours =
 -- Gated by 'project.errorAlerts' so customers can opt out without code changes.
 --
 -- Returns whether the alert was dispatched; False when suppressed by cooldown,
--- errorAlerts=false, or rate-limit overflow.
+-- errorAlerts=false, or rate-limit overflow, or left to the digest.
 notifyIssue
-  :: V.Vector ProjectMembers.TeamId -- chosen teams; none means @everyone
+  :: Urgency
+  -> V.Vector ProjectMembers.TeamId -- chosen teams; none means @everyone
   -> Issues.Issue
   -> Projects.Project
   -> Int -- cooldown hours (dedup window)
@@ -2513,26 +2536,23 @@ notifyIssue
   -> NotificationAlerts
   -> (Incidents.SlackPayload, Incidents.SlackPayload)
   -> Text -- alert url
-  -> Maybe (Text, Html ()) -- email subject and body; Nothing lists the issue in the daily digest
+  -> (Text, Html ()) -- email subject and body
   -> ATBackgroundCtx Bool
-notifyIssue teamIds issue project cooldownHours digestReason alert slackMessages alertUrl mail
+notifyIssue urgency teamIds issue project cooldownHours digestReason alert slackMessages alertUrl mail
   | not project.errorAlerts = pure False
   | otherwise = do
       now <- Time.currentTime
       claimed <- claimIssueNotification issue.id now cooldownHours
-      allowed <- if claimed then consumeNotificationToken project.id now else pure False
+      allowed <- if claimed && urgency == Immediate then consumeNotificationToken project.id now else pure False
       if
         | not claimed -> pure False
         | allowed -> do
             dispatched <- sendAlertToChannels teamIds alert slackMessages issue project alertUrl mail
-            when (isNothing mail)
-              $ whenM (any (ProjectMembers.isChannelEnabled ProjectMembers.Email) <$> ProjectMembers.getEveryoneTeam project.id)
-              $ enqueueDigest project.id Nothing (Just issue.id) digestReason issue.title
             Log.logInfo "issue_notification_sent" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= digestReason, "dispatched" AE..= dispatched])
             pure dispatched
         | otherwise -> do
-            enqueueDigest project.id Nothing (Just issue.id) digestReason issue.title
-            Log.logInfo "issue_notification_digested" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= ("rate_limit" :: Text)])
+            enqueueDigest project.id Nothing (Just issue.id) digestReason [issue.title]
+            Log.logInfo "issue_notification_digested" (AE.object ["project_id" AE..= project.id.toText, "issue_id" AE..= issue.id.toText, "reason" AE..= bool digestReason "rate_limit" (urgency == Immediate)])
             pure False
 
 
@@ -3381,7 +3401,7 @@ commitQueryMonitorEvaluation monitor value status observedAt delivery commitStat
               (subj, html) = if isRecovery then ET.monitorRecoveryEmail p.title monitor.alertConfig.title alertUrl else ET.monitorAlertEmail p.title monitor.alertConfig.title alertUrl value threshold (display thresholdDir) chartUrlM
           when (delivery == Incidents.PublishIncident && not flapping) do
             when (digestMail && not isRecovery && any (ProjectMembers.isChannelEnabled ProjectMembers.Email) targetTeams)
-              $ enqueueDigest monitor.projectId Nothing Nothing monitorRefireReason monitor.alertConfig.title
+              $ enqueueDigest monitor.projectId Nothing Nothing monitorRefireReason [monitor.alertConfig.title]
             alertTargets monitor.projectId ((subj, html) <$ guard (not digestMail)) targetTeams >>= traverse_ \(team, fan) -> fanOutToTeam team fan alert monitor.projectId p.title alertUrl
           tryStep "slack-incident-delivery" runSlackIncidentDeliveries
           pure True
@@ -3628,6 +3648,12 @@ processAPIChangeAnomalies pid targetHashes = do
     $ Log.logInfo "Deferred new-endpoint notifications until template discovery confirms them" ("project_id", pid.toText, "deferred", deferred)
 
 
+-- | One new endpoint for the digest. @label@ is "METHOD /path"; paths like @/@ or
+-- @/health@ only become identifiable once the host is known.
+data EndpointAlertRow = EndpointAlertRow {label :: Text, host :: Maybe Text, service :: Maybe Text}
+  deriving stock (Eq, Show)
+
+
 -- | Collapse siblings that differ at one path position into a single line.
 --
 -- Discovery decides whether a family of paths is one route; it needs two
@@ -3642,8 +3668,7 @@ processAPIChangeAnomalies pid targetHashes = do
 -- rendering collapses.
 --
 -- >>> import "monoscope" BackgroundJobs qualified as BJ
--- >>> import "monoscope" Pkg.EmailTemplates qualified as ETP
--- >>> let row l = ETP.EndpointAlertRow l (Just "api") Nothing Nothing
+-- >>> let row l = BJ.EndpointAlertRow l (Just "api") Nothing
 --
 -- The reported incident, in miniature — and note that every member's id comes
 -- back on the collapsed row, so a single line still claims all of them and none
@@ -3665,7 +3690,7 @@ processAPIChangeAnomalies pid targetHashes = do
 --
 -- >>> map (fmap (.label)) $ BJ.collapseEndpointAlertFamilies [(i, row l) | (i, l) <- zip [1 :: Int ..] ["GET /a/x", "GET /a/y", "POST /a/x", "GET /b/1/z", "GET /c/2/z"]]
 -- [([1],"GET /a/x"),([2],"GET /a/y"),([3],"POST /a/x"),([4],"GET /b/1/z"),([5],"GET /c/2/z")]
-collapseEndpointAlertFamilies :: [(a, ET.EndpointAlertRow)] -> [([a], ET.EndpointAlertRow)]
+collapseEndpointAlertFamilies :: [(a, EndpointAlertRow)] -> [([a], EndpointAlertRow)]
 collapseEndpointAlertFamilies candidates =
   [render key ms | key <- ordNub [familyOf r.label | (_, r) <- candidates], Just ms <- [HM.lookup key byFamily]]
   where
@@ -3686,23 +3711,13 @@ collapseEndpointAlertFamilies candidates =
       where
         alertRow = case ms of
           (_, r) :| [] -> r
-          _ -> ET.EndpointAlertRow{label = key <> " \183 " <> show (length ms) <> " endpoints", host = shared (.host), service = shared (.service), environment = shared (.environment)}
+          _ -> EndpointAlertRow{label = key <> " \183 " <> show (length ms) <> " endpoints", host = shared (.host), service = shared (.service)}
         shared f = case ordNub [f r | (_, r) <- toList ms] of [v] -> v; _ -> Nothing
 
 
 -- | Siblings needed before a family is rendered as one line rather than several.
 endpointAlertFamilyMin :: Int
 endpointAlertFamilyMin = 3
-
-
--- | New-endpoint notifications a project may send per hour before the rest are
--- rolled into a @+N more@ line.
---
--- The bound exists because the cost of a classifier that fails to recognise a
--- customer's id format is paid in their inbox: one mail per id. Correctness
--- fixes stop the formats we know about; this caps the damage from the next one.
-newEndpointAlertsPerHour :: Int
-newEndpointAlertsPerHour = 10
 
 
 -- | Daily per-project host retention: bump traffic recency, archive 30-day-idle
@@ -3720,80 +3735,47 @@ runHostRetentionSweep authCtx pid = do
     projectM <- Projects.projectById pid
     whenJust projectM \project -> unless authCtx.config.pauseNotifications do
       let catalogUrl = hostPath authCtx.config.hostUrl $ urls.apiCatalogGet pid Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-      recipients <- projectAlertEmails pid
+      recipients <- projectAlertEmails pid =<< ProjectMembers.getEveryoneTeam pid
       forM_ recipients \to -> renderAndSend to (ET.hostsUnarchivedEmail project.title catalogUrl unarchived)
 
 
--- | Claim and send new-endpoint alerts, capped per project per hour.
+-- | Claim new endpoints and queue them for the daily digest, their only announcement.
 --
 -- Claiming is a single UPDATE-RETURNING: it is the only point at which an issue
 -- commits to being notified, so two concurrent jobs cannot both pass a
--- read-then-write check and double-send. Issues over the hourly budget are left
--- unclaimed rather than dropped — they keep @last_notified_at IS NULL@ and the
--- next run picks them up.
-sendNewEndpointAlerts :: Projects.ProjectId -> Text -> [(Issues.IssueId, ET.EndpointAlertRow)] -> ATBackgroundCtx ()
-sendNewEndpointAlerts _ _ [] = pass
-sendNewEndpointAlerts pid alertHash candidates = do
+-- read-then-write check and announce it twice.
+digestNewEndpoints :: Projects.ProjectId -> [(Issues.IssueId, EndpointAlertRow)] -> ATBackgroundCtx ()
+digestNewEndpoints _ [] = pass
+digestNewEndpoints pid candidates = do
   authCtx <- ask @Config.AuthContext
   projectM <- Projects.projectById pid
   -- The endpointAlerts gate has to come before the claim below: stamping
-  -- last_notified_at on an issue we then decline to send marks it notified
+  -- last_notified_at on an issue we then decline to announce marks it notified
   -- forever, so re-enabling alerts can never recover it.
-  whenJust (mfilter (.endpointAlerts) projectM) \project -> unless authCtx.config.pauseNotifications do
+  when (any (.endpointAlerts) projectM && not authCtx.config.pauseNotifications) do
+    let families = collapseEndpointAlertFamilies candidates
+    probes <- fold <$> traverse acknowledgeProbes (chunksOf 10 families)
     now <- Time.currentTime
-    sentThisHour :: Int64 <-
-      fromMaybe 0
-        <$> Hasql.interpOne
-          [HI.sql| SELECT count(*)::int8 FROM apis.issues
-                 WHERE project_id = #{pid} AND issue_type = 'api_change'
-                   AND last_notified_at > #{now}::timestamptz - INTERVAL '1 hour' |]
-    let budget = newEndpointAlertsPerHour - fromIntegral sentThisHour
-    if budget <= 0
-      then Log.logInfo "New-endpoint alerts over hourly budget, deferring" ("project_id", pid.toText, "pending", length candidates)
-      else do
-        -- Spent in families, not rows: the cap exists to bound how much of a
-        -- reader's attention one project may take, and a collapsed family costs
-        -- one line however many endpoints it stands for. The count above still
-        -- measures issues, so a large family can spend the rest of the hour in
-        -- one go — which is the trade this is meant to make. The alternative is
-        -- what the reported incident looked like: the same family dripping out
-        -- ten lines an hour for days.
-        let (families, overflow) = splitAt budget $ collapseEndpointAlertFamilies candidates
-        probes <- acknowledgeProbes families
-        let toSend = filter (not . any (`HashSet.member` probes) . fst) families
-            claimIds = V.fromList $ concatMap fst toSend
-        claimedIds :: V.Vector Issues.IssueId <-
-          Hasql.interp
-            [HI.sql|
-              UPDATE apis.issues
-              SET last_notified_at = #{now}
-              WHERE id = ANY(#{claimIds}::uuid[])
-                AND archived_at IS NULL
-                AND (last_notified_at IS NULL OR last_notified_at < #{now}::timestamptz - INTERVAL '30 minutes')
-                AND (acknowledged_until IS NULL OR acknowledged_until <= #{now}::timestamptz)
-              RETURNING id
-            |]
-        let claimedSet = HashSet.fromList (V.toList claimedIds)
-            claimedRows = [row | (iids, row) <- toSend, any (`HashSet.member` claimedSet) iids]
-            -- The overflow is named, not silently swallowed: a reader who gets
-            -- a truncated list must be able to tell it was truncated.
-            overflowEndpoints = sum $ map (length . fst) overflow
-            digest = [ET.EndpointAlertRow{label = "+" <> show overflowEndpoints <> " more new endpoints", host = Nothing, service = Nothing, environment = Nothing} | not (null overflow)]
-            notifiableRows = claimedRows <> digest
-        unless (null overflow)
-          $ Log.logInfo "New-endpoint alerts truncated to hourly budget" ("project_id", pid.toText, "sent", length claimedRows, "rolled_up", overflowEndpoints)
-        unless (null claimedRows) do
-          let alert = EndpointAlert{project = project.title, endpoints = V.fromList notifiableRows, endpointHash = alertHash}
-          teamM <- ProjectMembers.getEveryoneTeam pid
-          broadcastToEveryone teamM alert pid project.title (projectUrl authCtx pid)
-          -- Chat hears of each batch; email gets them in the daily digest. Batches can come every
-          -- few minutes, and a mail per batch per member was most of what Monoscope sent.
-          when (any (ProjectMembers.isChannelEnabled ProjectMembers.Email) teamM)
-            $ forM_ notifiableRows \row -> enqueueDigest pid Nothing Nothing newEndpointReason $ row.label <> foldMap (" on " <>) (row.host <|> row.service)
+    let genuine = filter (not . any (`HashSet.member` probes) . fst) families
+        claimIds = V.fromList $ concatMap fst genuine
+    claimed <-
+      HashSet.fromList
+        . map (HI.getOneColumn @Issues.IssueId)
+        <$> Hasql.interp
+          [HI.sql|
+            UPDATE apis.issues
+            SET last_notified_at = #{now}
+            WHERE id = ANY(#{claimIds}::uuid[])
+              AND archived_at IS NULL
+              AND (last_notified_at IS NULL OR last_notified_at < #{now}::timestamptz - INTERVAL '30 minutes')
+              AND (acknowledged_until IS NULL OR acknowledged_until <= #{now}::timestamptz)
+            RETURNING id
+          |]
+    enqueueDigest pid Nothing Nothing newEndpointReason [row.label <> foldMap (" on " <>) (row.host <|> row.service) | (iids, row) <- genuine, any (`HashSet.member` claimed) iids]
   where
     -- A scanner's probes arrive as new endpoints, often answered 200/301/403 by a load balancer. The families a
-    -- decision model settles as probes are acknowledged instead of announced. Only the families about to be sent
-    -- are asked, and every one of them is then sent or acknowledged, so each is judged once.
+    -- decision model settles as probes are acknowledged instead of announced. Every family is then queued or
+    -- acknowledged, so each is judged once.
     acknowledgeProbes families = do
       ctx <- ask @Config.AuthContext
       verdicts <- Decisions.decideOr "Scanner check failed; new endpoints are announced unchecked" [] ctx.config pid Projects.UsageBackground (AE.String "Endpoints first seen in a project's inbound HTTP traffic.") (Decisions.scannerProbes [(k, row.label <> "\nHost: " <> fromMaybe "" row.host <> "\nService: " <> fromMaybe "" row.service) | (k, (_, row)) <- Decisions.indexed "family_" families])
@@ -3808,16 +3790,16 @@ sendNewEndpointAlerts pid alertHash candidates = do
 -- | Announce the new endpoints template discovery has just confirmed are
 -- distinct routes rather than un-recognised ids.
 --
--- Ingest defers every concrete path; this is where those become mail. An
+-- Ingest defers every concrete path; this is where those are queued for the digest. An
 -- endpoint qualifies once discovery has run over it and left it unmerged
 -- (@canonical_hash IS NULL@) — which is a far better signal than any time
 -- window, because it is the same decision that would have deleted the row.
 -- Bounded to the last day so enabling this cannot replay old history.
 notifyDiscoveredEndpoints :: Projects.ProjectId -> ATBackgroundCtx ()
 notifyDiscoveredEndpoints pid = do
-  rows :: [(Issues.IssueId, Text, Text, Maybe Text, Maybe Text, Maybe Text)] <-
+  rows :: [(Issues.IssueId, Text, Text, Maybe Text, Maybe Text)] <-
     Hasql.interp
-      [HI.sql| SELECT i.id, e.method, e.url_path, e.host, e.service_name, e.environment
+      [HI.sql| SELECT i.id, e.method, e.url_path, e.host, e.service_name
              FROM apis.issues i
              JOIN apis.endpoints e ON e.project_id = i.project_id AND e.hash = i.endpoint_hash
              WHERE i.project_id = #{pid}
@@ -3829,11 +3811,10 @@ notifyDiscoveredEndpoints pid = do
                AND e.url_path <> ''
              ORDER BY i.created_at
              LIMIT 200 |]
-  sendNewEndpointAlerts
+  digestNewEndpoints
     pid
-    (maybe "" (view _1 >>> show) $ viaNonEmpty head rows)
-    [ (iid, ET.EndpointAlertRow{label = method <> " " <> path, host, service, environment})
-    | (iid, method, path, host, service, environment) <- rows
+    [ (iid, EndpointAlertRow{label = method <> " " <> path, host, service})
+    | (iid, method, path, host, service) <- rows
     ]
 
 
@@ -3870,7 +3851,7 @@ provenEndpointWindowDays = 7
 -- a break is fine — it is often how the break is being discovered.
 --
 -- The @last_notified_at@/24h gate keeps this from acking an issue out from under
--- its own alert: 'sendNewEndpointAlerts' declines to claim an acked issue, so a
+-- its own alert: 'digestNewEndpoints' declines to claim an acked issue, so a
 -- sweep that ran first would silently delete the notification. The 24h arm
 -- covers projects with @endpointAlerts@ off, which never stamp
 -- @last_notified_at@ and whose inboxes are where this noise actually collects.
@@ -5335,7 +5316,7 @@ alertCheckIssue fresh check = do
     let issue = (fresh :: Issues.Issue){Issues.id = persisted}
         url = issuePageUrl ctx fresh.projectId persisted
         (subj, html) = ET.checkAlertEmail project.title check.headline check.facts url
-    void $ notifyIssue check.teams issue project Issues.issueNotifyDedupHours check.digestReason (MonitorsAlert check.headline url Nothing) (check.slack url) url $ Just (subj, html)
+    void $ notifyIssue Immediate check.teams issue project Issues.issueNotifyDedupHours check.digestReason (MonitorsAlert check.headline url Nothing) (check.slack url) url (subj, html)
 
 
 -- | Archive a recovered signal's open issue and log it as resolved. A check that
@@ -5750,7 +5731,11 @@ aboveVolumeFloor sr = case sr.direction of
 -- >>> any isAlertableLogLevel ([Just "INFO", Just "info", Just "DEBUG", Just "debug", Just "TRACE", Just "notice", Just "", Nothing] :: [Maybe Text])
 -- False
 isAlertableLogLevel :: Maybe Text -> Bool
-isAlertableLogLevel = any ((>= SLWarn) . snd) . (Telemetry.parseSeverity =<<)
+isAlertableLogLevel = levelAtLeast SLWarn
+
+
+levelAtLeast :: SeverityLevel -> Maybe Text -> Bool
+levelAtLeast floor' = any ((>= floor') . snd) . (Telemetry.parseSeverity =<<)
 
 
 -- | Detect log pattern volume spikes and create issues.
@@ -5826,7 +5811,7 @@ detectLogPatternSpikes pid scheduledTime authCtx = do
           rateChange = Mail.RateChange{issueUrl, patternText = lpRate.logPattern, logLevel = lpRate.logLevel, serviceName = lpRate.serviceName, direction = sr.direction, currentRate = sr.currentRate, baselineMean = sr.mean, changePercent = changePct, isError = lpRate.isError, chartUrl}
           alert = LogPatternRateChangeAlert rateChange
           (subj, html) = ET.logPatternRateChangeEmail project.title issueUrl lpRate.logPattern lpRate.logLevel lpRate.serviceName dir sr.currentRate sr.mean changePct
-      void $ notifyIssue mempty issue project Issues.issueNotifyDedupHours "log_pattern_rate_change" alert (Mail.cardMessages $ Mail.rateChangeCard rateChange project.title) issueUrl $ Just (subj, html)
+      void $ notifyIssue (patternUrgency lpRate.isError lpRate.logLevel lpRate.logPattern) mempty issue project Issues.issueNotifyDedupHours "log_pattern_rate_change" alert (Mail.cardMessages $ Mail.rateChangeCard rateChange project.title) issueUrl (subj, html)
     pure issue.id
 
   -- Clear the pending markers for anything we just fired; a new detection
@@ -5870,7 +5855,7 @@ processNewLogPatterns pid authCtx = do
           whenJust projectM \project -> do
             let issueUrl = hostPath authCtx.config.hostUrl $ (urls.issues pid).detailGet issue.id Nothing Nothing Nothing Nothing Nothing Nothing
                 alert = ET.NewLogPattern{issueUrl, patternText = lp.logPattern, sampleMessage = lp.sampleMessage, logLevel = lp.logLevel, serviceName = lp.serviceName, sourceField = lp.sourceField, occurrenceCount = fromIntegral lp.occurrenceCount, isError = lp.isError}
-            void $ notifyIssue mempty issue project newPatternCooldownHours newLogPatternReason (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl Nothing
+            void $ notifyIssue (patternUrgency lp.isError lp.logLevel lp.logPattern) mempty issue project newPatternCooldownHours newLogPatternReason (LogPatternAlert alert) (Mail.cardMessages $ Mail.logPatternCard alert project.title) issueUrl (ET.logPatternEmail project.title alert)
           pure issue.id
         unless (V.null results) $ enqueueJobs authCtx [EnhanceIssuesWithLLM pid results]
 
@@ -5888,6 +5873,27 @@ isIssueWorthy :: Maybe Text -> Text -> Bool
 isIssueWorthy logLevel logPattern =
   isAlertableLogLevel logLevel
     || LogPatterns.patternHasErrorStatus logPattern
+
+
+-- | Is the pattern a failure, to alert on like an exception? Projects that send logs without error
+-- tracking hear of a failure no other way. A 4xx is the caller's mistake, so it waits for the digest
+-- unless the service itself logged it as an error.
+--
+-- >>> map (\l -> isFailurePattern False (Just l) "plain message") ["ERROR", "fatal", "warn", "info"]
+-- [True,True,False,False]
+-- >>> map (isFailurePattern False Nothing) ["status_code;badge-5xx", "status;badge-error⇒ERROR", "status_code;badge-4xx"]
+-- [True,True,False]
+-- >>> [isFailurePattern True Nothing "status_code;badge-4xx", isFailurePattern True Nothing "plain message", isFailurePattern False (Just "error") "status_code;badge-4xx"] :: [Bool]
+-- [False,True,True]
+isFailurePattern :: Bool -> Maybe Text -> Text -> Bool
+isFailurePattern isError logLevel logPattern =
+  levelAtLeast SLError logLevel
+    || LogPatterns.patternHasFailureStatus logPattern
+    || (isError && not (LogPatterns.patternHasErrorStatus logPattern))
+
+
+patternUrgency :: Bool -> Maybe Text -> Text -> Urgency
+patternUrgency isError logLevel = bool Digested Immediate . isFailurePattern isError logLevel
 
 
 -- | Prune acknowledged patterns not seen in 30 days, auto-acknowledge stale 'new' patterns,
