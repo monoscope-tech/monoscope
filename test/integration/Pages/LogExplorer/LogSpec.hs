@@ -24,8 +24,10 @@ import Data.UUID.V4 (nextRandom)
 import Data.Vector qualified as V
 import Database.PostgreSQL.Simple qualified as PG
 import Effectful.Dispatch.Dynamic (interpose, send)
+import Effectful.Labeled (Labeled (..))
 import GHC.Clock (getMonotonicTimeNSec)
 import Hasql.Interpolate qualified as HI
+import Hasql.Pool qualified as HP
 import Ki qualified
 import Models.Apis.LogQueries qualified as LogQueries
 import Models.Apis.SchemaCatalog qualified as SC
@@ -250,6 +252,22 @@ spec = do
     (first length <$> LT.takeRelayBuffer overflow) `shouldReturn` (fromIntegral LT.relayBufferDepth, 5)
 
   around withTestResources do
+    it "logExplorer_transientRead_recoversAfterThreeConnectionFailures" \tr -> do
+      attempts <- newIORef (0 :: Int)
+      result <- runQueryEffect tr $
+        interpose @(Labeled "timefusion" Hasql.Hasql) (\_ (Labeled operation) -> do
+          attempt <- liftIO $ atomicModifyIORef' attempts \n -> (n + 1, n + 1)
+          if attempt <= 3
+            then liftIO $ E.throwIO $ Hasql.HasqlException HP.AcquisitionTimeoutUsageError
+            else send @(Labeled "timefusion" Hasql.Hasql) (Labeled $ case operation of
+              Hasql.UseSession session -> Hasql.UseSession session
+              Hasql.UseStatement attrs params statement -> Hasql.UseStatement attrs params statement
+              Hasql.UseLabeledSession name attrs session -> Hasql.UseLabeledSession name attrs session)
+          )
+          $ LogQueries.selectLogTable testPid [] "" Nothing (Just (addUTCTime (-60) frozenTime), Just (addUTCTime 60 frozenTime)) [] (Just SSpans) Nothing Nothing Nothing
+      count <- readIORef attempts
+      unless (isRight result && count == 4) $ expectationFailure "log explorer transient read recovered after three attempts"
+
     it "rows: queue-path ingest → list, columns, time windows, trace trees, aggregates; history recorded by the log list's POST only" \tr -> do
       pid <- createTestProject tr "explorer-rows"
       key <- createTestAPIKey tr pid "explorer-rows-key"

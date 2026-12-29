@@ -12,6 +12,7 @@ module Data.Effectful.Hasql (
   failureMessage,
   isStatementRefusal,
   transientBackoffMicros,
+  readBudgetMicros,
   retryTransientLoop,
   retryTransientEff,
   isDeadlockError,
@@ -519,6 +520,12 @@ withHasqlTimefusion = labeled @"timefusion" @Hasql
 -- [100000,200000,5000000,5000000,5000000]
 transientBackoffMicros :: Int -> Int
 transientBackoffMicros attempt = min 5000000 (100000 * 2 ^ min 6 (attempt - 1))
+
+
+-- | Read-side retry deadline, long enough to cover a brief database restart while
+-- keeping a failed read well below the ingestion write budgets.
+readBudgetMicros :: Int
+readBudgetMicros = 2_000_000
 
 
 -- | Retry @act@ on transient Hasql errors with exponential backoff
