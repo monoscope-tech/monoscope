@@ -1,4 +1,4 @@
-module Pkg.Mail (AlertImpact (..), monitorDataUnavailableMessage, errorIncidentMessages, resolvedErrorMessage, activityReply, withOwner, Card, Tone (..), toneColor, card, renderDiscordCard, logPatternCard, rateChangeCard, cardMessages, uptimeMessages, cronMessages, recoveredMessages, uptimeName, cronName, RateChange (..), slackNewEndpointsAlert, monitorIncidentMessages, retainSlackSnapshot, sendSlackMessage, sendRenderedEmail, sendWhatsAppAlert, sendSlackAlert, NotificationAlerts (..), RuntimeAlertType (..), sendDiscordAlert, sendPagerdutyAlertToService, sampleAlertByIssueTypeText, addConvertKitUser, addConvertKitUserOrganization, arr, mrkdwn, plainTxt, slackEscape, inertCode, slackSection, slackHeader, slackContext, slackImage, dcGallery, slackActions) where
+module Pkg.Mail (AlertImpact (..), monitorDataUnavailableMessage, errorIncidentMessages, resolvedErrorMessage, activityReply, withOwner, Card, Tone (..), toneColor, card, renderDiscordCard, logPatternCard, rateChangeCard, cardMessages, uptimeMessages, cronMessages, recoveredMessages, uptimeName, cronName, RateChange (..), digestCard, monitorIncidentMessages, retainSlackSnapshot, sendSlackMessage, sendRenderedEmail, sendWhatsAppAlert, sendSlackAlert, NotificationAlerts (..), RuntimeAlertType (..), sendDiscordAlert, sendPagerdutyAlertToService, sampleAlertByIssueTypeText, addConvertKitUser, addConvertKitUserOrganization, arr, mrkdwn, plainTxt, slackEscape, inertCode, slackSection, slackHeader, slackContext, slackImage, dcGallery, slackActions) where
 
 import Control.Lens (Traversal', ix, (%~), (.~), (^..), (^?))
 import Data.Aeson qualified as AE
@@ -26,14 +26,14 @@ import Models.Apis.Monitors qualified as Monitors
 import Models.Projects.ProjectMembers qualified as ProjectMembers
 import Models.Projects.Projects qualified as Projects
 import Numeric (showHex)
-import Pkg.EmailTemplates (EndpointAlertRow (..), NewLogPattern (..), ReportItem (..), groupedByContext, stripSummaryBadges, traceExplorerUrl)
+import Pkg.EmailTemplates (NewLogPattern (..), ReportItem (..), digestShown, stripSummaryBadges, traceExplorerUrl)
 import Relude hiding (Reader, ask)
 import System.Config (AuthContext (config))
 import System.Config qualified as Config
 import System.Logging qualified as Log
 import System.Types (DB)
-import Utils (countNoun, fmtDate, fmtInt, formatWithCommas, hostPath, prettyPrintCount)
-import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), LogExplorerRoutes' (..), logExplorerLinks, urls)
+import Utils (countNoun, fmtDate, fmtInt, formatWithCommas, hostPath, prettyPrintCount, truncateText)
+import Web.Links (CookieProtectedRoutes (..), IssuesRoutes' (..), urls)
 
 
 sendRenderedEmail :: Notify.Notify :> es => Text -> Text -> Text -> Eff es ()
@@ -50,7 +50,7 @@ sendSlackMessage pid message =
 
 
 data NotificationAlerts
-  = EndpointAlert {project :: Text, endpoints :: V.Vector EndpointAlertRow, endpointHash :: Text}
+  = DigestAlert {entries :: NonEmpty Text, digestUrl :: Text}
   | RuntimeErrorAlert {issueId :: Text, issueTitle :: Text, errorData :: ErrorPatterns.ATError, runtimeAlertType :: RuntimeAlertType, chartUrl :: Maybe Text, occurrenceText :: Maybe Text, firstSeenText :: Maybe Text, ongoingFor :: Maybe Text}
   | ShapeAlert
   | RoutineReportAlert {headline :: Text, period :: Text, highlights :: [ReportItem], reportUrl :: Text}
@@ -176,14 +176,9 @@ sendWhatsAppAlert alert pid pTitle numbers = do
     RuntimeErrorAlert{..} ->
       sendAlert appCtx.config.whatsappErrorTemplate
         $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= ("*" <> stripSummaryBadges issueTitle <> "*"), "3" AE..= ("`" <> errorData.message <> "`"), "4" AE..= issuePath errorData.hash]
-    -- The approved template has two variables, and {{2}} is also its button's URL suffix, so it
-    -- carries the issue path; a third variable, or endpoint labels in {{2}}, is Twilio 21656.
-    EndpointAlert{..} ->
-      sendAlert appCtx.config.whatsappEndpointTemplate
-        $ AE.object ["1" AE..= ("*" <> pTitle <> "*"), "2" AE..= issuePath endpointHash]
     ShapeAlert -> pass
-    -- No WhatsApp template carries a digest; reports reach email and team chat instead.
-    RoutineReportAlert{} -> pass
+    -- No WhatsApp template carries a digest; both kinds reach email and team chat instead.
+    (DigestAlert{}; RoutineReportAlert{}) -> pass
     MonitorsAlert{..} -> sendMonitor appCtx.config.whatsappMonitorTemplate "Alerting" monitorTitle monitorUrl
     MonitorsRecoveryAlert{..} -> sendMonitor appCtx.config.whatsappMonitorTemplate "Recovered" monitorTitle monitorUrl
     LogPatternAlert{}; LogPatternRateChangeAlert{} -> pass
@@ -314,7 +309,7 @@ discordEscape = T.concatMap \c -> if T.elem c "\\*_~`|[]<>#" then T.cons '\\' (o
 data CardBody
   = CardCode Text
   | CardText Text
-  | CardGroups [((Maybe Text, Maybe Text), [Text])]
+  | CardList [Text]
   deriving stock (Eq, Show)
 
 
@@ -364,9 +359,7 @@ card c =
       tagged "evidence" . slackSection . \case
         CardCode t -> slackEscape $ "```" <> inertCode t <> "```"
         CardText t -> slackEscape t
-        CardGroups groups ->
-          T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
-            foldMap (\h -> bold h <> foldMap (("  ·  " <>) . slackEscape) ctx <> "\n") (host <* guard (length groups > 1)) <> slackEscape (bulletList labels)
+        CardList items -> slackEscape $ bulletList items
 
 
 -- | Render a 'Card' as a Discord message with a single coloured embed.
@@ -400,9 +393,7 @@ renderDiscordCard c =
     renderDiscordBody = \case
       CardCode t -> "```" <> inertCode t <> "```"
       CardText t -> t
-      CardGroups groups ->
-        T.intercalate "\n\n" $ groups <&> \((host, ctx), labels) ->
-          foldMap (\h -> "**" <> discordEscape h <> "**" <> foldMap ((" · " <>) . (\x -> "_" <> discordEscape x <> "_")) ctx <> "\n") (host <* guard (length groups > 1)) <> bulletList labels
+      CardList items -> bulletList items
 
 
 -- | Build the transport-neutral alert payload: 'Right' for alerts sharing the
@@ -412,7 +403,7 @@ renderDiscordCard c =
 alertPayload :: Text -> Projects.ProjectId -> Text -> NotificationAlerts -> Maybe (Either (Text, Text, [ReportItem], Text) Card)
 alertPayload hostUrl pid pTitle = \case
   RuntimeErrorAlert{..} -> Just $ Right $ runtimeErrorCard runtimeAlertType errorData pTitle projectUrl (byHash errorData.hash) chartUrl occurrenceText firstSeenText ongoingFor
-  EndpointAlert{..} -> Just $ Right $ newEndpointsCard project endpoints (byHash endpointHash) projectUrl
+  DigestAlert{..} -> Just $ Right $ digestCard pTitle (toList entries) digestUrl
   MonitorsAlert{..} -> Just $ Right $ monitorCard sAlerting monitorTitle monitorUrl chartUrl
   MonitorsRecoveryAlert{..} -> Just $ Right $ monitorCard sRecovered monitorTitle monitorUrl Nothing
   LogPatternAlert lp -> Just $ Right $ logPatternCard lp pTitle
@@ -698,21 +689,16 @@ recoveredMessages :: Text -> Text -> NominalDiffTime -> (Incidents.SlackPayload,
 recoveredMessages title issueUrl down = cardMessages (statusCard sRecovered title issueUrl){facts = [Plain ("back after " <> lasted down)]}
 
 
-newEndpointsCard :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> Card
-newEndpointsCard projectName endpoints targetUrl projectUrl =
-  (statusCard (Status BlueCircle (countNoun (V.length endpoints) "new endpoint") Calm) title targetUrl)
-    { facts = case groups of [((host, ctx), _)] -> catMaybes [Bold <$> host, Plain <$> ctx]; _ -> []
-    , body = Just $ CardGroups groups
-    , footer = [Plain ("Project " <> projectName)]
-    , actions = [("Open issue", targetUrl), ("View in Explorer", newEndpointsExplorerUrl projectUrl ((.label) <$> endpoints))]
+-- | A day's queued notifications. Lines are cut so 25 of them fit Slack's 3,000-character section.
+digestCard :: Text -> [Text] -> Text -> Card
+digestCard projectName entries inboxUrl =
+  (statusCard (Status BlueCircle "Daily digest" Calm) (countNoun (length entries) "notification" <> " since yesterday") inboxUrl)
+    { body = Just $ CardList $ truncateText 80 <$> shown
+    , footer = map Plain $ maybeToList more <> ["Project " <> projectName]
+    , actions = [("Open inbox", inboxUrl)]
     }
   where
-    groups = groupedByContext endpoints
-    title = maybe projectName (\e -> e.label <> bool "" (" +" <> show (V.length endpoints - 1)) (V.length endpoints > 1)) (endpoints V.!? 0)
-
-
-slackNewEndpointsAlert :: Text -> V.Vector EndpointAlertRow -> Text -> Text -> Incidents.SlackPayload
-slackNewEndpointsAlert projectName endpoints targetUrl projectUrl = card $ newEndpointsCard projectName endpoints targetUrl projectUrl
+    (shown, more) = digestShown entries
 
 
 logPatternCard :: NewLogPattern -> Text -> Card
@@ -802,47 +788,19 @@ errorTitle errorType raw
       pure $ T.takeWhile (/= '\"') value
 
 
--- | Markdown bullet list shared by Slack + Discord new-endpoint renderers.
+-- | Markdown bullet list shared by the Slack and Discord digests.
 bulletList :: [Text] -> Text
 bulletList = T.intercalate "\n" . fmap (\x -> "• `" <> inertCode x <> "`")
 
 
--- | Build an explorer URL filtering by the given "METHOD /path" endpoint strings.
--- Matches on both @attributes.http.route@ and @attributes.url.path@ because endpoint
--- discovery (see @Models.Apis.Endpoints@) keys off @COALESCE(http.route, url.path)@ —
--- different SDKs populate different fields, so we OR them to mirror that fallback.
---
--- >>> import qualified Data.Vector as V
--- >>> import qualified Data.Text as T
--- >>> import Network.HTTP.Types (urlDecode)
--- >>> let decode u = decodeUtf8 @Text (urlDecode True (encodeUtf8 (T.drop (T.length "https://app/log_explorer?query=") u)))
--- >>> decode (newEndpointsExplorerUrl "https://app" (V.fromList ["GET /home"]))
--- "(attributes.http.route == \"/home\" OR attributes.url.path == \"/home\")"
--- >>> decode (newEndpointsExplorerUrl "https://app" (V.fromList ["GET /home", "POST /users"]))
--- "(attributes.http.route in (\"/home\",\"/users\") OR attributes.url.path in (\"/home\",\"/users\"))"
-newEndpointsExplorerUrl :: Text -> V.Vector Text -> Text
-newEndpointsExplorerUrl projectUrl endpoints =
-  projectUrl <> logExplorerLinks.logExplorerGet (Just expr) Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing
-  where
-    paths = (\x -> "\"" <> T.drop 1 (T.dropWhile (/= ' ') x) <> "\"") <$> V.toList endpoints
-    clause field = case paths of
-      [p] -> field <> " == " <> p
-      ps -> field <> " in (" <> T.intercalate "," ps <> ")"
-    expr = "(" <> clause "attributes.http.route" <> " OR " <> clause "attributes.url.path" <> ")"
-
-
 sendPagerdutyAlertToService :: Notify.Notify :> es => Text -> NotificationAlerts -> Text -> Text -> Eff es ()
--- A digest is not an incident: reports never page.
+-- A digest is not an incident: neither kind pages.
+sendPagerdutyAlertToService _ DigestAlert{} _ _ = pass
 sendPagerdutyAlertToService _ RoutineReportAlert{} _ _ = pass
 sendPagerdutyAlertToService integrationKey MonitorsAlert{monitorTitle, monitorUrl, chartUrl} projectTitle _ =
   Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-alert-" <> monitorTitle) (projectTitle <> ": " <> monitorTitle) Notify.PDCritical (AE.object $ ["url" AE..= monitorUrl] <> maybeToList (("chart_url" AE..=) <$> chartUrl)) monitorUrl
 sendPagerdutyAlertToService integrationKey (MonitorsRecoveryAlert monitorTitle monitorUrl) projectTitle _ =
   Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDResolve ("monoscope-alert-" <> monitorTitle) (projectTitle <> ": Resolved - " <> monitorTitle) Notify.PDInfo (AE.object ["url" AE..= monitorUrl]) monitorUrl
-sendPagerdutyAlertToService integrationKey (EndpointAlert project endpoints hash) projectTitle projectUrl =
-  let endpointUrl = projectUrl <> "/issues/by_hash/" <> hash
-      endpointNames = T.intercalate ", " $ (.label) <$> V.toList endpoints
-      rowPayload r = AE.object $ ("endpoint" AE..= r.label) : [k AE..= v | (k, Just v) <- [("host", r.host), ("service", r.service), ("environment", r.environment)]]
-   in Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-endpoint-" <> hash) (projectTitle <> ": New Endpoints - " <> endpointNames) Notify.PDWarning (AE.object ["project" AE..= project, "endpoints" AE..= (rowPayload <$> endpoints)]) endpointUrl
 sendPagerdutyAlertToService integrationKey RuntimeErrorAlert{issueId, issueTitle, errorData, chartUrl} projectTitle projectUrl =
   let errorUrl = projectUrl <> "/issues/by_hash/" <> errorData.hash
    in Notify.sendNotification $ Notify.pagerdutyNotification integrationKey Notify.PDTrigger ("monoscope-error-" <> issueId) (projectTitle <> ": " <> errorData.errorType <> " - " <> stripSummaryBadges issueTitle) Notify.PDError (AE.object $ ["error_type" AE..= errorData.errorType, "message" AE..= errorData.message] <> maybeToList (("chart_url" AE..=) <$> chartUrl)) errorUrl
@@ -861,7 +819,7 @@ sendPagerdutyAlertToService _ ShapeAlert _ _ = pass
 
 sampleAlert :: IssueType -> Text -> NotificationAlerts
 sampleAlert = \case
-  ApiChange -> \title -> EndpointAlert ("🧪 TEST: " <> title) (V.singleton EndpointAlertRow{label = "POST /api/users", host = Just "api.example.com", service = Just "api-service", environment = Just "production"}) "test-hash"
+  ApiChange -> \title -> DigestAlert (("🧪 TEST: " <> title) :| ["New endpoint: POST /api/users on api.example.com"]) "https://example.com/test"
   RuntimeException ->
     const
       $ RuntimeErrorAlert

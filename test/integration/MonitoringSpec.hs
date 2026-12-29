@@ -114,7 +114,6 @@ spec = describe "Monitoring" do
         monitorMessages v st = Mail.monitorIncidentMessages "Acme API" monitor{Monitors.currentStatus = Monitors.MSAlerting} v st (addUTCTime 1380 frozenTime) episode issue "https://example.com/monitors/1" chart
         (resolvedRoot, resolvedReply) = Mail.resolvedErrorMessage err "Ada Lovelace" frozenTime "https://example.com" (Just issue)
         logPattern = ET.NewLogPattern{issueUrl = issue, patternText = "payment provider timeout after <*> ms", sampleMessage = Just "payment provider timeout after 30000 ms (provider=adyen, attempt=3)", logLevel = Just "error", serviceName = Just "payments", sourceField = "body", occurrenceCount = 214, isError = True}
-        endpoints = V.fromList [ET.EndpointAlertRow "POST /api/v1/refunds" (Just "api.acme.io") (Just "payments") (Just "production"), ET.EndpointAlertRow "GET /api/v1/refunds/:id" (Just "api.acme.io") (Just "payments") (Just "production")]
         spike = Mail.cardMessages $ Mail.rateChangeCard (Mail.RateChange issue "connection reset by peer <*>" (Just "warn") (Just "gateway") Issues.Spike 1920 140 1271 False chart) "Acme API"
         note event meta = Issues.ActivityNote{Issues.event, Issues.issue = Just "TypeError: Cannot read properties of undefined", Issues.actor = Just "Ada Lovelace", Issues.assignee = Just "Grace Hopper", Issues.metadata = Just $ AE.object meta, Issues.at = frozenTime}
         activity =
@@ -141,7 +140,7 @@ spec = describe "Monitoring" do
           , entry "cron missed its run" (fst $ Mail.cronMessages (Issues.CronData "1" "nightly-billing" "Nightly billing" Issues.CFMissed (addUTCTime 300 frozenTime) (Just $ addUTCTime (-86100) frozenTime)) issue) []
           , entry "new log pattern" (Mail.card $ Mail.logPatternCard logPattern "Acme API") []
           , entry "log spike" (fst spike) [snd spike]
-          , entry "new endpoints" (Mail.slackNewEndpointsAlert "Acme API" endpoints issue "https://example.com") []
+          , entry "daily digest" (Mail.card $ Mail.digestCard "Acme API" ["New endpoint: POST /api/v1/refunds on api.acme.io", "New endpoint: GET /api/v1/refunds/:id on api.acme.io"] issue) []
           ]
     goldenText "slack/alert-gallery.json" $ decodeUtf8 $ AEP.encodePretty gallery
     concatMap slackPayloadViolations gallery `shouldBe` []
@@ -816,7 +815,7 @@ spec = describe "Monitoring" do
       emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3800 t0) tr free 150 `shouldReturn` []
       emailsTo <$> evalMonitorValueWithNotifs (addUTCTime 3860 t0) tr free 50 `shouldReturn` []
       title <- (.alertConfig.title) <$> fetchMonitor tr free
-      (digest, ()) <- captureNotifs tr $ Jobs.runNotificationDigest (addUTCTime 3900 t0)
+      (digest, ()) <- let at = addUTCTime (25 * 3600) t0 in runTestBackgroundWithNotifications at tr.trLogger tr.trATCtx $ Jobs.runNotificationDigest at
       [(email.receiver, T.count ("Fired again: " <> title) email.htmlBody) | EmailNotification email <- digest] `shouldMatchList` [(ownerEmail, 1), ("nonowner@example.com", 1)]
       emailsTo <$> evalMonitorValueWithNotifs (addUTCTime (25 * 3600) t0) tr free 150 >>= (`shouldMatchList` [ownerEmail, "nonowner@example.com"])
       -- A monitor with its own team is mailed each time: the digest goes to the project's recipients, not the team's.
@@ -1295,7 +1294,7 @@ spec = describe "Monitoring" do
         -- Never inserted: the outbox rejects an alert for an issue it cannot find.
         unsaved <- runTestBgNoReset tr $ Issues.createQueryAlertIssue testPid "unsaved" "Never saved" "" 60 84 Issues.Above
         let messages = Mail.uptimeMessages (Issues.UptimeData "1" "Shop" "https://shop.example.com" 200 (Just 503) "status 503" 10 frozenTime) "https://example.com/issues/1"
-        (notifs, sent) <- captureNotifs tr $ Jobs.sendAlertToChannels mempty (Mail.MonitorsAlert "Shop is down" "https://example.com" Nothing) messages unsaved project "https://example.com" $ Just ("Shop is down", Lucid.toHtml ("Shop is down" :: Text))
+        (notifs, sent) <- captureNotifs tr $ Jobs.sendAlertToChannels mempty (Mail.MonitorsAlert "Shop is down" "https://example.com" Nothing) messages unsaved project "https://example.com" ("Shop is down", Lucid.toHtml ("Shop is down" :: Text))
         (sent, null [() | EmailNotification _ <- notifs], slack notifs) `shouldBe` (False, False, [])
 
       it "delivers channel-specific roots, replies, and updates through the notification worker" \tr -> do

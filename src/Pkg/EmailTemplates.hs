@@ -4,11 +4,6 @@ module Pkg.EmailTemplates (
   emailWrapper,
   emailBody,
 
-  -- * Shared alert row (rendered by email + Slack + Discord renderers)
-  EndpointAlertRow (..),
-  endpointContextLabel,
-  groupedByContext,
-
   -- * Templates
   projectInviteEmail,
   projectCreatedEmail,
@@ -16,11 +11,12 @@ module Pkg.EmailTemplates (
   runtimeErrorsEmail,
   escalatingErrorsEmail,
   NewLogPattern (..),
+  logPatternEmail,
   logPatternRateChangeEmail,
   regressedErrorsEmail,
   errorSpikesEmail,
   digestEmail,
-  anomalyEndpointEmail,
+  digestShown,
   hostsUnarchivedEmail,
   issueAssignedEmail,
   routineReportEmail,
@@ -45,12 +41,11 @@ module Pkg.EmailTemplates (
   sampleProjectCreated,
   sampleProjectDeleted,
   sampleRuntimeErrors,
-  sampleAnomalyEndpoint,
+  sampleDigest,
   sampleIssueAssigned,
 ) where
 
 import Data.Default (def)
-import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
 import Data.Time (UTCTime (..), addUTCTime)
 import Lucid
@@ -59,52 +54,6 @@ import Models.Projects.Projects qualified as Projects
 import Relude
 import Utils (countNoun, fmtDate, fmtInt, isoT, nonEmptyT, truncateText)
 import Web.Links (LogExplorerRoutes' (..), logExplorerLinks)
-
-
--- | One row in a new-endpoint alert. @label@ is "METHOD /path"; @host@ is the
---   remote hostname (from @server.address@/@http.host@/@url.full@); @service@
---   and @environment@ come from OTel resource attrs. Host is the primary
---   grouping axis — a service may publish traffic on multiple hosts, and paths
---   like @/@ or @/health@ only become identifiable once the host is known.
-data EndpointAlertRow = EndpointAlertRow
-  { label :: Text
-  , host :: Maybe Text
-  , service :: Maybe Text
-  , environment :: Maybe Text
-  }
-  deriving stock (Eq, Generic, Show)
-
-
--- | A "service · env" caption, or 'Nothing' when neither attribute is set.
---
--- >>> endpointContextLabel (EndpointAlertRow "GET /x" Nothing (Just "auth") (Just "prod"))
--- Just "auth \183 prod"
--- >>> endpointContextLabel (EndpointAlertRow "GET /x" Nothing (Just "auth") Nothing)
--- Just "auth"
--- >>> endpointContextLabel (EndpointAlertRow "GET /x" Nothing Nothing Nothing)
--- Nothing
-endpointContextLabel :: EndpointAlertRow -> Maybe Text
-endpointContextLabel r = guarded (not . T.null) $ T.intercalate " · " $ catMaybes [r.service, r.environment]
-
-
--- | Partition alert rows by @(host, service, environment)@. Each group carries
---   a @host@ header (primary) plus a @service · env@ caption (secondary). A
---   single group ⇒ homogeneous batch; multiple groups ⇒ renderers emit
---   per-group subheaders. Host leads because it's the operational axis — a
---   reader seeing "GET /" needs to know which hostname got the new surface.
---
--- >>> groupedByContext [EndpointAlertRow "GET /a" (Just "api.x") (Just "auth") (Just "prod"), EndpointAlertRow "POST /b" (Just "api.x") (Just "auth") (Just "prod")]
--- [((Just "api.x",Just "auth \183 prod"),["GET /a","POST /b"])]
--- >>> length (groupedByContext [EndpointAlertRow "GET /a" (Just "api.x") Nothing Nothing, EndpointAlertRow "POST /b" (Just "admin.x") Nothing Nothing])
--- 2
--- >>> groupedByContext [EndpointAlertRow "GET /a" Nothing Nothing Nothing]
--- [((Nothing,Nothing),["GET /a"])]
-groupedByContext :: Foldable f => f EndpointAlertRow -> [((Maybe Text, Maybe Text), [Text])]
-groupedByContext rows =
-  NE.groupAllWith (\r -> (r.host, r.service, r.environment)) (toList rows)
-    <&> \grp ->
-      let r = head grp
-       in ((r.host, endpointContextLabel r), (.label) <$> NE.toList grp)
 
 
 cellpadding_, cellspacing_, align_ :: Text -> Attribute
@@ -393,6 +342,24 @@ data NewLogPattern = NewLogPattern
   }
 
 
+logPatternEmail :: Text -> NewLogPattern -> (Text, Html ())
+logPatternEmail projectName NewLogPattern{..} =
+  patternIssueEmail
+    ("[···] New " <> kindLabel <> " pattern - " <> projectName)
+    ("New " <> kindLabel <> " pattern detected in " <> projectName)
+    issueUrl
+    [ Just ("Level", fromMaybe "—" logLevel, Nothing)
+    , ("Service",,Nothing) <$> serviceName
+    , Just ("Occurrences", show occurrenceCount, Nothing)
+    , Just ("Source", sourceField, Nothing)
+    ]
+    ( ("Pattern", stripSummaryBadges patternText)
+        : [("Sample", truncateText 400 (stripSummaryBadges s)) | s <- maybeToList sampleMessage]
+    )
+  where
+    kindLabel = bool "log" "error log" isError :: Text
+
+
 logPatternRateChangeEmail
   :: Text -- projectName
   -> Text -- issueUrl
@@ -434,16 +401,28 @@ patternIssueEmail subject heading issueUrl stats blocks =
   )
 
 
--- | Body of the daily digest: queued new endpoints and rate-limited alerts.
--- Subject is built at the call site.
-digestEmail :: Text -> Text -> Text -> [Text] -> Html ()
-digestEmail projectName inboxUrl settingsUrl entries = emailBody do
-  h1_ "What's new today"
-  richP_ [countNoun (length entries) "notification", " for ", projectName, ", in one email instead of one each."]
-  emailDivider
-  monoPre $ unlines $ map (("• " <>) . stripSummaryBadges) shown <> ["and " <> show (length rest) <> " more in the inbox" | not (null rest)]
-  emailButton inboxUrl "Open inbox"
-  p_ [class_ "sub"] $ a_ [href_ settingsUrl] "Change who gets these emails"
+-- | The daily digest: queued new endpoints, quieter issues and rate-limited alerts.
+digestEmail :: Text -> Text -> Text -> [Text] -> (Text, Html ())
+digestEmail projectName inboxUrl settingsUrl entries =
+  ( "[" <> projectName <> "] Daily digest: " <> countNoun (length entries) "notification"
+  , emailBody do
+      h1_ "What's new since yesterday"
+      richP_ [countNoun (length entries) "notification", " for ", projectName, ", in one email instead of one each."]
+      emailDivider
+      monoPre $ unlines $ map ("• " <>) shown <> maybeToList more
+      emailButton inboxUrl "Open inbox"
+      p_ [class_ "sub"] $ a_ [href_ settingsUrl] "Change who gets these emails"
+  )
+  where
+    (shown, more) = digestShown entries
+
+
+-- | The entries a digest spells out, one line each, and what it says of the rest.
+--
+-- >>> bimap length (fromMaybe "") $ digestShown $ replicate 27 "New endpoint: GET /"
+-- (25,"and 2 more in the inbox")
+digestShown :: [Text] -> ([Text], Maybe Text)
+digestShown entries = (stripSummaryBadges <$> shown, "and " <> show (length rest) <> " more in the inbox" <$ guard (not $ null rest))
   where
     (shown, rest) = splitAt 25 entries
 
@@ -533,35 +512,6 @@ errorCard projectUrl errorsUrl chartUrlM e =
   where
     hasDistinctRootCause = e.rootErrorType /= e.errorType || e.rootErrorMessage /= e.message
     linkStyle = "color: #377cfb; text-decoration: none;"
-
-
--- =============================================================================
--- Anomaly Endpoint Template
--- =============================================================================
-
-anomalyEndpointEmail :: Text -> Text -> Text -> [EndpointAlertRow] -> (Text, Html ())
-anomalyEndpointEmail userName projectName anomalyUrl endpointRows =
-  ctaEmail
-    ("[···] New Endpoint(s) Detected for Your \"" <> projectName <> "\" Project")
-    True
-    ( do
-        emailGreeting (Just userName)
-        richP_ ["We detected new endpoints on your ", projectName, " project:"]
-        div_ [class_ "highlight-box"]
-          $ table_ [width_ "100%", cellpadding_ "0", cellspacing_ "0"] do
-            tr_ $ td_ [style_ "padding-bottom: 8px; font-weight: 600; font-size: 15px;"] "New Endpoints:"
-            forM_ (groupedByContext endpointRows) \((hostM, ctxM), labels) -> do
-              whenJust hostM \h ->
-                tr_ $ td_ [style_ "padding: 10px 0 2px 0; font-weight: 600; font-size: 14px; color: #111827;"] do
-                  "🌐 "
-                  toHtml h
-                  whenJust ctxM (span_ [style_ "color: #6b7280; font-weight: 400; margin-left: 8px; font-size: 13px;"] . toHtml)
-              -- When host is absent but a service/env caption is present, still show it on its own line.
-              when (isNothing hostM) $ whenJust ctxM (tr_ . td_ [style_ "padding: 10px 0 2px 0; color: #6b7280; font-size: 13px;"] . toHtml)
-              forM_ labels (tr_ . td_ [style_ "padding: 3px 0 3px 18px;"] . span_ [class_ "monoscope-code"] . toHtml)
-    )
-    "Explore the Endpoint"
-    anomalyUrl
 
 
 -- | Digest for hosts the retention sweep just unarchived because traffic returned.
@@ -738,15 +688,13 @@ sampleRuntimeErrors chartUrlM = runtimeErrorsEmail "My API Project" "https://app
         }
 
 
-sampleAnomalyEndpoint :: (Text, Html ())
-sampleAnomalyEndpoint =
-  anomalyEndpointEmail
-    "Jane Doe"
+sampleDigest :: (Text, Html ())
+sampleDigest =
+  digestEmail
     "My API Project"
     "https://app.monoscope.tech/p/sample-id/issues"
-    [ EndpointAlertRow "POST /api/v1/orders" (Just "api.example.com") (Just "orders-service") (Just "production")
-    , EndpointAlertRow "GET /api/v1/orders/:id" (Just "api.example.com") (Just "orders-service") (Just "production")
-    ]
+    "https://app.monoscope.tech/p/sample-id/settings/integrations"
+    ["New endpoint: POST /api/v1/orders on api.example.com", "New endpoint: GET /api/v1/orders/:id on api.example.com", "Still firing: TypeError: Cannot read property 'map' of undefined"]
 
 
 sampleIssueAssigned :: (Text, Html ())

@@ -29,6 +29,7 @@ module Models.Apis.LogPatterns (
   knownPatternFields,
   sourceFieldLabel,
   patternHasErrorStatus,
+  patternHasFailureStatus,
   getTotalEventCount,
   pruneStalePatterns,
   pruneOldHourlyStats,
@@ -507,4 +508,12 @@ autoAcknowledgeStaleNewPatterns pid now staleDays = Hasql.interpExecute [HI.sql|
 -- >>> patternHasErrorStatus "status_code;badge-4xx status_code;badge-5xx"
 -- True
 patternHasErrorStatus :: Text -> Bool
-patternHasErrorStatus pat = any (`T.isInfixOf` pat) ["status;badge-error⇒ERROR", "status_code;badge-4xx", "status_code;badge-5xx"]
+patternHasErrorStatus pat = "status_code;badge-4xx" `T.isInfixOf` pat || patternHasFailureStatus pat
+
+
+-- | An error status that is the service's own fault, not a 4xx.
+--
+-- >>> map patternHasFailureStatus ["status_code;badge-5xx", "status;badge-error⇒ERROR", "status_code;badge-4xx", "status_code;badge-4xx status_code;badge-5xx"]
+-- [True,True,False,True]
+patternHasFailureStatus :: Text -> Bool
+patternHasFailureStatus pat = any (`T.isInfixOf` pat) ["status;badge-error⇒ERROR", "status_code;badge-5xx"]

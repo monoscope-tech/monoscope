@@ -114,18 +114,19 @@ spec = around withTestResources $ describe "Log patterns" do
         ackedAt h = (fmap zonedTimeToUTC . (.acknowledgedAt)) <$> byHash tr "summary" h
         prune = job tr $ BackgroundJobs.pruneStaleLogPatterns testPid
         anchor col h t = dbExec tr ("UPDATE apis.log_patterns SET " <> col <> " = ? WHERE project_id = ? AND pattern_hash = ?") (t, testPid, h :: Text)
-    forM_ newHashes \h -> upsert tr "summary" h ("New pattern " <> h <> " <*>") (Just "WARN") 10 >> stat tr "summary" h frozenTime 1500
+    forM_ (zip newHashes ["WARN", "ERROR"]) \(h, level) -> upsert tr "summary" h ("New pattern " <> h <> " <*>") (Just level) 10 >> stat tr "summary" h frozenTime 1500
     upsert tr "url_path" "url-path-pat-001" "/api/users/<*>" Nothing 50 >> stat tr "url_path" "url-path-pat-001" frozenTime 1500
     -- created_at defaults to the DB's wall clock; new patterns are only picked up once 15 minutes old.
     forM_ ("url-path-pat-001" : newHashes) \h -> anchor "created_at" h (addUTCTime (-900) frozenTime)
     dbExec tr [sql| UPDATE projects.teams SET notify_emails = '{test@monoscope.tech}' WHERE project_id = ? AND is_everyone |] (Only testPid)
     -- newLogPatterns_mailedEveryRecipientPerPattern: a day of new query shapes sent one inbox 18 mails (2026-12-26).
-    -- Chat hears of each pattern at once; email lists them in the daily digest.
+    -- An error pattern alerts every channel at once, like an exception; the rest wait for the daily digest.
     seedSlackChannel tr
-    let mails ns = [(e.receiver, [h | h <- newHashes, h `T.isInfixOf` e.htmlBody]) | EmailNotification e <- ns]
-    (alerts, ()) <- captureNotifs tr $ BackgroundJobs.processNewLogPatterns testPid tr.trATCtx
-    (mails alerts, length [() | SlackNotification _ <- alerts]) `shouldBe` ([], 2)
-    mails . fst <$> captureNotifs tr (BackgroundJobs.runNotificationDigest frozenTime) `shouldReturn` [("test@monoscope.tech", newHashes)]
+    let named t = [h | h <- newHashes, h `T.isInfixOf` t]
+        sent ns = ([(e.receiver, named e.htmlBody) | EmailNotification e <- ns], [named $ decodeUtf8 $ AE.encode s.payload | SlackNotification s <- ns])
+        digestAt = addUTCTime (9 * 3600) frozenTime
+    sent . fst <$> captureNotifs tr (BackgroundJobs.processNewLogPatterns testPid tr.trATCtx) `shouldReturn` ([("test@monoscope.tech", ["new-pat-002"])], [["new-pat-002"]])
+    sent . fst <$> runTestBackgroundWithNotifications digestAt tr.trLogger tr.trATCtx (BackgroundJobs.runNotificationDigest digestAt) `shouldReturn` ([("test@monoscope.tech", ["new-pat-001"])], [["new-pat-001"]])
     dbQuery @_ @(Only Text) tr [sql| SELECT target_hash FROM apis.issues WHERE project_id = ? AND issue_type = 'log_pattern' ORDER BY 1 |] (Only testPid)
       `shouldReturn` map Only newHashes
     states (("url_path", "url-path-pat-001") : map ("summary",) newHashes) `shouldReturn` replicate 3 LPSAcknowledged

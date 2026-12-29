@@ -220,7 +220,6 @@ data EnvConfig = EnvConfig
   , twilioAuthToken :: Text
   , whatsappFromNumber :: Text
   , whatsappErrorTemplate :: Text
-  , whatsappEndpointTemplate :: Text
   , whatsappMonitorTemplate :: Maybe TwilioContentSid
   , whatsappBotChart :: Text
   , whatsappBotText :: Text

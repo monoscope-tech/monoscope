@@ -1815,7 +1815,7 @@ alertConfiguration pid cp =
       span_ [class_ "text-sm font-semibold text-textStrong"] "Notifications"
     div_ [class_ "divide-y divide-strokeWeak"]
       $ forM_
-        ( [ ("New endpoint alerts", "endpointAlerts", "Get notified when new API endpoints are detected", isJust cp.endpointAlerts)
+        ( [ ("New endpoint alerts", "endpointAlerts", "List newly detected API endpoints in the daily digest, sent at 9am in the project's time zone", isJust cp.endpointAlerts)
           , ("Runtime error alerts", "errorAlerts", "Receive immediate notifications for system errors", isJust cp.errorAlerts)
           ]
             :: [(Text, Text, Text, Bool)]

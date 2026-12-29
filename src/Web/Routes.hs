@@ -1105,7 +1105,7 @@ emailTemplates =
             Nothing
         pure $ ET.sampleRuntimeErrors chartUrl
     )
-  , ("anomaly-endpoint", pure ET.sampleAnomalyEndpoint)
+  , ("daily-digest", pure ET.sampleDigest)
   , ("issue-assigned", pure ET.sampleIssueAssigned)
   ]
 
