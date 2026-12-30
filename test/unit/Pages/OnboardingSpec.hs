@@ -67,3 +67,9 @@ spec = do
       generateAppJWT "123" pem >>= \case
         Left err -> expectationFailure $ "raw PEM should be accepted: " <> toString err
         Right _ -> pass
+
+    it "generateAppJWT_acceptsBase64PEMWithWhitespace" do
+      encoded <- decodeUtf8 @Text <$> readFileBS "test/fixtures/github-app-test-base64.txt"
+      generateAppJWT "123" encoded >>= \case
+        Left err -> expectationFailure $ "base64 PEM with whitespace should be accepted: " <> toString err
+        Right _ -> pass
