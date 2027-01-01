@@ -2,6 +2,7 @@ import { getContrastTextColor, resolveColor } from './colorMapping';
 import debounce from 'lodash/debounce';
 import { scaleDuration } from './stat-value';
 import { registerChartDisposer } from './chart-lifecycle';
+import { exclusiveSegments } from './trace-timing';
 
 const getTimeBounds = (spans: { start: number; value: number }[]): { minStart: number; range: number } => {
   let minStart = Infinity, maxEnd = -Infinity;
@@ -388,6 +389,62 @@ function elt(type: string, props: Record<string, any>, ...children: (HTMLElement
   return dom;
 }
 
+function renderTraceTiming(container: Element, barEls: NodeListOf<HTMLElement>, signal: AbortSignal) {
+  const waterfall = container.parentElement;
+  if (!waterfall) return;
+  const spans = [...barEls].flatMap(bar => {
+    const row = bar.closest<HTMLElement>('.waterfall-row[role="button"]');
+    if (!row || !/^-?\d+$/.test(bar.dataset.start ?? '')) return [];
+    const duration = Number(bar.dataset.duration);
+    if (!(duration > 0) || !Number.isFinite(duration)) return [];
+    let depth = 0;
+    for (let parent = row.parentElement?.parentElement; parent && parent !== container; parent = parent.parentElement) {
+      if (parent.classList.contains('waterfall-children')) depth++;
+    }
+    return [{ bar, row, start: BigInt(bar.dataset.start!), duration, depth }];
+  });
+  if (!spans.length) return;
+
+  // Subtract an epoch anchor before converting to numbers so short spans retain nanosecond precision.
+  const origin = spans[0].start;
+  const intervals = spans.map((span, index) => ({
+    startNs: Number(span.start - origin), duration: span.duration, depth: span.depth, label: String(index), color: '',
+  }));
+  const startNs = Math.min(...intervals.map(span => span.startNs));
+  const endNs = Math.max(...intervals.map(span => span.startNs + span.duration));
+  const totals = spans.map(() => 0);
+  for (const segment of exclusiveSegments({ startNs, duration: endNs - startNs }, intervals)) totals[Number(segment.label)] += segment.ns;
+  const ranked = spans.map((span, index) => ({ ...span, ns: totals[index] }))
+    .filter(span => span.ns > 0).sort((a, b) => b.ns - a.ns).slice(0, 3);
+  if (!ranked.length) return;
+
+  const summary = elt('section', { class: 'mb-2 rounded-lg border border-strokeWeak p-2', 'data-trace-timing': '' },
+    elt('h4', { class: 'text-sm font-medium text-textStrong' }, 'Where time went'),
+    elt('p', { class: 'text-xs text-textWeak mb-2' }, 'Estimated wall time across loaded spans. Overlap is assigned once to the deepest active span.'),
+    elt('div', { class: 'grid grid-cols-1 @md/trace:grid-cols-3 gap-1.5' }, ...ranked.map(({ bar, row, ns }) => {
+      const duration = formatDuration(ns).join(' ');
+      const label = `${bar.dataset.service || 'Unknown service'} · ${bar.dataset.spanName || 'Span'}`;
+      return elt('button', {
+        type: 'button', class: 'btn btn-sm btn-ghost flex justify-between gap-2 min-w-0', title: label,
+        onclick: () => {
+          const search = container.closest('#trace_span_container')?.querySelector<HTMLInputElement>('#search-input');
+          if (search && row.closest('.span-filterble.hidden')) {
+            search.value = '';
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          for (let ancestor = row.parentElement?.parentElement; ancestor && ancestor !== container; ancestor = ancestor.parentElement) {
+            if (ancestor.dataset.collapsed === 'true') ancestor.querySelector<HTMLButtonElement>(':scope > .waterfall-row .waterfall-toggle')?.click();
+          }
+          row.focus({ preventScroll: true });
+          row.scrollIntoView({ block: 'nearest' });
+          row.click();
+        },
+      }, elt('span', { class: 'truncate min-w-0' }, label), elt('span', { class: 'shrink-0 tabular-nums' }, duration));
+    })));
+  waterfall.before(summary);
+  signal.addEventListener('abort', () => summary.remove(), { once: true });
+}
+
 function waterFallGraphChart(renderAt: string, serviceColors: Record<string, string>) {
   const container = document.querySelector('#waterfall-rows-' + renderAt);
   if (!container) return;
@@ -396,6 +453,7 @@ function waterFallGraphChart(renderAt: string, serviceColors: Record<string, str
 
   // Parse bar data once from DOM attributes, pre-compute colors
   const barEls = container.querySelectorAll<HTMLElement>('[id^="waterfall-bar-"]');
+  renderTraceTiming(container, barEls, signal);
   const barData: { el: HTMLElement; start: number; duration: number; color: string; textColor: string; label: string; hasErrors: boolean; spanName: string; service: string }[] = [];
   let min = Infinity, max = -Infinity;
   barEls.forEach((el) => {
