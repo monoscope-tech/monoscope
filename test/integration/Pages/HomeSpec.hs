@@ -244,6 +244,9 @@ spec = around withTestResources $ describe "Home screen" do
     leftToMaybe joined `shouldBe` Just (Integrations.OutsideCompany "termii.com")
     concatMap (filter ("emails=" `T.isPrefixOf`) . T.splitOn "&" . decodeUtf8 . snd) <$> readIORef ref `shouldReturn` ["emails=jane%40termii.com"]
     (fmap (.channelName) <$> runQueryEffect tr (Integrations.getSlackConnect newest)) `shouldReturn` Just "monoscope-termii"
+    -- slackConnect_noGroupsRead_stillRenames: production's token lacked groups:read, which refused every rename.
+    (name5, calls5) <- legacy >>= syncAs (Just "noread.test") (replyTo "conversations.info" "{\"ok\":false,\"error\":\"missing_scope\",\"needed\":\"groups:read\"}")
+    (name5, map fst calls5) `shouldBe` ("monoscope-noread", ["conversations.info", "conversations.rename"])
     -- An existing channel that already let in an outsider never becomes the company's shared one.
     mixed <- legacy
     dbExec tr [sql|INSERT INTO projects.slack_connect_invites (project_id, email, status, invite_id) VALUES (?, 'contractor@gmail.com', 'invited', 'I0OLD')|] (Only mixed)

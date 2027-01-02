@@ -1195,18 +1195,18 @@ syncSlackConnect token staff pid company title create emails resend
       used <- S.fromList . map HI.getOneColumn <$> Hasql.interp [HI.sql|SELECT channel_name FROM projects.slack_connect_channels WHERE starts_with(channel_name, #{baseName})|]
       let save name = Hasql.interpExecute_ [HI.sql|UPDATE projects.slack_connect_channels SET channel_name = #{name} WHERE channel_id = #{cid}|]
           refused = renameFailed cid . Aeson.toJSON
-          -- Slack's current name is read before each try: a concurrent sync or a person may have renamed it already.
+          -- Renaming to the name it already has succeeds, so a concurrent sync lands on the same one.
           try (name :| rest) =
-            call "conversations.info" ["channel" := cid] >>= \case
+            call "conversations.rename" ["channel" := cid, "name" := name] >>= \case
+              Right r -> save $ maybe name (.name) r.channel
+              Left err@SlackRejected{code = "name_taken"} -> maybe (refused err) try $ nonEmpty rest
               Left err -> refused err
-              Right SlackReply{channel = Nothing} -> refused $ MalformedReply "conversations.info"
-              Right SlackReply{channel = Just ch} | not (hasIdSuffix ch.name) -> save ch.name
-              Right _ ->
-                call "conversations.rename" ["channel" := cid, "name" := name] >>= \case
-                  Right r -> save $ maybe name (.name) r.channel
-                  Left err@SlackRejected{code = "name_taken"} -> maybe (refused err) try $ nonEmpty rest
-                  Left err -> refused err
-      whenJust (nonEmpty $ take 5 $ filter (`S.notMember` used) cleanNames) try
+      call "conversations.info" ["channel" := cid] >>= \case
+        -- Someone already renamed it in Slack.
+        Right SlackReply{channel = Just ch} | not (hasIdSuffix ch.name) -> save ch.name
+        -- Only that check needs groups:read, so a token without it still renames.
+        Left err@SlackRejected{code} | code /= "missing_scope" -> refused err
+        _ -> whenJust (nonEmpty $ take 5 $ filter (`S.notMember` used) cleanNames) try
     createChannel =
       call "conversations.create" ["name" := channelName, "is_private" := ("true" :: Text)] >>= \case
         Right SlackReply{channel = Just ch} -> setUp ch >> saveChannel ch

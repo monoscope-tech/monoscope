@@ -310,7 +310,7 @@ The home page's "Talk to Monoscope engineers in Slack" card runs as a separate a
 in Monoscope's own workspace, whose bot token is `SLACK_CONNECT_BOT_TOKEN`.
 [`connect-manifest.json`](connect-manifest.json) carries the four bot scopes it needs:
 `groups:write` to create and rename the private channel and add staff, `groups:read` to find a
-channel an earlier run created and read its current name, `chat:write` for the welcome, and `conversations.connect:write` to send the
+channel an earlier run created and keep a name someone gave it in Slack, `chat:write` for the welcome, and `conversations.connect:write` to send the
 Slack Connect invite. A token without them fails
 with `missing_scope (needs …)` on the card and in the "Slack Connect sync failed" log. Add the
 scopes, reinstall the app, and replace `SLACK_CONNECT_BOT_TOKEN` with the new bot token. A
