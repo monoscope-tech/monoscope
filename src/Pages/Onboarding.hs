@@ -102,7 +102,7 @@ import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, HXRedirectDest, HXReswap, Outcome (..), Refusal (..), RespHeaders, Says (..), TriggerEvents, XWidgetJSON, act, addErrorToast, addRespHeaders, addTriggerEvent, done, redirectCS)
 import Text.HTML.SanitizeXSS (sanitizeBalance)
-import Utils (LoadingSize (..), LoadingType (..), encodeText, faSprite_, getDurationNSMS, loadingIndicator_, lookupValueText, safeScrapeUrl, toUriStr)
+import Utils (LoadingSize (..), LoadingType (..), encodeText, faSprite_, getDurationNSMS, inferWorkDomain, loadingIndicator_, lookupValueText, safeScrapeUrl, suggestProjectName, toUriStr)
 import Web.Auth (mcpPath)
 import Web.FormUrlEncoded
 import Web.Links
@@ -149,9 +149,9 @@ onboardingWithAccountH pid stepM preferred = do
             }
       quickStart = do
         let email = CI.original sess.user.email
-            suggestedName = if project.title `elem` ["", "Onboarding Project"] then Discovery.suggestProjectName email else project.title
+            suggestedName = if project.title `elem` ["", "Onboarding Project"] then suggestProjectName email else project.title
             loc = let l = q "location" in if T.null l then "usa" else l
-            suggestedUrl = ("https://" <>) <$> Discovery.inferWorkDomain email
+            suggestedUrl = ("https://" <>) <$> inferWorkDomain email
         existingUptimes <- PromCfg.configsByProjectId pid PromCfg.CKUptime
         pure $ QuickStartStep pid suggestedName loc (length existingUptimes) suggestedUrl
       resume

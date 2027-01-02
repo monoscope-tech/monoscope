@@ -119,7 +119,6 @@ import Pkg.Components.Widget (Widget (..), WidgetType (..), widget_)
 import Pkg.DeriveUtils (UUIDId (..), WrappedEnumSC (..))
 import Pkg.EmailTemplates qualified as ET
 import Pkg.Git qualified as Git
-import Pkg.OnboardingDiscovery qualified as Discovery
 import Pkg.Tickets qualified as Tickets
 import Relude hiding (ask, asks)
 import Servant (addHeader)
@@ -129,7 +128,7 @@ import Servant.Server (err302, err500, err503, errBody, errHeaders)
 import System.Config (AuthContext (..), EnvConfig (..))
 import System.Logging qualified as Log
 import System.Types (ATAuthCtx, ActionResult, Done, Outcome (..), Refusal (..), RespHeaders, Says (..), act, addErrorToast, addRespHeaders, addSuccessToast, addTriggerEvent, done, redirectCS)
-import Utils (LoadingSize (..), encodeText, faSprite_, fmtInt, htmxIndicator_, isDemoAndNotSudo, lookupValueText)
+import Utils (LoadingSize (..), encodeText, faSprite_, fmtInt, htmxIndicator_, isDemoAndNotSudo, lookupValueText, suggestProjectName)
 import Web.FormUrlEncoded (FromForm)
 import Web.Links qualified as Links
 
@@ -1504,7 +1503,7 @@ projectOnboardingH = do
     Just p -> pure p.id
     Nothing -> do
       pid <- UUIDId <$> UUID.genUUID
-      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = Discovery.suggestProjectName (CI.original sess.user.email), description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
+      _ <- Projects.insertProject Projects.CreateProject{id = pid, title = suggestProjectName (CI.original sess.user.email), description = "", paymentPlan = "ONBOARDING", timeZone = "", subId = Nothing, firstSubItemId = Nothing, orderId = Nothing, weeklyNotif = True, dailyNotif = True, endpointAlerts = True, errorAlerts = True}
       projectKeyUUID <- UUID.genUUID
       encryptedKeyB64 <- ProjectApiKeys.encodeApiKeyB64 envCfg.apiKeyEncryptionSecretKey projectKeyUUID
       pApiKey <- ProjectApiKeys.newProjectApiKeys pid projectKeyUUID "Default API Key" ProjectApiKeys.ScopeIngest encryptedKeyB64

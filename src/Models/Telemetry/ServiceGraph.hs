@@ -23,7 +23,6 @@ module Models.Telemetry.ServiceGraph (
   traceEdgeSamples,
   drawnNodes,
   drawnEdges,
-  registrableDomain,
   serviceMapNodeCap,
   RollupEdge (..),
   EndpointRollupEdge (..),
@@ -60,7 +59,7 @@ import Models.Ids qualified as Projects
 import Models.Telemetry.Telemetry (BulkCol (..), SpanKind (..), SpanRecord (..), SpanStatus (..), atMapText, castColumn, column, tsColumn, unnestInsert)
 import Pkg.DeriveUtils (AesonText (..), DB, UUIDId (..), WrappedEnumSC (..), idFromText)
 import Relude
-import Utils (nonEmptyT)
+import Utils (nonEmptyT, registrableDomain)
 import Web.HttpApiData (FromHttpApiData (..))
 
 
@@ -264,43 +263,6 @@ groupKeyOf kind key
   , Just host <- T.stripPrefix ":" rest =
       (\dom -> "grp:" <> prefix <> ":" <> dom) <$> registrableDomain host
   | otherwise = Nothing
-
-
--- | eTLD+1: @xyz.myshopify.com@ and @abc.myshopify.com@ both become @myshopify.com@.
---
--- A curated multi-part suffix list rather than the full public suffix list — 30 KB of
--- data to make a label prettier is not a trade worth making, and a miss is benign: two
--- peers that could have merged simply stay separate.
---
--- >>> registrableDomain "xyz.myshopify.com"
--- Just "myshopify.com"
--- >>> registrableDomain "api.fezdelivery.co"
--- Just "fezdelivery.co"
--- >>> registrableDomain "shop.example.co.uk"
--- Just "example.co.uk"
--- >>> registrableDomain "redis"
--- Nothing
--- >>> registrableDomain "10.0.0.7"
--- Nothing
-registrableDomain :: Text -> Maybe Text
-registrableDomain host
-  | length labels < 2 = Nothing
-  | all (T.all isDigit) labels = Nothing -- an IP literal is not a domain, and never groups
-  | length labels > 2 && lastNJoined 2 `S.member` multiPartSuffixes = Just $ lastNJoined 3
-  | otherwise = Just $ lastNJoined 2
-  where
-    labels = T.splitOn "." host
-    lastNJoined n = T.intercalate "." $ drop (length labels - n) labels
-
-
--- | Two-label public suffixes common enough to matter for our customers. Not exhaustive
--- by design; see 'registrableDomain'.
-multiPartSuffixes :: S.Set Text
-multiPartSuffixes =
-  S.fromList
-    $ ["co." <> c | c <- ["uk", "za", "nz", "jp", "kr", "in", "il", "ke", "id", "th"]]
-    <> ["com." <> c | c <- ["au", "br", "mx", "ar", "cn", "hk", "sg", "tr", "ng", "gh", "eg", "pk", "my", "ph", "vn", "tw", "ua", "pl", "co", "pe", "ve", "ec"]]
-    <> ["org.uk", "ac.uk", "gov.uk", "net.au", "org.au", "ne.jp", "or.jp"]
 
 
 -- | One observed hop. The rollup emits these pre-aggregated per bucket; the trace fold

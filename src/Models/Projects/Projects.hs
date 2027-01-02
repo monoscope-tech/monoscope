@@ -914,6 +914,7 @@ restrictedFreeProjectTitles uid =
     <> [HI.sql| ORDER BY p.updated_at DESC |]
 
 
+-- | Oldest member first.
 usersByProjectId :: DB es => ProjectId -> Eff es [User]
 usersByProjectId pid =
   EHasql.interp
@@ -922,6 +923,7 @@ usersByProjectId pid =
                 JOIN projects.projects p ON p.id = pm.project_id
                 where pm.project_id=#{pid} and u.active IS True |]
     <> accessibleMembership
+    <> [HI.sql| ORDER BY pm.created_at, pm.id |]
 
 
 -- | On the free tier, alerts reach only the project's own members' addresses and numbers.

@@ -569,6 +569,7 @@ slackConnectCard_ c = div_ [id_ "slack-connect-card", class_ "flex flex-wrap ite
     failureMessage = \case
       Integrations.BotTokenUnset -> "Slack Connect isn't set up on this server yet. Email hello@monoscope.tech and we'll add you by hand."
       Integrations.SlackUnavailable retryAt -> "Slack is rate limiting us or unreachable" <> foldMap (\t -> "; try again after " <> toText (formatTime defaultTimeLocale "%H:%M UTC" t)) retryAt <> "."
+      Integrations.OutsideCompany domain -> "This channel is shared by everyone at " <> domain <> ", so we only invite " <> domain <> " addresses. Ask a teammate there to add you in Slack."
       err -> "We couldn't send your invite automatically, so our team has been alerted and will invite you by hand. Slack said: " <> Integrations.failureCode err <> "."
 
 

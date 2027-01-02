@@ -140,25 +140,25 @@ spec = around withTestResources $ describe "Home screen" do
     ref0 <- newIORef []
     let sync create = do
           ref <- newIORef []
-          void $ runTestBackgroundWithHTTP (runHTTPRecordWith slackReply ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Jobs.processBackgroundJob tr.trATCtx (Jobs.SlackConnectSync pid create)
+          void $ runTestBackgroundWithHTTP (runHTTPRecordWith (slackReply pid) ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Jobs.processBackgroundJob tr.trATCtx (Jobs.SlackConnectSync pid create)
           reverse <$> readIORef ref
         methods = map (T.drop (T.length "https://slack.com/api/") . fst)
         swept = do
           dbExec tr [sql|DELETE FROM background_jobs WHERE payload->>'tag' = 'SlackConnectSync'|] ()
-          void $ runTestBackgroundWithHTTP (runHTTPRecordWith slackReply ref0) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Jobs.processBackgroundJob tr.trATCtx Jobs.SlackConnectSweep
+          void $ runTestBackgroundWithHTTP (runHTTPRecordWith (slackReply pid) ref0) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Jobs.processBackgroundJob tr.trATCtx Jobs.SlackConnectSweep
           dbOne @_ @Int tr [sql|SELECT count(*)::int FROM background_jobs WHERE payload->>'tag' = 'SlackConnectSync' AND payload->'contents'->>0 = ?|] (Only pid)
     -- A member added before the project is activated waits for the channel; nothing is created.
     sync False `shouldReturn` []
     -- slackConnect_missingScope_namesTheScope: a bot token without groups:write says so, not just "missing_scope".
     scopeless <-
       runTestBackgroundWithHTTP (runHTTPRecordWith (const "{\"ok\":false,\"error\":\"missing_scope\",\"needed\":\"groups:write\"}") ref0) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx
-        $ Integrations.syncSlackConnect "xoxb-test" [] pid "Acme Shop" True [owner] Nothing
+        $ Integrations.syncSlackConnect "xoxb-test" [] pid Nothing "Acme Shop" True [owner] Nothing
     leftToMaybe (snd scopeless) `shouldBe` Just Integrations.SlackRejected{method = "conversations.create", code = "missing_scope", neededScope = Just "groups:write"}
     -- The daily sweep picks up recently active projects still without a channel, and drops them once synced.
     dbExec tr [sql|INSERT INTO apis.daily_usage (project_id, total_requests, created_at) VALUES (?, 10, ?)|] (pid, frozenTime)
     swept `shouldReturn` 1
     created <- sync True
-    methods created `shouldBe` ["conversations.create", "chat.postMessage", "conversations.inviteShared"]
+    methods created `shouldBe` ["conversations.create", "chat.postMessage", "conversations.info", "conversations.rename", "conversations.inviteShared"]
     foldMap (decodeUtf8 . snd) (viaNonEmpty head created) `shouldContainAll` ["name=monoscope-acme-shop-" <> T.take 6 pid.toText]
     foldMap (decodeUtf8 . snd) (viaNonEmpty last created) `shouldContainAll` ["channel=C0HOME", "emails=" <> T.replace "@" "%40" owner, "external_limited=false"]
     -- slackConnect_unconsentedMemberEmails: any typed address became a member, so Monoscope's
@@ -185,18 +185,88 @@ spec = around withTestResources $ describe "Home screen" do
 
   it "slackConnect_nameTaken_reusesTheProjectsOwnChannelInsteadOfASecond" \tr -> do
     -- A concurrent sync, or one whose save was lost, already created this project's channel.
-    pid <- createTestProject tr "Acme Shop"
-    let own = "monoscope-acme-shop-" <> T.take 6 pid.toText
+    pid <- createTestProject tr "Lost Save"
+    let own = "monoscope-lost-save-" <> T.take 6 pid.toText
         reply url
           | "conversations.create" `T.isSuffixOf` url = "{\"ok\":false,\"error\":\"name_taken\"}"
-          | "users.conversations" `T.isSuffixOf` url = "{\"ok\":true,\"channels\":[{\"id\":\"C0OTHER\",\"name\":\"monoscope-acme-shop\"},{\"id\":\"C0OWN\",\"name\":\"" <> own <> "\"}],\"response_metadata\":{\"next_cursor\":\"\"}}"
-          | otherwise = slackReply url
+          | "users.conversations" `T.isSuffixOf` url = "{\"ok\":true,\"channels\":[{\"id\":\"C0OTHER\",\"name\":\"monoscope-lost-save\"},{\"id\":\"C0OWN\",\"name\":\"" <> own <> "\"}],\"response_metadata\":{\"next_cursor\":\"\"}}"
+          | otherwise = slackReply pid url
     ref <- newIORef []
-    (_, result) <- runTestBackgroundWithHTTP (runHTTPRecordWith reply ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Integrations.syncSlackConnect "xoxb-test" ["U0STAFF"] pid "Acme Shop" True ["ada@acme.test"] Nothing
-    map (T.drop (T.length "https://slack.com/api/") . fst) . reverse <$> readIORef ref `shouldReturn` ["conversations.create", "users.conversations", "conversations.inviteShared"]
+    (_, result) <- runTestBackgroundWithHTTP (runHTTPRecordWith reply ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Integrations.syncSlackConnect "xoxb-test" ["U0STAFF"] pid Nothing "Lost Save" True ["ada@acme.test"] Nothing
+    map (T.drop (T.length "https://slack.com/api/") . fst) . reverse <$> readIORef ref `shouldReturn` ["conversations.create", "users.conversations", "conversations.info", "conversations.rename", "conversations.inviteShared"]
     (fmap (.channelId) <$> rightToMaybe result) `shouldBe` Just (Just "C0OWN")
+    -- Another customer's saved channel under that same name is never adopted.
+    dbExec tr [sql|DELETE FROM projects.slack_connect_channels WHERE project_id = ?|] (Only pid)
+    other <- createTestProject tr "Name Holder"
+    dbExec tr [sql|INSERT INTO projects.slack_connect_channels (project_id, channel_id, channel_name) VALUES (?, 'C0OWN', ?)|] (other, own)
+    (_, refusal) <- runTestBackgroundWithHTTP (runHTTPRecordWith reply ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Integrations.syncSlackConnect "xoxb-test" [] pid Nothing "Lost Save" True ["ada@acme.test"] Nothing
+    leftToMaybe refusal `shouldBe` Just Integrations.SlackRejected{method = "conversations.create", code = "name_taken", neededScope = Nothing}
+
+  it "slackConnect_projectIdInChannelName_isRenamedAwayForNewAndExistingChannels" \tr -> do
+    let legacy = do
+          pid <- createTestProject tr "Twin Shop"
+          dbExec tr [sql|INSERT INTO projects.slack_connect_channels (project_id, channel_id, channel_name) VALUES (?, ?, ?)|] (pid, "C" <> pid.toText, "monoscope-twin-shop-" <> T.take 6 pid.toText)
+          pure pid
+        sync = syncAs Nothing
+        syncAs company reply pid = do
+          ref <- newIORef []
+          void $ runTestBackgroundWithHTTP (runHTTPRecordWith (reply pid) ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Integrations.syncSlackConnect "xoxb-test" [] pid company "Twin Shop" False ["ada@acme.test"] Nothing
+          calls <- map (bimap (T.drop (T.length "https://slack.com/api/")) (decodeUtf8 @Text)) . reverse <$> readIORef ref
+          name <- maybe "" (.channelName) <$> runQueryEffect tr (Integrations.getSlackConnect pid)
+          pure (name, calls)
+        backlog = runQueryEffect tr $ Integrations.slackConnectBacklog frozenTime
+        replyTo method reply pid url = if method `T.isSuffixOf` url then reply else slackReply pid url
+    [oldest, twin, blocked, byHand] <- replicateM 4 legacy
+    -- The sweep visits them without any recent usage.
+    backlog >>= (`shouldSatisfy` \pids -> all (`elem` pids) [oldest, twin, blocked, byHand])
+    (name1, calls1) <- sync slackReply oldest
+    name1 `shouldBe` "monoscope-twin-shop"
+    map fst calls1 `shouldBe` ["conversations.info", "conversations.rename", "conversations.inviteShared"]
+    [T.splitOn "&" body | ("conversations.rename", body) <- calls1] `shouldBe` [["channel=C" <> oldest.toText, "name=monoscope-twin-shop"]]
+    -- Another project with the same title gets the next number, in its own channel.
+    (name2, calls2) <- sync slackReply twin
+    name2 `shouldBe` "monoscope-twin-shop-2"
+    [T.splitOn "&" body | ("conversations.rename", body) <- calls2] `shouldBe` [["channel=C" <> twin.toText, "name=monoscope-twin-shop-2"]]
+    -- Names Slack refuses (channels we don't track) are skipped; running out keeps the old name and still invites.
+    (name3, calls3) <- sync (replyTo "conversations.rename" "{\"ok\":false,\"error\":\"name_taken\"}") blocked
+    name3 `shouldBe` "monoscope-twin-shop-" <> T.take 6 blocked.toText
+    [T.takeWhileEnd (/= '=') body | ("conversations.rename", body) <- calls3] `shouldBe` ["monoscope-twin-shop-" <> show n | n <- [3 :: Int .. 7]]
+    (fst <$> viaNonEmpty last calls3) `shouldBe` Just "conversations.inviteShared"
+    -- A channel someone already renamed in Slack keeps that name.
+    (name4, calls4) <- sync (replyTo "conversations.info" "{\"ok\":true,\"channel\":{\"id\":\"C0HAND\",\"name\":\"twin-vip\"}}") byHand
+    (name4, map fst calls4) `shouldBe` ("twin-vip", ["conversations.info", "conversations.inviteShared"])
+    -- A work email names the channel after the company; its later projects add their title, then a number.
+    replicateM 3 (legacy >>= fmap fst . syncAs (Just "termii.com") slackReply) `shouldReturn` ["monoscope-termii", "monoscope-termii-twin-shop", "monoscope-termii-2"]
+    -- A new project there joins that one channel, and only addresses on its domain are invited.
+    newest <- createTestProject tr "Campaigns"
+    ref <- newIORef []
+    (_, joined) <- runTestBackgroundWithHTTP (runHTTPRecordWith (slackReply newest) ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Integrations.syncSlackConnect "xoxb-test" [] newest (Just "termii.com") "Campaigns" True ["jane@termii.com", "intruder@acme.test"] (Just "intruder@acme.test")
+    leftToMaybe joined `shouldBe` Just (Integrations.OutsideCompany "termii.com")
+    concatMap (filter ("emails=" `T.isPrefixOf`) . T.splitOn "&" . decodeUtf8 . snd) <$> readIORef ref `shouldReturn` ["emails=jane%40termii.com"]
+    (fmap (.channelName) <$> runQueryEffect tr (Integrations.getSlackConnect newest)) `shouldReturn` Just "monoscope-termii"
+    -- slackConnect_noGroupsRead_stillRenames: production's token lacked groups:read, which refused every rename.
+    (name5, calls5) <- legacy >>= syncAs (Just "noread.test") (replyTo "conversations.info" "{\"ok\":false,\"error\":\"missing_scope\",\"needed\":\"groups:read\"}")
+    (name5, map fst calls5) `shouldBe` ("monoscope-noread", ["conversations.info", "conversations.rename"])
+    -- An existing channel that already let in an outsider never becomes the company's shared one.
+    mixed <- legacy
+    dbExec tr [sql|INSERT INTO projects.slack_connect_invites (project_id, email, status, invite_id) VALUES (?, 'contractor@gmail.com', 'invited', 'I0OLD')|] (Only mixed)
+    fst <$> syncAs (Just "kuda.test") slackReply mixed `shouldReturn` "monoscope-kuda"
+    ((.companyDomain) =<<) <$> runQueryEffect tr (Integrations.getSlackConnect mixed) `shouldReturn` Nothing
+    -- The founder's work email decides; Monoscope staff on the project do not.
+    founded <- createTestProject tr "Ledger"
+    dbExec tr [sql|INSERT INTO users.users (id, first_name, last_name, email) VALUES ('00000000-0000-0000-0000-00000000b11c', '', '', 'staff@monoscope.tech'), ('00000000-0000-0000-0000-00000000b11d', '', '', 'ngozi@verity.dev')|] ()
+    dbExec tr [sql|INSERT INTO users.persistent_sessions (user_id) VALUES ('00000000-0000-0000-0000-00000000b11c'), ('00000000-0000-0000-0000-00000000b11d')|] ()
+    dbExec tr [sql|DELETE FROM projects.project_members WHERE project_id = ?|] (Only founded)
+    dbExec tr [sql|INSERT INTO projects.project_members (project_id, user_id, permission, created_at) VALUES (?, '00000000-0000-0000-0000-00000000b11c', 'admin', now() - interval '1 day'), (?, '00000000-0000-0000-0000-00000000b11d', 'admin', now())|] (founded, founded)
+    void $ runTestBackgroundWithHTTP (runHTTPRecordWith (slackReply founded) ref) tr.trTracerProvider tr.trTestClock tr.trLogger tr.trATCtx $ Jobs.processBackgroundJob tr.trATCtx (Jobs.SlackConnectSync founded True)
+    (fmap (.channelName) <$> runQueryEffect tr (Integrations.getSlackConnect founded)) `shouldReturn` Just "monoscope-verity"
+    -- Oldest project first, so a company's original channel becomes its shared one.
+    [older, newer] <- replicateM 2 legacy
+    dbExec tr [sql|UPDATE projects.projects SET created_at = now() - interval '1 year' WHERE id = ?|] (Only older)
+    filter (`elem` [older, newer]) <$> backlog `shouldReturn` [older, newer]
+    backlog >>= (`shouldSatisfy` \pids -> [p | p <- [oldest, twin, blocked, byHand], p `elem` pids] == [blocked])
   where
-    slackReply url
-      | "conversations.create" `T.isSuffixOf` url = "{\"ok\":true,\"channel\":{\"id\":\"C0HOME\",\"name\":\"monoscope-acme-shop\",\"context_team_id\":\"T0MONO\"}}"
+    slackReply pid url
+      | any (`T.isSuffixOf` url) ["conversations.create", "conversations.info"] = "{\"ok\":true,\"channel\":{\"id\":\"C0HOME\",\"name\":\"monoscope-acme-shop-" <> T.take 6 pid.toText <> "\",\"context_team_id\":\"T0MONO\"}}"
       | "conversations.inviteShared" `T.isSuffixOf` url = "{\"ok\":true,\"invite_id\":\"I0INVITE\"}"
       | otherwise = "{\"ok\":true}"
