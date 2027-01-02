@@ -533,7 +533,7 @@ selectLogTable pid typedAST queryText cursorM dateRange projectedColsByUser sour
         , ("monoscope.kql.target_spans", OA.toAttribute (fromMaybe "" targetSpansM))
         ]
         $ try @SomeException
-        $ Hasql.retryTransientEff 500_000 "log-explorer.data"
+        $ Hasql.retryTransientEff Hasql.readBudgetMicros "log-explorer.data"
         $ checkpoint (toAnnotation ("selectLogTable", q))
         $ Hasql.withHasqlTimefusion (jsonArrayRows <$> Hasql.interpUser (rawSql q))
     let paged :: Either Text (V.Vector (V.Vector AE.Value), [Text], Int)

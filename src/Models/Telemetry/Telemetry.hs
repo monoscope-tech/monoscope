@@ -1942,7 +1942,7 @@ retryHasqlWrite budgetMicros store act =
 -- budgets: a read blip blocking the consumer for a whole write budget would stall
 -- the partition, and the DLQ is a fine backstop for a read that won't recover.
 readBudgetMicros :: Int
-readBudgetMicros = 2_000_000
+readBudgetMicros = Hasql.readBudgetMicros
 
 
 -- | Write to TimeFusion. Returns 'Left WriteFailure' when the write exhausts its

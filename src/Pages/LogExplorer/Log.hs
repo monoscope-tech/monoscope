@@ -1034,7 +1034,7 @@ logSessionsH pid queryM' sinceM fromM toM skipM sortByM cursorM = do
       -- An unrecognised sort_by (stale shared link, hand-edited URL) falls back to the
       -- default rather than 400-ing; the parse exists so a new dropdown option can't
       -- silently land here.
-      (summ, total, rows) <- withDemoSlotEff pid $ Hasql.retryTransientEff 500_000 "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
+      (summ, total, rows) <- withDemoSlotEff pid $ Hasql.retryTransientEff Hasql.readBudgetMicros "log-explorer.sessions" $ LogQueries.fetchSessions pid queryAST (fromD, toD) envM serviceM (rightToMaybe . parseUrlPiece =<< sortByM) skip readKind
       addRespHeaders $ SessionsView total (V.fromList rows) summ
 
 
