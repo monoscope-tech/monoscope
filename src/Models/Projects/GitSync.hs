@@ -910,7 +910,8 @@ generateAppJWT appId privateKey = do
             , "iss" AE..= appId
             ]
 
-  let pemBytes = fromRight (encodeUtf8 privateKey) $ B64.decodeBase64Untyped (encodeUtf8 privateKey)
+  let normalizedKey = T.strip privateKey
+      pemBytes = fromRight (encodeUtf8 normalizedKey) $ B64.decodeBase64Untyped (encodeUtf8 normalizedKey)
   withSystemTempFile "github-key.pem" $ \tmpPath h -> do
     BS.hPut h pemBytes
     hClose h
