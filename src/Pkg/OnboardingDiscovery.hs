@@ -4,8 +4,6 @@
 -- (falling back deterministically when no LLM is configured).
 module Pkg.OnboardingDiscovery (
   ProbeResult (..),
-  inferWorkDomain,
-  suggestProjectName,
   normalizeTargetUrl,
   candidateUrls,
   probeCandidateUrls,
@@ -29,7 +27,6 @@ import Effectful.Time (Time)
 import GHC.Clock (getMonotonicTime)
 import Models.Projects.OnboardingInstrument (SuggestedUrl (..))
 import Models.Projects.Projects qualified as Projects
-import Models.Telemetry.ServiceGraph (registrableDomain)
 import Network.HTTP.Client qualified as HC
 import Network.HTTP.Types.Header (hContentType)
 import Network.URI (URI (..), URIAuth (..), parseURI)
@@ -60,61 +57,6 @@ data ProbeResult = ProbeResult
   }
   deriving stock (Eq, Generic, Show)
   deriving anyclass (AE.FromJSON, AE.ToJSON)
-
-
--- | A new project's name: the company in a work email, else a generic one.
---
--- >>> map suggestProjectName ["jane@acme.io", "dev@app.acme.com", "ops@shop.example.co.uk", "tony@gmail.com"]
--- ["Acme","Acme","Example","My Project"]
-suggestProjectName :: Text -> Text
-suggestProjectName = maybe "My Project" (T.toTitle . T.takeWhile (/= '.')) . (registrableDomain <=< inferWorkDomain)
-
-
--- | Extract a work/company domain from a user's email address, ignoring consumer providers.
---
--- >>> inferWorkDomain "jane@acme.io"
--- Just "acme.io"
--- >>> inferWorkDomain "tony@gmail.com"
--- Nothing
--- >>> inferWorkDomain "dev@app.acme.com"
--- Just "app.acme.com"
--- >>> inferWorkDomain "not-an-email"
--- Nothing
-inferWorkDomain :: Text -> Maybe Text
-inferWorkDomain email = case T.splitOn "@" (T.toLower $ T.strip email) of
-  [_, dom]
-    | not (T.null dom)
-    , "." `T.isInfixOf` dom
-    , dom `notElem` consumerDomains
-    , safeScrapeUrl ("https://" <> dom) ->
-        Just dom
-  _ -> Nothing
-  where
-    consumerDomains :: [Text]
-    consumerDomains =
-      [ "gmail.com"
-      , "googlemail.com"
-      , "yahoo.com"
-      , "yahoo.co.uk"
-      , "outlook.com"
-      , "hotmail.com"
-      , "live.com"
-      , "msn.com"
-      , "icloud.com"
-      , "me.com"
-      , "mac.com"
-      , "proton.me"
-      , "protonmail.com"
-      , "pm.me"
-      , "aol.com"
-      , "fastmail.com"
-      , "hey.com"
-      , "mail.com"
-      , "zoho.com"
-      , "yandex.com"
-      , "gmx.com"
-      , "example.com"
-      ]
 
 
 -- | Normalize a user-entered domain or URL into an https/http URL and verify SSRF safety.

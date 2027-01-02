@@ -119,6 +119,7 @@ import Relude
 import System.Config (EnvConfig (..))
 import System.Types (DB, Refusal (..))
 import Text.Slugify (slugify)
+import Utils (companyOf, inferWorkDomain)
 import "base64" Data.ByteString.Base64.URL qualified as B64URL
 import "crypton" Crypto.Hash (Digest, SHA256, hash)
 import "ram" Data.ByteArray qualified as BA
@@ -1015,7 +1016,7 @@ redactSlackEventsSql scope =
 
 -- Slack Connect: a channel in Monoscope's own workspace shared with a customer project.
 
-data SlackConnect = SlackConnect {channelId :: Text, channelName :: Text, teamId :: Maybe Text, invites :: [SlackConnectInvite]}
+data SlackConnect = SlackConnect {channelId :: Text, channelName :: Text, teamId :: Maybe Text, companyDomain :: Maybe Text, invites :: [SlackConnectInvite]}
   deriving stock (Generic, Show)
 
 
@@ -1037,6 +1038,8 @@ data SlackConnectFailure
   | SlackRejected {method :: Text, code :: Text, neededScope :: Maybe Text}
   | MalformedReply Text
   | SlackUnavailable (Maybe UTCTime)
+  | -- | The asker's address is not on this company channel's domain.
+    OutsideCompany Text
   deriving stock (Eq, Generic, Show)
   deriving anyclass (Aeson.ToJSON)
 
@@ -1062,16 +1065,18 @@ maxInviteAttempts :: Int
 maxInviteAttempts = 5
 
 
+-- | The project's channel, with the invites every project on that channel has sent.
 getSlackConnect :: DB es => Projects.ProjectId -> Eff es (Maybe SlackConnect)
 getSlackConnect pid = do
-  channel <- Hasql.interpOne @(Text, Text, Maybe Text) [HI.sql|SELECT channel_id, channel_name, team_id FROM projects.slack_connect_channels WHERE project_id = #{pid}|]
-  forM channel \(channelId, channelName, teamId) ->
-    SlackConnect channelId channelName teamId
+  channel <- Hasql.interpOne @(Text, Text, Maybe Text, Maybe Text) [HI.sql|SELECT channel_id, channel_name, team_id, company_domain FROM projects.slack_connect_channels WHERE project_id = #{pid}|]
+  forM channel \(channelId, channelName, teamId, companyDomain) ->
+    SlackConnect channelId channelName teamId companyDomain
       <$> Hasql.interp
-        [HI.sql|SELECT email, CASE status WHEN 'invited' THEN jsonb_build_object('tag', 'Invited', 'contents', invite_id)
+        [HI.sql|SELECT DISTINCT ON (email) email, CASE status WHEN 'invited' THEN jsonb_build_object('tag', 'Invited', 'contents', invite_id)
                                           WHEN 'already_member' THEN jsonb_build_object('tag', 'AlreadyMember')
                                           ELSE jsonb_build_object('tag', 'InviteFailed', 'contents', error) END, attempts::bigint, invited_at
-                FROM projects.slack_connect_invites WHERE project_id = #{pid} ORDER BY invited_at|]
+                FROM projects.slack_connect_invites JOIN projects.slack_connect_channels USING (project_id)
+                WHERE channel_id = #{channelId} ORDER BY email, status = 'failed', invited_at DESC|]
 
 
 -- | 'syncSlackConnect' with this server's bot and staff and the project's current members.
@@ -1085,7 +1090,10 @@ syncProjectSlackConnect cfg pid create resend =
       users <- ProjectsM.usersByProjectId pid
       signedIn <- map HI.getOneColumn <$> Hasql.interp [HI.sql| SELECT DISTINCT user_id FROM users.persistent_sessions WHERE user_id = ANY(#{V.fromList $ map (.id) users}) |]
       let emails = [CI.original u.email | u <- users, u.id `elem` signedIn]
-      syncSlackConnect cfg.slackConnectBotToken (filter (not . T.null) cfg.slackConnectTeamUserIds) pid project.title (create && pid /= ProjectsM.demoProjectId) emails resend
+          -- The founder's: a member added later must not tie the project to their employer. Staff open and join customer projects.
+          founder = find (not . T.isSuffixOf "@monoscope.tech" . T.toLower . CI.original . (.email)) users
+          company = inferWorkDomain . CI.original . (.email) =<< mfilter ((`elem` signedIn) . (.id)) founder
+      syncSlackConnect cfg.slackConnectBotToken (filter (not . T.null) cfg.slackConnectTeamUserIds) pid company project.title (create && pid /= ProjectsM.demoProjectId) emails resend
 
 
 -- | Opens the channel in the viewer's Slack client (web or desktop).
@@ -1093,31 +1101,52 @@ slackConnectUrl :: SlackConnect -> Text
 slackConnectUrl c = "https://slack.com/app_redirect?channel=" <> c.channelId <> foldMap ("&team=" <>) c.teamId
 
 
--- | Creates the project's channel when @create@ and it has none (adding Monoscope's staff and a
+-- | When @create@ and the project has no channel, joins the one its @company@ (a work-email domain)
+-- already has, else creates one (adding Monoscope's staff and a
 -- welcome), then sends a Slack Connect invite to every email not yet settled, plus @resend@ again.
 -- Slack accepts one recipient per invite; invites are full (not external_limited) so customers can
 -- add their own colleagues. Failures are recorded per email and logged; an unusable bot token or
 -- missing scope fails the whole sync with Slack's error code.
 --
--- The channel name ends in the project id, so @name_taken@ can only be this project's own channel
--- (a concurrent sync's, or one whose save was lost): it is looked up and reused, never duplicated.
-syncSlackConnect :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> [Text] -> Projects.ProjectId -> Text -> Bool -> [Text] -> Maybe Text -> Eff es (Either SlackConnectFailure (Maybe SlackConnect))
-syncSlackConnect token staff pid title create emails resend
+-- A channel is created under a name ending in the project id, so @name_taken@ on create can only be
+-- this project's own channel (a concurrent sync's, or one whose save was lost) and is reused. Once
+-- saved it is renamed after the company, else the project title. Projects share both, so such a
+-- name never proves ownership: a taken one moves to company and title, then to numbers.
+--
+-- A company channel invites only addresses on its domain. Anyone can add a colleague of that company
+-- to their own project, so membership alone must not open the channel.
+syncSlackConnect :: (DB es, HTTP.HTTP :> es, Log :> es) => Text -> [Text] -> Projects.ProjectId -> Maybe Text -> Text -> Bool -> [Text] -> Maybe Text -> Eff es (Either SlackConnectFailure (Maybe SlackConnect))
+syncSlackConnect token staff pid company title create emails resend
   | T.null token = failed BotTokenUnset
   | otherwise = Slack.withRateLimits "monoscope-slack-connect" do
       existing <- getSlackConnect pid
       channel <- case existing of
         Just c -> pure $ Right $ Just c
-        Nothing | create -> createChannel
+        Nothing | create -> joinCompany >>= maybe createChannel (pure . Right . Just)
         Nothing -> pure $ Right Nothing
       case channel of
         Left err -> failed err
         Right Nothing -> pure $ Right Nothing
-        Right (Just c) -> do
+        Right (Just saved) -> do
+          c <-
+            if hasIdSuffix saved.channelName
+              then do
+                claimCompany
+                whenLeftM_ (Exception.trySync $ dropIdSuffix saved.channelId) (renameFailed saved.channelId . Aeson.String . show)
+                fromMaybe saved <$> getSlackConnect pid
+              else pure saved
+          -- Failed invites no sync will retry (off-domain, or settled through a sibling project) would keep the project in the sweep.
+          Hasql.interpExecute_
+            [HI.sql|DELETE FROM projects.slack_connect_invites i USING projects.slack_connect_channels c
+                    WHERE i.project_id = #{pid} AND c.project_id = #{pid} AND i.status = 'failed' AND c.company_domain IS NOT NULL
+                      AND (split_part(i.email, '@', 2) <> c.company_domain
+                        OR EXISTS (SELECT 1 FROM projects.slack_connect_invites s JOIN projects.slack_connect_channels sc USING (project_id)
+                                   WHERE sc.channel_id = c.channel_id AND s.email = i.email AND s.status <> 'failed'))|]
           let norm = T.toLower . T.strip
               resend' = norm <$> resend
+              outside e = find ((/= inferWorkDomain e) . Just) c.companyDomain
               settled = S.fromList [i.email | i <- c.invites, inviteSettled i.status || i.attempts >= maxInviteAttempts]
-          for_ (ordNub [e | e <- map norm (emails <> maybeToList resend), not (T.null e), Just e == resend' || e `S.notMember` settled]) \email -> do
+          for_ (ordNub [e | e <- map norm (emails <> maybeToList resend), not (T.null e), isNothing (outside e), Just e == resend' || e `S.notMember` settled]) \email -> do
             status <-
               call "conversations.inviteShared" ["channel" := c.channelId, "emails" := email, "external_limited" := ("false" :: Text)] <&> \case
                 Right r -> maybe (InviteFailed "invite_id missing from Slack's reply") Invited r.inviteId
@@ -1132,10 +1161,52 @@ syncSlackConnect token staff pid title create emails resend
               [HI.sql|INSERT INTO projects.slack_connect_invites (project_id, email, status, invite_id, error, attempts, invited_at) VALUES (#{pid}, #{email}, #{statusTag}, #{inviteId}, #{err}, (#{statusTag} = 'failed')::int, now())
                       ON CONFLICT (project_id, email) DO UPDATE SET status = EXCLUDED.status, invite_id = EXCLUDED.invite_id, error = EXCLUDED.error, invited_at = now(),
                         attempts = CASE WHEN EXCLUDED.status = 'failed' THEN slack_connect_invites.attempts + 1 ELSE 0 END|]
-          Right <$> getSlackConnect pid
+          maybe (Right <$> getSlackConnect pid) (pure . Left . OutsideCompany) $ outside =<< resend'
   where
     failed err = Left err <$ Log.logAttention "Slack Connect sync failed" (Aeson.object ["project_id" Aeson..= pid, "error" Aeson..= err])
-    channelName = "monoscope-" <> T.dropWhileEnd (== '-') (T.take 60 $ slugify title) <> "-" <> T.take 6 pid.toText
+    slug = guarded (not . T.null) . T.dropWhileEnd (== '-') . T.take 60 . slugify
+    titleSlug = fromMaybe "project" $ slug title
+    companySlug = slug . companyOf =<< company
+    baseName = "monoscope-" <> fromMaybe titleSlug companySlug
+    cleanNames =
+      baseName
+        : ["monoscope-" <> both | Just c <- [companySlug], c /= titleSlug, Just both <- [slug $ c <> "-" <> fromMaybe titleSlug (T.stripPrefix (c <> "-") titleSlug)]]
+          <> [baseName <> "-" <> show n | n <- [2 :: Int ..]]
+    idSuffix = "-" <> T.take 6 pid.toText
+    hasIdSuffix = T.isSuffixOf idSuffix
+    channelName = "monoscope-" <> titleSlug <> idSuffix
+    renameFailed (cid :: Text) (err :: Aeson.Value) = Log.logAttention "Slack Connect channel rename failed" $ Aeson.object ["project_id" Aeson..= pid, "channel" Aeson..= cid, "error" Aeson..= err]
+    joinCompany = do
+      Hasql.interpExecute_
+        [HI.sql|INSERT INTO projects.slack_connect_channels (project_id, channel_id, channel_name, team_id, company_domain)
+                SELECT #{pid}, channel_id, channel_name, team_id, company_domain FROM projects.slack_connect_channels
+                WHERE company_domain = #{company}::text ORDER BY created_at LIMIT 1 ON CONFLICT (project_id) DO NOTHING|]
+      getSlackConnect pid
+    -- Channels from before companies shared one: the first becomes the company's, the rest stay their
+    -- project's own, as does any channel that already let in someone from outside the company.
+    claimCompany =
+      Hasql.interpExecute_
+        [HI.sql|UPDATE projects.slack_connect_channels SET company_domain = #{company}::text
+                WHERE project_id = #{pid} AND company_domain IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM projects.slack_connect_channels WHERE company_domain = #{company}::text)
+                  AND NOT EXISTS (SELECT 1 FROM projects.slack_connect_invites WHERE project_id = #{pid} AND status <> 'failed' AND split_part(email, '@', 2) NOT IN (#{company}::text, 'monoscope.tech'))|]
+    -- Best effort: on failure the channel keeps its name, and the daily sweep tries again.
+    dropIdSuffix cid = do
+      used <- S.fromList . map HI.getOneColumn <$> Hasql.interp [HI.sql|SELECT channel_name FROM projects.slack_connect_channels WHERE starts_with(channel_name, #{baseName})|]
+      let save name = Hasql.interpExecute_ [HI.sql|UPDATE projects.slack_connect_channels SET channel_name = #{name} WHERE channel_id = #{cid}|]
+          refused = renameFailed cid . Aeson.toJSON
+          -- Slack's current name is read before each try: a concurrent sync or a person may have renamed it already.
+          try (name :| rest) =
+            call "conversations.info" ["channel" := cid] >>= \case
+              Left err -> refused err
+              Right SlackReply{channel = Nothing} -> refused $ MalformedReply "conversations.info"
+              Right SlackReply{channel = Just ch} | not (hasIdSuffix ch.name) -> save ch.name
+              Right _ ->
+                call "conversations.rename" ["channel" := cid, "name" := name] >>= \case
+                  Right r -> save $ maybe name (.name) r.channel
+                  Left err@SlackRejected{code = "name_taken"} -> maybe (refused err) try $ nonEmpty rest
+                  Left err -> refused err
+      whenJust (nonEmpty $ take 5 $ filter (`S.notMember` used) cleanNames) try
     createChannel =
       call "conversations.create" ["name" := channelName, "is_private" := ("true" :: Text)] >>= \case
         Right SlackReply{channel = Just ch} -> setUp ch >> saveChannel ch
@@ -1146,7 +1217,8 @@ syncSlackConnect token staff pid title create emails resend
       call "users.conversations" (["types" := ("private_channel" :: Text), "exclude_archived" := ("true" :: Text), "limit" := ("1000" :: Text)] <> ["cursor" := c | c <- maybeToList cursor]) >>= \case
         Left err -> pure $ Left err
         Right r -> case find ((== channelName) . (.name)) (fold r.channels) of
-          Just ch -> pure $ Right $ Just ch
+          -- A project titled with another's id prefix can hold this name; its saved channel is never ours.
+          Just ch -> Right . maybe (Just ch) (\(HI.OneColumn (_ :: Text)) -> Nothing) <$> Hasql.interpOne [HI.sql|SELECT channel_id FROM projects.slack_connect_channels WHERE channel_id = #{ch.id} AND project_id <> #{pid} LIMIT 1|]
           Nothing -> maybe (pure $ Right Nothing) (findOwn . Just) (mfilter (not . T.null) $ (.nextCursor) <$> r.responseMetadata)
     -- Staff and the welcome are best effort, but a channel without them must not go unnoticed.
     setUp ch =
@@ -1154,7 +1226,7 @@ syncSlackConnect token staff pid title create emails resend
         whenLeftM_ (call m ps) \e -> Log.logAttention "Slack Connect channel setup step failed" (Aeson.object ["project_id" Aeson..= pid, "channel" Aeson..= ch.id, "error" Aeson..= e])
     -- Returns the stored row, which is the first writer's if two syncs raced.
     saveChannel ch = do
-      Hasql.interpExecute_ [HI.sql|INSERT INTO projects.slack_connect_channels (project_id, channel_id, channel_name, team_id) VALUES (#{pid}, #{ch.id}, #{ch.name}, #{ch.contextTeamId}) ON CONFLICT (project_id) DO NOTHING|]
+      Hasql.interpExecute_ [HI.sql|INSERT INTO projects.slack_connect_channels (project_id, channel_id, channel_name, team_id, company_domain) VALUES (#{pid}, #{ch.id}, #{ch.name}, #{ch.contextTeamId}, #{company}) ON CONFLICT (project_id) DO NOTHING|]
       Right <$> getSlackConnect pid
     welcome = "Welcome to your shared channel with the Monoscope team. Ask us anything here: setup, alerts, a confusing trace, or feature requests. A person reads every message." :: Text
     call method (params :: [FormParam]) = do
@@ -1179,17 +1251,23 @@ failureCode = \case
   SlackRejected{code, neededScope} -> code <> foldMap (\s -> " (needs " <> s <> ")") neededScope
   MalformedReply m -> "malformed reply from " <> m
   SlackUnavailable _ -> "slack_unavailable"
+  OutsideCompany domain -> "not a " <> domain <> " address"
 
 
 -- | Recently active projects (usage in the last 30 days) with no Slack Connect channel yet, or with
--- a member whose invite failed. The daily sweep syncs these, which backfills older projects and
--- retries anything that failed at creation (e.g. while the bot token lacked a scope).
+-- a member whose invite failed, and any project whose channel name still ends in the project id.
+-- The daily sweep syncs these, which backfills older projects and retries anything that failed at
+-- creation (e.g. while the bot token lacked a scope). Channels still to be named go first, oldest
+-- project first, so a company's original channel becomes its shared one.
 slackConnectBacklog :: DB es => UTCTime -> Eff es [Projects.ProjectId]
 slackConnectBacklog now =
   Hasql.interp
     [HI.sql|SELECT p.id FROM projects.projects p
+            LEFT JOIN projects.slack_connect_channels c ON c.project_id = p.id
+            CROSS JOIN LATERAL (SELECT COALESCE(c.channel_name LIKE '%-' || left(p.id::text, 6), FALSE) AS unnamed) n
             WHERE p.active AND p.deleted_at IS NULL
-              AND EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id AND u.created_at > #{now}::timestamptz - interval '30 days')
-              AND (NOT EXISTS (SELECT 1 FROM projects.slack_connect_channels c WHERE c.project_id = p.id)
-                   OR EXISTS (SELECT 1 FROM projects.slack_connect_invites i WHERE i.project_id = p.id AND i.status = 'failed' AND i.attempts < #{maxInviteAttempts}))
-            ORDER BY p.created_at DESC LIMIT 100|]
+              AND (n.unnamed
+                   OR EXISTS (SELECT 1 FROM apis.daily_usage u WHERE u.project_id = p.id AND u.created_at > #{now}::timestamptz - interval '30 days')
+                     AND (c.project_id IS NULL
+                       OR EXISTS (SELECT 1 FROM projects.slack_connect_invites i WHERE i.project_id = p.id AND i.status = 'failed' AND i.attempts < #{maxInviteAttempts})))
+            ORDER BY n.unnamed DESC, CASE WHEN n.unnamed THEN p.created_at END, p.created_at DESC LIMIT 100|]

@@ -1,6 +1,10 @@
 module Utils (
   shellQuote,
   safeScrapeUrl,
+  registrableDomain,
+  inferWorkDomain,
+  companyOf,
+  suggestProjectName,
   sameOrigin,
   safeRedirect,
   internalAddress,
@@ -136,6 +140,7 @@ import Data.HashSet qualified as HS
 import Data.IP qualified as IP
 import Data.List (lookup)
 import Data.Scientific (toRealFloat)
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Lazy.Builder qualified as TLB
 import Data.Time (addUTCTime, defaultTimeLocale, parseTimeM)
@@ -2365,3 +2370,83 @@ safeScrapeUrl u = case parseURI (toString (T.strip u)) of
       guard $ not (T.null o) && (T.length o == 1 || T.head o /= '0') -- reject leading-zero (octal) octets
       n <- readMaybe (toString o) :: Maybe Int
       n <$ guard (n >= 0 && n <= 255)
+
+
+-- | eTLD+1: @xyz.myshopify.com@ and @abc.myshopify.com@ both become @myshopify.com@.
+--
+-- A curated multi-part suffix list rather than the full public suffix list — 30 KB of
+-- data to make a label prettier is not a trade worth making, and a miss is benign: two
+-- peers that could have merged simply stay separate.
+--
+-- >>> registrableDomain "xyz.myshopify.com"
+-- Just "myshopify.com"
+-- >>> registrableDomain "api.fezdelivery.co"
+-- Just "fezdelivery.co"
+-- >>> registrableDomain "shop.example.co.uk"
+-- Just "example.co.uk"
+-- >>> registrableDomain "redis"
+-- Nothing
+-- >>> registrableDomain "10.0.0.7"
+-- Nothing
+registrableDomain :: Text -> Maybe Text
+registrableDomain host
+  | length labels < 2 = Nothing
+  | all (T.all isDigit) labels = Nothing -- an IP literal is not a domain, and never groups
+  | length labels > 2 && lastNJoined 2 `S.member` multiPartSuffixes = Just $ lastNJoined 3
+  | otherwise = Just $ lastNJoined 2
+  where
+    labels = T.splitOn "." host
+    lastNJoined n = T.intercalate "." $ drop (length labels - n) labels
+
+
+-- | Two-label public suffixes common enough to matter for our customers. Not exhaustive
+-- by design; see 'registrableDomain'.
+multiPartSuffixes :: S.Set Text
+multiPartSuffixes =
+  S.fromList
+    $ ["co." <> c | c <- ["uk", "za", "nz", "jp", "kr", "in", "il", "ke", "id", "th"]]
+    <> ["com." <> c | c <- ["au", "br", "mx", "ar", "cn", "hk", "sg", "tr", "ng", "gh", "eg", "pk", "my", "ph", "vn", "tw", "ua", "pl", "co", "pe", "ve", "ec"]]
+    <> ["org.uk", "ac.uk", "gov.uk", "net.au", "org.au", "ne.jp", "or.jp"]
+
+
+-- | A new project's name: the company in a work email, else a generic one.
+--
+-- >>> map suggestProjectName ["jane@acme.io", "tony@gmail.com"]
+-- ["Acme","My Project"]
+suggestProjectName :: Text -> Text
+suggestProjectName = maybe "My Project" (T.toTitle . companyOf) . inferWorkDomain
+
+
+-- | The company part of a work domain.
+--
+-- >>> map companyOf ["acme.io", "app.acme.com", "shop.example.co.uk"]
+-- ["acme","acme","example"]
+companyOf :: Text -> Text
+companyOf dom = T.takeWhile (/= '.') $ fromMaybe dom $ registrableDomain dom
+
+
+-- | Extract a work/company domain from a user's email address, ignoring consumer providers, address
+-- relays and universities. People on one work domain share a Slack Connect channel, so a domain
+-- strangers share belongs on these lists.
+--
+-- >>> map inferWorkDomain ["jane@acme.io", "dev@app.acme.com"]
+-- [Just "acme.io",Just "app.acme.com"]
+-- >>> map inferWorkDomain ["tony@gmail.com", "ana@yahoo.com.br", "max@web.de", "li@cs.mit.edu", "jo@ox.ac.uk", "not-an-email"]
+-- [Nothing,Nothing,Nothing,Nothing,Nothing,Nothing]
+inferWorkDomain :: Text -> Maybe Text
+inferWorkDomain email = case T.splitOn "@" (T.toLower $ T.strip email) of
+  [_, dom]
+    | not (T.null dom)
+    , "." `T.isInfixOf` dom
+    , dom `S.notMember` consumerDomains
+    , T.takeWhile (/= '.') dom `S.notMember` consumerBrands
+    , not $ any (`elem` ["edu", "ac"]) $ drop 1 $ T.splitOn "." dom
+    , safeScrapeUrl ("https://" <> dom) ->
+        Just dom
+  _ -> Nothing
+  where
+    -- Providers that run one mailbox brand under many country domains.
+    consumerBrands = S.fromList @Text ["gmail", "googlemail", "yahoo", "ymail", "rocketmail", "outlook", "hotmail", "live", "msn", "icloud", "proton", "protonmail", "aol", "fastmail", "zohomail", "yandex", "gmx", "tutanota", "mailinator", "yopmail"]
+    consumerDomains =
+      S.fromList @Text
+        ["me.com", "mac.com", "pm.me", "hey.com", "mail.com", "zoho.com", "email.com", "usa.com", "duck.com", "tuta.io", "tuta.com", "tutamail.com", "web.de", "t-online.de", "freenet.de", "orange.fr", "wanadoo.fr", "free.fr", "sfr.fr", "laposte.net", "libero.it", "virgilio.it", "uol.com.br", "bol.com.br", "terra.com.br", "mail.ru", "bk.ru", "list.ru", "inbox.ru", "rambler.ru", "ukr.net", "wp.pl", "o2.pl", "interia.pl", "onet.pl", "seznam.cz", "qq.com", "163.com", "126.com", "sina.com", "foxmail.com", "naver.com", "daum.net", "hanmail.net", "rediffmail.com", "comcast.net", "verizon.net", "att.net", "sbcglobal.net", "bellsouth.net", "cox.net", "charter.net", "btinternet.com", "sky.com", "virginmedia.com", "bigpond.com", "shaw.ca", "rogers.com", "posteo.de", "mailbox.org", "sohu.com", "privaterelay.appleid.com", "users.noreply.github.com", "mozmail.com", "simplelogin.com", "passmail.net", "example.com"]

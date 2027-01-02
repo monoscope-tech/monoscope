@@ -87,7 +87,6 @@ import Models.Apis.LogQueries qualified as LogQueries
 import Models.Projects.ProjectApiKeys qualified as ProjectApiKeys
 import Models.Projects.Projects qualified as Projects
 import Models.Telemetry.DeterministicId qualified as DeterministicId
-import Models.Telemetry.ServiceGraph qualified as ServiceGraph
 import Models.Telemetry.Telemetry (Context (trace_state), OtelLogsAndSpans (..), generateSummary, hostFromRawUrl, ingestionRedactionPaths, redactJSON)
 import Models.Telemetry.Telemetry qualified as Telemetry
 import Network.URI (parseURI, uriAuthority, uriRegName)
@@ -105,7 +104,7 @@ import System.Tracing (Tracing, batchSpanAttrs, withSpan_)
 import System.Types (DB)
 import Text.RE.TDFA (RE, re, reRegex)
 import Text.Regex.TDFA qualified as TDFA
-import Utils (b64ToJson, jsonToMap, mergeDotNotation, nestedJsonFromDotNotation, replaceAllFormats, toXXHash)
+import Utils (b64ToJson, jsonToMap, mergeDotNotation, nestedJsonFromDotNotation, registrableDomain, replaceAllFormats, toXXHash)
 
 
 processMessages
@@ -457,7 +456,7 @@ isThirdPartyBrowserCall :: Maybe Text -> Text -> Bool
 isThirdPartyBrowserCall pageUrl host = maybe False ((/= site host) . site) pageHost
   where
     pageHost = toText . uriRegName <$> (uriAuthority =<< parseURI . toString =<< pageUrl)
-    site h = let d = T.toLower (T.takeWhile (/= ':') h) in fromMaybe d (ServiceGraph.registrableDomain d)
+    site h = let d = T.toLower (T.takeWhile (/= ':') h) in fromMaybe d (registrableDomain d)
 
 
 -- | Stamp each record's hashes (endpoint identity + error fingerprints) before the
